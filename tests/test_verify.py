@@ -70,3 +70,93 @@ def test_the_check_is_case_insensitive():
 def test_each_uncovered_term_is_reported_only_once():
     findings = uncovered("Kubernetes hier, Kubernetes dort.", CORPUS, set())
     assert len(findings) == 1
+
+
+# --- Fix-Runde 1 (Review nach Task 8) -----------------------------------
+#
+# Reviewer-Messung an drei echten Anschreiben (283 Woerter, ausschliesslich
+# belegte Fakten): 33 Fehlalarme. Groesster Hebel: deutsche Bindestrich-
+# Komposita ("Python-Kenntnisse", "BMW-Ausbildung") wurden als Ganzes gegen
+# den Corpus geprueft statt Segment fuer Segment.
+
+
+def test_a_hyphenated_compound_of_a_covered_term_and_a_stopword_is_covered():
+    assert uncovered("Meine Python-Kenntnisse sind stark.", CORPUS, set()) == []
+
+
+def test_a_hyphenated_compound_with_an_invented_segment_is_reported():
+    findings = uncovered("Ich betreibe einen Kubernetes-Cluster.", CORPUS, set())
+    assert [f.text for f in findings] == ["Kubernetes-Cluster"]
+
+
+def test_a_hyphenated_term_that_is_itself_in_the_corpus_is_covered():
+    """Ein Fachbegriff, der selbst mit Bindestrich im Corpus steht (z.B. ein
+    Skill wie 'MCP-Server'), darf nicht durch ein zufaellig unbelegtes
+    Segment auseinandergerissen werden."""
+    corpus = CORPUS | {"mcp-server"}
+    assert uncovered("Ich administriere den MCP-Server.", corpus, set()) == []
+
+
+def test_additional_sentence_openers_without_fact_content_are_not_claims():
+    """Reviewer-Fund: Fehlalarme waren fast ausschliesslich grossgeschriebene
+    Satzanfaenge ohne Faktengehalt (Zuvor, Bereits, Anschliessend, ...)."""
+    text = (
+        "Zuvor war ich dort. Bereits davor half ich mit. Anschließend ging ich weiter. "
+        "Aktuell bin ich hier. Fachlich bin ich sicher. Davor war es anders. "
+        "Insgesamt war es gut. Kurz gesagt, es passt. Technisch bin ich fit. "
+        "Ebenso bin ich sicher. Persönlich bin ich froh."
+    )
+    assert extract_claims(text) == []
+
+
+def test_ss_and_sharp_s_are_only_equated_via_casefold_not_lower():
+    """Regression: '.casefold()' faltet 'ss' auf 'ss (ß->ss)', '.lower()' nicht.
+    Eine SYMMETRISCHE Ersetzung aller '.casefold()'-Aufrufe in verify.py durch
+    '.lower()' (die naheliegende 'Vereinfachung') darf diesen Test nicht mehr
+    gruen lassen, selbst wenn beide Seiten des Vergleichs gleichermassen
+    umgestellt werden - anders als bei einer einseitigen Aenderung reicht hier
+    reine Konsistenz zwischen den Vergleichsseiten nicht aus, weil der Corpus-
+    Eintrag woertlich 'ß' schreibt und der Anschreiben-Text woertlich 'ss'."""
+    assert uncovered("Ich habe einen Abschluss.", {"abschluß"}, set()) == []
+
+
+def test_a_day_month_pair_in_a_german_date_is_not_reported_as_a_number():
+    """TT.MM.JJJJ: der Tag-Monat-Teil steht nie im Corpus, weil das Profil
+    Daten als JJJJ-MM fuehrt. Nur die Jahreszahl ist eine pruefbare Behauptung."""
+    kinds = {(c.kind, c.text) for c in extract_claims("Am 13.09.2013 habe ich bei BMW begonnen.")}
+    assert ("zahl", "13.09") not in kinds
+    assert ("jahr", "2013") in kinds
+
+
+# --- Fix-Runde 1, zweiter Durchgang -------------------------------------
+#
+# Erste Messung an den drei Anschreiben (siehe Bericht): 33 -> 24 Fundstellen.
+# Die verbleibenden 24 zerfallen in zwei Gruppen: (a) unvollstaendig befuellte
+# Kategorien, die im Code schon existieren (Anrede/Gruszformel, Pronomen/
+# Artikel) - z.B. "Mein" (Nominativ) fehlte neben "meine"/"meinen"/"meiner",
+# "Ihrem" (Dativ) fehlte neben "Ihre"/"Ihren"/"Ihrer"/"Ihr"/"Ihnen", Monatsnamen
+# fehlten komplett, alternative Gruszformeln ("Liebes Team", "Freundliche
+# Gruesze", "Herzliche Gruesze") fehlten. Das wird hier nachgezogen - risikolos,
+# weil keiner dieser Begriffe je eine erfundene Tatsachenbehauptung waere.
+# (b) generische Substantive (Projekt, Thema, Gelegenheit, Frontend, ...) -
+# die bleiben bewusst unangetastet, siehe Bericht/CONCERNS.
+
+
+def test_month_names_are_not_claims():
+    text = (
+        "Im Januar, im Februar, im März, im April, im Mai, im Juni, im Juli, "
+        "im August, im September, im Oktober, im November und im Dezember war ich dort."
+    )
+    assert extract_claims(text) == []
+
+
+def test_extended_possessive_pronoun_forms_are_not_claims():
+    assert extract_claims("Mein Team ist klasse, Ihrem Team ist das auch klar.") == []
+
+
+def test_greeting_closing_variants_are_not_claims():
+    assert extract_claims("Freundliche Grüße") == []
+    assert extract_claims("Herzliche Grüße") == []
+    assert extract_claims("Beste Grüße") == []
+    assert extract_claims("Viele Grüße") == []
+    assert extract_claims("Liebes Team,") == []
