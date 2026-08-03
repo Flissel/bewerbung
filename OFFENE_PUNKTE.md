@@ -17,10 +17,15 @@ entscheiden.
    englischen AI-Developer-CV. Sie sind derzeit alle in `profil/master.yaml`. Ob sie in
    KI-fokussierten Anschreiben auftauchen sollen, ist eine Positionierungsfrage.
 
-3. **GitHub-Link `req-orchestrator`** trägt im Lebenslauf einen führenden Bindestrich
-   (`github.com/Flissel/-req-orchestrator`). Sieht nach Tippfehler aus und wäre ein toter
-   Link in einer Bewerbung. Für `coding-engine` und `swe_desgine` fehlen die Links ganz —
-   im PDF steht nur der Ankertext ohne extrahierbares Ziel.
+3. ~~GitHub-Links~~ **Erledigt am 2026-08-03.** Der führende Bindestrich in
+   `github.com/Flissel/-req-orchestrator` ist kein Tippfehler, sondern der echte
+   Repository-Name — die URL antwortet mit 200. Die fehlenden Links sind ergänzt:
+   `Coding_engine` (mit Unterstrich und großem C, der Lebenslauf schrieb „coding-engine")
+   und `swe_desgine`. Beide verifiziert.
+
+3a. **Die beiden Lebenslauf-Dateien selbst sind noch nicht angepasst.** Das Master-Profil
+    ist aktuell, die PDFs und docx auf dem Desktop nicht. Anzugleichen sind: die Anzahl
+    der MCP-Server (siehe Punkt 16) und der Projektname `Coding_engine`.
 
 4. **`Abitur Zeugnis.pdf`** liegt in `Desktop/Bewerbung/Lebens/`, aber keiner der beiden
    Lebensläufe nennt ein Abitur — nur Fachhochschulreife und Mittlere Reife. Der
@@ -69,6 +74,30 @@ entscheiden.
     `state/jobs.jsonl` würde sie mit einem Traceback beenden. Die Fehlerdatei ist
     inzwischen abgesichert, die Hauptdatenquelle nicht. Ob sie es sein soll, ist eine
     Design-Entscheidung, keine Fehlerbehebung.
+
+## Am 2026-08-03 nachgetragen und geklärt
+
+16. **Anzahl der eigenen MCP-Server: über 30.** Die beiden Lebensläufe widersprachen sich
+    (deutsch 22+, englisch 32) und untertrieben beide. Nachgezählt auf dieser Maschine:
+    38 eindeutige eigene Server-Implementierungen in `Vibemind_V1` und `Documents/Code`,
+    nach Abzug dreier mutmaßlicher Dubletten rund 35. Gezählt wurden nur Dateien, die
+    eine Server-Instanz erzeugen und einen Einstiegspunkt haben; Tests, Doku, Fremdcode,
+    Worktrees und Kopien blieben außen vor. Etwa 21 davon sind Security- und System-PoCs,
+    rund 17 Produktivteile.
+
+    Für Bewerbungen gewählt: **„über 30 eigene MCP-Server"** — belegbar auch nach Abzug
+    aller Dubletten, und im HR-Screening liest sich eine klare Zahl besser als eine
+    Differenzierung. Die Aufteilung PoC/Produktiv gehört ins Fachgespräch, nicht ins
+    Anschreiben.
+
+17. **Ins Profil nachgetragen**, alles aus den Lebensläufen belegt: VibeMind als
+    Dachprojekt, die Kennzahlen (150 Agenten, über 30 MCP-Server, 12 autonome Spaces),
+    die Positionsbezeichnung „AI Automation Engineer & CTO | Vibe Coder", die zwei
+    fehlenden GitHub-Links und die Interessen. Die BMW-Ausbildung steht jetzt unter
+    `ausbildung` statt unter `stationen`, passend zum deutschen Lebenslauf.
+
+    Nachgemessen: Diese Aussagen waren vorher alle blockiert und sind jetzt gedeckt,
+    während erfundene Angaben weiterhin auffallen.
 
 ## Bewusst auf später verschoben
 
