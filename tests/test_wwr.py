@@ -38,3 +38,9 @@ def test_fetch_parses_the_rfc822_publication_date():
 
 def test_fetch_strips_html_from_the_description():
     assert wwr.fetch(client_for_fixture(), {}, NOW)[0].description == "Join Cloudflare today."
+
+
+def test_fetch_splits_only_at_the_first_colon_when_the_title_has_two():
+    job = wwr.fetch(client_for_fixture(), {}, NOW)[2]
+    assert job.company == "Acme GmbH"
+    assert job.title == "Senior Engineer: Backend"

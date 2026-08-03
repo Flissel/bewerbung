@@ -1,5 +1,9 @@
 [
-  {"legal": "API Terms of Service: Please link back ...", "last_updated": 1785742630},
+  {
+    "legal": "API Terms of Service: Please link back ...",
+    "last_updated": 1785742630,
+    "position": "NICHT-EIN-JOB: ToS-Hinweis, darf nie als Stelle erscheinen"
+  },
   {
     "slug": "remote-ai-engineer-acme-1",
     "id": "1",
