@@ -8,9 +8,15 @@ Stand 2026-08-03, nach Abschluss der zwölf Aufgaben aus
 Diese Punkte betreffen den Inhalt deiner Unterlagen. Niemand außer dir kann sie
 entscheiden.
 
-1. **Absenderadresse festlegen.** `package.build_eml` bekommt den Absender als
-   Parameter, gespeist aus `profil/master.yaml`, Feld `kontakt.email`. Der Wert dort
-   stammt aus dem Lebenslauf. Prüfen, ob von dieser Adresse aus beworben werden soll.
+1. ~~Absenderadresse festlegen.~~ **Erledigt am 2026-08-04.** Bewerbungen gehen von
+   `bewerbung@example.invalid` raus, vom Nutzer bestätigt. `package.build_eml` zieht den
+   Wert aus `profil/master.yaml`, Feld `kontakt.email`.
+
+1a. **Schreibweise der Straße weicht vom Lebenslauf ab.** Der Nutzer hat sie am
+    2026-08-04 als `Musterstraße 1` bestätigt — ein Wort, ausgeschriebenes „straße".
+    Beide Lebenslauf-Dateien schreiben `Musterstraße 1`. Das Profil ist korrigiert,
+    die Lebensläufe nicht. Dort angleichen, damit Briefkopf und Anschreiben nicht
+    auseinanderlaufen.
 
 2. **IAV GmbH, Crelux GmbH, Micron Semiconductor GmbH.** Diese drei Werkstudentenstellen
    stehen wörtlich mit Zeiträumen im deutschen Lebenslauf, fehlen aber im neueren
