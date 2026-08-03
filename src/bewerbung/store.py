@@ -81,7 +81,7 @@ def read_errors(path: Path) -> list[tuple[SourceError, datetime]]:
         return []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
 
     results: list[tuple[SourceError, datetime]] = []

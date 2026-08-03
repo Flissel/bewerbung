@@ -106,3 +106,15 @@ def test_read_errors_skips_a_corrupted_line_without_crashing(tmp_path):
     results = read_errors(path)
     assert len(results) == 1
     assert results[0][0].source == "gut"
+
+
+def test_read_errors_returns_empty_list_for_invalid_utf8_bytes(tmp_path):
+    """Ungueltige UTF-8-Bytes loesen beim Decodieren einen UnicodeDecodeError
+    aus - eine ValueError-Unterklasse, die frueher durch den zu engen
+    `except OSError` schluepfte und den Wochenreport mit einem rohen
+    Traceback abstuerzen liess, statt wie jede andere Beschaedigungsart
+    (Textmuell, abgeschnittenes JSON, falsche Typen, ungueltige Daten, ein
+    JSON-Array) sauber leer zurueckzukommen."""
+    path = tmp_path / "fetch_errors.jsonl"
+    path.write_bytes(b'{"source": "x", "profile": "p", "message": "\xff\xfe kaputte Bytes"}\n')
+    assert read_errors(path) == []
