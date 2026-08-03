@@ -35,6 +35,15 @@ def docx_to_pdf(docx_path: Path, pdf_path: Path) -> Path:
             "powershell",
             "-NoProfile",
             "-NonInteractive",
+            # Seit dem Wechsel von -Command auf -File unterliegt dieser Aufruf der
+            # PowerShell-ExecutionPolicy (-Command war davon ausgenommen). Auf dieser
+            # Maschine laeuft es nur, weil die Policy RemoteSigned ist und die Datei
+            # kein Mark-of-the-Web traegt. Ohne -ExecutionPolicy Bypass wuerde die
+            # Konvertierung z.B. nach einem ZIP-Download auf einer anderen Maschine
+            # still scheitern - genau wie register_task.ps1 es fuer den taeglichen
+            # Fetch-Task bereits absichert.
+            "-ExecutionPolicy",
+            "Bypass",
             "-File",
             str(_CONVERT_SCRIPT),
             "-DocxPath",
@@ -46,6 +55,12 @@ def docx_to_pdf(docx_path: Path, pdf_path: Path) -> Path:
         ],
         capture_output=True,
         text=True,
+        # Ohne explizites Encoding faellt Python auf die lokale Konsolen-Kodierung
+        # zurueck (auf dieser Maschine cp1252), waehrend PowerShell Fehlertexte bei
+        # umgeleiteten Streams tatsaechlich UTF-8-kodiert liefert. Deutsche Umlaute
+        # in einer Word-Fehlermeldung kaemen dadurch verstuemmelt an - und
+        # Fehlermeldungen sollen deutsch UND lesbar sein.
+        encoding="utf-8",
         timeout=180,
     )
     if completed.returncode != 0 or not pdf_path.exists():
