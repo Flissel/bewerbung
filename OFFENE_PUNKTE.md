@@ -3,6 +3,22 @@
 Stand 2026-08-03, nach Abschluss der zwölf Aufgaben aus
 `docs/superpowers/plans/2026-08-03-bewerbungs-automation.md`.
 
+## Dringend: Titel in beiden Lebensläufen ändern
+
+0. **Der CTO-Titel ist nicht gedeckt.** Die Kopfzeile beider Lebenslauf-Dateien lautet
+   „AI Automation Engineer & CTO | Vibe Coder". Am 2026-08-04 bestätigt: Es wurde noch
+   nicht gegründet — es gibt keine Firma und keine Rolle hinter dem Titel.
+
+   Im Master-Profil ist er entfernt und steht nicht mehr im Faktenbestand; ein Anschreiben,
+   das „als CTO" schreibt, wird jetzt beanstandet. **Die beiden Lebenslauf-Dateien sind
+   noch unverändert.** Solange dort „CTO" steht, geht der Titel mit jeder Bewerbung raus.
+
+   Warum das ein Risiko ist: Der deutsche Lebenslauf führt drei Werkstudentenstellen und
+   keine Leitungsposition. Die erste Rückfrage im Gespräch ist „Bei welcher Firma sind Sie
+   CTO?" — darauf gibt es keine gute Antwort. Wer die Gründungsabsicht zeigen will, schreibt
+   sie ins Anschreiben („Ich baue derzeit VibeMind auf"), nicht in den Titel. Sobald
+   gegründet ist, gehört sie als reguläre Station mit Zeitraum in den Lebenslauf.
+
 ## Vor der ersten echten Bewerbung zu klären
 
 Diese Punkte betreffen den Inhalt deiner Unterlagen. Niemand außer dir kann sie
