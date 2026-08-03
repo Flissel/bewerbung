@@ -69,6 +69,29 @@ def applied_companies() -> dict[str, date]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
+    # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
+    # auf cp850. Echte Quelldaten (RemoteOK liefert u.a. chinesische, arabische und
+    # griechische Firmennamen/Titel) wuerden ein einfaches print() sonst mit einem rohen
+    # UnicodeEncodeError abstuerzen lassen. Der Report ist die Hauptschnittstelle fuer
+    # den Nutzer - er darf unter keinen Umstaenden als Traceback enden statt als Text.
+    # errors="replace" faengt zusaetzlich den (praktisch unerreichbaren) Fall ab, dass
+    # selbst UTF-8 ein Zeichen nicht abbilden kann, z.B. verwaiste Surrogate in
+    # beschaedigten Quelldaten - auch dann darf der Prozess nicht abstuerzen.
+    # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
+    # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
+    # auf cp850. Echte Quelldaten (RemoteOK liefert u.a. chinesische, arabische und
+    # griechische Firmennamen/Titel) wuerden ein einfaches print() sonst mit einem rohen
+    # UnicodeEncodeError abstuerzen lassen. Der Report ist die Hauptschnittstelle fuer
+    # den Nutzer - er darf unter keinen Umstaenden als Traceback enden statt als Text.
+    # errors="replace" faengt zusaetzlich den (praktisch unerreichbaren) Fall ab, dass
+    # selbst UTF-8 ein Zeichen nicht abbilden kann, z.B. verwaiste Surrogate in
+    # beschaedigten Quelldaten - auch dann darf der Prozess nicht abstuerzen.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(prog="bewerbung")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("fetch", help="Alle Quellen abfragen und neue Stellen speichern")
