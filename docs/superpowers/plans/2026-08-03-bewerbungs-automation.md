@@ -2152,8 +2152,8 @@ Zuerst in `.gitignore` die Zeile `profile/master.yaml` auf `profil/master.yaml` 
 sonst landen Adresse und Geburtsdatum im Repo.
 
 Die beiden CV-PDFs und `Profil.md` lesen und daraus `profil/master.yaml` schreiben.
-Aus dem bereits gelesenen EN-CV stehen fest: Geburtsdatum 8. Februar 1996;
-Musterstraße 1, 80331 München; Studium Bioprozessinformatik an der HSWT Freising
+Aus dem bereits gelesenen EN-CV stehen fest: Geburtsdatum [siehe master.yaml,
+nicht versioniert]; [Straße Nr., PLZ] München; Studium Bioprozessinformatik an der HSWT Freising
 2020 bis 03/2026; Elektro- und Informationstechnik an der HM 2017 bis 2020;
 Mechatroniker bei BMW München 2013 bis 2016; Fachhochschulreife, Staatliche
 Technikerschule München; Deutsch Muttersprache, Englisch C1; Projekte
@@ -3076,7 +3076,7 @@ integrieren.
 
 Diese drei stehen schon in der Spec und sind bewusst nicht im Code festgelegt:
 
-1. **Absenderadresse.** Der CV nennt `bewerbung@example.invalid`, die Sitzung läuft unter
+1. **Absenderadresse.** Der CV nennt eine private E-Mail-Adresse, die Sitzung läuft unter
    `unit-y-ai@gmx.de`. `build_eml` nimmt den Absender als Parameter — der Wert gehört in
    `master.yaml` unter `kontakt.email` und muss vom Nutzer bestätigt werden.
 2. **Suchprofile.** `config/searches.yaml` enthält drei plausible Startwerte für München.

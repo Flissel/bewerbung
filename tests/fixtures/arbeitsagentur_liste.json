@@ -1,0 +1,37 @@
+{
+  "stellenangebote": [
+    {
+      "beruf": "IT-Systemadministrator/in",
+      "titel": "AI Engineer (m/w/d)",
+      "refnr": "13644-308118-S",
+      "arbeitsort": {
+        "plz": "80331",
+        "ort": "München",
+        "strasse": "null",
+        "region": "Bayern",
+        "land": "Deutschland",
+        "entfernung": "1"
+      },
+      "arbeitgeber": "Cs2 ITEC",
+      "aktuelleVeroeffentlichungsdatum": "2026-07-03",
+      "externeUrl": "https://www.get-in-it.de/jobsuche/p308118"
+    },
+    {
+      "beruf": "Softwareentwickler/in",
+      "titel": "Python Entwickler (m/w/d)",
+      "refnr": "10000-111111-S",
+      "arbeitsort": {
+        "plz": "85354",
+        "ort": "Freising",
+        "region": "Bayern",
+        "land": "Deutschland",
+        "entfernung": "31"
+      },
+      "arbeitgeber": "Beispiel GmbH",
+      "aktuelleVeroeffentlichungsdatum": "2026-08-01"
+    }
+  ],
+  "maxErgebnisse": 101,
+  "page": 1,
+  "size": 2
+}

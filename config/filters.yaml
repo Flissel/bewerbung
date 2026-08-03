@@ -1,0 +1,8 @@
+title_blocklist:
+  - Praktikum
+  - Werkstudent
+  - Ausbildung
+  - Duales Studium
+blocked_companies: []
+max_required_years: 4
+reapply_block_days: 90

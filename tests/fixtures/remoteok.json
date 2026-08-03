@@ -1,0 +1,29 @@
+[
+  {
+    "legal": "API Terms of Service: Please link back ...",
+    "last_updated": 1785742630,
+    "position": "NICHT-EIN-JOB: ToS-Hinweis, darf nie als Stelle erscheinen"
+  },
+  {
+    "slug": "remote-ai-engineer-acme-1",
+    "id": "1",
+    "date": "2026-08-02T09:12:31+00:00",
+    "company": "Acme",
+    "position": "AI Engineer",
+    "location": "Worldwide",
+    "url": "https://remoteOK.com/remote-jobs/remote-ai-engineer-acme-1",
+    "apply_url": "https://acme.example/apply",
+    "description": "Build <strong>agents</strong>.<br>Python required."
+  },
+  {
+    "slug": "remote-dev-beta-2",
+    "id": "2",
+    "date": "2026-08-01T10:00:00+00:00",
+    "company": "Beta",
+    "position": "Backend Dev",
+    "location": "",
+    "url": "",
+    "apply_url": "https://beta.example/apply",
+    "description": "Go and Postgres."
+  }
+]
