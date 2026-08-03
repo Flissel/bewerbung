@@ -65,3 +65,38 @@ def test_duplicate_jobs_across_profiles_are_returned_once(registry):
     config = {"sources": {"gut": [{"url": "u1"}, {"url": "u1"}]}}
     result = fetch_all(httpx.Client(), config, NOW)
     assert len(result.jobs) == 1
+
+
+def test_an_unknown_source_with_a_none_profile_is_reported_as_an_error_not_raised(registry):
+    config = {"sources": {"gibtsnicht": [None], "gut": [{"url": "u1"}]}}
+    result = fetch_all(httpx.Client(), config, NOW)
+    assert len(result.jobs) == 1
+    assert result.jobs[0].url == "u1"
+    assert len(result.errors) == 1
+    assert result.errors[0].source == "gibtsnicht"
+
+
+def test_a_known_source_with_a_non_dict_profile_is_reported_as_an_error_not_raised(registry):
+    config = {"sources": {"kaputt": ["nicht-ein-dict"], "gut": [{"url": "u1"}]}}
+    result = fetch_all(httpx.Client(), config, NOW)
+    assert len(result.jobs) == 1
+    assert result.jobs[0].url == "u1"
+    assert len(result.errors) == 1
+    assert result.errors[0].source == "kaputt"
+
+
+def test_a_failing_profile_does_not_lose_jobs_from_the_profile_before_it(monkeypatch):
+    import bewerbung.sources as sources
+
+    def wechselhaft(client, profile, fetched_at):
+        if profile["url"] == "boese":
+            raise httpx.ConnectError("Verbindung abgelehnt")
+        return [make_job(profile["url"])]
+
+    monkeypatch.setattr(sources, "FETCHERS", {"wechselhaft": wechselhaft})
+    config = {"sources": {"wechselhaft": [{"url": "gut"}, {"url": "boese"}]}}
+    result = fetch_all(httpx.Client(), config, NOW)
+    assert len(result.jobs) == 1
+    assert result.jobs[0].url == "gut"
+    assert len(result.errors) == 1
+    assert result.errors[0].source == "wechselhaft"

@@ -21,6 +21,15 @@ def test_parse_lines_ignores_lines_without_all_three_fields():
     assert inbox.parse_lines(["https://x.example/1 | Acme"]) == []
 
 
+def test_parse_lines_skips_prose_lines_that_are_not_urls_even_with_two_pipes():
+    # Regression: die Formaterklaerung in inbox.md ("Eine Zeile je Stelle,
+    # Format: URL | Firma | Rolle") enthaelt selbst zwei Pipe-Zeichen und
+    # wurde faelschlich als echter Eintrag geparst, weil nur die Feldzahl
+    # geprueft wurde, nicht ob das erste Feld ueberhaupt eine URL ist.
+    lines = ["Eine Zeile je Stelle, Format: URL | Firma | Rolle"]
+    assert inbox.parse_lines(lines) == []
+
+
 def test_fetch_downloads_the_page_text_for_each_entry(tmp_path):
     path = tmp_path / "inbox.md"
     path.write_text("https://x.example/1 | Acme | Dev\n", encoding="utf-8")

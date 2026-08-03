@@ -21,6 +21,12 @@ def parse_lines(lines: Iterable[str]) -> list[tuple[str, str, str]]:
         parts = [p.strip() for p in line.split("|")]
         if len(parts) != 3 or not all(parts):
             continue
+        url = parts[0]
+        if not (url.startswith("http://") or url.startswith("https://")):
+            # Schuetzt vor Prosa-Zeilen, die zufaellig zwei Pipe-Zeichen
+            # enthalten (z. B. eine Formaterklaerung ohne "#"-Praefix) und
+            # sonst wie ein gueltiger Eintrag aussehen wuerden.
+            continue
         entries.append((parts[0], parts[1], parts[2]))
     return entries
 

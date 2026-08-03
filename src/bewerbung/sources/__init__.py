@@ -30,7 +30,14 @@ class FetchResult:
     errors: list[SourceError] = field(default_factory=list)
 
 
-def _label(profile: dict) -> str:
+def _label(profile: object) -> str:
+    """Menschenlesbares Label fuer eine Fehlermeldung. Muss fuer jeden Wert
+    funktionieren, den eine handgepflegte YAML-Datei liefern kann -- auch
+    None (leerer Listeneintrag) oder eine Zeichenkette (Tippfehler statt
+    Mapping). Ein Absturz hier wuerde den ganzen Lauf mitreissen, siehe
+    fetch_all()."""
+    if not isinstance(profile, dict):
+        return "(ungültiges Profil)"
     for key in ("name", "was", "url", "path"):
         if profile.get(key):
             return str(profile[key])
