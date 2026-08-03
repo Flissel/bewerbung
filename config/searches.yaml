@@ -1,0 +1,21 @@
+# Suchprofile. Beim ersten echten Lauf gemeinsam mit dem Nutzer schaerfen.
+sources:
+  arbeitsagentur:
+    - was: "AI Engineer"
+      wo: "München"
+      umkreis: 50
+      max_results: 50
+    - was: "Machine Learning Engineer"
+      wo: "München"
+      umkreis: 50
+      max_results: 50
+    - was: "Softwareentwickler Python"
+      wo: "München"
+      umkreis: 50
+      max_results: 50
+  remoteok:
+    - {}
+  wwr:
+    - {}
+  inbox:
+    - path: "inbox.md"
