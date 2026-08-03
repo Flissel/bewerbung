@@ -73,7 +73,14 @@ Quellen:
 - `arbeitsagentur.py` — REST-API `rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/jobs`,
   Header `X-API-Key: jobboerse-jobsuche`. Öffentlich, ohne Registrierung. Verifiziert am 2026-08-03.
   Suchprofile (Begriff, Ort, Umkreis) in `config/searches.yaml`.
-- `remoteok.py`, `wwr.py` — öffentliche JSON- bzw. RSS-Feeds.
+  Die Trefferliste enthält **keine** Stellenbeschreibung; die kommt aus
+  `pc/v4/jobdetails/{base64(refnr)}`, Feld `stellenangebotsBeschreibung` (Markdown).
+  Also ein Detail-Aufruf je Treffer, der den Vorfilter überlebt.
+- `remoteok.py` — `https://remoteok.com/api`, braucht einen User-Agent-Header.
+  Element 0 der Antwort ist ein ToS-Hinweis, kein Job, und wird übersprungen.
+- `wwr.py` — RSS `weworkremotely.com/categories/remote-programming-jobs.rss`.
+  `<title>` hat das Format `Firma: Position` und wird am ersten Doppelpunkt getrennt.
+  Parsing mit `defusedxml`, nicht mit der Standardbibliothek.
 - `careers.py` — Liste von Wunschfirmen mit je einem CSS-Selektor in `config/companies.yaml`.
 - `inbox.py` — liest `inbox.md`, eine Datei mit einer URL pro Zeile. Der Nutzer trägt dort
   LinkedIn- und StepStone-Stellen manuell ein. Der Fetcher holt nur den Seitentext der
@@ -122,9 +129,18 @@ sinnvoll per Unit-Test festnageln, eine Faktendeckung schon.
 
 Pro Bewerbung wird vorgelegt: Firma, Rolle, Fit-Wert mit Begründung, das vollständige
 Anschreiben, die Liste der Anhänge, die Empfängeradresse. Der Nutzer antwortet
-freigeben / verwerfen / ändern. Erst nach Freigabe wird ein E-Mail-Entwurf über den
-Gmail-Connector angelegt; das Absenden bleibt ein Klick beim Nutzer, weil der Connector
-nur Entwürfe schreibt.
+freigeben / verwerfen / ändern.
+
+Erst nach Freigabe wird eine fertige `.eml`-Datei in den Firmenordner geschrieben:
+Empfänger, Betreff, Anschreiben im Text und alle PDFs als echte Anhänge. Ein Doppelklick
+öffnet sie als vollständigen Entwurf in Outlook, das Absenden ist ein Klick beim Nutzer.
+
+Begründung gegen den Gmail-Connector: dessen `create_draft` kann laut eigener
+Dokumentation keine Anhänge setzen ("Creating drafts with attachments is not supported
+yet", geprüft am 2026-08-03). Eine Bewerbung ohne Anhänge ist keine Bewerbung. Der
+`.eml`-Weg braucht außerdem keine Zugangsdaten, funktioniert mit GMX wie mit Gmail und
+hält die Daten auf der Maschine. Outlook ist installiert und `.eml` ist damit verknüpft
+(verifiziert am 2026-08-03).
 
 **8. Tracking (`state/applications.jsonl`)**
 
