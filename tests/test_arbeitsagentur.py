@@ -48,6 +48,7 @@ def test_description_encodes_the_refnr_as_base64():
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     text = arbeitsagentur.description(client, "13644-308118-S")
+    assert "/pc/v4/" in seen[0]
     assert "MTM2NDQtMzA4MTE4LVM=" in seen[0]
     assert "KI-Tooling-Roadmap" in text
 
@@ -55,6 +56,19 @@ def test_description_encodes_the_refnr_as_base64():
 def test_description_returns_empty_string_when_detail_call_fails():
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
     assert arbeitsagentur.description(client, "x") == ""
+
+
+def test_fetch_keeps_the_job_when_the_detail_call_raises_a_connect_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/jobdetails/" in request.url.path:
+            raise httpx.ConnectError("boom", request=request)
+        return httpx.Response(200, json=load("arbeitsagentur_liste.json"))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    profile = {"was": "AI Engineer", "wo": "München", "umkreis": 50, "max_results": 2}
+    jobs = arbeitsagentur.fetch(client, profile, NOW)
+    assert len(jobs) == 2
+    assert all(job.description == "" for job in jobs)
 
 
 def test_fetch_combines_list_and_detail_and_respects_max_results():

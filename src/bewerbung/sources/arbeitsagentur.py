@@ -25,9 +25,14 @@ def search(client: httpx.Client, was: str, wo: str, umkreis: int, size: int) -> 
 
 def description(client: httpx.Client, refnr: str) -> str:
     """Die Trefferliste liefert keinen Beschreibungstext, nur der Detailaufruf.
-    Ein Fehlschlag hier darf die Stelle nicht verlieren — dann eben ohne Text."""
+    Ein Fehlschlag hier darf die Stelle nicht verlieren — dann eben ohne Text.
+    Das gilt sowohl für HTTP-Fehlerstatus als auch für Transport-Ausnahmen
+    (Verbindungsabbruch, Timeout, ...), die httpx als HTTPError-Hierarchie wirft."""
     token = base64.b64encode(refnr.encode("utf-8")).decode("ascii")
-    response = client.get(f"{BASE}/jobdetails/{token}", headers=HEADERS, timeout=30)
+    try:
+        response = client.get(f"{BASE}/jobdetails/{token}", headers=HEADERS, timeout=30)
+    except httpx.HTTPError:
+        return ""
     if response.status_code != 200:
         return ""
     return response.json().get("stellenangebotsBeschreibung") or ""
