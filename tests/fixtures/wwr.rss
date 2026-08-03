@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>We Work Remotely</title>
+    <item>
+      <title>Cloudflare: Principal Solutions Engineer</title>
+      <region>Anywhere in the World</region>
+      <category>Full-Stack Programming</category>
+      <description>&lt;p&gt;Join &lt;b&gt;Cloudflare&lt;/b&gt; today.&lt;/p&gt;</description>
+      <pubDate>Wed, 22 Jul 2026 07:00:51 +0000</pubDate>
+      <link>https://weworkremotely.com/remote-jobs/cloudflare-principal</link>
+    </item>
+    <item>
+      <title>Kein Doppelpunkt im Titel</title>
+      <region>Europe</region>
+      <category>Back-End Programming</category>
+      <description>Text</description>
+      <pubDate>Tue, 21 Jul 2026 07:00:51 +0000</pubDate>
+      <link>https://weworkremotely.com/remote-jobs/ohne-firma</link>
+    </item>
+  </channel>
+</rss>
