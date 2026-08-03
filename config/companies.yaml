@@ -1,0 +1,5 @@
+# Wunschfirmen. link_pattern ist ein regulaerer Ausdruck auf die Link-URL,
+# title_keywords filtert zusaetzlich ueber den Linktext (leer = alles nehmen).
+# Neue Firma zufuegen: Karriereseite oeffnen, auf eine Stelle klicken, den
+# gemeinsamen Pfadbestandteil der Stellen-URLs als link_pattern eintragen.
+companies: []
