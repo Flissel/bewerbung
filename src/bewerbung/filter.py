@@ -6,12 +6,37 @@ from datetime import date
 
 from .models import Job
 
-# Fängt "3 Jahre", "3-5 Jahre", "5+ years", "2 Jahren". Der Bezug auf Erfahrung
-# ist Pflicht, damit "30 Tage Urlaub" oder "seit 2019" nicht mitgezählt werden.
+# Fängt "3 Jahre", "3-5 Jahre", "3 bis 5 Jahre", "5+ years", "2 Jahren". Der
+# Bezug auf Erfahrung ist Pflicht, damit "30 Tage Urlaub" oder "seit 2019"
+# nicht mitgezählt werden — und zwar als *eigenständiges* Wort (\b direkt vor
+# der Erfahrungswort-Gruppe), nicht als Teilstring. Ohne diese Wortgrenze
+# schlägt die Regex auch auf Kompositum-Sätze wie "mit über 20 Jahren
+# Branchenerfahrung" an, wo eine Firma ihre eigene Geschichte beschreibt statt
+# eine Anforderung an Bewerber:innen zu stellen ("erfahrung" steckt als
+# Teilstring in "Branchenerfahrung", ohne Wortgrenze davor).
+#
+# Bewusster Tausch (Review-Runde 1, 2026-08-03): Dadurch verlieren wir auch
+# echte Ablehnungen, in denen "Jahre Branchenerfahrung" tatsächlich eine
+# Anforderung war (z. B. "Mindestens 5 Jahre Branchenerfahrung" bei realen
+# Stellen von EMMA JOBS und PASIT) — dort reißt dieselbe Wortgrenze, weil
+# "Branchenerfahrung" auch dort ein zusammengeschriebenes Kompositum ist.
+# Absichtlich in Kauf genommen, nicht "reparieren": eine aussortierte Stelle
+# sieht der Nutzer nie wieder, eine durchgelassene kostet ihn nur einen Blick
+# beim Sichten. Die teurere Fehlerrichtung ist "zu viel aussortiert", also
+# gewinnt hier die Wortgrenze auch auf Kosten dieser zwei Fälle.
+#
+# Der englische Fall ("years of industry experience") bleibt ein Fehltreffer,
+# weil "experience" dort bereits als eigenständiges Wort auftritt — das kann
+# eine Wortgrenzen-Regex nicht auflösen, das versuchen wir hier auch nicht.
+#
+# Der Bereichstrenner ist eine echte Alternative (Bindestrich, Gedankenstrich
+# oder das Wort "bis"), keine Zeichenklasse — eine Zeichenklasse wie
+# "[-–bis]" verlangt nur 1-3 beliebige Zeichen aus der Menge und würde auch
+# auf Buchstabensuppe wie "sbi" anspringen.
 _YEARS = re.compile(
-    r"(\d{1,2})\s*(?:[-–bis]{1,3}\s*(\d{1,2}))?\s*\+?\s*"
+    r"(\d{1,2})\s*(?:(?:-|–|bis)\s*(\d{1,2}))?\s*\+?\s*"
     r"(?:jahre|jahren|years?)\b[^.\n]{0,40}?"
-    r"(?:erfahrung|berufserfahrung|praxis|experience)",
+    r"\b(?:erfahrung|berufserfahrung|praxis|experience)",
     re.IGNORECASE,
 )
 
@@ -29,16 +54,28 @@ def max_required_years(text: str) -> int | None:
     return max(values) if values else None
 
 
+def _title_blocklist_match(title: str, blocklist: list[str]) -> str | None:
+    """Findet ein gesperrtes Wort nur als eigenständiges Wort (Wortgrenzen),
+    nicht als Teilstring. Verhindert Fehltreffer wie 'Ausbildung' in
+    'Berufsausbildungsberater' (eine Beratungsrolle für Ausbildung, keine
+    Ausbildungsstelle). Mehrwortige Begriffe wie 'Duales Studium' bleiben
+    intakt, da der Begriff inklusive des Leerzeichens exakt gesucht wird."""
+    for word in blocklist:
+        pattern = r"\b" + re.escape(word) + r"\b"
+        if re.search(pattern, title, re.IGNORECASE):
+            return word
+    return None
+
+
 def check(
     job: Job,
     rules: dict,
     applied_companies: dict[str, date],
     today: date,
 ) -> Rejection | None:
-    title = job.title.casefold()
-    for word in rules.get("title_blocklist") or []:
-        if word.casefold() in title:
-            return Rejection("title_blocklist", f"Titel enthält '{word}'")
+    blocked_word = _title_blocklist_match(job.title, rules.get("title_blocklist") or [])
+    if blocked_word:
+        return Rejection("title_blocklist", f"Titel enthält '{blocked_word}'")
 
     company_key = job.company.strip().casefold()
     for blocked in rules.get("blocked_companies") or []:
