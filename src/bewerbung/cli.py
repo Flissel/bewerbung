@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import yaml
 
+from .filter import split
+from .report import weekly
 from .sources import fetch_all
-from .store import append_new
+from .store import append_new, read_jobs
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS_PATH = ROOT / "state" / "jobs.jsonl"
@@ -38,13 +40,45 @@ def cmd_fetch() -> int:
     return 1 if result.errors else 0
 
 
+def cmd_report(tage: int) -> int:
+    rules = yaml.safe_load((ROOT / "config" / "filters.yaml").read_text(encoding="utf-8")) or {}
+    today = date.today()
+    since = today - timedelta(days=tage)
+    jobs = [j for j in read_jobs(JOBS_PATH) if j.fetched_at and j.fetched_at.date() >= since]
+    kept, rejected = split(jobs, rules, applied_companies(), today)
+    print(weekly(kept, rejected, [], since))
+    return 0
+
+
+def applied_companies() -> dict[str, date]:
+    path = ROOT / "state" / "applications.jsonl"
+    if not path.exists():
+        return {}
+    import json
+
+    result: dict[str, date] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        key = entry["firma"].strip().casefold()
+        when = date.fromisoformat(entry["versendet_am"])
+        if key not in result or when > result[key]:
+            result[key] = when
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bewerbung")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("fetch", help="Alle Quellen abfragen und neue Stellen speichern")
+    report_parser = subparsers.add_parser("report", help="Wochenreport der neuen Stellen")
+    report_parser.add_argument("--tage", type=int, default=7)
     args = parser.parse_args(argv)
     if args.command == "fetch":
         return cmd_fetch()
+    if args.command == "report":
+        return cmd_report(args.tage)
     return 2
 
 

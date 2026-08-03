@@ -1,0 +1,75 @@
+from datetime import date, datetime, timezone
+
+from bewerbung.filter import Rejection
+from bewerbung.models import Job
+from bewerbung.report import weekly
+from bewerbung.sources import SourceError
+
+SINCE = date(2026, 7, 27)
+
+
+def make_job(company: str = "Acme", title: str = "AI Engineer") -> Job:
+    return Job(
+        source="arbeitsagentur", company=company, title=title, location="München",
+        remote=False, url="https://x.example/1", description="d",
+        posted_at=date(2026, 8, 1), fetched_at=datetime(2026, 8, 3, tzinfo=timezone.utc),
+    )
+
+
+def test_report_lists_every_kept_job_with_company_and_title():
+    text = weekly([make_job()], [], [], SINCE)
+    assert "Acme" in text
+    assert "AI Engineer" in text
+
+
+def test_report_states_the_counts():
+    text = weekly([make_job(), make_job("Beta")], [(make_job("Gamma"), Rejection("x", "y"))], [], SINCE)
+    assert "2" in text
+    assert "1" in text
+
+
+def test_source_errors_appear_prominently():
+    text = weekly([], [], [SourceError("remoteok", "-", "ConnectError: weg")], SINCE)
+    assert "remoteok" in text
+    assert "ConnectError: weg" in text
+
+
+def test_a_run_without_results_but_with_errors_does_not_read_as_success():
+    text = weekly([], [], [SourceError("arbeitsagentur", "AI", "Timeout")], SINCE)
+    assert "Quellen mit Fehlern" in text
+    assert "Timeout" in text
+
+
+def test_a_clean_empty_run_says_so_plainly():
+    text = weekly([], [], [], SINCE)
+    assert "Keine neuen Treffer" in text
+
+
+def test_rejected_jobs_are_summarised_by_rule():
+    # Abweichung vom Brief (angeordnet): max_required_years darf nicht nur gezaehlt
+    # werden, weil eine aussortierte Stelle sonst spurlos verschwindet und die Regel
+    # strukturell nicht aufloesen kann, wessen Erfahrung ("Firmenhistorie" vs.
+    # "Anforderung") gemeint war. Andere Regeln (hier title_blocklist) bleiben eine
+    # reine Zaehlung, weil dort die Ablehnung eindeutig ist.
+    rejected = [
+        (make_job("A"), Rejection("title_blocklist", "Titel enthält 'Praktikum'")),
+        (make_job("B"), Rejection("title_blocklist", "Titel enthält 'Praktikum'")),
+        (make_job("C"), Rejection("max_required_years", "verlangt 8 Jahre Erfahrung")),
+    ]
+    text = weekly([], rejected, [], SINCE)
+    # title_blocklist bleibt eine Zaehlung ...
+    assert "title_blocklist: 2" in text
+    # ... max_required_years wird stattdessen einzeln aufgelistet: Firma, Titel, Grund.
+    assert "max_required_years" in text
+    assert "C" in text
+    assert "verlangt 8 Jahre Erfahrung" in text
+
+
+def test_a_job_rejected_for_required_years_is_listed_individually_with_company_and_title():
+    rejected = [
+        (make_job("Foo GmbH", "Senior AI Engineer"), Rejection("max_required_years", "verlangt 12 Jahre Erfahrung")),
+    ]
+    text = weekly([], rejected, [], SINCE)
+    assert "Foo GmbH" in text
+    assert "Senior AI Engineer" in text
+    assert "verlangt 12 Jahre Erfahrung" in text
