@@ -2,6 +2,7 @@ import pytest
 import yaml
 
 from bewerbung import profil as schema
+from bewerbung.verify import uncovered
 
 MINIMAL = {
     "kontakt": {
@@ -63,6 +64,49 @@ def test_fact_corpus_contains_years_from_date_fields():
     corpus = schema.fact_corpus(MINIMAL)
     assert "2013" in corpus
     assert "2026" in corpus
+
+
+# --- Fix-Runde 3 (Abschluss-Review) --------------------------------------
+#
+# Befund: fact_corpus() lief ueber ALLE Profilfelder, auch kontakt. Hausnummer,
+# PLZ und Telefonnummer-Fragmente landeten dadurch als "belegte Zahlen" im
+# Corpus (am echten Profil gemessen: "5", "80331", "0000", "0000000" - die
+# ersten beiden aus der Adresse, die anderen aus dem Telefon). Eine erfundene
+# Anzahl Berufsjahre, die zufaellig mit der Hausnummer uebereinstimmt, wurde
+# dadurch NICHT gemeldet - genau die Zahlenklasse, fuer die die Beleg-Pruefung
+# laut SKILL.md "sehr treffsicher" sein und unbedingt blockieren soll.
+#
+# Die Testfixture MINIMAL verwendet bereits eine erfundene Adresse
+# ("Musterstr. 1, 80331 München", nicht die echte) - die Hausnummer "1" und
+# die PLZ "80331" reichen, um die Regression ohne echte Daten zu belegen.
+
+
+def test_fact_corpus_excludes_bare_numbers_from_the_address_field():
+    corpus = schema.fact_corpus(MINIMAL)
+    assert "1" not in corpus  # Hausnummer aus kontakt.adresse
+    assert "80331" not in corpus  # Postleitzahl aus kontakt.adresse
+
+
+def test_fact_corpus_excludes_bare_numbers_from_the_phone_field():
+    corpus = schema.fact_corpus(MINIMAL)
+    assert "0000" not in corpus  # kontakt.telefon
+
+
+def test_an_invented_number_matching_a_contact_field_digit_is_still_reported():
+    """Regressionstest: eine Zahl aus einem Kontaktfeld (hier die Hausnummer
+    '1' aus der erfundenen Testadresse) darf keine gleiche, erfundene Zahl im
+    Anschreiben decken."""
+    corpus = schema.fact_corpus(MINIMAL)
+    findings = uncovered("Ich habe 1 Jahr Erfahrung mit Python.", corpus, set())
+    assert [f.text for f in findings] == ["1"]
+
+
+def test_fact_corpus_still_contains_the_name():
+    """Der Name muss im Corpus bleiben - er steht in jedem Anschreiben
+    (Briefkopf/Unterschrift der Vorlage)."""
+    corpus = schema.fact_corpus(MINIMAL)
+    assert "felix" in corpus
+    assert "baumann" in corpus
 
 
 def test_load_reads_and_validates_a_yaml_file(tmp_path):
