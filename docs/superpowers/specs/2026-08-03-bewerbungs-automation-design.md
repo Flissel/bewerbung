@@ -183,7 +183,7 @@ Einzelfreigabe mit Gmail-Entwurf; Tracking.
 
 ## Offene Punkte
 
-- Absenderadresse: der CV nennt `bewerbung@example.invalid`, das Konto hier ist
+- Absenderadresse: der CV nennt eine private E-Mail-Adresse, das Konto hier ist
   `unit-y-ai@gmx.de`. Vor dem ersten Versand festlegen, welche gilt.
 - Suchprofile in `config/searches.yaml`: welche Begriffe, welcher Umkreis um München,
   Remote ja/nein — beim ersten Lauf gemeinsam festlegen.

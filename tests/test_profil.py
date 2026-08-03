@@ -70,11 +70,12 @@ def test_fact_corpus_contains_years_from_date_fields():
 #
 # Befund: fact_corpus() lief ueber ALLE Profilfelder, auch kontakt. Hausnummer,
 # PLZ und Telefonnummer-Fragmente landeten dadurch als "belegte Zahlen" im
-# Corpus (am echten Profil gemessen: "5", "80331", "0000", "0000000" - die
-# ersten beiden aus der Adresse, die anderen aus dem Telefon). Eine erfundene
-# Anzahl Berufsjahre, die zufaellig mit der Hausnummer uebereinstimmt, wurde
-# dadurch NICHT gemeldet - genau die Zahlenklasse, fuer die die Beleg-Pruefung
-# laut SKILL.md "sehr treffsicher" sein und unbedingt blockieren soll.
+# Corpus (am echten Profil nachgemessen, Werte bewusst nicht hier reproduziert -
+# personenbezogene Daten gehoeren nicht in getrackte Dateien, siehe Fix-Bericht).
+# Eine erfundene Anzahl Berufsjahre, die zufaellig mit der Hausnummer
+# uebereinstimmt, wurde dadurch NICHT gemeldet - genau die Zahlenklasse, fuer
+# die die Beleg-Pruefung laut SKILL.md "sehr treffsicher" sein und unbedingt
+# blockieren soll.
 #
 # Die Testfixture MINIMAL verwendet bereits eine erfundene Adresse
 # ("Musterstr. 1, 80331 München", nicht die echte) - die Hausnummer "1" und
