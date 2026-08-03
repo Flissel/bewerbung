@@ -3,3 +3,11 @@ profil/master.yaml
 inbox.md
 __pycache__/
 .venv/
+
+# Echte Lebenslauf-Dateien enthalten Adresse, Telefonnummer, Geburtsdatum und
+# private E-Mail (verifiziert im Probedurchlauf zu Task 12) - dieselbe Art
+# personenbezogener Daten wie profil/master.yaml. anschreiben.docx bleibt
+# getrackt: es enthaelt nur den Namen (der bereits in docs/ und tests/ steht),
+# keine Adresse/Telefon/Geburtsdatum.
+templates/lebenslauf_de.docx
+templates/lebenslauf_en.docx
