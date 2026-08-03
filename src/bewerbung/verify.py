@@ -10,7 +10,14 @@ _TERM = re.compile(r"\b[A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9_.+#-]{2,}\b")
 # pruefbare Zahlenbehauptung - er steht nie im Corpus, weil das Profil Daten
 # als JJJJ-MM fuehrt. Nur die Jahreszahl darin bleibt eine Behauptung (wird
 # separat ueber _YEAR erfasst).
-_DATE = re.compile(r"\b\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}\b")
+#
+# Tag und Monat sind auf gueltige Kalenderwerte eingeengt (1-31 bzw. 1-12).
+# Ohne diese Einengung wuerde JEDE zweistellige Ziffernfolge vor einer
+# belegten Jahreszahl als "Datum" durchgehen und damit von der Zahlenpruefung
+# ausgenommen - ein Fix, der Fehlalarme reduziert, darf keinen Weg schaffen,
+# auf dem eine erfundene Zahl unsichtbar wird ("42.99.1996" muss "42.99"
+# weiter als unbelegte Zahl melden).
+_DATE = re.compile(r"\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}\b")
 
 # Groß geschriebene Wörter ohne Faktengehalt: Anrede, Grußformel, Pronomen,
 # Satzanfänge, Bewerbungsvokabular. Alles andere in Großschreibung gilt als

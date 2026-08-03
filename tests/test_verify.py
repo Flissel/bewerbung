@@ -160,3 +160,44 @@ def test_greeting_closing_variants_are_not_claims():
     assert extract_claims("Beste Grüße") == []
     assert extract_claims("Viele Grüße") == []
     assert extract_claims("Liebes Team,") == []
+
+
+# --- Fix-Runde 2 (Nach-Review der Fix-Runde 1) --------------------------
+#
+# Befund: die _DATE-Regex prueft nur die Ziffernanzahl, nicht ob Tag und
+# Monat gueltige Kalenderwerte sind. Dadurch wurde jeder Zahlenwert im
+# Format TT.MM. komplett von der Zahlenpruefung ausgenommen, sobald eine
+# belegte Jahreszahl dahinter stand - "42.99.1996" waere unsichtbar
+# geworden. Gewaehlter Weg: _DATE auf gueltige Bereiche eingeengt
+# (Tag 1-31, Monat 1-12), siehe Bericht fuer die Begruendung.
+
+
+def test_a_valid_calendar_date_still_excludes_the_day_month_pair_from_zahl():
+    kinds = {(c.kind, c.text) for c in extract_claims("Am 13.09.2013 habe ich bei BMW begonnen.")}
+    assert ("zahl", "13.09") not in kinds
+    assert ("jahr", "2013") in kinds
+
+
+def test_an_invalid_calendar_date_no_longer_hides_the_number():
+    """Regression: ein Monat > 12 (oder ein Tag > 31) ist kein echtes Datum -
+    die Zahl muss weiter als 'zahl' gemeldet werden, auch wenn eine belegte
+    Jahreszahl direkt danach folgt."""
+    kinds = {(c.kind, c.text) for c in extract_claims("Am 42.99.1996 habe ich begonnen.")}
+    assert ("zahl", "42.99") in kinds
+
+
+def test_day_zero_and_month_zero_are_not_treated_as_a_valid_date():
+    kinds = {(c.kind, c.text) for c in extract_claims("Am 00.00.1996 habe ich begonnen.")}
+    assert ("zahl", "00.00") in kinds
+
+
+def test_known_limitation_a_calendar_valid_but_fabricated_day_month_with_a_covered_year_is_not_caught():
+    """Dokumentierte Grenze, keine Zusicherung: Tag und Monat sind hier beide
+    einzeln kalendarisch gueltig (31. Dezember existiert), die Jahreszahl 1996
+    ist belegt (Geburtsjahr im Profil) - aber dass ausgerechnet DIESER Tag
+    gemeint ist, kann die Pruefung nicht wissen, weil das Profil Daten nur auf
+    Monatsgenauigkeit (JJJJ-MM) fuehrt, nie auf Tagesgenauigkeit. Der
+    Tag-Monat-Teil bleibt deshalb unsichtbar, wenn er kalendarisch gueltig
+    aussieht - das ist eine Grenze der Datengrundlage, kein Regex-Bug."""
+    findings = uncovered("Am 31.12.1996 habe ich begonnen.", {"1996"}, set())
+    assert [f.text for f in findings] == []
