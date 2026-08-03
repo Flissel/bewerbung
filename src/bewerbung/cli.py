@@ -11,10 +11,11 @@ import yaml
 from .filter import split
 from .report import weekly
 from .sources import fetch_all
-from .store import append_new, read_jobs
+from .store import append_errors, append_new, read_errors, read_jobs
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS_PATH = ROOT / "state" / "jobs.jsonl"
+FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 
 
 def load_config() -> dict:
@@ -35,6 +36,12 @@ def cmd_fetch() -> int:
         result = fetch_all(client, load_config(), now)
     written = append_new(JOBS_PATH, result.jobs)
     print(f"{len(result.jobs)} Treffer geholt, {len(written)} davon neu.")
+    # Quellfehler dauerhaft festhalten: stderr unten und state/fetch.log (vom
+    # Windows-Task geschrieben) sind fluechtig bzw. liest niemand. Ohne diese
+    # Datei kann cmd_report einen Quellausfall strukturell nie melden - ein
+    # Ausfall, der zwischen zwei erfolgreichen Laeufen liegt, waere sonst
+    # spurlos verschwunden.
+    append_errors(FETCH_ERRORS_PATH, result.errors, now)
     for error in result.errors:
         print(f"FEHLER  {error.source} [{error.profile}]: {error.message}", file=sys.stderr)
     return 1 if result.errors else 0
@@ -46,7 +53,11 @@ def cmd_report(tage: int) -> int:
     since = today - timedelta(days=tage)
     jobs = [j for j in read_jobs(JOBS_PATH) if j.fetched_at and j.fetched_at.date() >= since]
     kept, rejected = split(jobs, rules, applied_companies(), today)
-    print(weekly(kept, rejected, [], since))
+    # Gleiche Zeitfenster-Logik wie oben bei jobs: ueber den gespeicherten
+    # Zeitstempel gegen --tage filtern, nicht nur "alle jemals aufgetretenen
+    # Fehler" melden.
+    errors = [error for error, when in read_errors(FETCH_ERRORS_PATH) if when.date() >= since]
+    print(weekly(kept, rejected, errors, since))
     return 0
 
 
