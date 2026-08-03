@@ -1,0 +1,5 @@
+state/
+profile/master.yaml
+inbox.md
+__pycache__/
+.venv/
