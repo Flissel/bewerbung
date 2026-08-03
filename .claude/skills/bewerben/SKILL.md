@@ -90,12 +90,6 @@ corpus = profil.fact_corpus(profil.load(Path("profil/master.yaml")))
 findings = uncovered(anschreiben_text, corpus, set(anzeige_begriffe))
 ```
 
-`anzeige_begriffe` aus **Titel und Beschreibung** der Anzeige zusammen bilden,
-nicht nur aus der Beschreibung. Fund aus dem Probedurchlauf: Ein Anschreiben,
-das den Stellentitel wörtlich aufgreift (z. B. „... als AI Engineer –
-Generative AI & Automation bei ..."), erzeugt sonst einen falschen Fund für
-jedes Wort, das nur im Titel steht, nicht im Beschreibungstext.
-
 `findings` ist nicht einfach leer oder nicht-leer — jede Fundstelle trägt ein
 Feld `kind` (`jahr`, `zahl` oder `begriff`), und die drei Arten werden
 unterschiedlich behandelt. Das ist der wichtigste Schritt in diesem Ablauf:
@@ -113,6 +107,21 @@ unterschiedlich behandelt. Das ist der wichtigste Schritt in diesem Ablauf:
   Technologienamen mitreißen würde), oder (b) eine Behauptung, die keine
   Deckung hat — dann muss der Satz raus oder umgeschrieben werden, bevor es
   weitergeht.
+
+  Zwei bekannte Muster erzeugen falsche Funde, die keine Textkorrektur
+  brauchen, sobald man sie erkennt — beim Einordnen einer `begriff`-Fundstelle
+  zuerst darauf prüfen:
+  - **Titel-Zitat:** `anzeige_begriffe` muss aus **Titel und Beschreibung**
+    der Anzeige zusammen gebildet werden, nicht nur aus der Beschreibung.
+    Ein Anschreiben, das den Stellentitel wörtlich aufgreift (z. B. „... als
+    AI Engineer – Generative AI & Automation bei ..."), erzeugt sonst einen
+    falschen Fund für jedes Wort, das nur im Titel steht.
+  - **Grammatische Beugung:** eine deklinierte Form eines belegten Skills
+    (z. B. „RAG-Systemen" statt der im Profil geführten Form „RAG-Systeme")
+    matcht nicht direkt gegen den Corpus und wird gemeldet, obwohl der Fakt
+    dokumentiert ist. Kein Fehler der Prüfung, sondern eine bekannte Grenze —
+    auf die im Profil geführte Grundform umschreiben oder als „belegt, nur
+    andere Beugung" einordnen.
 
   Realistischer Maßstab aus einer Messung an drei echten Anschreiben (338
   Wörter zusammen): rund 15 Fundstellen, praktisch alle davon Kategorie (a).
@@ -163,6 +172,28 @@ Fällige Nachfassungen aus `applications.jsonl` nennen (`follow_up_am` <= heute,
 Status noch `versendet`). Kurz zusammenfassen: wie viele Stellen gesichtet, wie
 viele grob vorsortiert draußen, wie viele beworben, welche Quellen ausgefallen
 sind.
+
+## Vorlagen: was versioniert ist und was nicht
+
+`templates/anschreiben.docx` liegt im Git-Repo. `templates/lebenslauf_de.docx` und
+`templates/lebenslauf_en.docx` liegen **nicht** im Repo — beide stehen absichtlich in
+`.gitignore`, weil sie echte Kontaktdaten enthalten (Adresse, Telefonnummer,
+Geburtsdatum, private E-Mail-Adresse), dieselbe Datenkategorie wie `profil/master.yaml`.
+Auf dieser Maschine liegen beide Dateien trotzdem physisch in `templates/` — im
+Normalbetrieb ändert das nichts.
+
+Fehlen sie (frischer Checkout, `git clean`, neue Maschine, wiederhergestellt allein aus
+der Git-Historie): `render.docx_to_pdf` bricht mit „Eingabedatei existiert nicht" ab, ohne
+von selbst zu sagen, woher die Originale kommen. In dem Fall neu ableiten:
+
+- `templates/lebenslauf_en.docx` ← 1:1 kopiert aus
+  `C:\Users\User\Desktop\Bewerbung\Felix_Baumann_AI_Developer_CV_EN.docx`
+- `templates/lebenslauf_de.docx` ← 1:1 kopiert aus
+  `C:\Users\User\Desktop\Bewerbung\Preisengergie\Felix_Baumann_Lebenslauf.docx`
+
+Beide vor dem Kopieren am Quellpfad prüfen. Liegt eine davon dort nicht mehr: nicht raten
+und nicht ersatzweise eine andere Datei einsetzen — dem Nutzer melden, welche fehlt, und
+fragen, wo die aktuelle Version liegt.
 
 ## Grenzen
 
