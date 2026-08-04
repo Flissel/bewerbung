@@ -38,9 +38,13 @@ Sortiert danach, was am meisten blockiert. Bei jedem Punkt steht, was ich damit 
 - [ ] **IAV-Arbeitszeugnis, sobald es da ist.**
       → Ich trage es bei `zeugnisse` ein und gleiche die Rollenbezeichnung damit ab.
 
-- [ ] **Crelux-Arbeitszeugnis anfordern.**
-      Knapp drei Jahre ohne Zeugnis fällt auf. Der Anspruch besteht unabhängig davon,
-      wie lange das Ende zurückliegt.
+- [ ] **Crelux-Arbeitszeugnis anfordern.** Entwurf liegt bereit unter
+      `Desktop/Bewerbung/Crelux Zeugnisanforderung.md` — mit Anschrift, Rechtslage
+      und Anschreiben zum Anpassen. Auf der Maschine ist das Zeugnis nicht
+      auffindbar (Bewerbungsordner durchsucht, nichts von Crelux).
+      Geprüft am 2026-08-04: Crelux GmbH besteht weiter, HRB 156662 München,
+      Am Klopferspitz 19a in Martinsried, gehört zu WuXi AppTec. Der Anspruch
+      nach § 109 GewO verjährt erst Ende 2027.
 
 - [ ] **Von wem ist `Zwischenzeugnis Felix Baumann.pdf`?**
       Scan ohne auslesbaren Text, Speicherdatum Juni 2020 — passt zu keiner deiner
