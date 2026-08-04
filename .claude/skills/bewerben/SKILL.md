@@ -23,7 +23,22 @@ Diese Einzelaufstellung beim Ranken **mit ansehen**, nicht nur die gezählten
 Regeln — dort können echte Treffer stecken, die der Vorfilter zu Unrecht
 aussortiert hat.
 
-### 2. Grob vorsortieren, bevor gerankt wird
+### 2. Grob vorsortieren — läuft inzwischen im Code
+
+**Diese Sortierung macht seit 2026-08-04 `filter.py`, nicht mehr das Modell.**
+Die Signalwörter stehen in `config/filters.yaml` unter
+`relevanz_signalwoerter`; aussortierte Stellen erscheinen im Report unter der
+Regel `relevanz`. An 1101 echten Stellen gemessen: 775 verbleibende ohne die
+Regel, 433 mit ihr.
+
+Was hier zu tun bleibt: die Zahl aus dem Report übernehmen und dem Nutzer
+nennen („N Stellen gesamt, davon M wegen fehlendem Fachbezug aussortiert").
+Fällt beim Sichten auf, dass eine passende Stelle darunter war, das Signalwort
+in `filters.yaml` ergänzen statt die Regel zu umgehen.
+
+Der ursprüngliche Ablauf, falls die Regel einmal leer konfiguriert ist:
+
+### 2a. Handsortierung (nur wenn `relevanz_signalwoerter` leer ist)
 
 Ein echter Wochenreport listet leicht über 200 Stellen. Ein erheblicher Teil
 davon kommt vom globalen Remote-Board (RemoteOK/WWR) und hat mit der
@@ -144,8 +159,31 @@ Begründung, vollständiges Anschreiben, Liste der Anhänge, Empfängeradresse.
 Dann warten. Keine Sammelfreigabe, keine Annahme, dass ein Ja für die nächste
 gilt.
 
-Bei Freigabe: `.eml` mit `bewerbung.package.build_eml` in den Firmenordner
-schreiben und dem Nutzer den Pfad nennen.
+Bei Freigabe hängt der weitere Weg davon ab, **wie** sich die Stelle bewerben
+lässt. Das entscheidet nicht das Bauchgefühl, sondern eine Funktion:
+
+```python
+from bewerbung.package import bewerbungskanal, build_eml, build_mappe
+
+kanal = bewerbungskanal(job.description, eigene_adresse)   # "email" oder "portal"
+```
+
+Der Portalweg ist der Normalfall. An echten Daten gemessen (2026-08-04): von
+1143 gesammelten Stellen nannten nur 71 überhaupt eine Mailadresse. Die
+Firmenportal-Stellen bewirbt man über ein Webformular.
+
+**Bei `"email"`:** Adresse mit `finde_bewerbungsadresse(job.description,
+eigene_adresse)` holen, `.eml` mit `build_eml` in den Firmenordner schreiben,
+zusätzlich `build_mappe(..., empfaenger=adresse)` für die Übersicht.
+
+**Bei `"portal"`:** `build_mappe(...)` **ohne** `empfaenger`. Das legt eine
+`BEWERBEN.md` neben die PDFs, mit dem Link zur Bewerbungsseite, dem Anschreiben
+als Text zum Einfügen (viele Formulare haben ein Textfeld statt eines Uploads)
+und einer Prüfliste. Dem Nutzer den Ordnerpfad nennen.
+
+Beide Funktionen brechen ab, wenn ein Anhang fehlt — lieber gar nichts als eine
+Mappe, bei der still ein Zeugnis fehlt. Diesen Abbruch nicht umgehen, sondern
+melden, welche Datei fehlt.
 
 **Hinweis zum Öffnen der `.eml`:** Ein Doppelklick öffnet auf dieser Maschine
 nicht direkt Outlook — Windows zeigt zuerst eine App-Auswahl, weil klassisches
@@ -154,24 +192,72 @@ an der erzeugten Datei. Nach der Auswahl ist der Inhalt vollständig korrekt
 (Empfänger, Betreff, Text, alle Anhänge). Diesen Hinweis dem Nutzer beim
 ersten Mal mitgeben, damit er es nicht für kaputt hält.
 
-**Nie selbst versenden.** Er öffnet die `.eml` und schickt sie ab.
+**Nie selbst versenden und nie selbst abschicken.** Beim E-Mail-Weg öffnet er
+die `.eml` und klickt Senden; beim Portalweg füllt er das Formular ab. Das gilt
+auch, wenn eine spätere Ausbaustufe das Formular vorausfüllt.
 
 ### 7. Nachhalten
 
-Je versendeter Bewerbung eine Zeile an `state/applications.jsonl` anhängen:
+Je versendeter Bewerbung einen Eintrag schreiben — **nicht** von Hand in die
+Datei, sondern über die geprüfte Funktion, sonst landet womöglich eine halbe
+Zeile darin:
 
-```json
-{"job_id": "...", "firma": "...", "rolle": "...", "kanal": "email", "versendet_am": "2026-08-10", "status": "versendet", "follow_up_am": "2026-08-24", "notiz": ""}
+```python
+from bewerbung.store import append_application
+
+append_application(Path("state/applications.jsonl"), {
+    "job_id": job.id,
+    "firma": job.company,
+    "rolle": job.title,
+    "kanal": kanal,              # "email" oder "portal"
+    "versendet_am": "2026-08-10",
+    "notiz": "",
+})
 ```
 
-Das speist die 90-Tage-Sperre im Vorfilter.
+Fehlt `follow_up_am`, wird es auf zwei Wochen nach dem Versand gesetzt. Pflicht
+sind `job_id`, `firma`, `rolle`, `kanal`, `versendet_am`; ein falscher Kanal
+oder ein Datum im deutschen Format wird abgewiesen.
+
+Von der Kommandozeile geht es auch:
+
+```
+uv run bewerbung notiere --job-id <id> --firma "Acme GmbH" --rolle "AI Engineer" --kanal portal
+```
+
+Das speist die 90-Tage-Sperre im Vorfilter. An echten Daten geprüft: ein
+Eintrag lässt alle Stellen dieser Firma aus dem nächsten Report fallen.
+
+### 7a. Bewertungen festhalten
+
+Damit dieselbe Stelle nicht jede Woche erneut bewertet wird, gehört **jede** in
+Schritt 3 vergebene Bewertung in `state/ranked.jsonl` — auch und gerade die
+niedrigen, denn genau die sollen nicht wiederkommen:
+
+```python
+from bewerbung.store import append_ranking
+
+append_ranking(Path("state/ranked.jsonl"),
+               {"job_id": job.id, "fit": 35, "begruendung": "zu senior, 8+ Jahre gefordert"})
+```
+
+`cmd_report` lässt bewertete Stellen beim nächsten Lauf aus den neuen Treffern
+weg und nennt nur noch ihre Anzahl. Wer das Festhalten überspringt, bekommt
+kommende Woche dieselbe Liste noch einmal.
 
 ### 8. Abschluss
 
 Fällige Nachfassungen aus `applications.jsonl` nennen (`follow_up_am` <= heute,
-Status noch `versendet`). Kurz zusammenfassen: wie viele Stellen gesichtet, wie
-viele grob vorsortiert draußen, wie viele beworben, welche Quellen ausgefallen
-sind.
+Status noch `versendet`) — dafür `store.read_applications` verwenden.
+
+Kurz zusammenfassen: wie viele Stellen gesichtet, wie viele wegen fehlendem
+Fachbezug aussortiert, wie viele schon aus einem früheren Lauf bewertet waren,
+wie viele beworben, welche Quellen ausgefallen sind.
+
+**Vor dem Ende prüfen, dass nichts liegen geblieben ist:** Jede bewertete
+Stelle steht in `ranked.jsonl`, jede versendete Bewerbung in
+`applications.jsonl`. Fehlt eines von beidem, war die Sitzung umsonst — nächste
+Woche steht dieselbe Stelle wieder da.
 
 ## Vorlagen: was versioniert ist und was nicht
 
@@ -199,8 +285,14 @@ E-Mail-Adresse und ohne Tools-Tabelle, Projekte und Kompetenzprofil — sie stan
 ist die Quelle des PDFs `Desktop\Lebenslauf_Felix_Baumann_22_02_2026.pdf`.
 
 Erkennungsmerkmale der richtigen Fassung: enthält „über 30 MCP-Server", die Tabelle
-„TOOLS & TECHNOLOGIEN" mit Rowboat, und die Adresse `bewerbung@example.invalid`.
-Enthält eine Datei stattdessen `bewerbung@example.invalid`, ist es die alte Fassung.
+„TOOLS & TECHNOLOGIEN" mit Rowboat, den Abschnitt „GITHUB PROJEKT VIBEMIND"
+und die Angabe „über 30 MCP-Server".
+
+Die alte Fassung erkennt man daran, dass ihr **alle drei** fehlen: keine
+Tools-Tabelle, keine Projekte, keine MCP-Angabe. Sie führt stattdessen
+ausführliche Beschreibungen unter den Ausbildungsstationen und eine
+veraltete E-Mail-Adresse. Im Zweifel die Datei öffnen und nach „Rowboat"
+suchen — steht es nicht drin, ist es die falsche.
 
 Beide vor dem Kopieren am Quellpfad prüfen. Liegt eine davon dort nicht mehr: nicht raten
 und nicht ersatzweise eine andere Datei einsetzen — dem Nutzer melden, welche fehlt, und
@@ -213,8 +305,11 @@ einzelnen Lauf sonst passiert:
 
 - **Keine Bewerbung wird ohne Einzelfreigabe erzeugt oder abgelegt.** Der
   Mensch bestätigt jede einzeln, eine Zustimmung gilt nie für die nächste.
-- **Nie selbst versenden.** Die Skill erzeugt ausschließlich die `.eml`, den
-  Absendeklick macht der Mensch.
+- **Nie selbst absenden — auf keinem Weg.** Die Skill erzeugt die Unterlagen:
+  beim E-Mail-Weg eine `.eml`, beim Portalweg einen Ordner mit `BEWERBEN.md`.
+  Den Absendeklick beziehungsweise das Abschicken des Formulars macht immer der
+  Mensch. Das gilt auch, wenn eine spätere Ausbaustufe Formulare vorausfüllt:
+  ausfüllen ja, abschicken nein.
 
 Außerdem:
 
