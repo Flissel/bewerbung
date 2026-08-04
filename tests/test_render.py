@@ -100,3 +100,56 @@ def test_a_docx_with_an_apostrophe_in_its_name_is_converted(tmp_path):
     assert pdf_path.exists()
     assert pdf_path.read_bytes().startswith(b"%PDF")
     assert pdf_path.stat().st_size > 1000
+
+
+@needs_word
+def test_a_trailing_blank_page_is_removed(tmp_path):
+    """Word erzeugt bei gewachsenem Inhalt gern eine leere Schlussseite. Im
+    deutschen Lebenslauf trat das am 2026-08-04 real auf: Seite 3 war komplett
+    weiss, enthielt aber vier unsichtbare Kopfzeilen-Zeichen — reine
+    Text-Leerpruefung reicht also nicht."""
+    from docx.enum.text import WD_BREAK
+
+    docx_path = tmp_path / "mit_leerseite.docx"
+    document = Document()
+    document.add_paragraph("Sehr geehrte Damen und Herren,")
+    document.paragraphs[-1].add_run().add_break(WD_BREAK.PAGE)
+    document.add_paragraph("")
+    document.save(docx_path)
+
+    pdf_path = docx_to_pdf(docx_path, tmp_path / "mit_leerseite.pdf")
+
+    from pypdf import PdfReader
+
+    assert len(PdfReader(str(pdf_path)).pages) == 1
+
+
+@needs_word
+def test_a_document_that_is_blank_throughout_keeps_one_page(tmp_path):
+    """Alles zu entfernen waere schlimmer als eine Leerseite."""
+    docx_path = tmp_path / "leer.docx"
+    document = Document()
+    document.add_paragraph("")
+    document.save(docx_path)
+
+    pdf_path = docx_to_pdf(docx_path, tmp_path / "leer.pdf")
+
+    from pypdf import PdfReader
+
+    assert len(PdfReader(str(pdf_path)).pages) == 1
+
+
+def test_an_unreadable_pdf_does_not_break_a_successful_conversion(tmp_path, monkeypatch):
+    """Das Entfernen leerer Endseiten ist kosmetisch. Waere es nicht
+    fehlertolerant, wuerde ein PDF, das pypdf nicht lesen kann, eine
+    erfolgreiche Word-Konvertierung nachtraeglich zum Fehler machen."""
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"irrelevant, nur Existenzpruefung")
+    pdf_path = tmp_path / "brief.pdf"
+
+    fake_run, _ = _make_fake_run(pdf_path)
+    monkeypatch.setattr(render, "word_available", lambda: True)
+    monkeypatch.setattr(render.subprocess, "run", fake_run)
+
+    assert docx_to_pdf(docx_path, pdf_path) == pdf_path
+    assert pdf_path.exists()

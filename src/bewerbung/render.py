@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
+
+from pypdf import PdfReader, PdfWriter
 
 WORD_EXE = Path(r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE")
 _WD_FORMAT_PDF = 17
@@ -14,6 +17,60 @@ class RenderError(Exception):
 
 def word_available() -> bool:
     return WORD_EXE.exists()
+
+
+# Nur Zeichen mit Bedeutung zaehlen. Ein leerer Word-Absatz am Dokumentende
+# erzeugt eine optisch weisse Seite, auf der die Textextraktion trotzdem ein
+# paar Zeichen aus Kopf- oder Fusszeile findet (im deutschen Lebenslauf am
+# 2026-08-04: vier Zeichen auf einer komplett weissen Seite). Eine reine
+# Leerpruefung auf den extrahierten Text greift deshalb nicht.
+_BEDEUTUNGSLOS = re.compile(r"[\s.,;:_\-–—|·•]+")
+
+
+def _seite_ist_leer(page) -> bool:
+    try:
+        text = page.extract_text() or ""
+    except Exception:  # noqa: BLE001 - eine unlesbare Seite gilt als nicht leer
+        return False
+    if _BEDEUTUNGSLOS.sub("", text):
+        return False
+    # Ein Bild ohne Text ist kein leerer Inhalt (Foto, Unterschrift, Logo).
+    try:
+        resources = page.get("/Resources") or {}
+        if "/XObject" in resources:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _leere_endseiten_entfernen(pdf_path: Path) -> int:
+    """Entfernt leere Seiten am Dokumentende. Nur am Ende, damit eine bewusst
+    leere Seite in der Mitte erhalten bleibt, und nie die letzte verbliebene.
+
+    Dieser Schritt ist kosmetisch. Laesst sich das PDF nicht lesen oder nicht
+    zurueckschreiben, bleibt die Datei wie sie ist — eine gelungene Umwandlung
+    darf daran nicht scheitern."""
+    try:
+        reader = PdfReader(str(pdf_path))
+        seiten = list(reader.pages)
+    except Exception:  # noqa: BLE001 - siehe Docstring
+        return 0
+    behalten = len(seiten)
+    while behalten > 1 and _seite_ist_leer(seiten[behalten - 1]):
+        behalten -= 1
+    if behalten == len(seiten):
+        return 0
+
+    try:
+        writer = PdfWriter()
+        for page in seiten[:behalten]:
+            writer.add_page(page)
+        with pdf_path.open("wb") as handle:
+            writer.write(handle)
+    except Exception:  # noqa: BLE001 - siehe Docstring
+        return 0
+    return len(seiten) - behalten
 
 
 def docx_to_pdf(docx_path: Path, pdf_path: Path) -> Path:
@@ -68,4 +125,5 @@ def docx_to_pdf(docx_path: Path, pdf_path: Path) -> Path:
             f"Word-Konvertierung fehlgeschlagen ({docx_path.name}): "
             f"{completed.stderr.strip() or 'keine Fehlerausgabe'}"
         )
+    _leere_endseiten_entfernen(pdf_path)
     return pdf_path
