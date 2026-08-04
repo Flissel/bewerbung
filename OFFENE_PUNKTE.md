@@ -1,7 +1,86 @@
 # Offene Punkte
 
-Stand 2026-08-03, nach Abschluss der zwölf Aufgaben aus
-`docs/superpowers/plans/2026-08-03-bewerbungs-automation.md`.
+Stand 2026-08-04.
+
+---
+
+# TODO — was ich von dir brauche
+
+Sortiert danach, was am meisten blockiert. Bei jedem Punkt steht, was ich damit mache.
+
+## Muss erledigt sein, bevor die erste Bewerbung rausgeht
+
+- [ ] **CTO-Titel aus beiden Lebenslauf-Dateien nehmen.**
+      Aktuell: „AI Automation Engineer & CTO | Vibe Coder". Im Profil ist er schon raus.
+      Solange er in den Dateien steht, geht er mit jeder Bewerbung raus und fällt beim
+      ersten Nachfragen auseinander.
+      → Sag mir, ob **ich** die beiden docx bearbeiten soll. Dann brauche ich dein Ja,
+      weil das deine Originaldateien sind.
+
+- [ ] **Anzahl der MCP-Server in beiden Lebensläufen angleichen.**
+      Deutsch sagt „22+", Englisch „32", nachgezählt sind es über 30. Zwei Dokumente mit
+      unterschiedlichen Zahlen zur selben Sache gehen gerade parallel raus.
+      → Übernehme ich zusammen mit dem CTO-Punkt, wenn du die Dateien freigibst.
+
+- [ ] **Master-Profil einmal ganz durchlesen.**
+      `profil/master.yaml`, etwa 170 Zeilen. Was da falsch steht, steht in jeder Bewerbung.
+      Ich habe alles gegen deine Lebensläufe geprüft, aber ich kenne nur die Dokumente,
+      nicht die Wirklichkeit.
+      → Danach ist der letzte Vorbehalt weg und das System ist einsatzbereit.
+
+- [ ] **Absenderadresse bestätigt?**
+      Du hast `bewerbung@example.invalid` genannt, ich habe sie als Absender eingetragen.
+      Falls Bewerbungen von einer anderen Adresse ausgehen sollen: sagen.
+
+## Brauche ich, um dich richtig darzustellen
+
+- [ ] **Was war deine Rolle bei IAV tatsächlich?**
+      Der Lebenslauf sagt „Research-Team-Werkstudent". Die Aufgaben, die dort stehen,
+      lesen sich nach eigenverantwortlicher Entwicklung. Wenn es mehr war, untertreibt
+      der Lebenslauf.
+      → Klärt sich vermutlich mit dem Arbeitszeugnis, das unterwegs ist.
+
+- [ ] **IAV-Arbeitszeugnis, sobald es da ist.**
+      → Ich trage es bei `zeugnisse` ein und gleiche die Rollenbezeichnung damit ab.
+
+- [ ] **Crelux-Arbeitszeugnis anfordern.**
+      Knapp drei Jahre ohne Zeugnis fällt auf. Der Anspruch besteht unabhängig davon,
+      wie lange das Ende zurückliegt.
+
+- [ ] **Von wem ist `Zwischenzeugnis Felix Baumann.pdf`?**
+      Scan ohne auslesbaren Text, Speicherdatum Juni 2020 — passt zu keiner deiner
+      Stationen sauber.
+      → Ich trage die zugehörige Station ein, damit klar ist, was es belegt.
+
+- [ ] **Was ist `Abitur Zeugnis.pdf`?**
+      Keiner deiner Lebensläufe nennt ein Abitur, nur Fachhochschulreife und Mittlere
+      Reife.
+      → Entweder Lebenslauf ergänzen oder die Datei aus den Anhängen nehmen.
+
+- [ ] **Sollen IAV, Crelux und Micron in KI-Bewerbungen auftauchen?**
+      Der deutsche Lebenslauf führt sie, der englische lässt sie komplett weg — der hat
+      gar keinen Abschnitt „Berufserfahrung". Das ist eine Positionierungsfrage, keine
+      Faktenfrage.
+      → Danach richtet sich, welche Fassung das System als Lebenslauf anhängt.
+
+## Damit das System besser trifft
+
+- [ ] **Wunschfirmen nennen.**
+      `config/companies.yaml` ist leer, deshalb liefert die Karriereseiten-Quelle nichts.
+      → Firma plus Karriereseiten-URL genügt, den Rest richte ich ein.
+
+- [ ] **Suchbegriffe schärfen.**
+      Aktuell drei Startwerte für München. Nach ein paar Tagen Treffer siehst du, was
+      passt und was nicht.
+      → Sag mir, welche Treffer daneben lagen, dann stelle ich nach.
+
+- [ ] **Darf ich die Git-Historie bereinigen?**
+      Adresse, Geburtsdatum und private E-Mail stehen noch in älteren Commits. Aus den
+      aktuellen Dateien sind sie raus. Das Repo hat kein Remote, betrifft dich also nur,
+      falls du es je hochlädst.
+      → Ohne dein Ja fasse ich die Historie nicht an.
+
+---
 
 ## Dringend: Titel in beiden Lebensläufen ändern
 
