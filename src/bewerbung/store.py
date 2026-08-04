@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .models import Job
@@ -97,3 +97,120 @@ def read_errors(path: Path) -> list[tuple[SourceError, datetime]]:
             continue
         results.append((error, when))
     return results
+
+
+# --------------------------------------------------------------------------
+# Bewerbungshistorie
+#
+# Ohne diese Datei laeuft die 90-Tage-Sperre gegen Doppelbewerbungen ins Leere:
+# filter.check bekommt ein leeres Dict und blockiert nie. Geschrieben wurde sie
+# bisher von niemandem - die Anleitung sagte nur, die Sitzung solle eine Zeile
+# anhaengen, ohne dass irgendetwas das Format geprueft haette.
+
+_PFLICHTFELDER = ("job_id", "firma", "rolle", "kanal", "versendet_am")
+_KANAELE = ("email", "portal")
+_NACHFASS_TAGE = 14
+
+
+class ApplicationError(Exception):
+    """Ein Eintrag der Bewerbungshistorie ist unvollstaendig oder falsch."""
+
+
+def _pruefe_datum(wert: str, feld: str) -> date:
+    try:
+        return date.fromisoformat(wert)
+    except (TypeError, ValueError):
+        raise ApplicationError(
+            f"{feld} muss ein Datum im Format JJJJ-MM-TT sein, bekommen: {wert!r}"
+        ) from None
+
+
+def append_application(path: Path, eintrag: dict) -> dict:
+    """Haengt eine versendete Bewerbung an die Historie an.
+
+    Geprueft wird vor dem Schreiben: eine halbe Zeile in der Datei wuerde jede
+    spaetere Lesung stoeren. Fehlt das Nachfassdatum, wird es auf zwei Wochen
+    nach dem Versand gesetzt - ohne Datum erschiene die Bewerbung nie in der
+    Wiedervorlage."""
+    for feld in _PFLICHTFELDER:
+        wert = eintrag.get(feld)
+        if not isinstance(wert, str) or not wert.strip():
+            raise ApplicationError(f"Pflichtfeld fehlt oder ist leer: {feld}")
+
+    kanal = eintrag["kanal"].strip().casefold()
+    if kanal not in _KANAELE:
+        raise ApplicationError(
+            f"kanal muss einer von {', '.join(_KANAELE)} sein, "
+            f"bekommen: {eintrag['kanal']!r}"
+        )
+
+    versendet = _pruefe_datum(eintrag["versendet_am"].strip(), "versendet_am")
+
+    follow_up = eintrag.get("follow_up_am")
+    if follow_up:
+        _pruefe_datum(str(follow_up).strip(), "follow_up_am")
+        follow_up = str(follow_up).strip()
+    else:
+        follow_up = (versendet + timedelta(days=_NACHFASS_TAGE)).isoformat()
+
+    datensatz = {
+        "job_id": eintrag["job_id"].strip(),
+        "firma": eintrag["firma"].strip(),
+        "rolle": eintrag["rolle"].strip(),
+        "kanal": kanal,
+        "versendet_am": versendet.isoformat(),
+        "status": (eintrag.get("status") or "versendet").strip(),
+        "follow_up_am": follow_up,
+        "notiz": (eintrag.get("notiz") or "").strip(),
+    }
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(datensatz, ensure_ascii=False) + "\n")
+    return datensatz
+
+
+def read_applications(path: Path) -> list[dict]:
+    """Liest die Historie. Eine beschaedigte Zeile wird uebersprungen statt den
+    ganzen Lauf zu verlieren - die Datei wird auch von Hand gepflegt.
+
+    Gelesen wird ueber Datei-Iteration, nicht ueber str.splitlines(): dieses
+    trennt auch an U+0085, das nachweislich in echten Stellendaten vorkommt."""
+    if not path.exists():
+        return []
+    try:
+        handle = path.open(encoding="utf-8")
+    except OSError:
+        return []
+    eintraege: list[dict] = []
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                daten = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(daten, dict):
+                eintraege.append(daten)
+    return eintraege
+
+
+def letzte_bewerbung_je_firma(path: Path) -> dict[str, date]:
+    """Firma (normalisiert) auf das juengste Versanddatum. Speist die
+    Wiederbewerbungssperre im Vorfilter."""
+    ergebnis: dict[str, date] = {}
+    for eintrag in read_applications(path):
+        firma = eintrag.get("firma")
+        versendet = eintrag.get("versendet_am")
+        if not isinstance(firma, str) or not isinstance(versendet, str):
+            continue
+        try:
+            wann = date.fromisoformat(versendet)
+        except ValueError:
+            continue
+        schluessel = firma.strip().casefold()
+        if schluessel and (schluessel not in ergebnis or wann > ergebnis[schluessel]):
+            ergebnis[schluessel] = wann
+    return ergebnis

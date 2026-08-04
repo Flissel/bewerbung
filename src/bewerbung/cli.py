@@ -11,7 +11,15 @@ import yaml
 from .filter import split
 from .report import weekly
 from .sources import fetch_all
-from .store import append_errors, append_new, read_errors, read_jobs
+from .store import (
+    ApplicationError,
+    append_application,
+    append_errors,
+    append_new,
+    letzte_bewerbung_je_firma,
+    read_errors,
+    read_jobs,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS_PATH = ROOT / "state" / "jobs.jsonl"
@@ -63,42 +71,35 @@ def cmd_report(tage: int) -> int:
 
 
 def applied_companies() -> dict[str, date]:
-    """Liest die bereits versendeten Bewerbungen. Speist die
-    Wiederbewerbungssperre im Vorfilter.
+    """Speist die Wiederbewerbungssperre im Vorfilter. Die Logik liegt in
+    `store.letzte_bewerbung_je_firma` — dort, wo auch geschrieben wird."""
+    return letzte_bewerbung_je_firma(APPLICATIONS_PATH)
 
-    Gelesen wird ueber Datei-Iteration, nicht ueber `str.splitlines()`: dieses
-    trennt auch an U+0085 (NEL), und genau dieses Zeichen steht nachweislich in
-    echten Stellendaten von RemoteOK. Ein Firmenname mit NEL wuerde die Zeile
-    sonst in zwei ungueltige Haelften zerlegen (belegt am 2026-08-04 beim
-    Wiederherstellen einer Sicherung).
 
-    Eine beschaedigte Zeile wird uebersprungen statt den Lauf abzubrechen — der
-    Wochenreport ist die Hauptschnittstelle des Nutzers und darf nicht an einer
-    von Hand gepflegten Zustandsdatei scheitern."""
-    path = APPLICATIONS_PATH
-    if not path.exists():
-        return {}
-    import json
-
-    result: dict[str, date] = {}
+def cmd_notiere(args) -> int:
+    """Traegt eine versendete Bewerbung in die Historie ein."""
     try:
-        handle = path.open(encoding="utf-8")
-    except OSError:
-        return {}
-    with handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-                key = entry["firma"].strip().casefold()
-                when = date.fromisoformat(entry["versendet_am"])
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError):
-                continue
-            if key not in result or when > result[key]:
-                result[key] = when
-    return result
+        datensatz = append_application(
+            APPLICATIONS_PATH,
+            {
+                "job_id": args.job_id,
+                "firma": args.firma,
+                "rolle": args.rolle,
+                "kanal": args.kanal,
+                "versendet_am": args.versendet_am or date.today().isoformat(),
+                "follow_up_am": args.follow_up_am,
+                "notiz": args.notiz,
+            },
+        )
+    except ApplicationError as fehler:
+        print(f"FEHLER  Bewerbung nicht eingetragen: {fehler}", file=sys.stderr)
+        return 1
+    print(
+        "Eingetragen: %s — %s (%s, versendet %s, nachfassen ab %s)"
+        % (datensatz["firma"], datensatz["rolle"], datensatz["kanal"],
+           datensatz["versendet_am"], datensatz["follow_up_am"])
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -121,11 +122,27 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("fetch", help="Alle Quellen abfragen und neue Stellen speichern")
     report_parser = subparsers.add_parser("report", help="Wochenreport der neuen Stellen")
     report_parser.add_argument("--tage", type=int, default=7)
+
+    notiere = subparsers.add_parser(
+        "notiere", help="Eine versendete Bewerbung in die Historie eintragen"
+    )
+    notiere.add_argument("--job-id", required=True, dest="job_id")
+    notiere.add_argument("--firma", required=True)
+    notiere.add_argument("--rolle", required=True)
+    notiere.add_argument("--kanal", required=True, choices=["email", "portal"])
+    notiere.add_argument("--versendet-am", dest="versendet_am",
+                         help="JJJJ-MM-TT, Vorgabe: heute")
+    notiere.add_argument("--follow-up-am", dest="follow_up_am",
+                         help="JJJJ-MM-TT, Vorgabe: zwei Wochen nach Versand")
+    notiere.add_argument("--notiz", default="")
+
     args = parser.parse_args(argv)
     if args.command == "fetch":
         return cmd_fetch()
     if args.command == "report":
         return cmd_report(args.tage)
+    if args.command == "notiere":
+        return cmd_notiere(args)
     return 2
 
 
