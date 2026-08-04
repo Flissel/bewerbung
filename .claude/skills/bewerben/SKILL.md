@@ -85,9 +85,40 @@ auswählen.
   Schreibweisen zu scheitern.
 - **Jede fachliche Behauptung muss aus `master.yaml` oder der Anzeige stammen.**
   Nichts schätzen, nichts runden, nichts „ungefähr".
+- **`master.yaml` Feld `stil_verboten` vor dem Schreiben lesen und danach
+  gegenprüfen.** Die Liste ist aus einer Messung an zehn echten Briefen
+  entstanden, die der Nutzer als „nach KI klingend" zurückgewiesen hat. Der
+  Befund war nicht ein einzelner schlechter Satz, sondern Gleichförmigkeit:
+  8 von 10 eröffneten mit einer Nacherzählung der Anzeige, 9 von 10 endeten
+  mit „Über ein Gespräch würde ich mich freuen", alle zehn lagen zwischen 118
+  und 135 Wörtern, und dieselben drei Kennzahlen standen in derselben
+  Formulierung in jedem Brief.
+- **Bei mehreren Briefen in einem Durchlauf messen statt schätzen**, ob sie sich
+  unterscheiden. Vier Kennzahlen über den Satz aller Briefe:
+  1. Wie viele beginnen mit einem Satz über die Anzeige statt über ihn? Ziel: 0.
+  2. Wie viele teilen sich denselben Schlusssatz? Ziel: 0.
+  3. Spanne der Wortzahl. Unter 30 Wörtern Spanne ist zu einheitlich.
+  4. In wie vielen steht dieselbe Kennzahl wortgleich? Höchstens die Hälfte.
+  Erreicht wurde nach Überarbeitung: 0, 0, Spanne 71–181, 3 von 10.
+- **Ein Brief pro Bewerbung, aber nicht ein Bauplan für alle.** Der Einstieg
+  kommt aus dem, was ihn mit *dieser* Firma verbindet — Ausbildungsort,
+  Branche, ein Satz aus der Anzeige, der ihn wirklich interessiert. Wo nichts
+  passt, ist ein kurzer ehrlicher Brief besser als ein langer konstruierter
+  (Beispiel: 71 Wörter bei einer Stelle, deren Java-Anforderung er nicht
+  erfüllt — die Lücke offen benannt statt überspielt).
+- **VibeMind ist im Bau, nicht fertig.** Der Nutzer setzt die Plattform selbst
+  nicht ein. „Ich baue an" ist richtig, „ich habe gebaut" ist es nicht. Gilt
+  auch für den Lebenslauf. Die Einzelteile (Agenten, MCP-Server, Spaces) laufen
+  und dürfen mit Zahl genannt werden.
 - Anschreiben in `templates/anschreiben.docx` einsetzen (Platzhalter:
-  `{{empfaenger_firma}}`, `{{empfaenger_adresse}}`, `{{datum}}`, `{{betreff}}`,
-  `{{anrede}}`, `{{text}}`), mit `bewerbung.render.docx_to_pdf` nach PDF wandeln.
+  `{{absender}}`, `{{empfaenger_firma}}`, `{{empfaenger_adresse}}`, `{{datum}}`,
+  `{{betreff}}`, `{{anrede}}`, `{{text}}`), mit `bewerbung.render.docx_to_pdf`
+  nach PDF wandeln. `{{absender}}` ist die Kopfzeile aus `kontakt`:
+  `"%s · %s · %s · %s" % (name, adresse, telefon, email)`.
+- **Das erste gerenderte PDF ansehen, nicht nur die Rückgabe prüfen.** Zwei
+  Fehler waren ausschließlich sichtbar, nicht messbar: eine fehlende
+  Absenderzeile und eine überflüssige Namenszeile unter dem Betreff. Beide
+  standen in keinem Testergebnis.
 - Lebenslauf aus der passenden Vorlage kopieren (`templates/lebenslauf_de.docx`
   oder `templates/lebenslauf_en.docx`, je nach Sprache der Anzeige) und
   ebenfalls wandeln.
