@@ -18,6 +18,7 @@ def weekly(
     rejected: list[tuple[Job, Rejection]],
     errors: list[SourceError],
     since: date,
+    schon_bewertet: int = 0,
 ) -> str:
     """Wochenreport als Markdown-Text.
 
@@ -55,6 +56,15 @@ def weekly(
 
     lines.append(f"## Neue Treffer ({len(jobs)})")
     lines.append("")
+    if schon_bewertet:
+        # Nicht verschweigen, nur nicht wiederholen: sonst wirkt der Report
+        # unvollstaendig und niemand weiss, wo die Stellen geblieben sind.
+        lines.append(
+            f"{schon_bewertet} weitere Stellen sind aus einem früheren Lauf "
+            "schon bewertet und hier nicht noch einmal aufgeführt "
+            "(`state/ranked.jsonl`)."
+        )
+        lines.append("")
     if not jobs:
         lines.append("Keine neuen Treffer.")
     else:

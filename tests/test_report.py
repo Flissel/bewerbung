@@ -97,3 +97,16 @@ def test_the_error_headline_counts_distinct_failures_not_repetitions():
     andere = SourceError("remoteok", "-", "Timeout")
     text = weekly([], [], [dieselbe, dieselbe, andere], SINCE)
     assert "Quellen mit Fehlern (2)" in text
+
+
+def test_already_evaluated_jobs_are_named_as_skipped():
+    """Bewertetes soll nicht erneut Kontext kosten — aber auch nicht spurlos
+    fehlen, sonst wirkt der Report unvollstaendig."""
+    text = weekly([make_job()], [], [], SINCE, schon_bewertet=12)
+    assert "12" in text
+    assert "bewertet" in text.lower()
+
+
+def test_no_skip_line_when_nothing_was_evaluated_before():
+    text = weekly([make_job()], [], [], SINCE, schon_bewertet=0)
+    assert "schon bewertet" not in text.lower()

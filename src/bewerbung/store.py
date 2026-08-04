@@ -214,3 +214,77 @@ def letzte_bewerbung_je_firma(path: Path) -> dict[str, date]:
         if schluessel and (schluessel not in ergebnis or wann > ergebnis[schluessel]):
             ergebnis[schluessel] = wann
     return ergebnis
+
+
+# --------------------------------------------------------------------------
+# Ranking-Persistenz
+#
+# Die Spec sieht state/ranked.jsonl vor, gebaut wurde es nie. Ohne die Datei
+# ist jede Bewertung nach der Sitzung weg - beim naechsten Lauf beginnt alles
+# von vorn, auch fuer Stellen, die letzte Woche schon niedrig bewertet wurden.
+
+_RANKING_PFLICHTFELDER = ("job_id", "fit")
+
+
+class RankingError(Exception):
+    """Eine Bewertung ist unvollstaendig oder unplausibel."""
+
+
+def append_ranking(path: Path, bewertung: dict, heute: date | None = None) -> dict:
+    """Haengt eine Stellenbewertung an. Wie bei der Bewerbungshistorie wird vor
+    dem Schreiben geprueft, damit keine halbe Zeile in der Datei landet."""
+    job_id = bewertung.get("job_id")
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise RankingError("Pflichtfeld fehlt oder ist leer: job_id")
+
+    fit = bewertung.get("fit")
+    if isinstance(fit, bool) or not isinstance(fit, int):
+        raise RankingError(
+            f"fit muss eine ganze Zahl von 0 bis 100 sein, bekommen: {fit!r}"
+        )
+    if not 0 <= fit <= 100:
+        raise RankingError(
+            f"fit muss zwischen 0 und 100 liegen, bekommen: {fit!r}"
+        )
+
+    datensatz = {
+        "job_id": job_id.strip(),
+        "fit": fit,
+        "begruendung": (bewertung.get("begruendung") or "").strip(),
+        "bewertet_am": (heute or date.today()).isoformat(),
+    }
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(datensatz, ensure_ascii=False) + "\n")
+    return datensatz
+
+
+def read_rankings(path: Path) -> dict[str, dict]:
+    """Job-Kennung auf die juengste Bewertung. Eine Stelle darf neu bewertet
+    werden; spaetere Zeilen gewinnen."""
+    if not path.exists():
+        return {}
+    try:
+        handle = path.open(encoding="utf-8")
+    except OSError:
+        return {}
+    ergebnis: dict[str, dict] = {}
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                daten = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(daten, dict) and isinstance(daten.get("job_id"), str):
+                ergebnis[daten["job_id"]] = daten
+    return ergebnis
+
+
+def bereits_bewertet(path: Path) -> set[str]:
+    """Kennungen aller schon bewerteten Stellen. Damit laesst sich der
+    Wochenlauf auf das beschraenken, was wirklich neu ist."""
+    return set(read_rankings(path))

@@ -16,6 +16,7 @@ from .store import (
     append_application,
     append_errors,
     append_new,
+    bereits_bewertet,
     letzte_bewerbung_je_firma,
     read_errors,
     read_jobs,
@@ -24,6 +25,7 @@ from .store import (
 ROOT = Path(__file__).resolve().parents[2]
 JOBS_PATH = ROOT / "state" / "jobs.jsonl"
 APPLICATIONS_PATH = ROOT / "state" / "applications.jsonl"
+RANKED_PATH = ROOT / "state" / "ranked.jsonl"
 FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 
 
@@ -62,11 +64,17 @@ def cmd_report(tage: int) -> int:
     since = today - timedelta(days=tage)
     jobs = [j for j in read_jobs(JOBS_PATH) if j.fetched_at and j.fetched_at.date() >= since]
     kept, rejected = split(jobs, rules, applied_companies(), today)
+    # Was in einem frueheren Lauf schon bewertet wurde, kostet sonst jede Woche
+    # erneut Modellkontext fuer dieselbe Arbeit.
+    bewertet = bereits_bewertet(RANKED_PATH)
+    vorher = len(kept)
+    kept = [job for job in kept if job.id not in bewertet]
+    uebersprungen = vorher - len(kept)
     # Gleiche Zeitfenster-Logik wie oben bei jobs: ueber den gespeicherten
     # Zeitstempel gegen --tage filtern, nicht nur "alle jemals aufgetretenen
     # Fehler" melden.
     errors = [error for error, when in read_errors(FETCH_ERRORS_PATH) if when.date() >= since]
-    print(weekly(kept, rejected, errors, since))
+    print(weekly(kept, rejected, errors, since, schon_bewertet=uebersprungen))
     return 0
 
 
