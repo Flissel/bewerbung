@@ -1,3 +1,57 @@
+# Grobe fachliche Vorsortierung über den Stellentitel. Greift zuerst, damit
+# der Report lesbar bleibt: ohne sie standen am 2026-08-04 über 1100 Stellen
+# darin, darunter Hausmeister- und Kinderbetreuungsstellen aus dem globalen
+# Remote-Board.
+#
+# Leere Liste = Regel aus, alles kommt durch. Im Zweifel lieber ein Wort mehr
+# aufnehmen: eine aussortierte Stelle siehst du nie wieder, eine unpassende
+# kostet nur einen Blick. Aussortiertes wird im Report gezählt, nicht
+# stillschweigend verschluckt.
+relevanz_signalwoerter:
+  # Rollenbezeichnungen
+  - engineer
+  - developer
+  - entwickler
+  - entwicklung
+  - architekt
+  - architect
+  - scientist
+  - programmer
+  - programmierer
+  - consultant
+  - berater
+  # Fachgebiete
+  - software
+  - ai
+  - ki
+  - ml
+  - machine learning
+  - deep learning
+  - data
+  - daten
+  - automation
+  - automatisierung
+  - devops
+  - cloud
+  - backend
+  - frontend
+  - fullstack
+  - full stack
+  - platform
+  - infrastructure
+  - mlops
+  - llm
+  - nlp
+  - computer vision
+  - robotics
+  - robotik
+  # Techniken aus dem eigenen Profil
+  - python
+  - typescript
+  - react
+  - docker
+  - kubernetes
+
 title_blocklist:
   - Praktikum
   - Werkstudent

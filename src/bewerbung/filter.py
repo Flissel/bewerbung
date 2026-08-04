@@ -67,12 +67,51 @@ def _title_blocklist_match(title: str, blocklist: list[str]) -> str | None:
     return None
 
 
+# Signalwörter unter dieser Länge werden nur als eigenständiges Wort gesucht.
+# Kurze wie "ai" oder "ml" träfen sonst in "Trainer", "Sailor" oder
+# "Immobilienmakler" zufällig und machten die Sortierung wertlos. Längere
+# dürfen auch in Zusammensetzungen greifen — "software" in
+# "Softwareentwicklerin" ist der deutsche Normalfall, kein Zufallstreffer.
+_SIGNAL_MIN_LAENGE_FUER_TEILWORT = 4
+
+
+def ist_fachlich_relevant(titel: str, signalwoerter: list[str]) -> bool:
+    """Prüft, ob ein Stellentitel überhaupt in die gesuchte Richtung geht.
+
+    Ohne diese Vorsortierung standen am 2026-08-04 über 1100 Stellen im
+    Report, darunter Hausmeister- und Kinderbetreuungsstellen aus dem globalen
+    Remote-Board.
+
+    Die Fehlerrichtung ist bewusst gesetzt: Ohne Signalwörter und bei leerem
+    Titel bleibt alles drin. Eine aussortierte Stelle sieht der Nutzer nie
+    wieder — durchgelassener Unsinn kostet ihn nur einen Blick."""
+    if not signalwoerter:
+        return True
+    if not titel or not titel.strip():
+        return True
+    for wort in signalwoerter:
+        wort = wort.strip()
+        if not wort:
+            continue
+        if len(wort) < _SIGNAL_MIN_LAENGE_FUER_TEILWORT or " " in wort:
+            muster = r"\b" + re.escape(wort) + r"\b"
+        else:
+            muster = re.escape(wort)
+        if re.search(muster, titel, re.IGNORECASE):
+            return True
+    return False
+
+
 def check(
     job: Job,
     rules: dict,
     applied_companies: dict[str, date],
     today: date,
 ) -> Rejection | None:
+    signale = rules.get("relevanz_signalwoerter") or []
+    if signale and not ist_fachlich_relevant(job.title, signale):
+        return Rejection("relevanz", f"Titel ohne Fachbezug: {job.title}")
+
     blocked_word = _title_blocklist_match(job.title, rules.get("title_blocklist") or [])
     if blocked_word:
         return Rejection("title_blocklist", f"Titel enthält '{blocked_word}'")
