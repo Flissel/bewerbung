@@ -73,3 +73,27 @@ def test_a_job_rejected_for_required_years_is_listed_individually_with_company_a
     assert "Foo GmbH" in text
     assert "Senior AI Engineer" in text
     assert "verlangt 12 Jahre Erfahrung" in text
+
+
+def test_identical_errors_are_collapsed_with_a_count():
+    """Der taegliche Task laeuft mehrfach; derselbe Quellausfall steht dann
+    mehrfach identisch in der Fehlerdatei. Am 2026-08-04 fuellten so 28
+    Zeilen den Report, die dieselben sechs Ausfaelle beschrieben."""
+    dieselbe = SourceError("arbeitsagentur", "AI Engineer", "404 Not Found")
+    text = weekly([], [], [dieselbe, dieselbe, dieselbe], SINCE)
+    assert text.count("404 Not Found") == 1
+    assert "3×" in text or "(3" in text
+
+
+def test_different_errors_stay_separate():
+    a = SourceError("arbeitsagentur", "AI Engineer", "404")
+    b = SourceError("remoteok", "-", "Timeout")
+    text = weekly([], [], [a, b], SINCE)
+    assert "arbeitsagentur" in text and "remoteok" in text
+
+
+def test_the_error_headline_counts_distinct_failures_not_repetitions():
+    dieselbe = SourceError("arbeitsagentur", "AI Engineer", "404")
+    andere = SourceError("remoteok", "-", "Timeout")
+    text = weekly([], [], [dieselbe, dieselbe, andere], SINCE)
+    assert "Quellen mit Fehlern (2)" in text

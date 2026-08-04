@@ -36,10 +36,19 @@ def weekly(
     lines: list[str] = [f"# Stellen seit {since.isoformat()}", ""]
 
     if errors:
-        lines.append(f"## Quellen mit Fehlern ({len(errors)})")
+        # Der taegliche Task laeuft mehrfach; derselbe Ausfall steht dann
+        # mehrfach identisch in der Fehlerdatei. Ungebuendelt fuellten am
+        # 2026-08-04 achtundzwanzig Zeilen den Report, die sechs Ausfaelle
+        # beschrieben. Gezaehlt wird, wie oft er auftrat — die Information geht
+        # nicht verloren, sie steht nur einmal.
+        gebuendelt = Counter(
+            (error.source, error.profile, error.message) for error in errors
+        )
+        lines.append(f"## Quellen mit Fehlern ({len(gebuendelt)})")
         lines.append("")
-        for error in errors:
-            lines.append(f"- **{error.source}** [{error.profile}]: {error.message}")
+        for (source, profile, message), anzahl in gebuendelt.most_common():
+            wie_oft = f" ({anzahl}× aufgetreten)" if anzahl > 1 else ""
+            lines.append(f"- **{source}** [{profile}]{wie_oft}: {message}")
         lines.append("")
         lines.append("Diese Quellen haben nichts geliefert. Das ist kein leeres Ergebnis, sondern ein Ausfall.")
         lines.append("")
