@@ -12,6 +12,11 @@ from ._html import strip_html
 FEED = "https://weworkremotely.com/categories/remote-programming-jobs.rss"
 HEADERS = {"User-Agent": "bewerbung-fetcher/1.0 (privat, kein Wiederveroeffentlichen)"}
 
+# WeWorkRemotely fuehrt je Kategorie einen eigenen RSS-Feed. Ein Profil kann
+# ueber den Schluessel "feed" eine andere Kategorie waehlen; ohne Angabe bleibt
+# es bei FEED. So laesst sich die Remote-Suche ueber mehrere Profile in
+# config/searches.yaml verbreitern, ohne den Code anzufassen.
+
 
 def _text(item, tag: str) -> str:
     element = item.find(tag)
@@ -46,7 +51,8 @@ def to_job(item, fetched_at: datetime) -> Job:
 
 
 def fetch(client: httpx.Client, profile: dict, fetched_at: datetime) -> list[Job]:
-    response = client.get(FEED, headers=HEADERS, timeout=30)
+    feed = (profile or {}).get("feed") or FEED
+    response = client.get(feed, headers=HEADERS, timeout=30)
     response.raise_for_status()
     root = ElementTree.fromstring(response.text)
     return [to_job(item, fetched_at) for item in root.findall("channel/item")]

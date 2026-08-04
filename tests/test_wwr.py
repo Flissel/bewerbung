@@ -44,3 +44,31 @@ def test_fetch_splits_only_at_the_first_colon_when_the_title_has_two():
     job = wwr.fetch(client_for_fixture(), {}, NOW)[2]
     assert job.company == "Acme GmbH"
     assert job.title == "Senior Engineer: Backend"
+
+
+def test_fetch_uses_the_default_feed_when_the_profile_names_none():
+    seen: list[str] = []
+    payload = (FIXTURES / "wwr.rss").read_text(encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text=payload)
+
+    wwr.fetch(httpx.Client(transport=httpx.MockTransport(handler)), {}, NOW)
+    assert seen[0] == wwr.FEED
+
+
+def test_fetch_uses_the_feed_from_the_profile_when_given():
+    """WeWorkRemotely fuehrt je Kategorie einen eigenen Feed. Ohne diese
+    Weiterreichung liesse sich die Remote-Suche nicht ueber mehrere Profile
+    verbreitern."""
+    seen: list[str] = []
+    payload = (FIXTURES / "wwr.rss").read_text(encoding="utf-8")
+    andere = "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text=payload)
+
+    wwr.fetch(httpx.Client(transport=httpx.MockTransport(handler)), {"feed": andere}, NOW)
+    assert seen[0] == andere

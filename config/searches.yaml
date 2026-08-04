@@ -1,6 +1,7 @@
-# Suchprofile. Beim ersten echten Lauf gemeinsam mit dem Nutzer schaerfen.
+# Suchprofile. Stand 2026-08-04, Schwerpunkt auf Remote verschoben.
 sources:
   arbeitsagentur:
+    # München und Umland, weiterhin die Basis für Präsenz- und Hybridstellen.
     - was: "AI Engineer"
       wo: "München"
       umkreis: 50
@@ -13,9 +14,32 @@ sources:
       wo: "München"
       umkreis: 50
       max_results: 50
+    # Bundesweit mit Remote-Bezug im Suchbegriff. Die Jobbörse führt kein
+    # verlässliches Remote-Flag, deshalb über den Begriff. Großer Umkreis um
+    # einen zentralen Ort ist der praktikabelste Weg zu bundesweiter Abdeckung.
+    - was: "AI Engineer Remote"
+      wo: "Deutschland"
+      umkreis: 200
+      max_results: 50
+    - was: "Machine Learning Homeoffice"
+      wo: "Deutschland"
+      umkreis: 200
+      max_results: 50
+    - was: "Python Entwickler Homeoffice"
+      wo: "Deutschland"
+      umkreis: 200
+      max_results: 50
+
   remoteok:
     - {}
+
+  # WeWorkRemotely führt je Kategorie einen eigenen Feed. Ohne Angabe von "feed"
+  # wird die Standardkategorie (Programming) geholt.
   wwr:
     - {}
+    - feed: "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss"
+    - feed: "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss"
+    - feed: "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss"
+
   inbox:
     - path: "inbox.md"
