@@ -1,0 +1,29 @@
+{
+  "jobs": [
+    {
+      "id": 7787426003,
+      "title": "Senior AI Engineer",
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/7787426003?gh_jid=7787426003",
+      "location": {"name": "Munich, Germany"},
+      "updated_at": "2026-07-24T03:28:21-04:00",
+      "company_name": "Acme"
+    },
+    {
+      "id": 7787426004,
+      "title": "Backend Engineer",
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/7787426004",
+      "location": {"name": "Remote, Germany"},
+      "updated_at": "2026-08-01T10:00:00-04:00",
+      "company_name": "Acme"
+    },
+    {
+      "id": 7787426005,
+      "title": "Account Executive",
+      "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/7787426005",
+      "location": {},
+      "updated_at": "nicht-parsebar",
+      "company_name": "Acme"
+    }
+  ],
+  "meta": {"total": 3}
+}

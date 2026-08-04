@@ -1,5 +1,100 @@
-# Wunschfirmen. link_pattern ist ein regulaerer Ausdruck auf die Link-URL,
-# title_keywords filtert zusaetzlich ueber den Linktext (leer = alles nehmen).
-# Neue Firma zufuegen: Karriereseite oeffnen, auf eine Stelle klicken, den
-# gemeinsamen Pfadbestandteil der Stellen-URLs als link_pattern eintragen.
-companies: []
+# Wunschfirmen. Stand 2026-08-04, alle Zugänge an diesem Tag geprüft.
+#
+# Drei Zugangsarten über den Schlüssel "typ":
+#   greenhouse  braucht "board" (der Firmen-Slug bei Greenhouse)
+#   personio    braucht "board" (die Subdomain bei jobs.personio.de)
+#   html        braucht "url" und "link_pattern" (Voreinstellung, wenn typ fehlt)
+#
+# Warum nicht überall html: Moderne Karriereseiten sind JavaScript-Anwendungen.
+# Ein einfacher Seitenabruf findet dort keine einzige Stelle — geprüft an
+# Celonis, Konux, Helsing, Luminovo und NavVis. Die Portalschnittstellen
+# liefern dieselben Daten strukturiert und sind genau dafür gedacht.
+#
+# Neue Firma aufnehmen: erst prüfen, ob sie ein Portal nutzt.
+#   Greenhouse: https://boards-api.greenhouse.io/v1/boards/<slug>/jobs
+#   Personio:   https://<slug>.jobs.personio.de/xml
+# Antwortet eine der beiden mit Stellen, den Slug hier eintragen.
+
+companies:
+  # --- KI im Kern des Produkts ---
+  - name: "Helsing"
+    typ: greenhouse
+    board: helsing
+    notiz: "München, KI für Verteidigung. Am 2026-08-04: 132 offene Stellen."
+
+  - name: "Celonis"
+    typ: greenhouse
+    board: celonis
+    notiz: "München, Process Mining. Größter Arbeitgeber der Liste, 248 Stellen."
+
+  - name: "Parloa"
+    typ: greenhouse
+    board: parloa
+    notiz: "Conversational AI, Sprachagenten — nah an deiner Voice-Erfahrung."
+
+  - name: "KONUX"
+    typ: greenhouse
+    board: konux
+    notiz: "München, KI für Schieneninfrastruktur. Klein, nur 4 Stellen."
+
+  - name: "Retorio"
+    typ: personio
+    board: retorio
+    notiz: "München, KI-Verhaltensanalyse aus Video. Klein, 3 Stellen."
+
+  # --- Software mit starkem KI- oder Datenanteil ---
+  - name: "NavVis"
+    typ: greenhouse
+    board: navvis
+    notiz: "München, 3D-Erfassung und Computer Vision — passt zu OpenCV/CNN."
+
+  - name: "KINEXON"
+    typ: greenhouse
+    board: kinexon
+    notiz: "München, Echtzeit-Sensorik und Analytik."
+
+  - name: "Circus Group"
+    typ: personio
+    board: circus
+    notiz: "Robotik mit KI-Steuerung, München und Hamburg."
+
+  - name: "Tanso"
+    typ: personio
+    board: tanso
+    notiz: "München, Nachhaltigkeitssoftware für Industrie."
+
+  # --- Etablierte Softwarehäuser in München ---
+  - name: "commercetools"
+    typ: greenhouse
+    board: commercetools
+    notiz: "München, API-first Commerce — passt zu deiner API-Erfahrung."
+
+  - name: "IDnow"
+    typ: greenhouse
+    board: idnow
+    notiz: "München, Identitätsprüfung mit ML-Anteil."
+
+  - name: "Isar Aerospace"
+    typ: greenhouse
+    board: isaraerospace
+    notiz: "Ottobrunn bei München, viele Softwarerollen. 92 Stellen."
+
+  - name: "Alasco"
+    typ: personio
+    board: alasco
+    notiz: "München, Bau-Finanzsoftware."
+
+  - name: "ProGlove"
+    typ: personio
+    board: proglove
+    notiz: "München, Industrie-Wearables — Nähe zu deiner Mechatronik-Herkunft."
+
+# Nicht aufgenommen, aber überlegenswert:
+#
+# BMW — dein Ausbildungsbetrieb. Als KI-Entwickler zu der Firma zurückzukehren,
+# die dich zum Mechatroniker ausgebildet hat, ist eine starke Geschichte. Das
+# Konzernportal (bmwgroup.jobs) ist aber eine JavaScript-Anwendung ohne
+# öffentliche Schnittstelle. Weg: Stellen dort von Hand suchen und den Link in
+# inbox.md eintragen.
+#
+# Dasselbe gilt für Siemens, Infineon, Google München und Apple München.
