@@ -176,10 +176,29 @@ Firmenportal-Stellen bewirbt man über ein Webformular.
 eigene_adresse)` holen, `.eml` mit `build_eml` in den Firmenordner schreiben,
 zusätzlich `build_mappe(..., empfaenger=adresse)` für die Übersicht.
 
-**Bei `"portal"`:** `build_mappe(...)` **ohne** `empfaenger`. Das legt eine
-`BEWERBEN.md` neben die PDFs, mit dem Link zur Bewerbungsseite, dem Anschreiben
-als Text zum Einfügen (viele Formulare haben ein Textfeld statt eines Uploads)
-und einer Prüfliste. Dem Nutzer den Ordnerpfad nennen.
+**Bei `"portal"`:** `build_mappe(...)` **ohne** `empfaenger`, aber **mit**
+`formular=` — sonst fehlt in der Mappe der ganze Abschnitt, der das Ausfüllen
+erst schnell macht:
+
+```python
+from bewerbung.formular import felder_fuer
+
+felder = felder_fuer(profil, lebenslauf_pdf, anschreiben_pdf)
+build_mappe(..., formular=felder)
+```
+
+Das legt eine `BEWERBEN.md` neben die PDFs, mit dem Link zur Bewerbungsseite,
+dem Anschreiben als Text zum Einfügen (viele Formulare haben ein Textfeld statt
+eines Uploads), der Feldvorbelegung und einer Prüfliste. Dem Nutzer den
+Ordnerpfad nennen.
+
+**Was `felder_fuer` bewusst NICHT liefert** — und was du deshalb auch nicht
+selbst ausfüllst oder dem Nutzer vorschlägst: Gehaltsvorstellung,
+Arbeitserlaubnis, Visumsbedarf, Eintrittsdatum sowie Angaben zu Geschlecht,
+Herkunft, Veteranenstatus und Behinderung. Die ersten sind Entscheidungen mit
+Folgen, die letzten sind besonders schützenswerte Angaben und in Deutschland
+freiwillig. Sie stehen bewusst nicht im Profil. Die Mappe listet sie mit
+Begründung auf; mehr ist dazu nicht zu tun.
 
 Beide Funktionen brechen ab, wenn ein Anhang fehlt — lieber gar nichts als eine
 Mappe, bei der still ein Zeugnis fehlt. Diesen Abbruch nicht umgehen, sondern
@@ -247,8 +266,10 @@ kommende Woche dieselbe Liste noch einmal.
 
 ### 8. Abschluss
 
-Fällige Nachfassungen aus `applications.jsonl` nennen (`follow_up_am` <= heute,
-Status noch `versendet`) — dafür `store.read_applications` verwenden.
+Fällige Nachfassungen stehen bereits **oben im Report** unter „Nachfassen
+fällig" — `cmd_report` ermittelt sie selbst aus `applications.jsonl`
+(`follow_up_am` <= heute, Status noch `versendet`). Sie hier aufgreifen und dem
+Nutzer nennen, nicht neu berechnen.
 
 Kurz zusammenfassen: wie viele Stellen gesichtet, wie viele wegen fehlendem
 Fachbezug aussortiert, wie viele schon aus einem früheren Lauf bewertet waren,
