@@ -110,3 +110,28 @@ def test_already_evaluated_jobs_are_named_as_skipped():
 def test_no_skip_line_when_nothing_was_evaluated_before():
     text = weekly([make_job()], [], [], SINCE, schon_bewertet=0)
     assert "schon bewertet" not in text.lower()
+
+
+def test_due_follow_ups_are_listed():
+    """Faellige Nachfassungen standen bisher nur in der Anleitung — im Report
+    tauchten sie nicht auf, also sah sie niemand."""
+    faellig = [
+        {"firma": "Acme GmbH", "rolle": "AI Engineer",
+         "versendet_am": "2026-07-01", "follow_up_am": "2026-07-15",
+         "status": "versendet"},
+    ]
+    text = weekly([], [], [], SINCE, nachfassen=faellig)
+    assert "Acme GmbH" in text
+    assert "nachfass" in text.lower()
+
+
+def test_no_follow_up_section_when_nothing_is_due():
+    text = weekly([], [], [], SINCE, nachfassen=[])
+    assert "nachfass" not in text.lower()
+
+
+def test_the_follow_up_entry_names_how_long_ago_it_was_sent():
+    faellig = [{"firma": "Acme", "rolle": "Dev", "versendet_am": "2026-07-01",
+                "follow_up_am": "2026-07-15", "status": "versendet"}]
+    text = weekly([], [], [], SINCE, nachfassen=faellig)
+    assert "2026-07-01" in text

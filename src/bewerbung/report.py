@@ -19,6 +19,7 @@ def weekly(
     errors: list[SourceError],
     since: date,
     schon_bewertet: int = 0,
+    nachfassen: list[dict] | None = None,
 ) -> str:
     """Wochenreport als Markdown-Text.
 
@@ -52,6 +53,19 @@ def weekly(
             lines.append(f"- **{source}** [{profile}]{wie_oft}: {message}")
         lines.append("")
         lines.append("Diese Quellen haben nichts geliefert. Das ist kein leeres Ergebnis, sondern ein Ausfall.")
+        lines.append("")
+
+    if nachfassen:
+        # Faellige Nachfassungen standen bisher nur in der Anleitung. Wer den
+        # Report liest, sah sie nicht — und eine Bewerbung ohne Nachfassen
+        # verschwindet oft einfach.
+        lines.append(f"## Nachfassen fällig ({len(nachfassen)})")
+        lines.append("")
+        for eintrag in nachfassen:
+            firma = eintrag.get("firma") or "(Firma unbekannt)"
+            rolle = eintrag.get("rolle") or "-"
+            versendet = eintrag.get("versendet_am") or "?"
+            lines.append(f"- **{firma}** — {rolle} · versendet {versendet}")
         lines.append("")
 
     lines.append(f"## Neue Treffer ({len(jobs)})")

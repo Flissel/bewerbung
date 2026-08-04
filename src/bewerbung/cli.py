@@ -18,6 +18,7 @@ from .store import (
     append_new,
     bereits_bewertet,
     letzte_bewerbung_je_firma,
+    read_applications,
     read_errors,
     read_jobs,
 )
@@ -74,8 +75,29 @@ def cmd_report(tage: int) -> int:
     # Zeitstempel gegen --tage filtern, nicht nur "alle jemals aufgetretenen
     # Fehler" melden.
     errors = [error for error, when in read_errors(FETCH_ERRORS_PATH) if when.date() >= since]
-    print(weekly(kept, rejected, errors, since, schon_bewertet=uebersprungen))
+    print(weekly(kept, rejected, errors, since,
+                 schon_bewertet=uebersprungen,
+                 nachfassen=faellige_nachfassungen(today)))
     return 0
+
+
+def faellige_nachfassungen(heute: date) -> list[dict]:
+    """Bewerbungen, deren Nachfassdatum erreicht ist und die noch auf Antwort
+    warten. Standen bisher nur in der Anleitung — wer den Report las, sah sie
+    nicht, und eine Bewerbung ohne Nachfassen verschwindet oft einfach."""
+    faellig: list[dict] = []
+    for eintrag in read_applications(APPLICATIONS_PATH):
+        if (eintrag.get("status") or "versendet") != "versendet":
+            continue
+        wann = eintrag.get("follow_up_am")
+        if not isinstance(wann, str):
+            continue
+        try:
+            if date.fromisoformat(wann) <= heute:
+                faellig.append(eintrag)
+        except ValueError:
+            continue
+    return faellig
 
 
 def applied_companies() -> dict[str, date]:
