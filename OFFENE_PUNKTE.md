@@ -19,6 +19,27 @@ Stand 2026-08-03, nach Abschluss der zwölf Aufgaben aus
    sie ins Anschreiben („Ich baue derzeit VibeMind auf"), nicht in den Titel. Sobald
    gegründet ist, gehört sie als reguläre Station mit Zeitraum in den Lebenslauf.
 
+## Arbeitszeugnisse: die beiden wichtigsten Stationen sind nicht belegt
+
+0b. **Für IAV und Crelux liegt kein Zeugnis vor.** In `Desktop/Bewerbung/Lebens/` liegen
+    sieben Dateien; das neueste Arbeitszeugnis ist das von Micron aus dem Jahr 2021. Damit
+    sind ausgerechnet die beiden jüngsten und fachlich einschlägigsten Stationen unbelegt:
+    Crelux (Oktober 2021 bis Juni 2024, knapp drei Jahre) und IAV (Juni 2024 bis Dezember
+    2025, anderthalb Jahre).
+
+    Das IAV-Zeugnis ist laut Nutzer unterwegs. Sobald es da ist: unter `zeugnisse` in
+    `profil/master.yaml` eintragen **und** die dortige Rollenbezeichnung damit abgleichen —
+    im Lebenslauf steht „Research-Team-Werkstudent", und das Zeugnis ist die Stelle, an der
+    sich klärt, ob das die Tätigkeit trifft.
+
+    Für Crelux besteht der Anspruch auf ein Zeugnis unabhängig davon, wie lange das Ende
+    zurückliegt. Wenn dort keines existiert, lohnt die Anfrage — eine dreijährige Station
+    ohne Zeugnis fällt bei deutschen Arbeitgebern auf.
+
+    Die Datei `Zwischenzeugnis Felix Baumann.pdf` ist ein Scan ohne auslesbaren Text; wer
+    sie ausgestellt hat, ließ sich nicht maschinell feststellen. Bitte selbst nachsehen und
+    im Profil benennen, damit klar ist, welche Station sie abdeckt.
+
 ## Vor der ersten echten Bewerbung zu klären
 
 Diese Punkte betreffen den Inhalt deiner Unterlagen. Niemand außer dir kann sie
