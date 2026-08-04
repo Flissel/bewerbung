@@ -10,17 +10,12 @@ Sortiert danach, was am meisten blockiert. Bei jedem Punkt steht, was ich damit 
 
 ## Muss erledigt sein, bevor die erste Bewerbung rausgeht
 
-- [ ] **CTO-Titel aus beiden Lebenslauf-Dateien nehmen.**
-      Aktuell: „AI Automation Engineer & CTO | Vibe Coder". Im Profil ist er schon raus.
-      Solange er in den Dateien steht, geht er mit jeder Bewerbung raus und fällt beim
-      ersten Nachfragen auseinander.
-      → Sag mir, ob **ich** die beiden docx bearbeiten soll. Dann brauche ich dein Ja,
-      weil das deine Originaldateien sind.
+- [x] ~~CTO-Titel aus beiden Lebenslauf-Dateien nehmen.~~ **Erledigt 2026-08-04.**
+      Beide docx tragen jetzt „AI Automation Engineer | Vibe Coder", beide PDFs sind neu
+      erzeugt. Sicherung unter `Desktop/Bewerbung/_backup_20260804-140927/`.
 
-- [ ] **Anzahl der MCP-Server in beiden Lebensläufen angleichen.**
-      Deutsch sagt „22+", Englisch „32", nachgezählt sind es über 30. Zwei Dokumente mit
-      unterschiedlichen Zahlen zur selben Sache gehen gerade parallel raus.
-      → Übernehme ich zusammen mit dem CTO-Punkt, wenn du die Dateien freigibst.
+- [x] ~~Anzahl der MCP-Server angleichen.~~ **Erledigt 2026-08-04.**
+      Deutsch und Englisch sagen jetzt beide „über 30". Vorher 22+ bzw. 32.
 
 - [ ] **Master-Profil einmal ganz durchlesen.**
       `profil/master.yaml`, etwa 170 Zeilen. Was da falsch steht, steht in jeder Bewerbung.
@@ -28,9 +23,9 @@ Sortiert danach, was am meisten blockiert. Bei jedem Punkt steht, was ich damit 
       nicht die Wirklichkeit.
       → Danach ist der letzte Vorbehalt weg und das System ist einsatzbereit.
 
-- [ ] **Absenderadresse bestätigt?**
-      Du hast `bewerbung@example.invalid` genannt, ich habe sie als Absender eingetragen.
-      Falls Bewerbungen von einer anderen Adresse ausgehen sollen: sagen.
+- [x] ~~Absenderadresse bestätigt?~~ **Erledigt 2026-08-04.** Die bestätigte Adresse steht
+      in `profil/master.yaml` unter `kontakt.email`; `package.build_eml` zieht den Absender
+      von dort. Der Wert selbst gehört nicht in diese Datei — sie ist versioniert.
 
 ## Brauche ich, um dich richtig darzustellen
 
@@ -74,11 +69,13 @@ Sortiert danach, was am meisten blockiert. Bei jedem Punkt steht, was ich damit 
       passt und was nicht.
       → Sag mir, welche Treffer daneben lagen, dann stelle ich nach.
 
-- [ ] **Darf ich die Git-Historie bereinigen?**
-      Adresse, Geburtsdatum und private E-Mail stehen noch in älteren Commits. Aus den
-      aktuellen Dateien sind sie raus. Das Repo hat kein Remote, betrifft dich also nur,
-      falls du es je hochlädst.
-      → Ohne dein Ja fasse ich die Historie nicht an.
+- [x] ~~Git-Historie bereinigen.~~ **Erledigt 2026-08-04.** Über alle 38 Commits mit
+      `git filter-repo` ersetzt: Geburtsdatum, Straße, Postleitzahl, Telefonnummer und
+      beide E-Mail-Adressen. Zwei Durchgänge nötig, weil ein Testkommentar die Ziffern
+      einzeln in Anführungszeichen führte. Endkontrolle: null Treffer in der gesamten
+      Historie. Danach 158 Tests grün. Kopie des alten Stands liegt unter
+      `Documents/Code/bewerbung_backup_20260804-141634/` — löschen, sobald du dir sicher
+      bist, denn sie enthält die alte Historie mitsamt den Daten.
 
 ---
 
