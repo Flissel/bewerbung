@@ -15,6 +15,7 @@ from .store import append_errors, append_new, read_errors, read_jobs
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS_PATH = ROOT / "state" / "jobs.jsonl"
+APPLICATIONS_PATH = ROOT / "state" / "applications.jsonl"
 FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 
 
@@ -62,33 +63,45 @@ def cmd_report(tage: int) -> int:
 
 
 def applied_companies() -> dict[str, date]:
-    path = ROOT / "state" / "applications.jsonl"
+    """Liest die bereits versendeten Bewerbungen. Speist die
+    Wiederbewerbungssperre im Vorfilter.
+
+    Gelesen wird ueber Datei-Iteration, nicht ueber `str.splitlines()`: dieses
+    trennt auch an U+0085 (NEL), und genau dieses Zeichen steht nachweislich in
+    echten Stellendaten von RemoteOK. Ein Firmenname mit NEL wuerde die Zeile
+    sonst in zwei ungueltige Haelften zerlegen (belegt am 2026-08-04 beim
+    Wiederherstellen einer Sicherung).
+
+    Eine beschaedigte Zeile wird uebersprungen statt den Lauf abzubrechen — der
+    Wochenreport ist die Hauptschnittstelle des Nutzers und darf nicht an einer
+    von Hand gepflegten Zustandsdatei scheitern."""
+    path = APPLICATIONS_PATH
     if not path.exists():
         return {}
     import json
 
     result: dict[str, date] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        entry = json.loads(line)
-        key = entry["firma"].strip().casefold()
-        when = date.fromisoformat(entry["versendet_am"])
-        if key not in result or when > result[key]:
-            result[key] = when
+    try:
+        handle = path.open(encoding="utf-8")
+    except OSError:
+        return {}
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+                key = entry["firma"].strip().casefold()
+                when = date.fromisoformat(entry["versendet_am"])
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if key not in result or when > result[key]:
+                result[key] = when
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
-    # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
-    # auf cp850. Echte Quelldaten (RemoteOK liefert u.a. chinesische, arabische und
-    # griechische Firmennamen/Titel) wuerden ein einfaches print() sonst mit einem rohen
-    # UnicodeEncodeError abstuerzen lassen. Der Report ist die Hauptschnittstelle fuer
-    # den Nutzer - er darf unter keinen Umstaenden als Traceback enden statt als Text.
-    # errors="replace" faengt zusaetzlich den (praktisch unerreichbaren) Fall ab, dass
-    # selbst UTF-8 ein Zeichen nicht abbilden kann, z.B. verwaiste Surrogate in
-    # beschaedigten Quelldaten - auch dann darf der Prozess nicht abstuerzen.
     # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
     # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
     # auf cp850. Echte Quelldaten (RemoteOK liefert u.a. chinesische, arabische und

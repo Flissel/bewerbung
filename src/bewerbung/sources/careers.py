@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 from datetime import date, datetime
 
@@ -7,11 +8,15 @@ import httpx
 from defusedxml import ElementTree
 
 from ..models import Job
-from ._html import extract_links
+from ._html import extract_links, strip_html
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; bewerbung-fetcher/1.0)"}
 
-GREENHOUSE_API = "https://boards-api.greenhouse.io/v1/boards/{board}/jobs"
+# content=true liefert die Stellenbeschreibungen gleich mit. Ohne diesen
+# Parameter kommen nur Titel und Ort — dadurch hatten am 2026-08-04 alle 669
+# ueber Firmenportale geholten Stellen einen leeren Beschreibungstext, und der
+# Beleg-Pruefung fehlten die Begriffe aus der Anzeige.
+GREENHOUSE_API = "https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true"
 PERSONIO_FEED = "https://{board}.jobs.personio.de/xml"
 PERSONIO_JOB = "https://{board}.jobs.personio.de/job/{id}"
 
@@ -78,7 +83,10 @@ def _fetch_greenhouse(client: httpx.Client, profile: dict, fetched_at: datetime)
                 location=location,
                 remote=_remote(location),
                 url=(entry.get("absolute_url") or "").strip(),
-                description="",
+                # Greenhouse liefert das HTML im JSON escaped ("&lt;p&gt;"),
+                # anders als Personio, wo der XML-Parser das schon aufloest.
+                # Ohne das Entschluesseln bliebe das Markup als Text stehen.
+                description=strip_html(html.unescape(entry.get("content") or "")),
                 posted_at=_iso_date(entry.get("updated_at")),
                 fetched_at=fetched_at,
             )
@@ -103,6 +111,19 @@ def _fetch_personio(client: httpx.Client, profile: dict, fetched_at: datetime) -
         # sondern nur unter additionalOffices.
         weitere = [(o.text or "") for o in position.findall("additionalOffices/office")]
         job_id = text_of("id")
+
+        # Personio liefert die Beschreibung in benannten Bloecken
+        # ("Deine Aufgaben", "Dein Profil"), jeder mit HTML im value.
+        bloecke: list[str] = []
+        for block in position.findall("jobDescriptions/jobDescription"):
+            name_el = block.find("name")
+            value_el = block.find("value")
+            ueberschrift = (name_el.text or "").strip() if name_el is not None else ""
+            inhalt = strip_html((value_el.text or "")) if value_el is not None else ""
+            if ueberschrift and inhalt:
+                bloecke.append("%s\n%s" % (ueberschrift, inhalt))
+            elif inhalt:
+                bloecke.append(inhalt)
         jobs.append(
             Job(
                 source="careers",
@@ -111,7 +132,7 @@ def _fetch_personio(client: httpx.Client, profile: dict, fetched_at: datetime) -
                 location=office,
                 remote=_remote(office, *weitere),
                 url=PERSONIO_JOB.format(board=board, id=job_id) if job_id else "",
-                description="",
+                description="\n\n".join(bloecke),
                 posted_at=_iso_date(text_of("createdAt") or None),
                 fetched_at=fetched_at,
             )

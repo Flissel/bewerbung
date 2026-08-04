@@ -78,7 +78,7 @@ def test_greenhouse_calls_the_board_api_of_the_configured_slug():
                               headers={"content-type": "application/json"})
 
     careers.fetch(httpx.Client(transport=httpx.MockTransport(handler)), GH, NOW)
-    assert seen[0] == "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
+    assert seen[0].startswith("https://boards-api.greenhouse.io/v1/boards/acme/jobs")
 
 
 # ------------------------------------------------------------------ Personio
@@ -151,3 +151,44 @@ def test_html_stays_the_default_when_no_typ_is_given():
                "link_pattern": r"/jobs/", "title_keywords": ["engineer"]}
     jobs = careers.fetch(client, profile, NOW)
     assert [j.title for j in jobs] == ["AI Engineer"]
+
+
+# ------------------------------------------------------------ Beschreibungen
+
+def test_greenhouse_requests_the_content_so_descriptions_are_not_empty():
+    """Ohne ?content=true liefert Greenhouse nur Titel und Ort. Am 2026-08-04
+    hatten dadurch alle 669 Firmenportal-Stellen einen leeren Beschreibungstext
+    — das Ranking sah nur den Titel, und die Beleg-Pruefung bekam keine
+    Begriffe aus der Anzeige."""
+    seen: list[str] = []
+    payload = (FIXTURES / "greenhouse.json").read_text(encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=payload.encode("utf-8"),
+                              headers={"content-type": "application/json"})
+
+    careers.fetch(httpx.Client(transport=httpx.MockTransport(handler)), GH, NOW)
+    assert "content=true" in seen[0]
+
+
+def test_greenhouse_turns_the_html_content_into_plain_text():
+    jobs = careers.fetch(client_for("greenhouse.json", "application/json"), GH, NOW)
+    assert "Wir suchen" in jobs[0].description
+    assert "<p>" not in jobs[0].description
+
+
+def test_greenhouse_survives_a_job_without_content():
+    jobs = careers.fetch(client_for("greenhouse.json", "application/json"), GH, NOW)
+    assert jobs[2].description == ""
+
+
+def test_personio_reads_the_job_description_blocks():
+    jobs = careers.fetch(client_for("personio.xml", "application/xml"), PE, NOW)
+    assert "Deine Aufgaben" in jobs[0].description
+    assert "Python" in jobs[0].description
+
+
+def test_personio_survives_a_position_without_descriptions():
+    jobs = careers.fetch(client_for("personio.xml", "application/xml"), PE, NOW)
+    assert jobs[2].description == ""
