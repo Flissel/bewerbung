@@ -93,6 +93,7 @@ def build_mappe(
     anhaenge: list[Path],
     ordner: Path,
     empfaenger: str | None = None,
+    formular: dict[str, str] | None = None,
 ) -> Path:
     """Legt eine Bewerbungsmappe für den Portalweg an: eine Anleitung neben den
     fertigen PDFs, mit Link, Anschreiben zum Einfügen und Prüfliste.
@@ -139,6 +140,34 @@ def build_mappe(
             "einem Anschreibentext statt einer Datei, den Text aus diesem Dokument",
             "einfügen.",
         ]
+
+    if formular:
+        from .formular import offene_fragen
+
+        zeilen += [
+            "",
+            "## Formular-Vorbelegung",
+            "",
+            "Diese Werte stammen aus dem Master-Profil und lassen sich direkt",
+            "übernehmen:",
+            "",
+            "| Feld | Wert |",
+            "|---|---|",
+        ]
+        for feld, wert in formular.items():
+            zeilen.append(f"| {feld} | {wert} |")
+
+        zeilen += [
+            "",
+            "### Diese Felder füllst du selbst aus",
+            "",
+            "Bewusst nicht vorbelegt — teils weil es Entscheidungen mit Folgen",
+            "sind, teils weil es besonders schützenswerte Angaben sind, die in",
+            "Deutschland freiwillig bleiben:",
+            "",
+        ]
+        for frage in offene_fragen():
+            zeilen.append(f"- **{frage['feld']}** — {frage['grund']}")
 
     zeilen += ["", "## Anhänge", ""]
     for pfad in anhaenge:

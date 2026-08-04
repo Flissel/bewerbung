@@ -145,3 +145,31 @@ def test_mappe_keeps_umlauts_readable(tmp_path):
     text = build_mappe(**daten).read_text(encoding="utf-8")
     assert "Größenwahn GmbH" in text
     assert "Grüßen" in text
+
+
+# ---------------------------------------------- Formular-Vorbelegung
+
+def test_mappe_lists_the_prefill_values_when_given(tmp_path):
+    daten = dict(basis(tmp_path), formular={"vorname": "Felix", "email": "f@x.invalid"})
+    text = build_mappe(**daten).read_text(encoding="utf-8")
+    assert "Felix" in text
+    assert "f@x.invalid" in text
+
+
+def test_mappe_lists_the_open_questions_with_reasons(tmp_path):
+    daten = dict(basis(tmp_path), formular={"vorname": "Felix"})
+    text = build_mappe(**daten).read_text(encoding="utf-8")
+    assert "Gehaltsvorstellung" in text
+    assert "Geschlecht" in text
+
+
+def test_the_prefill_section_is_absent_without_form_data(tmp_path):
+    """Beim E-Mail-Weg gibt es kein Formular — der Abschnitt waere nur Laerm."""
+    text = build_mappe(**basis(tmp_path)).read_text(encoding="utf-8")
+    assert "Vorbelegung" not in text
+
+
+def test_prefill_marks_sensitive_fields_as_voluntary(tmp_path):
+    daten = dict(basis(tmp_path), formular={"vorname": "Felix"})
+    text = build_mappe(**daten).read_text(encoding="utf-8")
+    assert "freiwillig" in text.lower()
