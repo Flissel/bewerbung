@@ -189,7 +189,18 @@ von selbst zu sagen, woher die Originale kommen. In dem Fall neu ableiten:
 - `templates/lebenslauf_en.docx` ← 1:1 kopiert aus
   `C:\Users\User\Desktop\Bewerbung\Felix_Baumann_AI_Developer_CV_EN.docx`
 - `templates/lebenslauf_de.docx` ← 1:1 kopiert aus
-  `C:\Users\User\Desktop\Bewerbung\Preisengergie\Felix_Baumann_Lebenslauf.docx`
+  `C:\Users\User\Desktop\Bewerbung\Argon\Felix_Baumann_Lebenslauf_19-02.docx`
+
+**Achtung beim deutschen Lebenslauf.** Auf dem Desktop liegen mehrere Dateien, die nach
+dem aktuellen Lebenslauf aussehen, es aber nicht sind. `Bewerbung\Preisengergie\
+Felix_Baumann_Lebenslauf.docx` ist eine ältere Fassung mit einer veralteten
+E-Mail-Adresse und ohne Tools-Tabelle, Projekte und Kompetenzprofil — sie stand bis
+2026-08-04 fälschlich hier als Quelle. Maßgeblich ist die Datei im Ordner `Argon`; sie
+ist die Quelle des PDFs `Desktop\Lebenslauf_Felix_Baumann_22_02_2026.pdf`.
+
+Erkennungsmerkmale der richtigen Fassung: enthält „über 30 MCP-Server", die Tabelle
+„TOOLS & TECHNOLOGIEN" mit Rowboat, und die Adresse `bewerbung@example.invalid`.
+Enthält eine Datei stattdessen `bewerbung@example.invalid`, ist es die alte Fassung.
 
 Beide vor dem Kopieren am Quellpfad prüfen. Liegt eine davon dort nicht mehr: nicht raten
 und nicht ersatzweise eine andere Datei einsetzen — dem Nutzer melden, welche fehlt, und
