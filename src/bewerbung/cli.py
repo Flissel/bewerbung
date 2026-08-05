@@ -32,6 +32,7 @@ JOBS_PATH = ROOT / "state" / "jobs.jsonl"
 APPLICATIONS_PATH = ROOT / "state" / "applications.jsonl"
 RANKED_PATH = ROOT / "state" / "ranked.jsonl"
 FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
+MASTER_PROFIL_PATH = ROOT / "profil" / "master.yaml"
 
 
 def load_config() -> dict:
@@ -154,9 +155,24 @@ def cmd_portal_paket(args) -> int:
 def cmd_portal_import(args) -> int:
     """Uebernimmt abgeschickte Laeufe in die Bewerbungshistorie."""
     jobs = {j.id: {"firma": j.company, "rolle": j.title} for j in read_jobs(Path(args.jobs))}
-    geschrieben = uebernimm_laeufe(Path(args.laeufe), Path(args.historie), jobs)
+    uebersprungen: list[dict] = []
+    geschrieben = uebernimm_laeufe(Path(args.laeufe), Path(args.historie), jobs, uebersprungen)
     print(f"{len(geschrieben)} Bewerbung(en) uebernommen")
-    return 0
+    if uebersprungen:
+        # Ein abgeschickter Lauf, der hier landet, ging tatsaechlich raus,
+        # steht aber nicht in der Historie - genau die Bewerbung, gegen die
+        # die 90-Tage-Sperre wirken soll, waere sonst unsichtbar. Das darf
+        # nie als stiller Erfolg (Exit 0, keine Ausgabe) durchgehen.
+        print(
+            f"FEHLER  {len(uebersprungen)} abgeschickte(r) Lauf/Laeufe NICHT in die "
+            "Historie uebernommen:",
+            file=sys.stderr,
+        )
+        for eintrag in uebersprungen:
+            kennung = eintrag.get("lauf_id") or "(keine lauf_id)"
+            job_id = eintrag.get("job_id") or "(keine job_id)"
+            print(f"  {kennung} (job_id={job_id}): {eintrag['grund']}", file=sys.stderr)
+    return 1 if uebersprungen else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,12 +212,22 @@ def main(argv: list[str] | None = None) -> int:
     paket = subparsers.add_parser("portal-paket", help="Auftragspaket fuer den Container schnueren")
     for name in ("job-id", "firma", "rolle", "url", "lebenslauf", "anschreiben", "ziel"):
         paket.add_argument(f"--{name}", required=True)
-    paket.add_argument("--profil", default="profil/master.yaml")
+    # Absoluter Pfad (wie JOBS_PATH/APPLICATIONS_PATH), nicht der reine
+    # String "profil/master.yaml": bewerbung ist ein installiertes
+    # Console-Script und wird von ueberall aufgerufen. Ein reiner String
+    # waere relativ zum jeweiligen Arbeitsverzeichnis aufgeloest worden,
+    # nicht zur Repo-Wurzel.
+    paket.add_argument("--profil", default=MASTER_PROFIL_PATH)
 
     imp = subparsers.add_parser("portal-import", help="Abgeschickte Laeufe in die Historie uebernehmen")
     imp.add_argument("--laeufe", required=True)
-    imp.add_argument("--jobs", default="state/jobs.jsonl")
-    imp.add_argument("--historie", default="state/applications.jsonl")
+    # Dieselbe Regel wie bei --profil oben: absolute Konstanten statt
+    # cwd-relativer Strings. Ein Import ohne --jobs/--historie schrieb sonst
+    # in eine Schatten-Historie im Arbeitsverzeichnis, meldete trotzdem
+    # Erfolg, und die echte 90-Tage-Sperre (liest APPLICATIONS_PATH) sah die
+    # Bewerbung nie.
+    imp.add_argument("--jobs", default=JOBS_PATH)
+    imp.add_argument("--historie", default=APPLICATIONS_PATH)
 
     args = parser.parse_args(argv)
     if args.command == "fetch":

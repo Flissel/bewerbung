@@ -18,25 +18,65 @@ def uebernimm_laeufe(
     laeufe_pfad: Path,
     historie_pfad: Path,
     jobs: dict[str, dict],
+    uebersprungene_abgeschickte: list[dict] | None = None,
 ) -> list[dict]:
     """Schreibt abgeschickte Laeufe in die Historie und gibt sie zurueck.
 
-    Uebernommen wird nur, was den Status 'abgeschickt' traegt. Ein Lauf, der
-    schon in der Historie steht, wird uebersprungen - der Import darf
-    mehrfach laufen, ohne Doppeleintraege zu erzeugen."""
+    Uebernommen wird nur, was den Status 'abgeschickt' traegt - der Vergleich
+    ist normalisiert (getrimmt, kleingeschrieben), wie in `browser.sende_ab`:
+    `laeufe.jsonl` wird auch von Hand gepflegt, eine Gross-/Kleinschreibungs-
+    oder Leerzeichen-Abweichung darf eine tatsaechlich abgeschickte Bewerbung
+    nicht stillschweigend aus der Historie fernhalten.
+
+    Ein Lauf, der schon in der Historie steht, wird uebersprungen - der
+    Import darf mehrfach laufen, ohne Doppeleintraege zu erzeugen. Das zaehlt
+    NICHT als Verlust, die Bewerbung ist bereits erfasst.
+
+    Ein abgeschickter Lauf ohne `lauf_id` oder mit einer `job_id`, die
+    `jobs` nicht kennt, wird dagegen tatsaechlich verworfen, ohne in der
+    Historie zu landen - genau die Bewerbung, gegen die die 90-Tage-Sperre
+    wirken soll, waere dann fuer sie unsichtbar. Wird
+    `uebersprungene_abgeschickte` uebergeben, haengt diese Funktion fuer
+    jeden solchen Fall einen Eintrag mit Grund an, damit der Aufrufer
+    (`cmd_portal_import`) das nicht stillschweigend als vollen Erfolg
+    meldet."""
     bereits = {
         e["lauf_id"] for e in read_applications(historie_pfad) if e.get("lauf_id")
     }
     geschrieben: list[dict] = []
 
     for lauf in read_laeufe(laeufe_pfad):
-        if lauf.get("status") != "abgeschickt":
+        status = str(lauf.get("status") or "").strip().casefold()
+        if status != "abgeschickt":
             continue
+
         lauf_id = lauf.get("lauf_id", "")
-        if not lauf_id or lauf_id in bereits:
+        if not lauf_id:
+            if uebersprungene_abgeschickte is not None:
+                uebersprungene_abgeschickte.append(
+                    {
+                        "lauf_id": "",
+                        "job_id": lauf.get("job_id", ""),
+                        "grund": "Lauf ohne lauf_id",
+                    }
+                )
             continue
+
+        if lauf_id in bereits:
+            # Idempotenz, kein Verlust: die Bewerbung steht schon in der
+            # Historie - hier gibt es nichts zu melden.
+            continue
+
         job = jobs.get(lauf.get("job_id", ""))
         if not job:
+            if uebersprungene_abgeschickte is not None:
+                uebersprungene_abgeschickte.append(
+                    {
+                        "lauf_id": lauf_id,
+                        "job_id": lauf.get("job_id", ""),
+                        "grund": "unbekannte job_id",
+                    }
+                )
             continue
 
         eintrag = append_application(

@@ -173,7 +173,10 @@ def sende_ab(page, lauf: dict, lauf_id: str, token: str, erwarteter_host: str) -
     Zwischenseite, ein zweiter Lauf im selben Browser). Verglichen wird
     ausschliesslich der Hostname (`urlparse(page.url).hostname`), nicht die
     ganze URL - Pfad und Abfrage duerfen sich unterdessen aendern, ohne die
-    Bindung faelschlich auszuloesen."""
+    Bindung faelschlich auszuloesen. Ein leerer `erwarteter_host` (auch
+    Whitespace oder `None`) lehnt immer ab, selbst wenn `page.url` ebenfalls
+    keinen Hostnamen ergibt - "keine Bindung bekannt" darf nie als "passt
+    schon" gewertet werden."""
     status = str(lauf.get("status") or "").strip().casefold()
     if status == "abgeschickt":
         raise BrowserError(f"Lauf {lauf.get('lauf_id')} wurde bereits abgeschickt")
@@ -192,11 +195,24 @@ def sende_ab(page, lauf: dict, lauf_id: str, token: str, erwarteter_host: str) -
     # das Lesen von page.url als auch das Parsen koennen scheitern (z.B.
     # waehrend einer laufenden Navigation) - beides fail-closed statt
     # stillschweigend als "passt schon" gewertet.
+    # Ein leerer erwarteter Host darf die Bindung nicht abschalten: ohne
+    # diese eigene Pruefung waere (tatsaechlicher_host or "") != (erwarteter_
+    # host or "").strip() wahr-gleich, sobald BEIDE Seiten leer sind - und
+    # das ist real erreichbar. _formular_ziel (Auflage 1 aus Task 7) liefert
+    # fuer eine kaputte URL bereits "", ein kuenftiger Aufrufer, der den Host
+    # aus derselben URL ableitet, koennte diese Leerstring unbemerkt
+    # durchreichen. Ein leerer erwarteter Host bedeutet "keine Bindung
+    # bekannt" und muss deshalb IMMER ablehnen, unabhaengig davon, was
+    # page.url ergibt.
+    erwartet_normalisiert = (erwarteter_host or "").strip().casefold()
+    if not erwartet_normalisiert:
+        raise BrowserError("Kein erwarteter Host angegeben - Freigabe kann nicht gebunden werden")
+
     try:
         tatsaechlicher_host = urlparse(str(page.url)).hostname
     except Exception as fehler:
         raise BrowserError(f"Seiten-URL nicht lesbar: {fehler}") from fehler
-    if (tatsaechlicher_host or "").casefold() != (erwarteter_host or "").strip().casefold():
+    if (tatsaechlicher_host or "").casefold() != erwartet_normalisiert:
         raise BrowserError(
             "Die Seite hat seit der Freigabe-Anfrage den Host gewechselt: "
             f"erwartet {erwarteter_host!r}, tatsaechlich {tatsaechlicher_host!r}"

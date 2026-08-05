@@ -245,8 +245,13 @@ nicht mehr von Hand:
 3. In Telegram: „bewirb dich auf <job-id>"
 4. Screenshot und Feldtabelle kommen zurück. Antwort `ja` schickt ab, `nein`
    verwirft, alles andere gilt als keine Entscheidung.
-5. Nach dem Lauf: `bewerbung portal-import` zieht die abgeschickten Läufe in
-   die Historie.
+5. Nach dem Lauf: `bewerbung portal-import --laeufe <pfad-zu-laeufe.jsonl>`
+   zieht die abgeschickten Läufe in die Historie. `--laeufe` ist Pflicht
+   (kein Vorgabewert) — ohne diese Option bricht der Befehl mit Exit 2 ab.
+   Meldet der Befehl abgeschickte, aber nicht übernommene Läufe (Exit 1,
+   Zeilen auf stderr), das nicht ignorieren: eine solche Bewerbung ging
+   raus, steht aber nicht in der Historie, und die 90-Tage-Sperre gegen
+   Doppelbewerbungen sieht sie dann nie.
 
 **Nie umgehen:** Offene Pflichtfelder, CAPTCHA und Anmeldewand halten den Lauf
 an. Das ist keine Störung, sondern der Zweck. Ein angehaltener Lauf wird dem

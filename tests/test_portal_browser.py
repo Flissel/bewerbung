@@ -48,6 +48,21 @@ class _FakePage:
         return None
 
 
+class _PageMitUrl:
+    """Wie _FakePage, aber mit frei einstellbarer .url - fuer Faelle, in
+    denen urlparse(...).hostname selbst leer wird (about:blank, reiner Text
+    ohne Schema, file:// ohne Host, ...)."""
+
+    def __init__(self, url):
+        self.knopf = _FakeKnopf()
+        self.url = url
+
+    def query_selector(self, selector):
+        if selector == "button[type=submit], input[type=submit]":
+            return self.knopf
+        return None
+
+
 class _PageAnhandererHost:
     """Wie _FakePage, aber unter einem anderen Host als dem, der in der
     Freigabe-Nachricht gezeigt wurde - simuliert eine Navigation zwischen
@@ -489,4 +504,31 @@ def test_absenden_mit_unlesbarer_seiten_url_wirft():
     lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
     with pytest.raises(BrowserError):
         sende_ab(_PageUrlWirft(), lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
+    assert lauf["status"] == "wartet_auf_freigabe"
+
+
+# -- Fix-Runde 1 (Review-Befund Important 2 auf die Host-Bindung) -----------
+#
+# (tatsaechlicher_host or "") != (erwarteter_host or "").strip() ist wahr-
+# gleich, wenn BEIDE Seiten leer werden - und genau das ist real erreichbar:
+# _formular_ziel liefert fuer eine kaputte URL (Auflage 1 aus Task 7) "", und
+# ein kuenftiger Aufrufer, der den Host aus derselben URL ableitet, wuerde
+# dann "" durchreichen. Ein leerer erwarteter Host muss IMMER abweisen, egal
+# was page.url ergibt - auch wenn urlparse(page.url).hostname ebenfalls leer
+# ist.
+
+
+@pytest.mark.parametrize("erwarteter_host", ["", "   ", None])
+@pytest.mark.parametrize(
+    "seiten_url",
+    ["about:blank", "", "nur-text", "file:///C:/tmp/apply.html"],
+)
+def test_absenden_mit_leerem_erwarteten_host_wirft_immer(erwarteter_host, seiten_url):
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    seite = _PageMitUrl(seiten_url)
+
+    with pytest.raises(BrowserError):
+        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"], erwarteter_host)
+
+    assert seite.knopf.geklickt is False
     assert lauf["status"] == "wartet_auf_freigabe"
