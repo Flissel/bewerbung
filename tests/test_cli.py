@@ -317,6 +317,33 @@ def test_portal_import_ohne_ausgelassene_laeufe_meldet_erfolg(tmp_path, capsys):
     assert exit_code == 0
 
 
+# --- Schlusspruefung: fehlende --laeufe-Datei war stummer Erfolg ----------
+#
+# Befund: read_laeufe liest eine fehlende Datei als leere Liste - ohne einen
+# expliziten Existenz-Check meldete ein Tippfehler im --laeufe-Pfad
+# "0 Bewerbung(en) uebernommen" mit Exit 0, nicht zu unterscheiden von einem
+# Lauf, der tatsaechlich nichts Neues fand.
+
+
+def test_portal_import_fehlende_laeufe_datei_meldet_fehler_statt_stillen_erfolg(
+    tmp_path, capsys
+):
+    fehlt = tmp_path / "gibt-es-nicht.jsonl"
+    jobs_datei = tmp_path / "jobs.jsonl"
+    historie = tmp_path / "applications.jsonl"
+
+    exit_code = cli.main([
+        "portal-import", "--laeufe", str(fehlt),
+        "--jobs", str(jobs_datei), "--historie", str(historie),
+    ])
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert str(fehlt) in output.err
+    assert output.out == ""
+    assert not historie.exists()
+
+
 def test_cmd_report_does_not_crash_when_the_error_state_file_is_corrupted(
     monkeypatch, tmp_path, capsys
 ):

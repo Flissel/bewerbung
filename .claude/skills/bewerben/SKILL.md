@@ -237,27 +237,51 @@ melden, welche Datei fehlt.
 
 ### Portalweg über den Container
 
-Steht der Container `bewerbung-portal` auf der `.65`, läuft der Portalweg
-nicht mehr von Hand:
+Container `bewerbung-portal` auf der `.65`. **Der Container hat keinen
+Worker.** Was in einem früheren Stand dieser Datei als Ablauf beschrieben
+war — Anstoß über Telegram, Freigabe per Antwort, automatisches Absenden —
+ist eine Ereignisschleife (`bewerbung.portal.dienst`), die es im Code noch
+nicht gibt: `append_lauf` wird in `src/` nirgends produktiv gerufen, nichts
+schreibt von selbst `laeufe.jsonl`, Playwright wird nirgends importiert oder
+gestartet. Details: `container/README.md`, Abschnitt „Stand dieses
+Containers".
+
+**Geht heute:**
 
 1. Paket schnüren: `bewerbung portal-paket --job-id ... --ziel ...`
 2. Paket auf die VM schieben (scp). **Windows schiebt, der Container holt nie.**
-3. In Telegram: „bewirb dich auf <job-id>"
-4. Screenshot und Feldtabelle kommen zurück. Antwort `ja` schickt ab, `nein`
-   verwirft, alles andere gilt als keine Entscheidung.
-5. Nach dem Lauf: `bewerbung portal-import --laeufe <pfad-zu-laeufe.jsonl>`
-   zieht die abgeschickten Läufe in die Historie. `--laeufe` ist Pflicht
-   (kein Vorgabewert) — ohne diese Option bricht der Befehl mit Exit 2 ab.
-   Meldet der Befehl abgeschickte, aber nicht übernommene Läufe (Exit 1,
-   Zeilen auf stderr), das nicht ignorieren: eine solche Bewerbung ging
-   raus, steht aber nicht in der Historie, und die 90-Tage-Sperre gegen
-   Doppelbewerbungen sieht sie dann nie.
+3. Nach einem Lauf: `bewerbung portal-import --laeufe <pfad-zu-laeufe.jsonl>`
+   zieht abgeschickte Läufe in die Historie. `--laeufe` ist Pflicht (kein
+   Vorgabewert) — ohne diese Option bricht der Befehl mit Exit 2 ab. Zeigt
+   `--laeufe` auf keine vorhandene Datei, bricht der Befehl ebenfalls ab
+   (Exit 1, Meldung auf stderr) statt „0 Bewerbung(en) uebernommen" mit
+   Exit 0 zu melden — das wäre sonst nicht von einem Lauf ohne neue
+   Bewerbungen zu unterscheiden. Meldet der Befehl abgeschickte, aber nicht
+   übernommene Läufe (ebenfalls Exit 1, Zeilen auf stderr), das nicht
+   ignorieren: eine solche Bewerbung ging raus, steht aber nicht in der
+   Historie, und die 90-Tage-Sperre gegen Doppelbewerbungen sieht sie dann
+   nie.
 
-**Nie umgehen:** Offene Pflichtfelder, CAPTCHA und Anmeldewand halten den Lauf
-an. Das ist keine Störung, sondern der Zweck. Ein angehaltener Lauf wird dem
-Nutzer gemeldet, nicht durch einen zweiten Versuch ersetzt.
+**Geht noch nicht:** den Lauf über Telegram anstoßen („bewirb dich auf
+<job-id>"), eine Freigabe per Telegram-Antwort erteilen, oder das Formular
+automatisch abschicken lassen. Dafür fehlt die Ereignisschleife — sie steht
+im Plan (`docs/superpowers/plans/2026-08-05-portal-container.md`, Abschnitt
+„Bekannte Lücken"), ist aber nicht gebaut. Bis sie existiert, entsteht
+`laeufe.jsonl` nicht von selbst — Schritt 3 oben setzt voraus, dass
+irgendetwas (heute: nur eine manuelle Sitzung im Container, siehe
+`container/README.md`, Abschnitt „Sitzungen herstellen") schon eine Datei
+mit einem Eintrag `status: abgeschickt` erzeugt hat.
 
-**Nur die aufgelöste Formular-Adresse geht in die Freigabe-Nachricht.** Was
+Die folgenden zwei Punkte sind keine heute aktive Automatik, sondern
+verbindliche Anforderungen an die künftige Ereignisschleife — dokumentiert,
+bevor der erste Aufrufer entsteht, damit sie nicht nachträglich aufgeweicht
+werden:
+
+**Nie umgehen:** Offene Pflichtfelder, CAPTCHA und Anmeldewand müssen den
+Lauf anhalten. Das ist keine Störung, sondern der Zweck. Ein angehaltener
+Lauf gehört dem Nutzer gemeldet, nicht durch einen zweiten Versuch ersetzt.
+
+**Nur die aufgelöste Formular-Adresse darf in die Freigabe-Nachricht.** Was
 `aufloesen.finde_formular` zurückgibt (`str(antwort.url)`, von httpx
 normalisiert), nie die rohe Stellen-URL aus dem Auftragspaket (die
 Aggregator-Adresse, z. B. arbeitsagentur.de). Eine rohe Stellen-URL ließe

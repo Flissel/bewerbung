@@ -154,9 +154,18 @@ def cmd_portal_paket(args) -> int:
 
 def cmd_portal_import(args) -> int:
     """Uebernimmt abgeschickte Laeufe in die Bewerbungshistorie."""
+    laeufe_pfad = Path(args.laeufe)
+    if not laeufe_pfad.exists():
+        # read_laeufe liest eine fehlende Datei als leere Liste - ohne diesen
+        # Check meldete ein Tippfehler im Pfad "0 Bewerbung(en) uebernommen"
+        # mit Exit 0: stummer Erfolg fuer einen Lauf, der gar nichts
+        # gefunden hat, nicht zu unterscheiden von einem Lauf ohne
+        # abgeschickte Bewerbungen.
+        print(f"FEHLER  --laeufe zeigt auf keine vorhandene Datei: {laeufe_pfad}", file=sys.stderr)
+        return 1
     jobs = {j.id: {"firma": j.company, "rolle": j.title} for j in read_jobs(Path(args.jobs))}
     uebersprungen: list[dict] = []
-    geschrieben = uebernimm_laeufe(Path(args.laeufe), Path(args.historie), jobs, uebersprungen)
+    geschrieben = uebernimm_laeufe(laeufe_pfad, Path(args.historie), jobs, uebersprungen)
     print(f"{len(geschrieben)} Bewerbung(en) uebernommen")
     if uebersprungen:
         # Ein abgeschickter Lauf, der hier landet, ging tatsaechlich raus,

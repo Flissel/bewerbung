@@ -5,22 +5,27 @@ Baut und startet den Container auf der VM `192.168.178.65`.
 ## Stand dieses Containers
 
 **Kann heute:** eine X11-Anzeige (`Xvfb`) mit `x11vnc`- und noVNC-Bruecke
-bereitstellen, damit sich der Nutzer manuell mit dem persistenten
-Browserprofil im Volume verbinden kann (siehe „Sitzungen herstellen"
-unten). Der Playwright-Browser aus dem Basisimage steht im Container
+bereitstellen, damit sich der Nutzer manuell verbinden kann (siehe
+„Sitzungen herstellen" unten — dort steht auch, was noetig ist, damit ein
+so hergestelltes Profil tatsaechlich im Volume liegt statt beim naechsten
+`up --build` verloren zu gehen; ohne diesen zusaetzlichen Schritt **nicht**
+der Fall). Der Playwright-Browser aus dem Basisimage steht im Container
 bereit; ohne eine laufende Ereignisschleife startet ihn aber noch nichts
-automatisch — bis Task 9 die Anbindung liefert, geschieht das noetigenfalls
-per `docker exec` in denselben `DISPLAY`.
+automatisch — bis `bewerbung.portal.dienst` diese Schleife liefert,
+geschieht das noetigenfalls per `docker exec` in denselben `DISPLAY`.
 
 **Kann noch nicht:** eigenstaendig Auftraege annehmen, Formulare ausfuellen
 oder Freigaben ueber Telegram verarbeiten. Das ist die Ereignisschleife von
 `bewerbung.portal.dienst`
 (`docs/superpowers/plans/2026-08-05-portal-container.md`, Abschnitt
-„Bekannte Lücken"): Task 9 legt dort zunaechst nur eine einmalige
-Rueckimportfunktion (`uebernimm_laeufe`) an, keine Schleife, die auf
-eingehende Auftraege wartet. `entrypoint.sh` startet deshalb bewusst nur
-Xvfb/x11vnc/websockify, nicht `python -m bewerbung.portal.dienst` — dieses
-Modul haette bis Task 9 nichts zu tun und wuerde den Container ohne
+„Bekannte Lücken"): Nach allen neun Aufgaben des Plans ist der Portalweg
+eine Bibliothek gepruefter Bausteine plus zwei CLI-Unterbefehle
+(`bewerbung portal-paket`, `bewerbung portal-import`) — keine laufende
+Schleife, die auf eingehende Auftraege wartet. `append_lauf` wird in `src/`
+nirgends produktiv gerufen, nichts schreibt von selbst `laeufe.jsonl`,
+Playwright wird nirgends importiert. `entrypoint.sh` startet deshalb
+bewusst nur Xvfb/x11vnc/websockify, nicht `python -m bewerbung.portal.dienst`
+— dieses Modul haette weiterhin nichts zu tun und wuerde den Container ohne
 erkennbaren Nutzen unter `restart: unless-stopped` in eine Neustartschleife
 schicken, in der noVNC nie bedient wird.
 
@@ -35,8 +40,37 @@ legen und dann `http://localhost:6080` im Browser oeffnen:
 
     ssh -L 6080:127.0.0.1:6080 debian@192.168.178.65
 
-Dort meldet sich der Nutzer einmal je Portal selbst an. Das Browserprofil
-liegt im Volume `bewerbung-portal-state` und ueberlebt Neustarts.
+**Ohne explizites `user-data-dir` ueberlebt keine Sitzung einen Neubau.**
+Nichts im Repo setzt heute ein `user-data-dir` — ein Browser, der von Hand
+ohne weitere Angabe gestartet wird, schreibt sein Profil nach `$HOME` im
+Container. Das liegt nicht im Volume `bewerbung-portal-state` und ist beim
+naechsten `docker compose up -d --build` weg, inklusive aller Anmeldungen.
+(Eine fruehere Fassung dieser Datei behauptete, das Profil liege im Volume
+und ueberlebe Neustarts — das stimmte nicht, solange niemand `user-data-dir`
+setzt.)
+
+Bis `bewerbung.portal.dienst` einen Browser mit festem Profil selbst
+startet, deshalb auf der VM (nach dem SSH-Login von oben, in einer zweiten
+Sitzung) einen Chromium mit **persistentem Profil unter `/state`** starten:
+
+    docker exec -d bewerbung-portal python3 -c "
+    from playwright.sync_api import sync_playwright
+    import time
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context('/state/browser-profil', headless=False)
+        (ctx.pages[0] if ctx.pages else ctx.new_page()).goto('about:blank')
+        while True:
+            time.sleep(3600)
+    "
+
+`DISPLAY=:99` kommt aus dem Image (siehe `Dockerfile`) und gilt automatisch
+auch fuer `docker exec` — der Chromium erscheint im selben `DISPLAY` wie
+`x11vnc`, also sichtbar unter `http://localhost:6080`. Der Nutzer meldet
+sich dort einmal je Portal an; das Profil liegt jetzt unter
+`/state/browser-profil` im Volume `bewerbung-portal-state` und uebersteht
+`up --build`, solange derselbe Pfad benutzt wird. Der Browser-**Prozess**
+selbst ueberlebt einen Neubau nicht (der obige Befehl muss danach erneut
+laufen) — nur das **Profil** im Volume tut es.
 
 **Es liegt kein Passwort im Container.** Laeuft eine Sitzung ab, meldet der
 Nutzer sich ueber denselben Weg neu an.
@@ -76,12 +110,26 @@ auftaucht — nur die rohen Frame-Objekte tragen ihn.
 Der Befund vom 2026-08-04 zeigt, dass `runtime: sandboxed` in dieser
 Aufstellung **nicht** schuetzt: Der Agent konnte trotz aktiver Sandbox die
 Konfigurationsdatei lesen und den API-Schluessel sehen (Ursache unbekannt).
-Solange das ungeklaert ist, ist die Trennung auf Containerebene (eigenes
+Der Plan sieht deshalb vor, dass die Trennung auf Containerebene (eigenes
 Netz, eigenes Volume, kein Zugriff auf `openclaw-festival`) zusammen mit dem
-eingeschraenkten Werkzeugkasten in `openclaw.json` die einzige Grenze, auf
-die sich verlassen laesst. Der Agent bekommt genau zwei Werkzeuge
-(`lauf_starten`, `freigabe`) und **keine** Shell, **keinen** Dateizugriff,
-**keinen** freien Netzzugriff — siehe `tools.deny` in `openclaw.json`.
+eingeschraenkten Werkzeugkasten in `openclaw.json` die einzige Grenze sein
+soll, auf die sich verlassen laesst: genau zwei Werkzeuge (`lauf_starten`,
+`freigabe`), **keine** Shell, **keinen** Dateizugriff, **keinen** freien
+Netzzugriff — siehe `tools.deny` in `openclaw.json`.
+
+**Stand heute: diese Grenze ist noch nicht in Kraft.** `openclaw.json` liegt
+in diesem Ordner vorbereitet, wird aber von nichts geladen oder
+durchgesetzt. `Dockerfile` kopiert ausschliesslich `pyproject.toml`, `src`
+und `container/entrypoint.sh` in das Abbild — `openclaw.json` ist nicht
+darunter. `compose.yml` definiert keinen OpenClaw-Dienst und mountet die
+Datei auch nicht in den einzigen Dienst, den es kennt (`bewerbung-portal`).
+Das ist zurzeit folgenlos, weil in diesem Container ohnehin kein
+OpenClaw-Agent laeuft (siehe „Stand dieses Containers" oben — es gibt
+keinen Worker). Wer den kuenftigen OpenClaw-Agenten anbindet, muss
+`openclaw.json` tatsaechlich ausliefern (z. B. per Volume-Mount oder
+`COPY`) und OpenClaws Konfigurationspfad darauf zeigen lassen, **bevor**
+der Agent zum ersten Mal laeuft — bis dahin gilt keine der beiden obigen
+Zusagen.
 
 ## Grenzen
 

@@ -104,6 +104,83 @@ def test_bereits_uebernommener_lauf_zaehlt_nicht_als_verlust(tmp_path):
     assert uebersprungen == []
 
 
+# -- Schlusspruefung: ApplicationError/AttributeError entkam roh, Schleife --
+# -- brach mitten drin ab ----------------------------------------------------
+#
+# Befund: append_application wurde bisher ausserhalb jedes try/except
+# aufgerufen. Ein einzelner kaputter Lauf (ungueltiges "beendet"-Datum oder
+# eine nicht-stringwertige lauf_id) liess die Ausnahme ungefangen aus
+# uebernimm_laeufe und damit aus cmd_portal_import entkommen - als
+# Traceback, nicht als Meldung wie bei den anderen Verlustarten. Schwerer:
+# der Abbruch passierte mitten in der Schleife ueber read_laeufe(), sodass
+# nachfolgende gueltige Laeufe weder geschrieben noch als uebersprungen
+# gemeldet wurden.
+
+
+def test_lauf_mit_ungueltigem_versendet_am_wird_als_uebersprungen_gemeldet(tmp_path):
+    """Repro aus der Schlusspruefung: 'beendet': 'gestern' laesst
+    store._pruefe_datum einen ApplicationError werfen ('versendet_am muss
+    ein Datum im Format JJJJ-MM-TT sein'). Der darf nicht aus
+    uebernimm_laeufe entkommen."""
+    laeufe = tmp_path / "laeufe.jsonl"
+    historie = tmp_path / "applications.jsonl"
+    append_lauf(laeufe, {**neuer_lauf("job-1"), "status": "abgeschickt", "beendet": "gestern"})
+
+    uebersprungen: list[dict] = []
+    geschrieben = uebernimm_laeufe(laeufe, historie, JOBS, uebersprungen)
+
+    assert geschrieben == []
+    assert len(uebersprungen) == 1
+    assert "gestern" in uebersprungen[0]["grund"] or "versendet_am" in uebersprungen[0]["grund"]
+    assert read_applications(historie) == []
+
+
+def test_lauf_mit_nicht_string_lauf_id_wird_als_uebersprungen_gemeldet(tmp_path):
+    """Repro aus der Schlusspruefung: eine von Hand geschriebene Zeile mit
+    lauf_id als Zahl liess bisher ein rohes AttributeError aus
+    store.append_application entkommen (jetzt: ApplicationError, siehe
+    tests/test_applications.py::test_a_non_string_lauf_id_is_refused)."""
+    laeufe = tmp_path / "laeufe.jsonl"
+    historie = tmp_path / "applications.jsonl"
+    lauf = {**neuer_lauf("job-1"), "status": "abgeschickt", "lauf_id": 12345}
+    with laeufe.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(lauf, ensure_ascii=False) + "\n")
+
+    uebersprungen: list[dict] = []
+    geschrieben = uebernimm_laeufe(laeufe, historie, JOBS, uebersprungen)
+
+    assert geschrieben == []
+    assert len(uebersprungen) == 1
+    assert "lauf_id" in uebersprungen[0]["grund"]
+    assert read_applications(historie) == []
+
+
+def test_kaputter_lauf_zwischen_zwei_gueltigen_stoppt_die_schleife_nicht(tmp_path):
+    """Die Kernregression: ein kaputter Lauf sitzt zwischen zwei gueltigen -
+    beide gueltigen muessen trotzdem in die Historie geschrieben werden.
+    Vor dem Fix waere die Ausnahme beim zweiten (kaputten) Lauf ungefangen
+    aus der Schleife entkommen und haette den dritten (gueltigen) Lauf nie
+    erreicht."""
+    laeufe = tmp_path / "laeufe.jsonl"
+    historie = tmp_path / "applications.jsonl"
+    jobs = {
+        "job-1": {"firma": "ADAC", "rolle": "AI Engineer"},
+        "job-2": {"firma": "BASF", "rolle": "ML Engineer"},
+    }
+    append_lauf(laeufe, {**neuer_lauf("job-1"), "status": "abgeschickt"})
+    append_lauf(laeufe, {**neuer_lauf("job-1"), "status": "abgeschickt", "beendet": "gestern"})
+    append_lauf(laeufe, {**neuer_lauf("job-2"), "status": "abgeschickt"})
+
+    uebersprungen: list[dict] = []
+    geschrieben = uebernimm_laeufe(laeufe, historie, jobs, uebersprungen)
+
+    assert len(geschrieben) == 2
+    assert len(uebersprungen) == 1
+    eintraege = read_applications(historie)
+    assert len(eintraege) == 2
+    assert {e["firma"] for e in eintraege} == {"ADAC", "BASF"}
+
+
 def test_grossschreibung_und_leerzeichen_im_status_werden_normalisiert(tmp_path):
     """laeufe.jsonl wird auch von Hand gepflegt (dieselbe Eigenschaft wie bei
     applications.jsonl) - read_laeufe liest eine solche Zeile ungeprueft

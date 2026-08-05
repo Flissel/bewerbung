@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from ..store import append_application, read_applications
+from ..store import ApplicationError, append_application, read_applications
 from .lauf import read_laeufe
 
 
@@ -32,10 +32,15 @@ def uebernimm_laeufe(
     Import darf mehrfach laufen, ohne Doppeleintraege zu erzeugen. Das zaehlt
     NICHT als Verlust, die Bewerbung ist bereits erfasst.
 
-    Ein abgeschickter Lauf ohne `lauf_id` oder mit einer `job_id`, die
-    `jobs` nicht kennt, wird dagegen tatsaechlich verworfen, ohne in der
-    Historie zu landen - genau die Bewerbung, gegen die die 90-Tage-Sperre
-    wirken soll, waere dann fuer sie unsichtbar. Wird
+    Ein abgeschickter Lauf ohne `lauf_id`, mit einer `job_id`, die `jobs`
+    nicht kennt, oder dessen Felder `store.append_application` als
+    `ApplicationError` zurueckweist (z.B. ein `beendet`-Wert, der kein
+    gueltiges Datum ist, oder eine `lauf_id`, die keine Zeichenkette ist -
+    beides kommt vor, weil `laeufe.jsonl` auch von Hand gepflegt wird), wird
+    dagegen tatsaechlich verworfen, ohne in der Historie zu landen - genau
+    die Bewerbung, gegen die die 90-Tage-Sperre wirken soll, waere dann fuer
+    sie unsichtbar. Keiner dieser drei Faelle darf die Schleife beenden:
+    nachfolgende gueltige Laeufe muessen weiterhin geschrieben werden. Wird
     `uebersprungene_abgeschickte` uebergeben, haengt diese Funktion fuer
     jeden solchen Fall einen Eintrag mit Grund an, damit der Aufrufer
     (`cmd_portal_import`) das nicht stillschweigend als vollen Erfolg
@@ -79,17 +84,35 @@ def uebernimm_laeufe(
                 )
             continue
 
-        eintrag = append_application(
-            historie_pfad,
-            {
-                "job_id": lauf["job_id"],
-                "firma": job.get("firma", ""),
-                "rolle": job.get("rolle", ""),
-                "kanal": "portal",
-                "versendet_am": str(lauf.get("beendet", "") or date.today().isoformat())[:10],
-                "lauf_id": lauf_id,
-            },
-        )
+        try:
+            eintrag = append_application(
+                historie_pfad,
+                {
+                    "job_id": lauf["job_id"],
+                    "firma": job.get("firma", ""),
+                    "rolle": job.get("rolle", ""),
+                    "kanal": "portal",
+                    "versendet_am": str(lauf.get("beendet", "") or date.today().isoformat())[:10],
+                    "lauf_id": lauf_id,
+                },
+            )
+        except ApplicationError as fehler:
+            # Ein einzelner kaputter Lauf (z.B. "beendet" ist kein gueltiges
+            # Datum, oder eine von Hand eingetragene lauf_id ist keine
+            # Zeichenkette) darf die Schleife nicht beenden - sonst werden
+            # nachfolgende gueltige Laeufe weder geschrieben noch als Verlust
+            # gemeldet, dieselbe stille Luecke wie bei fehlender lauf_id oder
+            # unbekannter job_id, nur ueber einen anderen Pfad erreicht.
+            if uebersprungene_abgeschickte is not None:
+                uebersprungene_abgeschickte.append(
+                    {
+                        "lauf_id": lauf_id,
+                        "job_id": lauf.get("job_id", ""),
+                        "grund": f"Historieneintrag ungueltig: {fehler}",
+                    }
+                )
+            continue
+
         bereits.add(lauf_id)
         geschrieben.append(eintrag)
 
