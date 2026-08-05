@@ -149,3 +149,28 @@ def test_erkennt_echtes_formular_mit_consent_haekchen():
     assert finde_formular("https://boards.greenhouse.io/x/jobs/3", client) == (
         "https://boards.greenhouse.io/x/jobs/3"
     )
+
+
+def test_erkennt_formular_mit_email_und_attachment():
+    """Echtes Formular mit type=email und Dateiupload sollte erkannt werden."""
+    formular = (
+        '<form>'
+        '<input type="email" name="email" required>'
+        '<input type="file" name="attachment" required>'
+        '</form>'
+    )
+    client = client_mit({"https://example.com/form": formular})
+    assert finde_formular("https://example.com/form", client) == "https://example.com/form"
+
+
+def test_erkennt_formular_mit_tel_email_file():
+    """Echtes Formular mit Standard-HTML5-Feldern sollte erkannt werden."""
+    formular = (
+        '<form>'
+        '<input type="tel" name="telefon" required>'
+        '<input type="email" name="kontakt" required>'
+        '<input type="file" name="dokument" required>'
+        '</form>'
+    )
+    client = client_mit({"https://example.com/form": formular})
+    assert finde_formular("https://example.com/form", client) == "https://example.com/form"

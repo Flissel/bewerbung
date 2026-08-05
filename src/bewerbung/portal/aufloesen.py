@@ -20,7 +20,13 @@ from ..sources._html import extract_links
 _FORMULARMUSTER = re.compile(r"<form\b", re.IGNORECASE)
 _EINGABEMUSTER = re.compile(r"<input\b[^>]*\brequired\b|<input\b[^>]*type=[\"']file[\"']", re.IGNORECASE)
 _EINGABEMUSTER_DATEI = re.compile(r"<input\b[^>]*type=[\"']file[\"']", re.IGNORECASE)
-_EINGABEMUSTER_TEXTFELD = re.compile(r"<input\b[^>]*type=[\"']text[\"']|<textarea\b", re.IGNORECASE)
+# Zählt Textfelder: type="text", type="email", type="tel", type="url", <textarea>, oder <input> ohne type (Standard ist text)
+_EINGABEMUSTER_TEXTFELD = re.compile(
+    r"<input\b[^>]*type=[\"'](?:text|email|tel|url)[\"']|"  # expliziter Typ
+    r"<textarea\b|"  # textarea
+    r"<input\b(?!.*type=)[^>]*>",  # input ohne type-Attribut (Standard ist text)
+    re.IGNORECASE,
+)
 _BEWERBUNGSTEXT = re.compile(
     r"jetzt\s+bewerben|zur\s+bewerbung|online\s+bewerben|bewerbung\s+starten|"
     r"apply\s+now|apply\s+for|submit\s+application",
@@ -34,9 +40,11 @@ _AUSSCHLUSSMUSTER = re.compile(
     re.IGNORECASE,
 )
 _BEWERBUNGSFELDNAMEN = re.compile(
-    r"name=[\"'](?:first_name|firstname|last_name|lastname|"
-    r"resume|cv|cover_letter|coverletter|"
-    r"lebenslauf|anschreiben|bewerbung)[\"']",
+    r"name=[\"'](?:"
+    r"first_name|firstname|last_name|lastname|"
+    r"resume|cv|cover_letter|coverletter|lebenslauf|anschreiben|bewerbung|"
+    r"attachment|upload|document|datei|unterlagen"
+    r")[\"']",
     re.IGNORECASE,
 )
 _BEKANNTE_HOSTS = (
@@ -59,12 +67,13 @@ class FormularNichtGefunden(Exception):
 def _ist_formular(html: str) -> bool:
     """Prüft, ob das Formular ein echtes Bewerbungsformular ist.
 
-    Strategie:
-    1. Positivsignale haben höchste Priorität:
-       - Bewerbungstypische Feldnamen (first_name, resume, cover_letter, etc.)
-       - Datei-Upload + mehrere Textfelder (typisches ATS-Formular)
-    2. Dann Ausschlüsse: Such-, Login-, Newsletter-, reine Cookie-Formulare
-    3. Alles andere: verdächtig, nicht Bewerbungsformular
+    Dreistufiges Modell:
+    1. Positivsignale (höchste Priorität):
+       - Bewerbungstypische Feldnamen (first_name, resume, attachment, etc.)
+       - Datei-Upload + mindestens 1 anderes Eingabefeld
+    2. Ausschlussfilter: Such-, Login-, Newsletter-, reine Cookie-Formulare
+       (nur wenn kein Positivsignal vorhanden)
+    3. Struktur-basierte Entscheidung
     """
     if not _FORMULARMUSTER.search(html):
         return False
@@ -72,23 +81,37 @@ def _ist_formular(html: str) -> bool:
     if not _EINGABEMUSTER.search(html):
         return False
 
-    # Positivsignal 1: Bewerbungstypische Feldnamen -> eindeutig echt
-    # (auch wenn es nebenbei Consent-Häkchen hat)
+    # === STUFE 1: Positivsignale ===
+
+    # Positivsignal 1: Bewerbungstypische Feldnamen
     if _BEWERBUNGSFELDNAMEN.search(html):
         return True
 
-    # Positivsignal 2: Datei-Upload + mehrere Textfelder (typisches ATS)
+    # Positivsignal 2: Datei-Upload + anderes Eingabefeld
+    # (email, tel, text, etc. zählen alle mit)
     if _EINGABEMUSTER_DATEI.search(html):
         textfelder = len(_EINGABEMUSTER_TEXTFELD.findall(html))
-        if textfelder >= 2:
+        # mindestens 1 Textfeld nötig -> echtes Bewerbungsformular wahrscheinlich
+        if textfelder >= 1:
             return True
 
-    # Ausschluss: nur Such-, Login-, Newsletter-, reine Cookie-Formulare
-    # Prüfe auf Ausschluss-Muster OHNE bewerbungstypische Feldnamen
+    # === STUFE 2: Ausschlussfilter (nur wenn keine Positivsignale) ===
     if _AUSSCHLUSSMUSTER.search(html):
         return False
 
-    # Kein Positivsignal, kein klarer Ausschluss -> verdächtig
+    # === STUFE 3: Struktur-basierte Entscheidung ===
+    # Wenn es Datei-Upload gibt + mindestens 1 weiteres Feld, ist es plausibel ein Bewerbungsformular
+    if _EINGABEMUSTER_DATEI.search(html):
+        # Zähle alle Eingabefelder (außer type=submit/hidden/button)
+        alle_inputs = re.findall(
+            r"<input\b[^>]*(?!type=['\"](?:submit|hidden|button|reset)['\"])[^>]*>",
+            html,
+            re.IGNORECASE,
+        )
+        # Mindestens 2 (Datei + mindestens 1 anderes)
+        if len(alle_inputs) >= 2:
+            return True
+
     return False
 
 
