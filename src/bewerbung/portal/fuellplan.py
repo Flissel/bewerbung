@@ -93,15 +93,17 @@ def ist_gesperrt(feld: Feld) -> bool:
     Hybrid-Ansatz: Wortgrenzen für problematische Woerter (um False-Positives
     zu vermeiden), Substring-Matching für andere (um Zusammensetzungen wie
     "Gehaltsvorstellung" und Snake_case wie "salary_expectation" zu treffen):
-    - "male"/"female"/"diverse": Wortgrenzen → "Male" ja, "Maximale" nein
+    - "male"/"female"/"diverse"/"pay": Wortgrenzen → "Male" ja, "Maximale" nein; "Expected pay" ja, "payment" nein
     - "gehalt"/"salary"/"wage": Substring → "Gehaltsvorstellung" ja
-    - "ab wann sind": Wortgrenzen → "Ab wann sind Sie" ja, "Ab wann haben Sie" nein
+    - "ab wann sind": Wortgrenzen → "Ab wann sind Sie verfügbar?" ja, "Ab wann sind Sie in Deutschland gemeldet?" ja (beides
+      schützenswert: Verfügbarkeit und Aufenthaltsort gehören beide zur Familie der Herkunft/Aufenthaltstitel-Angaben)
     """
     heuhaufen = f"{feld.label} {feld.name} {feld.feld_id} {' '.join(feld.optionen)}".casefold()
 
     # Woerter, die Wortgrenzen brauchen (zu False-Positives anfaellig)
     wortgrenzen_woerter = {
         "male", "female", "diverse",
+        "pay",  # verhindert "payment", "PayPal", etc.
         "ab wann sind", "ab wann koennen", "ab wann können",
     }
 

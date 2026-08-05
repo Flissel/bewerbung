@@ -248,3 +248,44 @@ def test_ab_wann_erfahrung_nicht_gesperrt():
     plan, offen = fuellplan(felder, {"exp": "vorname"}, WERTE)
     assert plan == {"exp": "Felix"}
     assert offen == []
+
+
+# --- Fix Round 3: Wortgrenzen für "pay", Meldefrage-Sperr-Absicht ---
+
+
+def test_gehalt_pay_mit_wortgrenzen():
+    """Fix R3: 'pay' mit Wortgrenzen, nicht Substring.
+    'Expected pay' soll gesperrt sein, aber nicht 'payment details' oder 'PayPal'."""
+    felder = [Feld("pay_exp", "pay_exp", "Expected pay", "text", True, ())]
+    plan, offen = fuellplan(felder, {"pay_exp": "vorname"}, WERTE)
+    assert plan == {}
+    assert {f.feld_id for f in offen} == {"pay_exp"}
+
+
+def test_payment_details_nicht_gesperrt():
+    """Fix R3: 'payment details' sollte NICHT gesperrt sein.
+    'pay' mit Wortgrenzen trifft nicht 'payment' (das 'ment' folgt)."""
+    felder = [Feld("pay_meth", "pay_meth", "Payment details", "text", False, ())]
+    plan, offen = fuellplan(felder, {"pay_meth": "vorname"}, WERTE)
+    assert plan == {"pay_meth": "Felix"}
+    assert offen == []
+
+
+def test_paypal_konto_nicht_gesperrt():
+    """Fix R3: 'PayPal-Konto' sollte NICHT gesperrt sein.
+    'pay' mit Wortgrenzen trifft nicht 'PayPal' (das 'Pal' folgt)."""
+    felder = [Feld("bank", "bank", "PayPal-Konto", "text", False, ())]
+    plan, offen = fuellplan(felder, {"bank": "vorname"}, WERTE)
+    assert plan == {"bank": "Felix"}
+    assert offen == []
+
+
+def test_ab_wann_in_deutschland_gemeldet_gesperrt():
+    """Fix R3: 'Ab wann sind Sie in Deutschland gemeldet?' ist intentional gesperrt.
+    Aufenthaltsort ist schuetzenswert wie Herkunft/Aufenthaltstitel und gehoert nicht
+    in automatisierte Bewerbungen. Das ist KEINE Ueberblockung, sondern beabsichtigte
+    Sperre aus demselben Grund wie die verwandten Fragen."""
+    felder = [Feld("melding", "melding", "Ab wann sind Sie in Deutschland gemeldet?", "text", True, ())]
+    plan, offen = fuellplan(felder, {"melding": "vorname"}, WERTE)
+    assert plan == {}
+    assert {f.feld_id for f in offen} == {"melding"}
