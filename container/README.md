@@ -2,6 +2,28 @@
 
 Baut und startet den Container auf der VM `192.168.178.65`.
 
+## Stand dieses Containers
+
+**Kann heute:** eine X11-Anzeige (`Xvfb`) mit `x11vnc`- und noVNC-Bruecke
+bereitstellen, damit sich der Nutzer manuell mit dem persistenten
+Browserprofil im Volume verbinden kann (siehe „Sitzungen herstellen"
+unten). Der Playwright-Browser aus dem Basisimage steht im Container
+bereit; ohne eine laufende Ereignisschleife startet ihn aber noch nichts
+automatisch — bis Task 9 die Anbindung liefert, geschieht das noetigenfalls
+per `docker exec` in denselben `DISPLAY`.
+
+**Kann noch nicht:** eigenstaendig Auftraege annehmen, Formulare ausfuellen
+oder Freigaben ueber Telegram verarbeiten. Das ist die Ereignisschleife von
+`bewerbung.portal.dienst`
+(`docs/superpowers/plans/2026-08-05-portal-container.md`, Abschnitt
+„Bekannte Lücken"): Task 9 legt dort zunaechst nur eine einmalige
+Rueckimportfunktion (`uebernimm_laeufe`) an, keine Schleife, die auf
+eingehende Auftraege wartet. `entrypoint.sh` startet deshalb bewusst nur
+Xvfb/x11vnc/websockify, nicht `python -m bewerbung.portal.dienst` — dieses
+Modul haette bis Task 9 nichts zu tun und wuerde den Container ohne
+erkennbaren Nutzen unter `restart: unless-stopped` in eine Neustartschleife
+schicken, in der noVNC nie bedient wird.
+
 ## Erste Einrichtung
 
     docker compose -f container/compose.yml up -d --build
