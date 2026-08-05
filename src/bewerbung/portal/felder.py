@@ -28,7 +28,7 @@ class Feld:
 
 
 class _FormularLeser(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, nur_in_form: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self.felder: list[Feld] = []
         self.labels: dict[str, str] = {}
@@ -38,6 +38,10 @@ class _FormularLeser(HTMLParser):
         self._select: dict | None = None
         self._optionen: list[str] = []
         self._option_text: list[str] | None = None
+        # Zaehlt die offenen <form>-Ebenen. Nur wenn er groesser als null ist,
+        # steht das gerade gelesene Feld wirklich in einem Formular.
+        self._nur_in_form = nur_in_form
+        self._form_tiefe = 0
 
     # -- Beschriftungen ----------------------------------------------------
     def handle_starttag(self, tag: str, attrs) -> None:
@@ -47,7 +51,9 @@ class _FormularLeser(HTMLParser):
             return
         if self._suppress:
             return
-        if tag == "label":
+        if tag == "form":
+            self._form_tiefe += 1
+        elif tag == "label":
             self._label_fuer = werte.get("for")
             self._label_text = []
         elif tag == "input":
@@ -77,7 +83,9 @@ class _FormularLeser(HTMLParser):
             return
         if self._suppress:
             return
-        if tag == "label" and self._label_fuer is not None:
+        if tag == "form":
+            self._form_tiefe = max(0, self._form_tiefe - 1)
+        elif tag == "label" and self._label_fuer is not None:
             text = " ".join("".join(self._label_text).split())
             self.labels[self._label_fuer] = text.rstrip(" *").strip()
             self._label_fuer = None
@@ -90,6 +98,8 @@ class _FormularLeser(HTMLParser):
             self._optionen = []
 
     def _merke(self, werte: dict, typ: str, optionen: tuple[str, ...]) -> None:
+        if self._nur_in_form and not self._form_tiefe:
+            return
         feld_id = werte.get("id") or werte.get("name") or ""
         if not feld_id:
             return
@@ -105,12 +115,18 @@ class _FormularLeser(HTMLParser):
         )
 
 
-def felder_aus_html(raw: str) -> list[Feld]:
+def felder_aus_html(raw: str, *, nur_in_form: bool = False) -> list[Feld]:
     """Liest alle sichtbaren Eingabefelder samt Beschriftung.
 
     Versteckte Felder und Knoepfe bleiben draussen: Sie sind nichts, was ein
-    Mensch ausfuellen wuerde, und wuerden die Zuordnung nur verrauschen."""
-    leser = _FormularLeser()
+    Mensch ausfuellen wuerde, und wuerden die Zuordnung nur verrauschen.
+
+    Mit ``nur_in_form=True`` zaehlen ausschliesslich Felder zwischen ``<form>``
+    und ``</form>``. Wer entscheiden will, *ob* eine Seite ein Formular traegt,
+    braucht diese Grenze: Ein loses ``<input name="resume">`` in einem Such-
+    Widget ist kein Bewerbungsformular. Wer ein bereits gefundenes Formular
+    ausfuellen will, nimmt die Voreinstellung und liest alles."""
+    leser = _FormularLeser(nur_in_form=nur_in_form)
     leser.feed(raw)
     return [
         Feld(

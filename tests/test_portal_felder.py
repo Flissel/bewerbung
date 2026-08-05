@@ -36,6 +36,33 @@ def test_felder_in_script_werden_nicht_gelesen():
     assert "falle" not in {f.feld_id for f in felder}
 
 
+def test_nur_in_form_laesst_lose_felder_draussen():
+    """Ein <input> ohne <form> herum ist kein Formularfeld. Ohne diese Grenze
+    gilt jedes Such-Widget als Bewerbungsformular."""
+    html = (
+        '<div><input id="resume" name="resume"></div>'
+        '<form><input id="vorname" name="vorname"></form>'
+    )
+    assert [f.name for f in felder_aus_html(html)] == ["resume", "vorname"]
+    assert [f.name for f in felder_aus_html(html, nur_in_form=True)] == ["vorname"]
+
+
+def test_nur_in_form_endet_mit_dem_schliessenden_tag():
+    """Nach </form> zaehlt wieder nichts - auch nicht ein select danach."""
+    html = (
+        '<form><input id="a" name="a"></form>'
+        '<select id="b" name="b"><option>x</option></select>'
+        '<textarea id="c" name="c"></textarea>'
+    )
+    assert [f.name for f in felder_aus_html(html, nur_in_form=True)] == ["a"]
+
+
+def test_nur_in_form_aendert_nichts_am_echten_formular():
+    """Die Greenhouse-Vorlage liefert mit und ohne Schalter dasselbe."""
+    roh = (FIXTURES / "greenhouse_min.html").read_text(encoding="utf-8")
+    assert felder_aus_html(roh, nur_in_form=True) == felder_aus_html(roh)
+
+
 def test_feld_ist_eingefroren():
     feld = Feld("a", "a", "A", "text", False, ())
     with pytest.raises(dataclasses.FrozenInstanceError):

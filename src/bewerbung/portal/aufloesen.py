@@ -29,7 +29,10 @@ _BEWERBUNGSFELDNAMEN = {
     "resume", "cv", "lebenslauf",
     "cover_letter", "coverletter", "anschreiben", "bewerbung",
 }
-# Feldnamen, die auf Support-, Kontakt- oder Datei-Freigabe-Formulare deuten
+# Feldnamen, die auf Support-, Kontakt- oder Datei-Freigabe-Formulare deuten.
+# Bewusst nur Namen, die in einem Bewerbungsformular *nicht* vorkommen: Wer hier
+# Allerweltsnamen wie "nachricht" oder "betreff" auflistet, wirft echte
+# Bewerbungsformulare weg - ein Nachrichtenfeld ist dort voellig normal.
 _NICHT_BEWERBUNG_FELDNAMEN = {
     # Support-Ticket
     "ticket_id", "ticket_number", "ticketnummer",
@@ -37,7 +40,6 @@ _NICHT_BEWERBUNG_FELDNAMEN = {
     "issue", "problem", "beschwerde",
     # Kontaktformular
     "contact_name", "contact_email", "kontakt_name", "kontakt_email",
-    "subject", "message", "nachricht", "betreff",
     # Dateifreigabe
     "recipient_email", "share_with", "empfaenger",
     "access_level", "berechtigung",
@@ -65,18 +67,22 @@ class FormularNichtGefunden(Exception):
 
 
 def _ist_formular(html: str) -> bool:
-    """Prüft, ob das Formular ein echtes Bewerbungsformular ist.
+    """Prueft, ob die Seite ein echtes Bewerbungsformular traegt.
 
-    Dreistufiges Modell mit sauberer Feldanalyse (kein Regex auf HTML):
-    1. Positivsignale (höchste Priorität):
-       - Bewerbungstypische Feldnamen (first_name, resume, lebenslauf, etc.)
-    2. Ausschlussfilter:
-       - Passwort- oder Such-Felder ohne Positivsignale
-       - Feldnamen, die auf Support/Kontakt/Dateifreigabe deuten
-    3. Struktur (Fallback):
-       - Datei-Upload + mindestens 1 weiteres Feld → erkannt
+    Erste Bedingung ist die Form-Grenze: Gezaehlt wird nur, was zwischen
+    ``<form>`` und ``</form>`` steht. Ohne diese Grenze reicht ein loses
+    ``<input name="resume">`` in einem Such-Widget, damit eine Aggregatorseite
+    als Bewerbungsformular durchgeht - und die Bewerbung landet am falschen Ort.
+
+    Darauf ein dreistufiges Modell mit sauberer Feldanalyse (kein Regex auf
+    HTML):
+
+    1. Positivsignal: bewerbungstypische Feldnamen (first_name, lebenslauf, ...)
+    2. Ausschluss: Passwort-/Such-Typen, Feldnamen aus Support, Kontakt,
+       Dateifreigabe
+    3. Struktur (Auffangregel): Datei-Upload und mindestens ein weiteres Feld
     """
-    felder = felder_aus_html(html)
+    felder = felder_aus_html(html, nur_in_form=True)
 
     if not felder:
         return False
@@ -84,35 +90,25 @@ def _ist_formular(html: str) -> bool:
     dateifelder = [f for f in felder if f.typ == "file"]
     andere = [f for f in felder if f.typ != "file"]
 
-    # === STUFE 1: Positivsignale (höchste Priorität) ===
-    hat_bewerbungs_namen = any(
-        feld.name.casefold() in _BEWERBUNGSFELDNAMEN for feld in felder
-    )
-    if hat_bewerbungs_namen:
+    # === STUFE 1: Positivsignal, schlaegt jeden Ausschluss ===
+    if any(feld.name.casefold() in _BEWERBUNGSFELDNAMEN for feld in felder):
         return True
 
     # === STUFE 2: Ausschlussfilter ===
 
     # Passwort- oder Such-Formulare sind nie Bewerbungsformulare
-    hat_passwort = any(f.typ == "password" for f in felder)
-    hat_suche = any(f.typ == "search" for f in felder)
-    if hat_passwort or hat_suche:
+    if any(feld.typ in _NICHT_BEWERBUNG_TYPEN for feld in felder):
         return False
 
-    # Feldnamen, die auf Support-, Kontakt-, oder Dateifreigabe-Formulare deuten
-    hat_nicht_bewerbung_namen = any(
-        feld.name.casefold() in _NICHT_BEWERBUNG_FELDNAMEN for feld in felder
-    )
-    if hat_nicht_bewerbung_namen:
+    # Feldnamen, die auf Support-, Kontakt- oder Dateifreigabe-Formulare deuten
+    if any(feld.name.casefold() in _NICHT_BEWERBUNG_FELDNAMEN for feld in felder):
         return False
 
-    # === STUFE 3: Struktur-basierte Entscheidung ===
-    # Datei-Upload + mindestens 1 weiteres Feld → plausibles Bewerbungsformular
-    # (aber nicht nur Datei + Submit, Submit ist already filtered out)
-    if dateifelder and len(andere) >= 1:
-        return True
-
-    return False
+    # === STUFE 3: Struktur-basierte Auffangregel ===
+    # Datei-Upload plus mindestens ein weiteres Feld ist ein plausibles
+    # Bewerbungsformular. Knoepfe und versteckte Felder hat der Parser schon
+    # aussortiert, "Datei + Absenden" faellt hier also durch.
+    return bool(dateifelder and andere)
 
 
 def _kandidaten(html: str, url: str) -> list[str]:
