@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .felder import Feld, felder_aus_html
 from .lauf import LaufError, pruefe_token
@@ -150,8 +151,9 @@ def mach_beleg(page, ziel: Path) -> Path:
     return ziel
 
 
-def sende_ab(page, lauf: dict, lauf_id: str, token: str) -> None:
-    """Klickt den Absenden-Knopf, aber nur mit gueltiger Freigabe.
+def sende_ab(page, lauf: dict, lauf_id: str, token: str, erwarteter_host: str) -> None:
+    """Klickt den Absenden-Knopf, aber nur mit gueltiger Freigabe und auf
+    demselben Host, den der Mensch in der Freigabe-Nachricht gesehen hat.
 
     Die Pruefungen laufen vor jedem Browserzugriff: Ein Lauf, der schon
     abgeschickt ist, wird nicht erneut versucht - eine doppelt eingereichte
@@ -160,7 +162,18 @@ def sende_ab(page, lauf: dict, lauf_id: str, token: str) -> None:
     schreibung noch umlaufende Leerzeichen die Sperre umgehen - und absend-
     bar ist ausschliesslich der Status `wartet_auf_freigabe`: jeder andere
     Wert (`offen`, `verworfen`, `angehalten`, `ungewiss`, Tippfehler, `None`,
-    ...) blockiert ebenso wie `abgeschickt`."""
+    ...) blockiert ebenso wie `abgeschickt`.
+
+    `erwarteter_host` ist der Hostname, den der Mensch beim Freigeben gesehen
+    hat (siehe `freigabe._formular_ziel`, `urlparse(...).hostname`). Fuenf
+    Fix-Runden in Task 7 haerteten, WIE dieser Host in der Freigabe-Nachricht
+    dargestellt wird - keine davon pruefte, OB der dargestellte Host noch die
+    Seite ist, auf der tatsaechlich geklickt wird. Zwischen dem Absenden der
+    Freigabe-Anfrage und diesem Klick kann die Seite navigiert haben (Redirect,
+    Zwischenseite, ein zweiter Lauf im selben Browser). Verglichen wird
+    ausschliesslich der Hostname (`urlparse(page.url).hostname`), nicht die
+    ganze URL - Pfad und Abfrage duerfen sich unterdessen aendern, ohne die
+    Bindung faelschlich auszuloesen."""
     status = str(lauf.get("status") or "").strip().casefold()
     if status == "abgeschickt":
         raise BrowserError(f"Lauf {lauf.get('lauf_id')} wurde bereits abgeschickt")
@@ -172,6 +185,22 @@ def sende_ab(page, lauf: dict, lauf_id: str, token: str) -> None:
         pruefe_token(lauf, lauf_id, token)
     except LaufError as fehler:
         raise BrowserError(str(fehler)) from fehler
+
+    # Host-Bindung: page.url wird selbst erst hier angefasst, nicht frueher -
+    # dieselbe Reihenfolge wie bei Status und Token, die letzte Schranke darf
+    # keinen Browserzugriff vor einer bestandenen Pruefung erlauben. Sowohl
+    # das Lesen von page.url als auch das Parsen koennen scheitern (z.B.
+    # waehrend einer laufenden Navigation) - beides fail-closed statt
+    # stillschweigend als "passt schon" gewertet.
+    try:
+        tatsaechlicher_host = urlparse(str(page.url)).hostname
+    except Exception as fehler:
+        raise BrowserError(f"Seiten-URL nicht lesbar: {fehler}") from fehler
+    if (tatsaechlicher_host or "").casefold() != (erwarteter_host or "").strip().casefold():
+        raise BrowserError(
+            "Die Seite hat seit der Freigabe-Anfrage den Host gewechselt: "
+            f"erwartet {erwarteter_host!r}, tatsaechlich {tatsaechlicher_host!r}"
+        )
 
     try:
         # Die Suche nach dem Knopf ist eine Sondierung wie in fuelle_seite

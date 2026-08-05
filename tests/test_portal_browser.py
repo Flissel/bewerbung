@@ -34,10 +34,13 @@ class _FakeKnopf:
 
 class _FakePage:
     """Minimale funktionierende Seite fuer den Erfolgspfad: liefert einen
-    Absenden-Knopf und zeichnet auf, ob er geklickt wurde."""
+    Absenden-Knopf und zeichnet auf, ob er geklickt wurde. `url` steht unter
+    demselben Host, der in den Tests als `erwarteter_host` uebergeben wird
+    ("boards.greenhouse.io")."""
 
     def __init__(self):
         self.knopf = _FakeKnopf()
+        self.url = "https://boards.greenhouse.io/x/jobs/1/apply"
 
     def query_selector(self, selector):
         if selector == "button[type=submit], input[type=submit]":
@@ -45,10 +48,44 @@ class _FakePage:
         return None
 
 
+class _PageAnhandererHost:
+    """Wie _FakePage, aber unter einem anderen Host als dem, der in der
+    Freigabe-Nachricht gezeigt wurde - simuliert eine Navigation zwischen
+    Freigabe und Klick."""
+
+    def __init__(self):
+        self.knopf = _FakeKnopf()
+        self.url = "https://angreifer.example/apply"
+
+    def query_selector(self, selector):
+        if selector == "button[type=submit], input[type=submit]":
+            return self.knopf
+        return None
+
+
+class _PageUrlWirft:
+    """page.url wirft schon beim Lesen - so wie ein echter Playwright-Fehler
+    waehrend einer Navigation. Sondierung darf nie erreicht werden: die
+    Host-Bindung muss vorher blocken."""
+
+    @property
+    def url(self):
+        raise RuntimeError("URL nicht verfuegbar")
+
+    def query_selector(self, selector):
+        raise AssertionError(
+            "Knopf-Suche wurde erreicht, obwohl die Host-Pruefung vorher haette blocken muessen"
+        )
+
+
 class _PageSondierungWirft:
     """query_selector wirft schon bei der Sondierung (#id vorhanden?) - so
     wie es ein echter Playwright-Fehler (z.B. Timeout, Navigation waehrend
-    der Abfrage) koennte."""
+    der Abfrage) koennte. `url` steht auf demselben Host wie `_FakePage`,
+    damit der zugehoerige Test wirklich die Knopf-Sondierung prueft und nicht
+    schon vorher an der Host-Bindung scheitert."""
+
+    url = "https://boards.greenhouse.io/x/jobs/1/apply"
 
     def query_selector(self, selector):
         raise RuntimeError("Sondierung fehlgeschlagen")
@@ -112,10 +149,13 @@ class _KnopfWirftBeimKlick:
 
 class _PageMitKnopf:
     """Liefert fuer den Absenden-Selektor immer denselben (ggf. werfenden)
-    Knopf."""
+    Knopf. `url` steht auf demselben Host wie `_FakePage`, damit der
+    zugehoerige Test die Klick-Ausnahme prueft und nicht schon vorher an der
+    Host-Bindung scheitert."""
 
     def __init__(self, knopf):
         self._knopf = knopf
+        self.url = "https://boards.greenhouse.io/x/jobs/1/apply"
 
     def query_selector(self, selector):
         if selector == "button[type=submit], input[type=submit]":
@@ -147,13 +187,13 @@ def test_normale_seite_geht_durch():
 def test_absenden_ohne_gueltigen_token_wirft():
     lauf = neuer_lauf("job-1")
     with pytest.raises(BrowserError):
-        sende_ab(None, lauf, lauf["lauf_id"], "falscher-token")
+        sende_ab(None, lauf, lauf["lauf_id"], "falscher-token", "boards.greenhouse.io")
 
 
 def test_absenden_mit_token_eines_anderen_laufs_wirft():
     a, b = neuer_lauf("job-1"), neuer_lauf("job-2")
     with pytest.raises(BrowserError):
-        sende_ab(None, a, a["lauf_id"], b["token"])
+        sende_ab(None, a, a["lauf_id"], b["token"], "boards.greenhouse.io")
 
 
 def test_absenden_eines_schon_abgeschickten_laufs_wirft():
@@ -161,7 +201,7 @@ def test_absenden_eines_schon_abgeschickten_laufs_wirft():
     als eine ungewisse."""
     lauf = {**neuer_lauf("job-1"), "status": "abgeschickt"}
     with pytest.raises(BrowserError):
-        sende_ab(None, lauf, lauf["lauf_id"], lauf["token"])
+        sende_ab(None, lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
 
 
 # -- Fix-Runde 1 -------------------------------------------------------------
@@ -180,14 +220,20 @@ def test_absenden_eines_schon_abgeschickten_laufs_wirft():
 def test_absenden_mit_leerer_kennung_und_leerem_token_wirft():
     lauf = {**neuer_lauf("job-1"), "lauf_id": "", "token": ""}
     with pytest.raises(BrowserError):
-        sende_ab(_WirftImmer(), lauf, "", "")
+        sende_ab(_WirftImmer(), lauf, "", "", "boards.greenhouse.io")
 
 
 def test_absenden_mit_nur_leerem_token_wirft():
     lauf = neuer_lauf("job-1")
     lauf["token"] = ""
     with pytest.raises(BrowserError):
-        sende_ab(_WirftImmer(), {**lauf, "status": "wartet_auf_freigabe"}, lauf["lauf_id"], "")
+        sende_ab(
+            _WirftImmer(),
+            {**lauf, "status": "wartet_auf_freigabe"},
+            lauf["lauf_id"],
+            "",
+            "boards.greenhouse.io",
+        )
 
 
 # I2 - Der Statusvergleich muss normalisiert und gegen die Positivliste
@@ -201,7 +247,7 @@ def test_absenden_mit_nur_leerem_token_wirft():
 def test_absenden_bei_nicht_absendbarem_status_wirft(status):
     lauf = {**neuer_lauf("job-1"), "status": status}
     with pytest.raises(BrowserError):
-        sende_ab(_WirftImmer(), lauf, lauf["lauf_id"], lauf["token"])
+        sende_ab(_WirftImmer(), lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
 
 
 # I3 - Nach einem erfolgreichen Klick muss sende_ab den Status im uebergebenen
@@ -211,13 +257,13 @@ def test_absenden_setzt_status_zurueck_und_verhindert_zweiten_versuch():
     lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
     seite = _FakePage()
 
-    sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"])
+    sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
 
     assert seite.knopf.geklickt is True
     assert lauf["status"] == "abgeschickt"
 
     with pytest.raises(BrowserError):
-        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"])
+        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
 
 
 # I4 - CAPTCHA-Erkennungsluecken: reCAPTCHA Enterprise, rein inline
@@ -308,7 +354,7 @@ def test_passwortfeld_in_script_string_loest_weiterhin_nicht_aus():
 def test_werfende_knopfsuche_in_sende_ab_wird_zu_browsererror():
     lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
     with pytest.raises(BrowserError):
-        sende_ab(_PageSondierungWirft(), lauf, lauf["lauf_id"], lauf["token"])
+        sende_ab(_PageSondierungWirft(), lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
     assert lauf["status"] == "wartet_auf_freigabe"
 
 
@@ -325,7 +371,7 @@ def test_click_wirft_setzt_ungewiss_und_verhindert_wiederholung():
     seite = _PageMitKnopf(knopf)
 
     with pytest.raises(BrowserError):
-        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"])
+        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
 
     assert knopf.klicks == 1
     assert lauf["status"] == "ungewiss"
@@ -333,7 +379,7 @@ def test_click_wirft_setzt_ungewiss_und_verhindert_wiederholung():
     # Ein zweiter Versuch darf den Browser gar nicht mehr anfassen - die
     # Statuspruefung muss vorher blocken, _WirftImmer beweist das.
     with pytest.raises(BrowserError):
-        sende_ab(_WirftImmer(), lauf, lauf["lauf_id"], lauf["token"])
+        sende_ab(_WirftImmer(), lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
 
     assert knopf.klicks == 1
 
@@ -398,3 +444,49 @@ def test_id_wert_wird_fuer_die_sondierung_escaped():
     sondierter_waehler = seite.sondierte[0]
     assert "'], [name='" not in sondierter_waehler
     assert sondierter_waehler == "[id='foo\\', [name=\\'account_password']"
+
+
+# -- Fix-Runde 3 (Task 9 Auflage aus Task 7) ---------------------------------
+#
+# Der wertvollste in Task 7 park gebliebene Befund: der in der Freigabe-
+# Nachricht gezeigte Host war an nichts gebunden. Fuenf Fix-Runden dort
+# haerteten, WIE der Host dargestellt wird - keine pruefte, OB er noch die
+# Seite ist, auf der geklickt wird. sende_ab bekommt jetzt zusaetzlich den
+# Hostnamen, der in der Freigabe-Nachricht stand, und bindet ihn an
+# page.url zum Zeitpunkt des Klicks.
+
+
+def test_absenden_mit_gleichem_host_geht_durch():
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    seite = _FakePage()
+
+    sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
+
+    assert seite.knopf.geklickt is True
+    assert lauf["status"] == "abgeschickt"
+
+
+def test_absenden_bei_anderem_host_wirft_und_klickt_nicht():
+    """Zwischen dem Absenden der Freigabe-Anfrage und dem Klick kann die
+    Seite navigiert sein (Redirect, Zwischenseite, ein zweiter Lauf im
+    selben Browser). Der Mensch hat einen bestimmten Host freigegeben - auf
+    einem anderen darf nicht geklickt werden, selbst mit gueltigem
+    Kennung/Token-Paar."""
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    seite = _PageAnhandererHost()
+
+    with pytest.raises(BrowserError):
+        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
+
+    assert seite.knopf.geklickt is False
+    assert lauf["status"] == "wartet_auf_freigabe"
+
+
+def test_absenden_mit_unlesbarer_seiten_url_wirft():
+    """page.url kann selbst beim Lesen scheitern (z.B. waehrend einer
+    Navigation). Das darf nie stillschweigend als 'passt schon' gewertet
+    werden - fail closed wie ueberall sonst in dieser Schranke."""
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    with pytest.raises(BrowserError):
+        sende_ab(_PageUrlWirft(), lauf, lauf["lauf_id"], lauf["token"], "boards.greenhouse.io")
+    assert lauf["status"] == "wartet_auf_freigabe"

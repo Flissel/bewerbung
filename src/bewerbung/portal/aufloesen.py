@@ -132,6 +132,12 @@ def finde_formular(start_url: str, client: httpx.Client, *, max_spruenge: int = 
     - Sucht zuerst nach Bewerbungslinks (höchste Priorität)
     - Akzeptiert dann echte Bewerbungsformulare
     - Lehnt verdächtige Formulare ab (Such, Login, Newsletter, Cookie)
+
+    Der Rueckgabewert ist `str(antwort.url)` - von httpx normalisiert, nicht
+    die vom Aufrufer uebergebene `start_url`. Genau dieser normalisierte Wert
+    (und nur er) darf spaeter als `formular_url` an `freigabe.baue_nachricht`
+    gehen, nie die rohe Stellen-URL aus dem Auftragspaket. Siehe deren
+    Docstring fuer die zwei Angriffswege, die das schliesst.
     """
     offen = [start_url]
     gesehen: set[str] = set()

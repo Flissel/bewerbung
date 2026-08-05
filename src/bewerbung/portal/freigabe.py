@@ -99,21 +99,24 @@ def _formular_ziel(formular_url: str) -> str:
     `urlparse(...).hostname`/`.port` filtern userinfo vollstaendig heraus,
     statt es (unvollstaendig) zu maskieren - ein etwaiges Passwort in der URL
     verschwindet damit ebenfalls, statt im Klartext in der Nachricht zu
-    landen. `.port` wirft `ValueError` bei einem nicht-numerischen Port;
-    abgefangen, damit eine kaputte URL `baue_nachricht` nicht zum Absturz
-    bringt."""
-    geparst = urlparse(formular_url)
-    host = geparst.hostname
+    landen. Sowohl `urlparse()` selbst als auch `.port` koennen `ValueError`
+    werfen - `urlparse()` z.B. bei einer unausgeglichenen eckigen Klammer im
+    netloc (`https://[::1/apply`), `.port` bei einem nicht-numerischen Port.
+    Beides steckt hier in einem gemeinsamen try, nicht nur `.port` allein:
+    eine kaputte URL darf `baue_nachricht` unter keinen Umstaenden zum
+    Absturz bringen, gleich an welcher der beiden Stellen sie kaputt ist."""
+    try:
+        geparst = urlparse(formular_url)
+        host = geparst.hostname
+        port = geparst.port
+    except ValueError:
+        return ""
     if not host:
         return ""
     # urlparse liefert IPv6-Hosts ohne die eckigen Klammern der URL-Syntax
     # (z.B. "::1" statt "[::1]") - fuer die Anzeige wieder einklammern, sonst
     # ist der Wert nicht von "Host:Port" zu unterscheiden.
     anzeige = f"[{host}]" if ":" in host else host
-    try:
-        port = geparst.port
-    except ValueError:
-        port = None
     if port is not None:
         anzeige = f"{anzeige}:{port}"
     return anzeige
@@ -172,6 +175,17 @@ def baue_nachricht(
     lauf: dict,
 ) -> str:
     """Baut den Text der Freigabe-Anfrage.
+
+    `formular_url` muss der Rueckgabewert von `aufloesen.finde_formular` sein
+    (`str(antwort.url)`, von httpx normalisiert) - nie die rohe `stellen_url`
+    aus dem Auftragspaket (die Aggregator-Adresse, z.B. arbeitsagentur.de).
+    Eine rohe Stellen-URL liesse zwei Angriffswege offen, die eine von httpx
+    normalisierte URL entschaerft: einen Rueckstrich im netloc, den Python
+    und ein Browser unterschiedlich lesen
+    (`https://angreifer.example\\@boards.greenhouse.io/apply` zeigt in Python
+    `boards.greenhouse.io`, in Chromium `angreifer.example`), sowie
+    IDN-Homographen, die httpx beim Abrufen zu sichtbarem Punycode macht.
+    Siehe auch `aufloesen.finde_formular`.
 
     Der Token steht bewusst nicht darin: Er wird beim Antworten geprueft und
     muss dafuer nicht durch den Nachrichtenkanal wandern.

@@ -518,3 +518,24 @@ def test_normaler_host_bleibt_unter_formular_ziel_unveraendert():
     text = baue_nachricht(AUFTRAG, "https://boards.greenhouse.io/x/jobs/1", {}, [], lauf)
     formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
     assert formular_zeile == "Formular: boards.greenhouse.io"
+
+
+# -- Fix-Runde 6 (Task 9 Auflage aus Task 7) ---------------------------------
+#
+# urlparse() selbst kann ValueError werfen (z.B. eine unausgeglichene eckige
+# Klammer im netloc), nicht erst geparst.port - das try/except in
+# _formular_ziel sass eine Zeile zu tief. Der Docstring versprach
+# Absturzsicherheit, die nicht trug. In Task 7 nicht erreichbar, weil
+# baue_nachricht dort noch keinen Aufrufer hatte; als Auflage nach Task 9
+# verschoben.
+
+
+def test_kaputte_url_erzeugt_leeren_formular_wert_statt_absturz():
+    """https://[::1/apply hat eine oeffnende, aber keine schliessende eckige
+    Klammer im netloc - urlparse() wirft hier direkt ValueError, bevor
+    geparst.port ueberhaupt erreicht wird. baue_nachricht darf daran nicht
+    abstuerzen."""
+    lauf = neuer_lauf("job-1")
+    text = baue_nachricht(AUFTRAG, "https://[::1/apply", {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: "
