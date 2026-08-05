@@ -20,9 +20,18 @@ GESPERRT: tuple[str, ...] = (
     "compensation",
     "verguetung",
     "vergütung",
+    "wage",
+    "remuneration",
+    "ctc",
     "arbeitserlaubnis",
     "work authorization",
     "work permit",
+    "authorized to work",
+    "right to work",
+    "employment authorization",
+    "employment eligibility",
+    "aufenthaltstitel",
+    "aufenthaltserlaubnis",
     "visum",
     "visa",
     "sponsorship",
@@ -30,18 +39,27 @@ GESPERRT: tuple[str, ...] = (
     "eintrittstermin",
     "verfuegbar ab",
     "verfügbar ab",
+    "ab wann",
     "start date",
+    "when can you start",
+    "earliest possible joining",
+    "earliest join",
+    "availability",
     "notice period",
     "kuendigungsfrist",
     "kündigungsfrist",
     "geschlecht",
     "gender",
+    "male",
+    "female",
+    "diverse",
     "herkunft",
     "ethnie",
     "ethnicity",
     "race",
     "veteran",
     "behinderung",
+    "beeinträchtigung",
     "schwerbehind",
     "disability",
 )
@@ -63,7 +81,7 @@ _WERTQUELLE = {
 
 def ist_gesperrt(feld: Feld) -> bool:
     """Wahr, wenn dieses Feld unter keinen Umstaenden befuellt werden darf."""
-    heuhaufen = f"{feld.label} {feld.name} {feld.feld_id}".casefold()
+    heuhaufen = f"{feld.label} {feld.name} {feld.feld_id} {' '.join(feld.optionen)}".casefold()
     return any(nadel in heuhaufen for nadel in GESPERRT)
 
 
