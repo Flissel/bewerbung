@@ -44,8 +44,43 @@ def _sichern(wert: object, laenge: int) -> str:
     Schranke koennte eine praeparierte id eine eigene, wie eine echte
     Anweisung aussehende Nachrichtenzeile erzeugen. Deshalb wird jeder
     Whitespace - auch eingebettete Zeilenumbrueche - zu einem einzelnen
-    Leerzeichen zusammengezogen, und die Laenge wird gekappt."""
+    Leerzeichen zusammengezogen, und die Laenge wird gekappt.
+
+    Kappt von hinten (behaelt den Anfang). Fuer die meisten Werte ist das
+    richtig: Bei einer Feldbeschriftung oder einem Firmennamen steht das
+    Wichtige vorne. Beim Formular-Host gilt das Gegenteil - siehe
+    `_sichern_host()`."""
     return " ".join(str(wert).split())[:laenge]
+
+
+# Der Formular-Host bekommt eine eigene Kappungsform (_sichern_host statt
+# _sichern): Anders als bei den uebrigen Kopfzeilen-Werten ist hier das Ende
+# sicherheitsrelevant, nicht der Anfang.
+_HOST_VORNE = 60
+_HOST_HINTEN = 40
+_HOST_GESAMTLAENGE = _HOST_VORNE + 1 + _HOST_HINTEN  # +1 fuer die Ellipse
+
+
+def _sichern_host(netloc: object) -> str:
+    """Normalisiert den Formular-Host und kappt ihn - mit der Mitte weg, nicht
+    dem Ende.
+
+    Die registrierbare Domain steht bei einem Host ganz rechts; ein Angreifer
+    kontrolliert typischerweise nur den linken Teil (Subdomain-Labels vor der
+    eigentlichen Domain, z.B. `boards.greenhouse.io.<muell>.angreifer.example`).
+    Eine Kappung von hinten - wie `_sichern()` es fuer alle anderen Werte
+    tut - wuerde deshalb ausgerechnet die Domain wegschneiden und einen
+    vertraut aussehenden, aber bedeutungslosen Anfang stehen lassen. Und zwar
+    genau dann, wenn die Kappung ueberhaupt erst greift: reale Recruiting-
+    Hosts liegen weit unter dem Limit, ein ungewoehnlich langer Host ist
+    gerade der auffaellige Fall, in dem der vollstaendige Wert zaehlt.
+
+    Die Kuerzung bleibt sichtbar (Ellipse in der Mitte statt
+    stillschweigendem Abschneiden)."""
+    bereinigt = " ".join(str(netloc).split())
+    if len(bereinigt) <= _HOST_GESAMTLAENGE:
+        return bereinigt
+    return f"{bereinigt[:_HOST_VORNE]}…{bereinigt[-_HOST_HINTEN:]}"
 
 
 def _kappen_fuer_telegram(text: str) -> str:
@@ -119,11 +154,13 @@ def baue_nachricht(
         # urlparse() entfernt nur \t, \r und \n aus der URL, bevor es
         # parst - U+2028, U+2029, U+0085, VT und FF ueberleben in netloc und
         # brechen splitlines() genauso wie ein rohes \n. netloc ist ausserdem
-        # der einzige Wert ganz ohne Laengenkappe: httpx.URL akzeptiert
-        # Host-/Userinfo-Teile von mehreren hundert Zeichen, was allein durch
-        # _kappen_fuer_telegram in sende_anfrage spaeter die Offen-Sektion
-        # verdraengen kann. _sichern() schliesst beides.
-        f"Formular: {_sichern(urlparse(formular_url).netloc, 120)}",
+        # der einzige Kopfzeilen-Wert ganz ohne Laengenkappe gewesen: httpx.URL
+        # akzeptiert Host-/Userinfo-Teile von mehreren hundert Zeichen, was
+        # allein durch _kappen_fuer_telegram in sende_anfrage spaeter die
+        # Offen-Sektion verdraengen kann. _sichern_host() (statt _sichern())
+        # schliesst beides - und schneidet dabei aus der Mitte, nicht vom
+        # Ende, damit die registrierbare Domain am Ende erhalten bleibt.
+        f"Formular: {_sichern_host(urlparse(formular_url).netloc)}",
         f"Lauf: {_sichern(lauf.get('lauf_id', ''), 200)}",
     ]
     fuss = ["", "Antworte mit ja zum Absenden oder nein zum Verwerfen."]

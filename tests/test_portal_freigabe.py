@@ -362,3 +362,60 @@ def test_sehr_langer_formular_host_verdraengt_die_offen_sektion_nicht():
     gesendet = _kappen_fuer_telegram(text)
     assert "Offen geblieben" in gesendet
     assert "Gehaltsvorstellung" in gesendet
+
+
+# -- Fix-Runde 4 ------------------------------------------------------------
+
+
+def test_host_kuerzung_behaelt_die_registrierbare_domain_am_ende():
+    """_sichern() kappt mit [:laenge] - von hinten weg, den Anfang behaltend.
+    Beim Host bedeutet das: die vorderen, bedeutungslosen Subdomain-Labels
+    bleiben stehen, die registrierbare Domain am Ende fliegt raus. Ein
+    Angreifer, der ein Formular unter einer praeparierten Subdomain
+    aufloesen laesst, wuerde so einen vertraut aussehenden Anfang zeigen und
+    die tatsaechliche (fremde) Domain verstecken."""
+    lauf = neuer_lauf("job-1")
+    host = "boards.greenhouse.io." + "a" * 100 + ".angreifer.example"
+    assert len(host) == 139  # Selbsttest: exakt der gemeldete Repro-Fall
+    url = f"https://{host}/x/jobs/1"
+    text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+    assert "angreifer.example" in text
+
+
+def test_host_kuerzung_ist_als_kuerzung_erkennbar():
+    """Die Zeile darf nicht so aussehen, als waere der Host vollstaendig -
+    eine Kuerzung ohne Markierung taeuscht Vollstaendigkeit vor."""
+    lauf = neuer_lauf("job-1")
+    host = "boards.greenhouse.io." + "a" * 100 + ".angreifer.example"
+    url = f"https://{host}/x/jobs/1"
+    text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert "…" in formular_zeile
+
+
+def test_normaler_formular_host_bleibt_unveraendert_und_ohne_markierung():
+    """Reale Recruiting-Hosts liegen weit unter der Kappungsgrenze - die neue
+    Kappungsform darf daran nichts aendern."""
+    lauf = neuer_lauf("job-1")
+    text = baue_nachricht(
+        AUFTRAG, "https://boards.greenhouse.io/x/jobs/1", {}, [], lauf
+    )
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: boards.greenhouse.io"
+    assert "…" not in formular_zeile
+
+
+def test_extrem_langer_host_sprengt_die_grenze_weiterhin_nicht():
+    """Auch mit der neuen Kappungsform (Mitte statt Ende) muss ein
+    absurd langer Host weiterhin daran gehindert werden, baue_nachricht ueber
+    Telegrams 1024-Zeichen-Grenze zu treiben und die Offen-Sektion aus dem
+    tatsaechlich gesendeten Text zu verdraengen."""
+    lauf = neuer_lauf("job-1")
+    host = "a" * 5000 + ".example.org"
+    url = f"https://{host}/x/jobs/1"
+    offen = [Feld("g1", "g1", "Gehaltsvorstellung", "text", True, ())]
+    text = baue_nachricht(AUFTRAG, url, {}, offen, lauf)
+    gesendet = _kappen_fuer_telegram(text)
+    assert len(gesendet) <= 1024
+    assert "Offen geblieben" in gesendet
+    assert "Gehaltsvorstellung" in gesendet
