@@ -67,3 +67,85 @@ def test_fehlerstatus_fuehrt_zu_klarer_meldung():
     client = client_mit({})
     with pytest.raises(FormularNichtGefunden):
         finde_formular("https://www.example.org/weg", client)
+
+
+def test_ignoriert_suchformular_folgt_bewerbungslink():
+    """Suchformular auf Aggregatorseite sollte ignoriert werden."""
+    client = client_mit(
+        {
+            "https://www.get-in-it.de/jobs": (
+                '<form><input type="search" required></form>'
+                '<a href="https://boards.greenhouse.io/x/jobs/1">Jetzt bewerben</a>'
+            ),
+            "https://boards.greenhouse.io/x/jobs/1": FORMULAR,
+        }
+    )
+    assert finde_formular("https://www.get-in-it.de/jobs", client) == (
+        "https://boards.greenhouse.io/x/jobs/1"
+    )
+
+
+def test_ignoriert_newsletter_formular_folgt_bewerbungslink():
+    """Newsletter-Feld auf Aggregatorseite sollte ignoriert werden."""
+    client = client_mit(
+        {
+            "https://www.arbeitsagentur.de/job/42": (
+                '<form><input type="email" required placeholder="Newsletter"></form>'
+                '<a href="https://personio.example.com/job">Jetzt bewerben</a>'
+            ),
+            "https://personio.example.com/job": FORMULAR,
+        }
+    )
+    assert finde_formular("https://www.arbeitsagentur.de/job/42", client) == (
+        "https://personio.example.com/job"
+    )
+
+
+def test_ignoriert_login_formular_folgt_bewerbungslink():
+    """Login-Formular sollte ignoriert werden."""
+    client = client_mit(
+        {
+            "https://www.example.org/j": (
+                '<form><input type="password" required></form>'
+                '<a href="https://x.jobs.personio.de/job/9">Jetzt bewerben</a>'
+            ),
+            "https://x.jobs.personio.de/job/9": FORMULAR,
+        }
+    )
+    assert finde_formular("https://www.example.org/j", client) == (
+        "https://x.jobs.personio.de/job/9"
+    )
+
+
+def test_ignoriert_cookie_banner_folgt_bewerbungslink():
+    """Cookie-Consent-Banner sollte ignoriert werden."""
+    client = client_mit(
+        {
+            "https://www.get-in-it.de/job/99": (
+                '<form><input type="checkbox" required value="1"></form>'
+                '<a href="https://boards.greenhouse.io/x/jobs/2">Jetzt bewerben</a>'
+            ),
+            "https://boards.greenhouse.io/x/jobs/2": FORMULAR,
+        }
+    )
+    assert finde_formular("https://www.get-in-it.de/job/99", client) == (
+        "https://boards.greenhouse.io/x/jobs/2"
+    )
+
+
+def test_erkennt_echtes_formular_mit_consent_haekchen():
+    """Echtes Bewerbungsformular mit Consent-Häkchen am Ende sollte erkannt werden."""
+    echtes_formular = (
+        '<form>'
+        '<input type="text" name="first_name" required>'
+        '<textarea name="cover_letter" required></textarea>'
+        '<input type="file" name="resume" required>'
+        '<input type="checkbox" name="consent" required> Datenschutz akzeptiert'
+        '</form>'
+    )
+    client = client_mit(
+        {"https://boards.greenhouse.io/x/jobs/3": echtes_formular}
+    )
+    assert finde_formular("https://boards.greenhouse.io/x/jobs/3", client) == (
+        "https://boards.greenhouse.io/x/jobs/3"
+    )

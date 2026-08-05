@@ -19,9 +19,24 @@ from ..sources._html import extract_links
 
 _FORMULARMUSTER = re.compile(r"<form\b", re.IGNORECASE)
 _EINGABEMUSTER = re.compile(r"<input\b[^>]*\brequired\b|<input\b[^>]*type=[\"']file[\"']", re.IGNORECASE)
+_EINGABEMUSTER_DATEI = re.compile(r"<input\b[^>]*type=[\"']file[\"']", re.IGNORECASE)
+_EINGABEMUSTER_TEXTFELD = re.compile(r"<input\b[^>]*type=[\"']text[\"']|<textarea\b", re.IGNORECASE)
 _BEWERBUNGSTEXT = re.compile(
     r"jetzt\s+bewerben|zur\s+bewerbung|online\s+bewerben|bewerbung\s+starten|"
     r"apply\s+now|apply\s+for|submit\s+application",
+    re.IGNORECASE,
+)
+_AUSSCHLUSSMUSTER = re.compile(
+    r"type=[\"']search[\"']|"  # Suchformular
+    r"type=[\"']password[\"']|"  # Login
+    r"type=[\"']email[\"'].*newsletter|newsletter.*type=[\"']email[\"']|"  # Newsletter
+    r"type=[\"']checkbox[\"'].*(?:cookie|consent|privacy|datenschutz)",  # Cookie/Consent
+    re.IGNORECASE,
+)
+_BEWERBUNGSFELDNAMEN = re.compile(
+    r"name=[\"'](?:first_name|firstname|last_name|lastname|"
+    r"resume|cv|cover_letter|coverletter|"
+    r"lebenslauf|anschreiben|bewerbung)[\"']",
     re.IGNORECASE,
 )
 _BEKANNTE_HOSTS = (
@@ -42,7 +57,39 @@ class FormularNichtGefunden(Exception):
 
 
 def _ist_formular(html: str) -> bool:
-    return bool(_FORMULARMUSTER.search(html) and _EINGABEMUSTER.search(html))
+    """Prüft, ob das Formular ein echtes Bewerbungsformular ist.
+
+    Strategie:
+    1. Positivsignale haben höchste Priorität:
+       - Bewerbungstypische Feldnamen (first_name, resume, cover_letter, etc.)
+       - Datei-Upload + mehrere Textfelder (typisches ATS-Formular)
+    2. Dann Ausschlüsse: Such-, Login-, Newsletter-, reine Cookie-Formulare
+    3. Alles andere: verdächtig, nicht Bewerbungsformular
+    """
+    if not _FORMULARMUSTER.search(html):
+        return False
+
+    if not _EINGABEMUSTER.search(html):
+        return False
+
+    # Positivsignal 1: Bewerbungstypische Feldnamen -> eindeutig echt
+    # (auch wenn es nebenbei Consent-Häkchen hat)
+    if _BEWERBUNGSFELDNAMEN.search(html):
+        return True
+
+    # Positivsignal 2: Datei-Upload + mehrere Textfelder (typisches ATS)
+    if _EINGABEMUSTER_DATEI.search(html):
+        textfelder = len(_EINGABEMUSTER_TEXTFELD.findall(html))
+        if textfelder >= 2:
+            return True
+
+    # Ausschluss: nur Such-, Login-, Newsletter-, reine Cookie-Formulare
+    # Prüfe auf Ausschluss-Muster OHNE bewerbungstypische Feldnamen
+    if _AUSSCHLUSSMUSTER.search(html):
+        return False
+
+    # Kein Positivsignal, kein klarer Ausschluss -> verdächtig
+    return False
 
 
 def _kandidaten(html: str, url: str) -> list[str]:
@@ -60,7 +107,13 @@ def _kandidaten(html: str, url: str) -> list[str]:
 
 
 def finde_formular(start_url: str, client: httpx.Client, *, max_spruenge: int = 3) -> str:
-    """Gibt die Adresse der Seite zurueck, die das Formular traegt."""
+    """Gibt die Adresse der Seite zurueck, die das Formular traegt.
+
+    Strategie:
+    - Sucht zuerst nach Bewerbungslinks (höchste Priorität)
+    - Akzeptiert dann echte Bewerbungsformulare
+    - Lehnt verdächtige Formulare ab (Such, Login, Newsletter, Cookie)
+    """
     offen = [start_url]
     gesehen: set[str] = set()
 
@@ -79,9 +132,17 @@ def finde_formular(start_url: str, client: httpx.Client, *, max_spruenge: int = 
             continue
 
         html = antwort.text
+
+        # Kandidaten extrahieren (bewerbungslinks)
+        kandidaten = _kandidaten(html, str(antwort.url))
+
+        # Priorität 1: Echtes Bewerbungsformular auf dieser Seite
         if _ist_formular(html):
             return str(antwort.url)
-        offen.extend(z for z in _kandidaten(html, str(antwort.url)) if z not in gesehen)
+
+        # Priorität 2: Gute Bewerbungslinks vorhanden -> verfolgen
+        if kandidaten:
+            offen.extend(z for z in kandidaten if z not in gesehen)
 
     raise FormularNichtGefunden(
         f"Kein Bewerbungsformular hinter {start_url} gefunden "
