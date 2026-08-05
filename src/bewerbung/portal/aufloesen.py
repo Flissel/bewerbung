@@ -16,37 +16,37 @@ import re
 import httpx
 
 from ..sources._html import extract_links
+from .felder import felder_aus_html
 
-_FORMULARMUSTER = re.compile(r"<form\b", re.IGNORECASE)
-_EINGABEMUSTER = re.compile(r"<input\b[^>]*\brequired\b|<input\b[^>]*type=[\"']file[\"']", re.IGNORECASE)
-_EINGABEMUSTER_DATEI = re.compile(r"<input\b[^>]*type=[\"']file[\"']", re.IGNORECASE)
-# Zählt Textfelder: type="text", type="email", type="tel", type="url", <textarea>, oder <input> ohne type (Standard ist text)
-_EINGABEMUSTER_TEXTFELD = re.compile(
-    r"<input\b[^>]*type=[\"'](?:text|email|tel|url)[\"']|"  # expliziter Typ
-    r"<textarea\b|"  # textarea
-    r"<input\b(?!.*type=)[^>]*>",  # input ohne type-Attribut (Standard ist text)
-    re.IGNORECASE,
-)
 _BEWERBUNGSTEXT = re.compile(
     r"jetzt\s+bewerben|zur\s+bewerbung|online\s+bewerben|bewerbung\s+starten|"
     r"apply\s+now|apply\s+for|submit\s+application",
     re.IGNORECASE,
 )
-_AUSSCHLUSSMUSTER = re.compile(
-    r"type=[\"']search[\"']|"  # Suchformular
-    r"type=[\"']password[\"']|"  # Login
-    r"type=[\"']email[\"'].*newsletter|newsletter.*type=[\"']email[\"']|"  # Newsletter
-    r"type=[\"']checkbox[\"'].*(?:cookie|consent|privacy|datenschutz)",  # Cookie/Consent
-    re.IGNORECASE,
-)
-_BEWERBUNGSFELDNAMEN = re.compile(
-    r"name=[\"'](?:"
-    r"first_name|firstname|last_name|lastname|"
-    r"resume|cv|cover_letter|coverletter|lebenslauf|anschreiben|bewerbung|"
-    r"attachment|upload|document|datei|unterlagen"
-    r")[\"']",
-    re.IGNORECASE,
-)
+_BEWERBUNGSFELDNAMEN = {
+    "first_name", "firstname", "vorname",
+    "last_name", "lastname", "nachname", "familienname",
+    "resume", "cv", "lebenslauf",
+    "cover_letter", "coverletter", "anschreiben", "bewerbung",
+}
+# Feldnamen, die auf Support-, Kontakt- oder Datei-Freigabe-Formulare deuten
+_NICHT_BEWERBUNG_FELDNAMEN = {
+    # Support-Ticket
+    "ticket_id", "ticket_number", "ticketnummer",
+    "customer_email", "customer_name", "customer",
+    "issue", "problem", "beschwerde",
+    # Kontaktformular
+    "contact_name", "contact_email", "kontakt_name", "kontakt_email",
+    "subject", "message", "nachricht", "betreff",
+    # Dateifreigabe
+    "recipient_email", "share_with", "empfaenger",
+    "access_level", "berechtigung",
+}
+# Typen, die auf Nicht-Bewerbungsformulare deuten
+_NICHT_BEWERBUNG_TYPEN = {
+    "password",  # Login
+    "search",    # Suche
+}
 _BEKANNTE_HOSTS = (
     "boards.greenhouse.io",
     "job-boards.greenhouse.io",
@@ -67,50 +67,50 @@ class FormularNichtGefunden(Exception):
 def _ist_formular(html: str) -> bool:
     """Prüft, ob das Formular ein echtes Bewerbungsformular ist.
 
-    Dreistufiges Modell:
+    Dreistufiges Modell mit sauberer Feldanalyse (kein Regex auf HTML):
     1. Positivsignale (höchste Priorität):
-       - Bewerbungstypische Feldnamen (first_name, resume, attachment, etc.)
-       - Datei-Upload + mindestens 1 anderes Eingabefeld
-    2. Ausschlussfilter: Such-, Login-, Newsletter-, reine Cookie-Formulare
-       (nur wenn kein Positivsignal vorhanden)
-    3. Struktur-basierte Entscheidung
+       - Bewerbungstypische Feldnamen (first_name, resume, lebenslauf, etc.)
+    2. Ausschlussfilter:
+       - Passwort- oder Such-Felder ohne Positivsignale
+       - Feldnamen, die auf Support/Kontakt/Dateifreigabe deuten
+    3. Struktur (Fallback):
+       - Datei-Upload + mindestens 1 weiteres Feld → erkannt
     """
-    if not _FORMULARMUSTER.search(html):
+    felder = felder_aus_html(html)
+
+    if not felder:
         return False
 
-    if not _EINGABEMUSTER.search(html):
-        return False
+    dateifelder = [f for f in felder if f.typ == "file"]
+    andere = [f for f in felder if f.typ != "file"]
 
-    # === STUFE 1: Positivsignale ===
-
-    # Positivsignal 1: Bewerbungstypische Feldnamen
-    if _BEWERBUNGSFELDNAMEN.search(html):
+    # === STUFE 1: Positivsignale (höchste Priorität) ===
+    hat_bewerbungs_namen = any(
+        feld.name.casefold() in _BEWERBUNGSFELDNAMEN for feld in felder
+    )
+    if hat_bewerbungs_namen:
         return True
 
-    # Positivsignal 2: Datei-Upload + anderes Eingabefeld
-    # (email, tel, text, etc. zählen alle mit)
-    if _EINGABEMUSTER_DATEI.search(html):
-        textfelder = len(_EINGABEMUSTER_TEXTFELD.findall(html))
-        # mindestens 1 Textfeld nötig -> echtes Bewerbungsformular wahrscheinlich
-        if textfelder >= 1:
-            return True
+    # === STUFE 2: Ausschlussfilter ===
 
-    # === STUFE 2: Ausschlussfilter (nur wenn keine Positivsignale) ===
-    if _AUSSCHLUSSMUSTER.search(html):
+    # Passwort- oder Such-Formulare sind nie Bewerbungsformulare
+    hat_passwort = any(f.typ == "password" for f in felder)
+    hat_suche = any(f.typ == "search" for f in felder)
+    if hat_passwort or hat_suche:
+        return False
+
+    # Feldnamen, die auf Support-, Kontakt-, oder Dateifreigabe-Formulare deuten
+    hat_nicht_bewerbung_namen = any(
+        feld.name.casefold() in _NICHT_BEWERBUNG_FELDNAMEN for feld in felder
+    )
+    if hat_nicht_bewerbung_namen:
         return False
 
     # === STUFE 3: Struktur-basierte Entscheidung ===
-    # Wenn es Datei-Upload gibt + mindestens 1 weiteres Feld, ist es plausibel ein Bewerbungsformular
-    if _EINGABEMUSTER_DATEI.search(html):
-        # Zähle alle Eingabefelder (außer type=submit/hidden/button)
-        alle_inputs = re.findall(
-            r"<input\b[^>]*(?!type=['\"](?:submit|hidden|button|reset)['\"])[^>]*>",
-            html,
-            re.IGNORECASE,
-        )
-        # Mindestens 2 (Datei + mindestens 1 anderes)
-        if len(alle_inputs) >= 2:
-            return True
+    # Datei-Upload + mindestens 1 weiteres Feld → plausibles Bewerbungsformular
+    # (aber nicht nur Datei + Submit, Submit ist already filtered out)
+    if dateifelder and len(andere) >= 1:
+        return True
 
     return False
 

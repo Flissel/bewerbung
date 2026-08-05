@@ -174,3 +174,75 @@ def test_erkennt_formular_mit_tel_email_file():
     )
     client = client_mit({"https://example.com/form": formular})
     assert finde_formular("https://example.com/form", client) == "https://example.com/form"
+
+
+def test_lehnt_support_ticket_ab():
+    """Support-Ticket mit Anhang sollte NICHT als Bewerbungsformular gelten."""
+    support_ticket = (
+        '<form>'
+        '<input type="text" name="ticket_id">'
+        '<input type="email" name="customer_email">'
+        '<input type="file" name="attachment">'
+        '</form>'
+    )
+    client = client_mit(
+        {
+            "https://support.example.com/ticket": support_ticket,
+            "https://jobs.example.com/form": FORMULAR,
+        }
+    )
+    # Mit Bewerbungslink sollte dem Link folgen, nicht das Support-Formular akzeptieren
+    seite_mit_link = (
+        support_ticket + '<a href="https://jobs.example.com/form">Jetzt bewerben</a>'
+    )
+    client = client_mit(
+        {
+            "https://support.example.com/ticket": seite_mit_link,
+            "https://jobs.example.com/form": FORMULAR,
+        }
+    )
+    assert finde_formular("https://support.example.com/ticket", client) == (
+        "https://jobs.example.com/form"
+    )
+
+
+def test_lehnt_kontaktformular_ab():
+    """Kontaktformular mit Datei-Upload sollte NICHT als Bewerbungsformular gelten."""
+    kontakt = (
+        '<form>'
+        '<input type="text" name="contact_name">'
+        '<input type="email" name="contact_email">'
+        '<input type="text" name="subject">'
+        '<input type="file" name="document">'
+        '</form>'
+    )
+    # Allein sollte es nicht erkannt werden
+    client = client_mit({"https://contact.example.com/": kontakt})
+    with pytest.raises(FormularNichtGefunden):
+        finde_formular("https://contact.example.com/", client)
+
+
+def test_lehnt_datenfreigabe_formular_ab():
+    """Dokumenten-Freigabe-Formular sollte NICHT als Bewerbungsformular gelten."""
+    dateifreigabe = (
+        '<form>'
+        '<input type="email" name="recipient_email">'
+        '<input type="file" name="datei">'
+        '</form>'
+    )
+    client = client_mit({"https://share.example.com/": dateifreigabe})
+    with pytest.raises(FormularNichtGefunden):
+        finde_formular("https://share.example.com/", client)
+
+
+def test_lehnt_datei_plus_submit_ab():
+    """Nur Datei + Submit-Button sollte NICHT als Bewerbungsformular gelten."""
+    minimal = (
+        '<form>'
+        '<input type="file" name="datei">'
+        '<input type="submit" value="Hochladen">'
+        '</form>'
+    )
+    client = client_mit({"https://upload.example.com/": minimal})
+    with pytest.raises(FormularNichtGefunden):
+        finde_formular("https://upload.example.com/", client)
