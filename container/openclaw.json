@@ -1,0 +1,10 @@
+{
+  "model": "openai/gpt-5.5",
+  "plugins": {
+    "allow": ["telegram"]
+  },
+  "tools": {
+    "allow": ["lauf_starten", "freigabe"],
+    "deny": ["shell", "exec", "read_file", "write_file", "browser", "fetch"]
+  }
+}
