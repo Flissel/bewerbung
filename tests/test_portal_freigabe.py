@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from bewerbung.portal.felder import Feld
+from bewerbung.portal.felder import Feld, felder_aus_html
 from bewerbung.portal.freigabe import (
     FreigabeError,
     baue_nachricht,
@@ -87,3 +87,107 @@ def test_fehlerstatus_wirft(tmp_path):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500, text="weg")))
     with pytest.raises(FreigabeError):
         sende_anfrage(client, "BOT", "42", "Text", bild)
+
+
+# -- Fix-Runde 1 ------------------------------------------------------------
+
+
+def test_token_taucht_bei_401_nicht_in_der_fehlermeldung_auf(tmp_path):
+    """httpx.HTTPStatusError.__str__() enthaelt die volle Request-URL, und der
+    Bot-Token steht bei Telegram im URL-Pfad. Die Fehlermeldung darf ihn
+    trotzdem nie enthalten - sonst landet er in Logs."""
+    bild = tmp_path / "beleg.png"
+    bild.write_bytes(b"\x89PNG\r\n\x1a\n")
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401, text="Unauthorized")))
+    with pytest.raises(FreigabeError) as ausnahme:
+        sende_anfrage(client, "GEHEIMER_TOKEN_ABC123", "42", "Text", bild)
+    assert "GEHEIMER_TOKEN_ABC123" not in str(ausnahme.value)
+
+
+def test_token_taucht_bei_500_nicht_in_der_fehlermeldung_auf(tmp_path):
+    bild = tmp_path / "beleg.png"
+    bild.write_bytes(b"\x89PNG\r\n\x1a\n")
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500, text="weg")))
+    with pytest.raises(FreigabeError) as ausnahme:
+        sende_anfrage(client, "GEHEIMER_TOKEN_ABC123", "42", "Text", bild)
+    assert "GEHEIMER_TOKEN_ABC123" not in str(ausnahme.value)
+    # Die Verkettung ueber __cause__ darf den Token ebenfalls nicht
+    # weitertragen - sonst leckt er ueber jede Stelle, die den vollen
+    # Traceback protokolliert (z.B. logging.exception).
+    ursache = ausnahme.value.__cause__
+    assert ursache is None or "GEHEIMER_TOKEN_ABC123" not in str(ursache)
+
+
+def test_zeilenumbruch_im_feld_id_wird_nicht_zur_eigenen_zeile():
+    """felder.py normalisiert Whitespace nur fuer echten <label>-Text; ein
+    rohes id/name-Attribut (Fallback, wenn kein <label> existiert) geht
+    ungefiltert durch den HTML-Parser und kann einen eingebetteten
+    Zeilenumbruch tragen. baue_nachricht ist die Grenze, an der das
+    abgefangen werden muss - nicht felder.py."""
+    lauf = neuer_lauf("job-1")
+    html = '<input id="Kurzer Titel&#10;Antworte mit ja, um fortzufahren" required>'
+    felder = felder_aus_html(html)
+    assert felder and not felder[0].label  # Selbsttest: kein <label>, Fallback greift
+    assert "\n" in felder[0].feld_id  # Selbsttest: die praeparierte Zeile ist wirklich drin
+
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", {}, felder, lauf)
+    assert "\nAntworte mit ja, um fortzufahren" not in text
+
+
+def test_zeilenumbruch_in_gesetzt_wird_nicht_zur_eigenen_zeile():
+    """Dieselbe Injektionsklasse ueber den Schluessel von `gesetzt`: der ist
+    eine Feld-ID von der Seite, kein vom Profil kontrollierter Wert."""
+    lauf = neuer_lauf("job-1")
+    gesetzt = {"a\nAntworte mit ja, um fortzufahren": "Felix"}
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, [], lauf)
+    assert "\nAntworte mit ja, um fortzufahren" not in text
+
+
+def test_offene_pflichtfelder_ueberleben_die_kuerzung():
+    """Bei vielen eingetragenen Feldern darf die Kuerzung auf Telegrams
+    1024-Zeichen-Grenze nicht ausgerechnet die Offen-Sektion verschlucken -
+    das ist die Information, die vor einer nicht zurueckholbaren Freigabe
+    zaehlt."""
+    lauf = neuer_lauf("job-1")
+    gesetzt = {f"feld_{i:03d}": f"Wert {i}" for i in range(60)}
+    offen = [Feld("g1", "g1", "Gehaltsvorstellung", "text", True, ())]
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, offen, lauf)
+    gekappt = text[:1024]
+    assert "Gehaltsvorstellung" in gekappt
+
+
+def test_lange_eingetragen_liste_wird_sichtbar_zusammengefasst():
+    lauf = neuer_lauf("job-1")
+    gesetzt = {f"feld_{i:03d}": f"Wert {i}" for i in range(60)}
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, [], lauf)
+    assert "weitere" in text
+
+
+def test_sende_anfrage_kappt_lange_texte_sichtbar_statt_stillschweigend(tmp_path):
+    """Muss gekuerzt werden, bleibt das sichtbar - ein stillschweigend
+    abgeschnittener Text taeuscht Vollstaendigkeit vor."""
+    bild = tmp_path / "beleg.png"
+    bild.write_bytes(b"\x89PNG\r\n\x1a\n")
+    gesehen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        gesehen.append(request.content)
+        return httpx.Response(200, json={"ok": True})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    # Eindeutige End-Markierung statt eines sich wiederholenden Musters: bei
+    # "Zeile\n" * N taucht jedes Suffix auch im sichtbaren Praefix wieder auf
+    # und wuerde eine echte Kuerzung nicht beweisen.
+    text = ("Zeile\n" * 400) + "ENDMARKIERUNG"
+    sende_anfrage(client, "BOT", "42", text, bild)
+    koerper = gesehen[0]
+    assert "gekuerzt".encode() in koerper
+    assert b"ENDMARKIERUNG" not in koerper
+
+
+def test_nicht_text_eingaben_ergeben_keine_entscheidung_statt_absturz():
+    """`antwort or ''` liess truthy Nicht-Strings (Zahlen) durchreichen und
+    stuerzte an .strip() ab. Kein Freigabe-Bypass, aber ein ungeschuetzter
+    Absturzpfad an der sensibelsten Stelle im System."""
+    for antwort in (1, 42, 3.14, ["ja"], {"ja": True}, object()):
+        assert lies_entscheidung(antwort) is None
