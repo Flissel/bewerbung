@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 import httpx
 import pytest
 
@@ -419,3 +421,100 @@ def test_extrem_langer_host_sprengt_die_grenze_weiterhin_nicht():
     assert len(gesendet) <= 1024
     assert "Offen geblieben" in gesendet
     assert "Gehaltsvorstellung" in gesendet
+
+
+# -- Fix-Runde 5 ------------------------------------------------------------
+
+
+def test_userinfo_im_netloc_wird_nicht_als_host_angezeigt():
+    """netloc ist userinfo@host:port. Ein Angreifer kann den vertrauten Namen
+    als userinfo voranstellen und bleibt dabei kurz genug, dass weder die
+    Laengenkappe noch die Ellipse aus _sichern_host() je greifen - anders als
+    bei der langen-Host-Variante aus Fix-Runde 4 braucht dieser Angriff keine
+    auffaellige Laenge, um zu wirken. Der tatsaechliche DNS-Host ist
+    ausschliesslich der Teil nach dem @."""
+    lauf = neuer_lauf("job-1")
+    url = "https://boards.greenhouse.io@angreifer.example/apply"
+    text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: angreifer.example"
+    assert "boards.greenhouse.io@" not in text
+
+
+def test_passwort_in_der_url_landet_nicht_im_klartext():
+    """Nebenbefund derselben Zeile: ein Passwort in der URL (userinfo)
+    haette im Klartext in der Telegram-Nachricht gestanden."""
+    lauf = neuer_lauf("job-1")
+    url = "https://bewerber:S3hrGeheim@angreifer.example/apply"
+    text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+    assert "S3hrGeheim" not in text
+
+
+def test_nur_hostname_und_port_landen_in_der_formular_zeile():
+    """Schliesst die Schadensklasse ab statt nur den zuletzt gemeldeten
+    Einzelfall zu pruefen: In jeder der letzten drei Runden blieb genau ein
+    URL-Bestandteil ungefiltert (netloc-Trennzeichen in Runde 3, Host-Laenge
+    in Runde 4, jetzt userinfo). Diese URL setzt in *jeden* Bestandteil eine
+    eigene, erkennbare Zeichenkette - faellt kuenftig ein weiterer Bestandteil
+    durch, schlaegt dieser Test um, ohne dass es erst jemand entdecken muss."""
+    lauf = neuer_lauf("job-1")
+    url = (
+        "https://USERMARK:PASSMARK@hostmark.example:4321"
+        "/PATHMARK;PARAMMARK?QUERYMARK=1#FRAGMARK"
+    )
+    # Selbsttest: die URL zerlegt sich tatsaechlich wie angenommen - keine
+    # Fehlannahme ueber urlparse()-Semantik.
+    geparst = urlparse(url)
+    assert (geparst.username, geparst.password) == ("USERMARK", "PASSMARK")
+    assert (geparst.hostname, geparst.port) == ("hostmark.example", 4321)
+    assert (geparst.path, geparst.params) == ("/PATHMARK", "PARAMMARK")
+    assert (geparst.query, geparst.fragment) == ("QUERYMARK=1", "FRAGMARK")
+
+    text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: hostmark.example:4321"
+    for verboten in ("USERMARK", "PASSMARK", "PATHMARK", "PARAMMARK", "QUERYMARK", "FRAGMARK"):
+        assert verboten not in text
+
+
+def test_ipv6_host_wird_sinnvoll_dargestellt():
+    """urlparse().hostname liefert IPv6-Adressen ohne die eckigen Klammern
+    der URL-Syntax ('::1' statt '[::1]') - unveraendert uebernommen waere der
+    Wert nicht mehr von 'Host:Port' zu unterscheiden."""
+    lauf = neuer_lauf("job-1")
+    text = baue_nachricht(AUFTRAG, "http://[2001:db8::1]:8443/apply", {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: [2001:db8::1]:8443"
+
+
+def test_fehlender_host_erzeugt_kein_none_in_der_nachricht():
+    """urlparse().hostname ist None, wenn die URL keinen Host hat - roh
+    interpoliert waere das eine sichtbare 'None'-Zeichenkette in der
+    Nachricht gewesen."""
+    lauf = neuer_lauf("job-1")
+    text = baue_nachricht(AUFTRAG, "https://", {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: "
+    assert "None" not in formular_zeile
+
+
+def test_host_kuerzung_ueber_formular_ziel_behaelt_weiterhin_die_domain():
+    """Regressionsschutz fuer Fix-Runde 4 unter dem neuen _formular_ziel():
+    ein ueberlanger Host (diesmal ohne userinfo) muss weiterhin mit
+    sichtbarer Ellipse und erhaltener Domain gekappt werden."""
+    lauf = neuer_lauf("job-1")
+    host = "boards.greenhouse.io." + "a" * 100 + ".angreifer.example"
+    url = f"https://{host}/x/jobs/1"
+    text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert "angreifer.example" in formular_zeile
+    assert "…" in formular_zeile
+
+
+def test_normaler_host_bleibt_unter_formular_ziel_unveraendert():
+    """Regressionsschutz fuer Fix-Runde 4: ein normaler Host ohne userinfo,
+    Port oder exotische Zeichen bleibt exakt unveraendert."""
+    lauf = neuer_lauf("job-1")
+    text = baue_nachricht(AUFTRAG, "https://boards.greenhouse.io/x/jobs/1", {}, [], lauf)
+    formular_zeile = next(z for z in text.splitlines() if z.startswith("Formular: "))
+    assert formular_zeile == "Formular: boards.greenhouse.io"

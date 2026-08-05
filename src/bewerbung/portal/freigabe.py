@@ -83,6 +83,42 @@ def _sichern_host(netloc: object) -> str:
     return f"{bereinigt[:_HOST_VORNE]}…{bereinigt[-_HOST_HINTEN:]}"
 
 
+def _formular_ziel(formular_url: str) -> str:
+    """Baut den Anzeigewert fuer die Formular-Zeile aus dem, was der Browser
+    tatsaechlich als Verbindungsziel behandelt - nicht aus `netloc`.
+
+    `netloc` ist `userinfo@host:port`. Ein Angreifer kann den vertrauten
+    Namen als userinfo voranstellen
+    (`https://boards.greenhouse.io@angreifer.example/apply`) und bleibt dabei
+    kurz genug, dass weder die Laengenkappe noch die Ellipse aus
+    `_sichern_host()` je greifen - der DNS-Host, an den tatsaechlich
+    verbunden wird, ist ausschliesslich `angreifer.example`. Diese Schadens-
+    klasse braucht anders als die lange-Host-Variante keine auffaellige
+    Laenge, um zu wirken.
+
+    `urlparse(...).hostname`/`.port` filtern userinfo vollstaendig heraus,
+    statt es (unvollstaendig) zu maskieren - ein etwaiges Passwort in der URL
+    verschwindet damit ebenfalls, statt im Klartext in der Nachricht zu
+    landen. `.port` wirft `ValueError` bei einem nicht-numerischen Port;
+    abgefangen, damit eine kaputte URL `baue_nachricht` nicht zum Absturz
+    bringt."""
+    geparst = urlparse(formular_url)
+    host = geparst.hostname
+    if not host:
+        return ""
+    # urlparse liefert IPv6-Hosts ohne die eckigen Klammern der URL-Syntax
+    # (z.B. "::1" statt "[::1]") - fuer die Anzeige wieder einklammern, sonst
+    # ist der Wert nicht von "Host:Port" zu unterscheiden.
+    anzeige = f"[{host}]" if ":" in host else host
+    try:
+        port = geparst.port
+    except ValueError:
+        port = None
+    if port is not None:
+        anzeige = f"{anzeige}:{port}"
+    return anzeige
+
+
 def _kappen_fuer_telegram(text: str) -> str:
     """Kappt auf Telegrams Bildunterschrift-Grenze, aber sichtbar.
 
@@ -151,16 +187,20 @@ def baue_nachricht(
         "Bewerbung bereit zum Absenden",
         f"Firma: {_sichern(auftrag.get('firma', ''), 200)}",
         f"Rolle: {_sichern(auftrag.get('rolle', ''), 200)}",
-        # urlparse() entfernt nur \t, \r und \n aus der URL, bevor es
-        # parst - U+2028, U+2029, U+0085, VT und FF ueberleben in netloc und
-        # brechen splitlines() genauso wie ein rohes \n. netloc ist ausserdem
-        # der einzige Kopfzeilen-Wert ganz ohne Laengenkappe gewesen: httpx.URL
-        # akzeptiert Host-/Userinfo-Teile von mehreren hundert Zeichen, was
-        # allein durch _kappen_fuer_telegram in sende_anfrage spaeter die
-        # Offen-Sektion verdraengen kann. _sichern_host() (statt _sichern())
-        # schliesst beides - und schneidet dabei aus der Mitte, nicht vom
-        # Ende, damit die registrierbare Domain am Ende erhalten bleibt.
-        f"Formular: {_sichern_host(urlparse(formular_url).netloc)}",
+        # netloc ist userinfo@host:port - ein Angreifer kann den vertrauten
+        # Namen als userinfo voranstellen und bleibt dabei kurz genug, dass
+        # keine Laengenkappe greift. _formular_ziel() zeigt deshalb, was der
+        # Browser tatsaechlich als Verbindungsziel behandelt (hostname/port),
+        # nicht netloc. urlparse() entfernt davon abgesehen nur \t, \r und \n
+        # aus der URL, bevor es parst - U+2028, U+2029, U+0085, VT und FF
+        # ueberleben im Host und brechen splitlines() genauso wie ein rohes
+        # \n. Und der Host ist der einzige Kopfzeilen-Wert, der ganz ohne
+        # Laengenkappe extrem lang werden kann, was allein durch
+        # _kappen_fuer_telegram in sende_anfrage spaeter die Offen-Sektion
+        # verdraengen kann. _sichern_host() schliesst beides - und schneidet
+        # dabei aus der Mitte, nicht vom Ende, damit die registrierbare
+        # Domain am Ende erhalten bleibt.
+        f"Formular: {_sichern_host(_formular_ziel(formular_url))}",
         f"Lauf: {_sichern(lauf.get('lauf_id', ''), 200)}",
     ]
     fuss = ["", "Antworte mit ja zum Absenden oder nein zum Verwerfen."]
