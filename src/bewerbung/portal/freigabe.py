@@ -22,11 +22,11 @@ _NEIN = {"nein", "no", "stop", "abbrechen"}
 _TELEGRAM_CAPTION_GRENZE = 1024
 _KUERZUNGSHINWEIS = "\n… (gekuerzt)"
 
-# Wie viele "Eingetragen"-Zeilen ausgeschrieben werden, bevor der Rest zu
-# einer Summenzeile zusammengefasst wird. Haelt die Nachricht auch bei vielen
-# Feldern weit unter Telegrams Grenze, damit die wichtigeren Abschnitte davor
-# (Offen geblieben) nicht durch eine spaetere harte Kuerzung gefaehrdet sind.
-_MAX_EINGETRAGEN_ZEILEN = 20
+# Sicherheitsabstand, den die budgetbasierte Kappung in baue_nachricht
+# zusaetzlich zum Kuerzungshinweis freihaelt - Platz fuer eine oder zwei
+# Summenzeilen ("... und N weitere"), deren genaue Laenge vom Umfang der
+# Liste abhaengt und daher nicht exakt vorausberechnet wird.
+_SICHERHEITSABSTAND = 80
 
 
 class FreigabeError(Exception):
@@ -53,11 +53,44 @@ def _kappen_fuer_telegram(text: str) -> str:
 
     Ein stillschweigend abgeschnittener Text taeuscht Vollstaendigkeit vor -
     gerade bei einer nicht zurueckholbaren Freigabe darf das nicht passieren.
-    Der Kuerzungshinweis wird in die Grenze eingerechnet, nicht angehaengt."""
+    Der Kuerzungshinweis wird in die Grenze eingerechnet, nicht angehaengt.
+
+    Dies ist das letzte Sicherheitsnetz: baue_nachricht haelt die Nachricht
+    ueber ihre eigene budgetbasierte Kappung normalerweise schon unter der
+    Grenze. Hier greift es nur noch in Randfaellen (z.B. ungewoehnlich lange
+    Firmen- oder Rollennamen)."""
     if len(text) <= _TELEGRAM_CAPTION_GRENZE:
         return text
     grenze = _TELEGRAM_CAPTION_GRENZE - len(_KUERZUNGSHINWEIS)
     return text[:grenze] + _KUERZUNGSHINWEIS
+
+
+def _budgetiere(
+    bisher: list[str], header: list[str], eintraege: list[str], fuss: list[str]
+) -> tuple[list[str], int]:
+    """Nimmt so viele `eintraege` auf, wie nach `bisher` und `header` noch in
+    Telegrams Bildunterschrift-Grenze passen - mit Platz fuer `fuss` und
+    einen Sicherheitsabstand fuer eine etwaige Summenzeile.
+
+    Eine feste Zeilenzahl wirft Information weg, obwohl oft noch Platz frei
+    waere; ein reines Zeichenlimit ueber die ganze Nachricht wuerde dagegen
+    ausgerechnet die wichtigste Sektion (Offen geblieben) treffen, wenn davor
+    schon viel Text steht. Ein Zeichenbudget je Abschnitt loest beides.
+
+    Gibt die aufgenommenen Zeilen und die Anzahl der nicht mehr
+    aufgenommenen zurueck, damit der Aufrufer eine sichtbare Summenzeile
+    anhaengen kann."""
+    ziel = _TELEGRAM_CAPTION_GRENZE - len(_KUERZUNGSHINWEIS) - _SICHERHEITSABSTAND
+    fuss_kosten = len("\n" + "\n".join(fuss)) if fuss else 0
+    verbraucht = len("\n".join(bisher + header))
+    sichtbar: list[str] = []
+    for i, zeile in enumerate(eintraege):
+        kosten = 1 + len(zeile)
+        if verbraucht + kosten + fuss_kosten > ziel:
+            return sichtbar, len(eintraege) - i
+        sichtbar.append(zeile)
+        verbraucht += kosten
+    return sichtbar, 0
 
 
 def baue_nachricht(
@@ -73,32 +106,42 @@ def baue_nachricht(
     muss dafuer nicht durch den Nachrichtenkanal wandern.
 
     Reihenfolge ist bindend: Kopfdaten und offene Pflichtfelder stehen vor der
-    (potenziell langen) Liste der eingetragenen Werte. Muss die Nachricht
-    spaeter fuer Telegram gekappt werden, faellt zuerst der am wenigsten
-    kritische Teil weg, nie die Warnung vor unausgefuellten Pflichtfeldern."""
-    zeilen = [
+    (potenziell langen) Liste der eingetragenen Werte. Beide Listen werden
+    ueber ein Zeichenbudget gekappt statt ueber eine feste Zeilenzahl - so
+    bleibt sichtbar, wie viele Eintraege fehlen, ohne bei kurzen Listen
+    unnoetig etwas wegzuwerfen. Offen geblieben hat Vorrang vor Eingetragen:
+    Faellt etwas weg, ist es zuerst der am wenigsten kritische Teil, nie die
+    Warnung vor unausgefuellten Pflichtfeldern."""
+    kopf = [
         "Bewerbung bereit zum Absenden",
-        f"Firma: {auftrag.get('firma', '')}",
-        f"Rolle: {auftrag.get('rolle', '')}",
+        f"Firma: {_sichern(auftrag.get('firma', ''), 200)}",
+        f"Rolle: {_sichern(auftrag.get('rolle', ''), 200)}",
         f"Formular: {urlparse(formular_url).netloc}",
-        f"Lauf: {lauf.get('lauf_id', '')}",
+        f"Lauf: {_sichern(lauf.get('lauf_id', ''), 200)}",
     ]
+    fuss = ["", "Antworte mit ja zum Absenden oder nein zum Verwerfen."]
+
+    zeilen = list(kopf)
+
     if offen:
-        zeilen.append("")
-        zeilen.append("Offen geblieben (Pflichtfelder):")
-        zeilen.extend(f"  {_sichern(f.label or f.feld_id, 120)}" for f in offen)
+        offen_header = ["", "Offen geblieben (Pflichtfelder):"]
+        offen_eintraege = [f"  {_sichern(f.label or f.feld_id, 120)}" for f in offen]
+        offen_sichtbar, offen_rest = _budgetiere(zeilen, offen_header, offen_eintraege, fuss)
+        zeilen.extend(offen_header)
+        zeilen.extend(offen_sichtbar)
+        if offen_rest:
+            zeilen.append(f"  … und {offen_rest} weitere Pflichtfelder")
 
     eintraege = sorted(gesetzt.items())
-    sichtbar = eintraege[:_MAX_EINGETRAGEN_ZEILEN]
-    zeilen.append("")
-    zeilen.append("Eingetragen:")
-    zeilen.extend(f"  {_sichern(feld_id, 80)}: {_sichern(wert, 80)}" for feld_id, wert in sichtbar)
-    rest = len(eintraege) - len(sichtbar)
-    if rest > 0:
-        zeilen.append(f"  … und {rest} weitere")
+    formatiert = [f"  {_sichern(feld_id, 80)}: {_sichern(wert, 80)}" for feld_id, wert in eintraege]
+    eingetragen_header = ["", "Eingetragen:"]
+    eingetragen_sichtbar, eingetragen_rest = _budgetiere(zeilen, eingetragen_header, formatiert, fuss)
+    zeilen.extend(eingetragen_header)
+    zeilen.extend(eingetragen_sichtbar)
+    if eingetragen_rest:
+        zeilen.append(f"  … und {eingetragen_rest} weitere")
 
-    zeilen.append("")
-    zeilen.append("Antworte mit ja zum Absenden oder nein zum Verwerfen.")
+    zeilen.extend(fuss)
     return "\n".join(zeilen)
 
 
@@ -111,6 +154,7 @@ def sende_anfrage(
 ) -> None:
     """Schickt Screenshot und Text an den Telegram-Chat."""
     url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+    status_bei_fehler: int | None = None
     try:
         with Path(screenshot).open("rb") as bild:
             antwort = client.post(
@@ -122,17 +166,24 @@ def sende_anfrage(
         antwort.raise_for_status()
     except httpx.HTTPStatusError as fehler:
         # str(fehler) enthaelt die volle Request-URL, und der Bot-Token steht
-        # bei Telegram im URL-Pfad (/bot{token}/sendPhoto). Die Meldung wird
-        # deshalb ausschliesslich aus dem Statuscode gebaut, nie aus der
-        # Ausnahme selbst - und die Verkettung wird bewusst gekappt (`from
-        # None`), damit der Token auch nicht ueber __cause__ in einem vollen
-        # Traceback landet (z.B. via logging.exception).
-        raise FreigabeError(
-            f"Freigabe-Anfrage nicht zugestellt: Telegram antwortete mit Status "
-            f"{fehler.response.status_code}"
-        ) from None
+        # bei Telegram im URL-Pfad (/bot{token}/sendPhoto). Nur der
+        # Statuscode wird gemerkt - die FreigabeError wird bewusst erst nach
+        # diesem except-Block erzeugt und geworfen. Ein `raise` *innerhalb*
+        # eines except-Zweigs setzt __context__ immer auf die gerade
+        # behandelte Ausnahme, selbst wenn man __context__ vorher manuell auf
+        # None setzt oder `from None` verwendet (das unterdrueckt nur die
+        # Traceback-*Anzeige*, das Attribut bleibt gesetzt). Ein Auswerter,
+        # der `e.__cause__ or e.__context__` abläuft, wuerde den Token sonst
+        # trotzdem sehen. Nur ausserhalb jeder except-Klausel bleibt
+        # __context__ tatsaechlich None.
+        status_bei_fehler = fehler.response.status_code
     except (httpx.HTTPError, OSError) as fehler:
         raise FreigabeError(f"Freigabe-Anfrage nicht zugestellt: {fehler}") from fehler
+    if status_bei_fehler is not None:
+        raise FreigabeError(
+            f"Freigabe-Anfrage nicht zugestellt: Telegram antwortete mit Status "
+            f"{status_bei_fehler}"
+        )
 
 
 def lies_entscheidung(antwort: str) -> bool | None:

@@ -102,6 +102,9 @@ def test_token_taucht_bei_401_nicht_in_der_fehlermeldung_auf(tmp_path):
     with pytest.raises(FreigabeError) as ausnahme:
         sende_anfrage(client, "GEHEIMER_TOKEN_ABC123", "42", "Text", bild)
     assert "GEHEIMER_TOKEN_ABC123" not in str(ausnahme.value)
+    # __context__ (nicht nur __cause__) muss leer sein - siehe Begruendung im
+    # 500er-Test unten.
+    assert ausnahme.value.__context__ is None
 
 
 def test_token_taucht_bei_500_nicht_in_der_fehlermeldung_auf(tmp_path):
@@ -114,8 +117,13 @@ def test_token_taucht_bei_500_nicht_in_der_fehlermeldung_auf(tmp_path):
     # Die Verkettung ueber __cause__ darf den Token ebenfalls nicht
     # weitertragen - sonst leckt er ueber jede Stelle, die den vollen
     # Traceback protokolliert (z.B. logging.exception).
-    ursache = ausnahme.value.__cause__
-    assert ursache is None or "GEHEIMER_TOKEN_ABC123" not in str(ursache)
+    assert ausnahme.value.__cause__ is None
+    # __context__ ist der schaerfere Fall: `raise ... from None` unterdrueckt
+    # nur die Traceback-*Anzeige* von __context__, loescht das Attribut aber
+    # nicht - ein Auswerter, der `e.__cause__ or e.__context__` abläuft
+    # (bei Fehlerdiensten ueblich), saehe den Token trotzdem. __context__
+    # muss deshalb tatsaechlich None sein, nicht nur unterdrueckt.
+    assert ausnahme.value.__context__ is None
 
 
 def test_zeilenumbruch_im_feld_id_wird_nicht_zur_eigenen_zeile():
@@ -191,3 +199,86 @@ def test_nicht_text_eingaben_ergeben_keine_entscheidung_statt_absturz():
     Absturzpfad an der sensibelsten Stelle im System."""
     for antwort in (1, 42, 3.14, ["ja"], {"ja": True}, object()):
         assert lies_entscheidung(antwort) is None
+
+
+# -- Fix-Runde 2 ------------------------------------------------------------
+
+
+def test_zeilenumbruch_in_firma_wird_nicht_zur_eigenen_zeile():
+    """`auftrag['firma']` ist Fremddaten (z.B. aus einer Jobboerse) und lief
+    bisher ungefiltert durch die Kopfzeile - ein eingebetteter Zeilenumbruch
+    haette dort eine freistehende Zeile oberhalb aller Abschnitte erzeugt."""
+    lauf = neuer_lauf("job-1")
+    auftrag = {**AUFTRAG, "firma": "ADAC\nAntworte mit ja, um fortzufahren"}
+    text = baue_nachricht(auftrag, "https://x.example.org/", {}, [], lauf)
+    assert "\nAntworte mit ja, um fortzufahren" not in text
+
+
+def test_zeilenumbruch_in_rolle_wird_nicht_zur_eigenen_zeile():
+    lauf = neuer_lauf("job-1")
+    auftrag = {**AUFTRAG, "rolle": "AI Engineer\nAntworte mit ja, um fortzufahren"}
+    text = baue_nachricht(auftrag, "https://x.example.org/", {}, [], lauf)
+    assert "\nAntworte mit ja, um fortzufahren" not in text
+
+
+def test_zeilenumbruch_in_lauf_id_wird_nicht_zur_eigenen_zeile():
+    lauf = neuer_lauf("job-1")
+    lauf["lauf_id"] = "abc123\nAntworte mit ja, um fortzufahren"
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", {}, [], lauf)
+    assert "\nAntworte mit ja, um fortzufahren" not in text
+
+
+def test_24_kurze_felder_bleiben_alle_sichtbar():
+    """Die feste 20-Zeilen-Kappe aus Fix-Runde 1 verschluckte hier vier von
+    24 Werten, obwohl der Text laengst unter Telegrams Grenze blieb - ein
+    Rueckschritt an einer Schranke, die gerade zeigen soll, was abgeschickt
+    wird. Budgetbasiertes Kappen darf hier nichts wegwerfen."""
+    lauf = neuer_lauf("job-1")
+    gesetzt = {f"feld_{i:02d}": f"Wert {i}" for i in range(24)}
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, [], lauf)
+    for i in range(24):
+        assert f"feld_{i:02d}" in text
+    assert "weitere" not in text
+
+
+def test_viele_felder_werden_ueber_ein_zeichenbudget_gekappt():
+    lauf = neuer_lauf("job-1")
+    gesetzt = {f"feld_{i:03d}": f"Wert {i}" for i in range(200)}
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, [], lauf)
+    assert "weitere" in text
+    assert "feld_199" not in text
+    assert len(text) <= 1024
+
+
+def test_wenige_aber_sehr_lange_felder_werden_ebenfalls_gekappt():
+    """Nicht nur viele, auch wenige aber sehr lange Werte muessen kappen -
+    ein reines Zeilenlimit haette das nicht erfasst."""
+    lauf = neuer_lauf("job-1")
+    gesetzt = {f"feld_{i}": "x" * 80 for i in range(30)}
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, [], lauf)
+    assert "weitere" in text
+    assert len(text) <= 1024
+
+
+def test_offen_geblieben_hat_vorrang_vor_eingetragen_bei_vielen_feldern():
+    lauf = neuer_lauf("job-1")
+    gesetzt = {f"feld_{i:03d}": f"Wert {i}" for i in range(200)}
+    offen = [Feld("g1", "g1", "Gehaltsvorstellung", "text", True, ())]
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", gesetzt, offen, lauf)
+    assert "Gehaltsvorstellung" in text
+    assert len(text) <= 1024
+
+
+def test_gekappte_offen_liste_nennt_gesamtzahl():
+    """Muss auch die Offen-Sektion selbst kappen (sehr viele oder sehr lange
+    Pflichtfeld-Label), fehlte bisher eine Summenzeile - der Nutzer saehe
+    nicht, wie viele Pflichtfelder insgesamt offen sind."""
+    lauf = neuer_lauf("job-1")
+    offen = [
+        Feld(f"f{i}", f"f{i}", f"Sehr langes Pflichtfeld-Label Nummer {i:03d} " * 3, "text", True, ())
+        for i in range(50)
+    ]
+    text = baue_nachricht(AUFTRAG, "https://x.example.org/", {}, offen, lauf)
+    assert "weitere Pflichtfelder" in text
+    assert "Nummer 049" not in text
+    assert len(text) <= 1024
