@@ -38,11 +38,21 @@ def pruefe_token(lauf: dict, lauf_id: str, token: str) -> None:
     """Wirft, wenn Kennung oder Token nicht zu diesem Lauf gehoeren.
 
     Verglichen wird ueber `secrets.compare_digest`, damit die Laufzeit nichts
-    ueber den erwarteten Wert verraet."""
-    if not isinstance(lauf_id, str) or lauf_id != lauf.get("lauf_id"):
+    ueber den erwarteten Wert verraet. Leere Kennungen und Token werden immer
+    abgelehnt, auch wenn sie zufaellig zueinander passen (z.B. beide leer):
+    `read_laeufe` liest kaputte oder unvollstaendige Zeilen zurueck, ohne sie
+    gegen `_PFLICHTFELDER` zu pruefen - das ist Aufgabe von `append_lauf` beim
+    Schreiben. Diese Pruefung hier ist die letzte Schranke vor dem Absenden
+    und darf sich nicht auf die Schreibvalidierung stromaufwaerts verlassen."""
+    if not isinstance(lauf_id, str) or not lauf_id.strip() or lauf_id != lauf.get("lauf_id"):
         raise LaufError("Freigabe gehoert zu einem anderen Lauf")
     erwartet = lauf.get("token")
-    if not isinstance(token, str) or not isinstance(erwartet, str):
+    if (
+        not isinstance(token, str)
+        or not token.strip()
+        or not isinstance(erwartet, str)
+        or not erwartet.strip()
+    ):
         raise LaufError("Token fehlt")
     if not secrets.compare_digest(token, erwartet):
         raise LaufError("Token stimmt nicht")

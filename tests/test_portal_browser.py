@@ -4,10 +4,97 @@ from bewerbung.portal.browser import (
     AnmeldungNoetig,
     BrowserError,
     CaptchaGefunden,
+    fuelle_seite,
     pruefe_hindernisse,
     sende_ab,
 )
+from bewerbung.portal.felder import Feld
 from bewerbung.portal.lauf import neuer_lauf
+
+
+class _WirftImmer:
+    """Attributzugriff wirft immer. Beweist, dass eine Pruefung wirklich vor
+    jedem Browserzugriff greift: Kommt dieses Objekt ueberhaupt an eine
+    Attributsuche, ist das schon der Fehler - unabhaengig davon, was danach
+    passiert waere."""
+
+    def __getattr__(self, name):
+        raise AssertionError(
+            f"page.{name} wurde angefasst, obwohl die Pruefung vorher haette blocken muessen"
+        )
+
+
+class _FakeKnopf:
+    def __init__(self):
+        self.geklickt = False
+
+    def click(self):
+        self.geklickt = True
+
+
+class _FakePage:
+    """Minimale funktionierende Seite fuer den Erfolgspfad: liefert einen
+    Absenden-Knopf und zeichnet auf, ob er geklickt wurde."""
+
+    def __init__(self):
+        self.knopf = _FakeKnopf()
+
+    def query_selector(self, selector):
+        if selector == "button[type=submit], input[type=submit]":
+            return self.knopf
+        return None
+
+
+class _PageSondierungWirft:
+    """query_selector wirft schon bei der Sondierung (#id vorhanden?) - so
+    wie es ein echter Playwright-Fehler (z.B. Timeout, Navigation waehrend
+    der Abfrage) koennte."""
+
+    def query_selector(self, selector):
+        raise RuntimeError("Sondierung fehlgeschlagen")
+
+
+class _AufzeichnendePage:
+    """Zeichnet auf, mit welchem Selektor und Wert fuellende Methoden
+    aufgerufen wurden. query_selector liefert immer None, damit fuelle_seite
+    den name-basierten Wähler nimmt - genau der Pfad der Injektionsluecke."""
+
+    def __init__(self):
+        self.aufrufe: list[tuple[str, str, str]] = []
+
+    def query_selector(self, selector):
+        return None
+
+    def fill(self, selector, wert):
+        self.aufrufe.append(("fill", selector, wert))
+
+    def set_input_files(self, selector, wert):
+        self.aufrufe.append(("set_input_files", selector, wert))
+
+    def select_option(self, selector, label):
+        self.aufrufe.append(("select_option", selector, label))
+
+
+class _SondierungAufzeichnendePage:
+    """Zeichnet jeden an query_selector uebergebenen Wähler auf. Liefert
+    immer None (kein Treffer), damit der Aufrufer trotzdem weiterlaeuft -
+    fuer diesen Test zaehlt nur, WELCHER Wähler zur Sondierung gebaut wurde."""
+
+    def __init__(self):
+        self.sondierte: list[str] = []
+
+    def query_selector(self, selector):
+        self.sondierte.append(selector)
+        return None
+
+    def fill(self, selector, wert):
+        pass
+
+    def set_input_files(self, selector, wert):
+        pass
+
+    def select_option(self, selector, label):
+        pass
 
 
 def test_captcha_wird_erkannt():
@@ -49,3 +136,170 @@ def test_absenden_eines_schon_abgeschickten_laufs_wirft():
     lauf = {**neuer_lauf("job-1"), "status": "abgeschickt"}
     with pytest.raises(BrowserError):
         sende_ab(None, lauf, lauf["lauf_id"], lauf["token"])
+
+
+# -- Fix-Runde 1 -------------------------------------------------------------
+#
+# Sieben belegte Luecken in der letzten Schranke vor einer nicht zurueck-
+# holbaren Handlung: I1 (leerer Token), I2 (Statusvergleich nicht robust),
+# I3 (Status wird nicht zurueckgeschrieben), I4 (CAPTCHA-Erkennungsluecken),
+# I5 (Passwortfeld-Erkennungsluecken), I6 (Sondierung ausserhalb try) sowie
+# eine Waehler-Injektion ueber das name-Attribut.
+
+
+# I1 - Ein leerer Token darf nicht durchgehen, auch wenn Kennung und Token
+# beide leer sind und "zufaellig" zueinander passen. Die letzte Schranke darf
+# sich nicht auf die Schreibvalidierung stromaufwaerts (append_lauf) verlassen
+# - read_laeufe liest eine solche Zeile ungeprueft zurueck.
+def test_absenden_mit_leerer_kennung_und_leerem_token_wirft():
+    lauf = {**neuer_lauf("job-1"), "lauf_id": "", "token": ""}
+    with pytest.raises(BrowserError):
+        sende_ab(_WirftImmer(), lauf, "", "")
+
+
+def test_absenden_mit_nur_leerem_token_wirft():
+    lauf = neuer_lauf("job-1")
+    lauf["token"] = ""
+    with pytest.raises(BrowserError):
+        sende_ab(_WirftImmer(), {**lauf, "status": "wartet_auf_freigabe"}, lauf["lauf_id"], "")
+
+
+# I2 - Der Statusvergleich muss normalisiert und gegen die Positivliste
+# pruefen, nicht nur den einen verbotenen Wert "abgeschickt" ausschliessen.
+# Insbesondere verworfene und angehaltene Laeufe duerfen nie abgesendet
+# werden, selbst mit gueltigem Kennung/Token-Paar.
+@pytest.mark.parametrize(
+    "status",
+    ["Abgeschickt", "ABGESCHICKT", "abgeschickt ", "verworfen", "angehalten", "offen", ""],
+)
+def test_absenden_bei_nicht_absendbarem_status_wirft(status):
+    lauf = {**neuer_lauf("job-1"), "status": status}
+    with pytest.raises(BrowserError):
+        sende_ab(_WirftImmer(), lauf, lauf["lauf_id"], lauf["token"])
+
+
+# I3 - Nach einem erfolgreichen Klick muss sende_ab den Status im uebergebenen
+# Dict selbst auf "abgeschickt" setzen. Sonst haengt die Zusage "wird nie
+# wiederholt" an einem Aufrufer, den es noch gar nicht gibt.
+def test_absenden_setzt_status_zurueck_und_verhindert_zweiten_versuch():
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    seite = _FakePage()
+
+    sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"])
+
+    assert seite.knopf.geklickt is True
+    assert lauf["status"] == "abgeschickt"
+
+    with pytest.raises(BrowserError):
+        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"])
+
+
+# I4 - CAPTCHA-Erkennungsluecken: reCAPTCHA Enterprise, rein inline
+# eingebundenes reCAPTCHA v3 (kein sichtbares Widget, nur der JS-Aufruf) und
+# ein alleinstehendes hCaptcha-Widget mit Bindestrich in der Klasse.
+def test_recaptcha_enterprise_wird_erkannt():
+    with pytest.raises(CaptchaGefunden):
+        pruefe_hindernisse(
+            '<script src="https://www.google.com/recaptcha/enterprise.js?render=KEY"></script>'
+        )
+
+
+def test_recaptcha_v3_inline_wird_erkannt():
+    with pytest.raises(CaptchaGefunden):
+        pruefe_hindernisse("<script>grecaptcha.execute('KEY', {action: 'submit'});</script>")
+
+
+def test_h_captcha_widget_mit_bindestrich_wird_erkannt():
+    with pytest.raises(CaptchaGefunden):
+        pruefe_hindernisse('<div class="h-captcha" data-sitekey="x"></div>')
+
+
+def test_reiner_fliesstext_ueber_captcha_loest_nichts_aus():
+    """Gegenrichtung zu I4: Ein Datenschutzhinweis, der reCAPTCHA nur in
+    Prosa erwaehnt, ist kein Hindernis - es gibt keine tatsaechliche
+    Einbindung, die man ansehen oder umgehen muesste."""
+    pruefe_hindernisse(
+        "<p>Diese Seite verwendet zum Schutz vor Spam eine reCAPTCHA-Pruefung "
+        "von Google. Es gelten die Datenschutzbestimmungen von Google.</p>"
+    )
+
+
+# I5 - Passwortfeld-Erkennungsluecken: type ohne Anfuehrungszeichen und
+# Leerzeichen um das Gleichheitszeichen sind beide HTML-legal.
+def test_passwortfeld_ohne_anfuehrungszeichen_wird_erkannt():
+    with pytest.raises(AnmeldungNoetig):
+        pruefe_hindernisse('<form><input type=password name="pass"></form>')
+
+
+def test_passwortfeld_mit_leerzeichen_um_gleichheitszeichen_wird_erkannt():
+    with pytest.raises(AnmeldungNoetig):
+        pruefe_hindernisse('<form><input type = "password" name="pass"></form>')
+
+
+def test_reiner_fliesstext_ueber_passwort_loest_nichts_aus():
+    """Gegenrichtung zu I5: Blosser Fliesstext, der 'Passwort' erwaehnt, ist
+    kein Anmeldefeld - es gibt kein tatsaechliches Eingabefeld, ueber das man
+    sich anmelden koennte."""
+    pruefe_hindernisse("<p>Bitte waehlen Sie beim Registrieren ein sicheres Passwort.</p>")
+
+
+# I6 - Die Sondierung (#id vorhanden?) ist selbst ein Browserzugriff und muss
+# im try-Block liegen: Wirft sie, muss ein BrowserError daraus werden, keine
+# rohe Playwright-Ausnahme.
+def test_fehlschlagende_sondierung_wird_zu_browsererror():
+    feld = Feld(feld_id="first_name", name="first_name", label="", typ="text", pflicht=True, optionen=())
+    with pytest.raises(BrowserError):
+        fuelle_seite(_PageSondierungWirft(), [feld], {"first_name": "Ada"})
+
+
+# Waehler-Injektion ueber das name-Attribut - die Seite kontrolliert diesen
+# Wert. Unmaskiert liesse sich per name="x'], [name='account_password" aus
+# dem eigentlichen Selektor ausbrechen und ein zweites Feld (z.B. ein
+# Passwortfeld) mittreffen.
+def test_name_attribut_wird_fuer_den_waehler_escaped():
+    boesartiger_name = "x'], [name='account_password"
+    feld = Feld(
+        feld_id="feld1",
+        name=boesartiger_name,
+        label="",
+        typ="text",
+        pflicht=False,
+        optionen=(),
+    )
+    seite = _AufzeichnendePage()
+
+    fuelle_seite(seite, [feld], {"feld1": "wert"})
+
+    assert len(seite.aufrufe) == 1
+    art, waehler, wert = seite.aufrufe[0]
+    assert art == "fill"
+    assert wert == "wert"
+    # Der escapte Wähler bleibt EIN Attributselektor: kein unmaskiertes
+    # "'], [name='" kommt darin vor, das den Selektor aufspalten wuerde.
+    assert "'], [name='" not in waehler
+    assert waehler == "[name='x\\'], [name=\\'account_password']"
+
+
+# Zusatzfund waehrend der Umsetzung: dieselbe Injektionsklasse steckte auch
+# in der Sondierung `#{feld_id}` - feld_id stammt ebenso aus Seiteninhalt
+# (id- oder name-Attribut, felder.py) wie der name-Wert. Ein Komma im
+# id-Attribut waere als Selektor-Listentrenner gelesen worden. Behoben mit
+# derselben Wähler-Form und Maskierung wie beim name-Attribut.
+def test_id_wert_wird_fuer_die_sondierung_escaped():
+    boesartige_id = "foo', [name='account_password"
+    feld = Feld(
+        feld_id=boesartige_id,
+        name="first_name",
+        label="",
+        typ="text",
+        pflicht=False,
+        optionen=(),
+    )
+    seite = _SondierungAufzeichnendePage()
+
+    fuelle_seite(seite, [feld], {boesartige_id: "wert"})
+
+    assert len(seite.sondierte) == 1
+    sondierter_waehler = seite.sondierte[0]
+    assert "'], [name='" not in sondierter_waehler
+    assert sondierter_waehler == "[id='foo\\', [name=\\'account_password']"

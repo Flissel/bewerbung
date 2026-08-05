@@ -73,3 +73,26 @@ def test_falsche_lauf_id_wirft():
     lauf = neuer_lauf("job-1")
     with pytest.raises(LaufError):
         pruefe_token(lauf, "anderer-lauf", lauf["token"])
+
+
+def test_leerer_token_wird_abgelehnt_selbst_wenn_beide_seiten_leer_sind():
+    """Die letzte Schranke darf sich nicht auf die Schreibvalidierung
+    stromaufwaerts (append_lauf) verlassen: read_laeufe liest eine Zeile mit
+    leeren Pflichtfeldern ungeprueft zurueck, und "" == "" sowie
+    secrets.compare_digest("", "") sind beide wahr."""
+    lauf = {**neuer_lauf("job-1"), "lauf_id": "", "token": ""}
+    with pytest.raises(LaufError):
+        pruefe_token(lauf, "", "")
+
+
+def test_leerer_token_bei_gueltiger_lauf_id_wird_abgelehnt():
+    lauf = neuer_lauf("job-1")
+    lauf["token"] = ""
+    with pytest.raises(LaufError):
+        pruefe_token(lauf, lauf["lauf_id"], "")
+
+
+def test_leere_lauf_id_bei_gueltigem_token_wird_abgelehnt():
+    lauf = neuer_lauf("job-1")
+    with pytest.raises(LaufError):
+        pruefe_token(lauf, "", lauf["token"])
