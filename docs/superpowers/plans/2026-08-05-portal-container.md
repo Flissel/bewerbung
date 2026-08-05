@@ -76,7 +76,10 @@
 `tests/test_portal_felder.py`:
 
 ```python
+import dataclasses
 from pathlib import Path
+
+import pytest
 
 from bewerbung.portal.felder import Feld, felder_aus_html
 
@@ -113,7 +116,7 @@ def test_felder_in_script_werden_nicht_gelesen():
 
 def test_feld_ist_eingefroren():
     feld = Feld("a", "a", "A", "text", False, ())
-    with __import__("pytest").raises(Exception):
+    with pytest.raises(dataclasses.FrozenInstanceError):
         feld.label = "anders"  # type: ignore[misc]
 ```
 
@@ -165,7 +168,7 @@ class _FormularLeser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.felder: list[Feld] = []
-        self._labels: dict[str, str] = {}
+        self.labels: dict[str, str] = {}
         self._label_fuer: str | None = None
         self._label_text: list[str] = []
         self._suppress = 0
@@ -213,7 +216,7 @@ class _FormularLeser(HTMLParser):
             return
         if tag == "label" and self._label_fuer is not None:
             text = " ".join("".join(self._label_text).split())
-            self._labels[self._label_fuer] = text.rstrip(" *").strip()
+            self.labels[self._label_fuer] = text.rstrip(" *").strip()
             self._label_fuer = None
         elif tag == "option" and self._option_text is not None:
             self._optionen.append(" ".join("".join(self._option_text).split()))
@@ -250,7 +253,7 @@ def felder_aus_html(raw: str) -> list[Feld]:
         Feld(
             feld_id=f.feld_id,
             name=f.name,
-            label=leser._labels.get(f.feld_id, ""),
+            label=leser.labels.get(f.feld_id, ""),
             typ=f.typ,
             pflicht=f.pflicht,
             optionen=f.optionen,
@@ -1975,6 +1978,8 @@ git add container .gitignore && git commit -m "feat: Container fuer den Portalwe
 ### Task 9: Anbindung an CLI und Historie
 
 **Files:**
+- Modify: `src/bewerbung/store.py` (`append_application` trägt ein optionales `lauf_id`)
+- Modify: `tests/test_applications.py` (Test dafür)
 - Create: `src/bewerbung/portal/dienst.py`
 - Modify: `src/bewerbung/cli.py` (neue Unterbefehle `portal-paket` und `portal-import`)
 - Create: `tests/test_portal_dienst.py`
@@ -1983,6 +1988,71 @@ git add container .gitignore && git commit -m "feat: Container fuer den Portalwe
 **Interfaces:**
 - Consumes: alles aus Task 1 bis 8
 - Produces: `uebernimm_laeufe(laeufe_pfad: Path, historie_pfad: Path, jobs: dict[str, dict]) -> list[dict]` in `dienst.py`; CLI-Unterbefehle `bewerbung portal-paket` und `bewerbung portal-import`
+
+- [ ] **Step 0a: Test für das neue Feld in der Historie schreiben**
+
+An `tests/test_applications.py` anhängen:
+
+```python
+def test_lauf_id_wird_uebernommen(tmp_path):
+    """Der Rueckimport aus dem Container braucht einen echten Schluessel fuer
+    die Doppelerkennung. Das Freitextfeld notiz dafuer zu missbrauchen waere
+    zerbrechlich: Der Nutzer pflegt die Datei auch von Hand."""
+    pfad = tmp_path / "applications.jsonl"
+    eintrag = append_application(
+        pfad,
+        {
+            "job_id": "j1",
+            "firma": "ADAC",
+            "rolle": "R",
+            "kanal": "portal",
+            "versendet_am": "2026-08-05",
+            "lauf_id": "abc123",
+        },
+    )
+    assert eintrag["lauf_id"] == "abc123"
+    assert read_applications(pfad)[0]["lauf_id"] == "abc123"
+
+
+def test_lauf_id_ist_optional(tmp_path):
+    eintrag = append_application(
+        tmp_path / "applications.jsonl",
+        {
+            "job_id": "j1",
+            "firma": "ADAC",
+            "rolle": "R",
+            "kanal": "email",
+            "versendet_am": "2026-08-05",
+        },
+    )
+    assert eintrag["lauf_id"] == ""
+```
+
+- [ ] **Step 0b: Test laufen lassen, Fehlschlag prüfen**
+
+```bash
+cd /c/Users/User/Documents/Code/bewerbung && uv run pytest tests/test_applications.py -v -k lauf_id
+```
+
+Erwartet: FAIL mit `KeyError: 'lauf_id'`
+
+- [ ] **Step 0c: `store.append_application` erweitern**
+
+In `src/bewerbung/store.py` im `datensatz`-Dict eine Zeile ergänzen, nach `"notiz"`:
+
+```python
+        "lauf_id": (eintrag.get("lauf_id") or "").strip(),
+```
+
+Kein Pflichtfeld: Bewerbungen per E-Mail und von Hand haben keinen Lauf.
+
+- [ ] **Step 0d: Tests laufen lassen**
+
+```bash
+cd /c/Users/User/Documents/Code/bewerbung && uv run pytest tests/test_applications.py -v
+```
+
+Erwartet: PASS, alle bisherigen plus die zwei neuen
 
 - [ ] **Step 1: Den fehlschlagenden Test schreiben**
 
@@ -2076,17 +2146,19 @@ def uebernimm_laeufe(
     Uebernommen wird nur, was den Status 'abgeschickt' traegt. Ein Lauf, der
     schon in der Historie steht, wird uebersprungen - der Import darf
     mehrfach laufen, ohne Doppeleintraege zu erzeugen."""
-    bereits = {e.get("notiz", "") for e in read_applications(historie_pfad)}
+    bereits = {
+        e["lauf_id"] for e in read_applications(historie_pfad) if e.get("lauf_id")
+    }
     geschrieben: list[dict] = []
 
     for lauf in read_laeufe(laeufe_pfad):
         if lauf.get("status") != "abgeschickt":
             continue
+        lauf_id = lauf.get("lauf_id", "")
+        if not lauf_id or lauf_id in bereits:
+            continue
         job = jobs.get(lauf.get("job_id", ""))
         if not job:
-            continue
-        marke = f"lauf:{lauf.get('lauf_id', '')}"
-        if marke in bereits:
             continue
 
         eintrag = append_application(
@@ -2097,10 +2169,10 @@ def uebernimm_laeufe(
                 "rolle": job.get("rolle", ""),
                 "kanal": "portal",
                 "versendet_am": str(lauf.get("beendet", "") or date.today().isoformat())[:10],
-                "notiz": marke,
+                "lauf_id": lauf_id,
             },
         )
-        bereits.add(marke)
+        bereits.add(lauf_id)
         geschrieben.append(eintrag)
 
     return geschrieben
@@ -2207,7 +2279,7 @@ Erwartet: alle Tests grün, davon rund 60 neue
 - [ ] **Step 8: Committen**
 
 ```bash
-git add src/bewerbung/portal/dienst.py src/bewerbung/cli.py tests/test_portal_dienst.py .claude/skills/bewerben/SKILL.md && git commit -m "feat: Portalweg an CLI und Bewerbungshistorie angebunden"
+git add src/bewerbung/store.py src/bewerbung/portal/dienst.py src/bewerbung/cli.py tests/test_applications.py tests/test_portal_dienst.py .claude/skills/bewerben/SKILL.md && git commit -m "feat: Portalweg an CLI und Bewerbungshistorie angebunden"
 ```
 
 - [ ] **Step 9: Claim abschließen**
