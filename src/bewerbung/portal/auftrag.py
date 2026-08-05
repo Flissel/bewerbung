@@ -64,7 +64,9 @@ def schnuere_auftrag(
 
 
 def lies_auftrag(ordner: Path) -> dict:
-    """Liest ein Paket und macht die Dateipfade wieder absolut."""
+    """Liest ein Paket und macht die Dateipfade wieder absolut.
+
+    Prüft, dass alle Dateipfade innerhalb des Paketordners liegen."""
     pfad = Path(ordner) / "auftrag.json"
     try:
         daten = json.loads(pfad.read_text(encoding="utf-8"))
@@ -74,8 +76,28 @@ def lies_auftrag(ordner: Path) -> dict:
     if not isinstance(daten, dict) or "werte" not in daten:
         raise AuftragError(f"Auftrag unvollstaendig: {pfad}")
 
+    # Resolv den Paketordner einmal fuer die Validierung
+    ordner_resolved = Path(ordner).resolve()
+
     for feld in _DATEIFELDER:
         name = daten["werte"].get(feld)
         if name:
-            daten["werte"][feld] = str(Path(ordner) / name)
+            name_path = Path(name)
+
+            # Pruefe, dass der Pfad relativ ist
+            if name_path.is_absolute():
+                raise AuftragError(f"{feld} darf nicht absolut sein: {name}")
+
+            # Konstruiere den vollen Pfad und resolv ihn
+            full_path = (Path(ordner) / name).resolve()
+
+            # Pruefe, dass der Pfad innerhalb des Paketordners liegt
+            try:
+                if not full_path.is_relative_to(ordner_resolved):
+                    raise AuftragError(f"{feld} fuehrt ausserhalb des Pakets: {name}")
+            except ValueError:
+                # Unterschiedliche Drives auf Windows
+                raise AuftragError(f"{feld} fuehrt ausserhalb des Pakets: {name}")
+
+            daten["werte"][feld] = str(full_path)
     return daten

@@ -59,3 +59,34 @@ def test_lies_auftrag_macht_pfade_wieder_absolut(tmp_path):
 def test_lies_auftrag_ohne_datei_wirft(tmp_path):
     with pytest.raises(AuftragError):
         lies_auftrag(tmp_path)
+
+
+def test_pfadtraversal_mit_relativem_ausbruch(tmp_path):
+    """Relativer Ausbruch ../ wird abgewiesen."""
+    ordner = schnuere_auftrag(
+        tmp_path / "raus", "job-1", "ADAC", "AI Engineer", "https://example.org/x", paket(tmp_path)
+    )
+    # Manipuliere die auftrag.json
+    daten_dict = json.loads((ordner / "auftrag.json").read_text(encoding="utf-8"))
+    daten_dict["werte"]["lebenslauf_datei"] = "../../geheim.pdf"
+    (ordner / "auftrag.json").write_text(json.dumps(daten_dict, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(AuftragError):
+        lies_auftrag(ordner)
+
+
+def test_pfadtraversal_mit_absolutem_pfad(tmp_path):
+    """Absoluter Pfad wird abgewiesen."""
+    ordner = schnuere_auftrag(
+        tmp_path / "raus", "job-1", "ADAC", "AI Engineer", "https://example.org/x", paket(tmp_path)
+    )
+    # Manipuliere die auftrag.json mit einem absoluten Pfad
+    daten_dict = json.loads((ordner / "auftrag.json").read_text(encoding="utf-8"))
+    # Erstelle eine Datei ausserhalb des Pakets
+    geheim = tmp_path / "geheim.pdf"
+    geheim.write_bytes(b"%PDF-1.4 geheim")
+    daten_dict["werte"]["lebenslauf_datei"] = str(geheim)
+    (ordner / "auftrag.json").write_text(json.dumps(daten_dict, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(AuftragError):
+        lies_auftrag(ordner)
