@@ -25,6 +25,25 @@ _CAPTCHA = re.compile(
     re.IGNORECASE,
 )
 
+# <script>- und <style>-Bloecke werden vor dem Passwort-Fallback-Regex
+# entfernt: sonst wuerde ein <input type=password> als reiner JS-String
+# (z.B. Template-Code, der HTML zusammenbaut) faelschlich als echtes
+# Feld gelten. felder_aus_html() ignoriert solche Bloecke bereits von
+# selbst (siehe felder.py, _UEBERSPRINGEN) - der Fallback-Regex braucht
+# dieselbe Ausnahme von Hand.
+_SCRIPT_ODER_STYLE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+
+# Fallback fuer Passwortfelder, die felder_aus_html() nicht sieht: der
+# Parser verwirft in _merke() jedes Feld ganz ohne id UND ohne name
+# (felder.py) - z.B. SPA-Logins, die nur ueber placeholder/class/
+# autocomplete identifiziert werden. Toleriert dieselben Schreibweisen wie
+# der Parser (mit/ohne Anfuehrungszeichen, Leerzeichen um "="), damit hier
+# nicht dieselbe Luecke wie beim entfernten _PASSWORTFELD-Regex entsteht.
+_PASSWORT_OHNE_STRUKTUR = re.compile(
+    r"<input\b[^>]*\btype\s*=\s*(['\"]?)password\1(?=[\s/>])",
+    re.IGNORECASE,
+)
+
 # Status, bei dem sende_ab tatsaechlich klicken darf. Alles andere - auch
 # unbekannte, gross-/kleingeschriebene oder umlaufende Werte - blockiert.
 _ABSENDBEREIT = "wartet_auf_freigabe"
@@ -62,13 +81,25 @@ def pruefe_hindernisse(html: str) -> None:
     Aussagen der Seite darueber, wer hier handeln soll."""
     if _CAPTCHA.search(html):
         raise CaptchaGefunden("Die Seite verlangt ein CAPTCHA. Bitte von Hand fortsetzen.")
-    # Passwortfeld-Erkennung laeuft ueber den echten HTML-Parser aus Task 1
-    # statt ueber einen eigenen Regex: `type=password` ohne Anfuehrungszeichen
-    # und `type = "password"` mit Leerzeichen um das Gleichheitszeichen sind
-    # beide HTML-legal, und felder_aus_html() normalisiert beide Schreib-
-    # weisen bereits fuer die Feldererkennung in Task 1/3 - ein zweiter,
-    # eigener Regex haette diese Faelle sonst erneut verfehlen koennen.
-    if any(feld.typ == "password" for feld in felder_aus_html(html)):
+
+    # Zwei sich ergaenzende Wege, kein Entweder-Oder:
+    #
+    # 1. Der echte HTML-Parser aus Task 1 (felder_aus_html): erkennt
+    #    Passwortfelder mit id oder name zuverlaessig, samt aller
+    #    Anfuehrungszeichen-/Leerzeichen-Varianten (`type=password`,
+    #    `type = "password"`, ...).
+    # 2. Ein toleranter Fallback-Regex fuer Passwortfelder OHNE id UND
+    #    OHNE name: der Parser verwirft diese in _merke() komplett (siehe
+    #    felder.py), obwohl sie in freier Wildbahn haeufig sind - SPA-
+    #    Logins mit nur placeholder, React-artige controlled inputs mit
+    #    nur class, oder Felder, die nur ueber
+    #    autocomplete="current-password" erkennbar sind. Der Regex laeuft
+    #    auf script-/style-bereinigtem HTML, damit ein Passwortfeld, das
+    #    nur als JS-String vorkommt, weiterhin NICHT auslöst.
+    ueber_parser = any(feld.typ == "password" for feld in felder_aus_html(html))
+    ueber_fallback = bool(_PASSWORT_OHNE_STRUKTUR.search(_SCRIPT_ODER_STYLE.sub("", html)))
+
+    if ueber_parser or ueber_fallback:
         raise AnmeldungNoetig(
             "Die Seite verlangt eine Anmeldung. Bitte die Sitzung ueber noVNC erneuern."
         )
@@ -128,8 +159,8 @@ def sende_ab(page, lauf: dict, lauf_id: str, token: str) -> None:
     verglichen (getrimmt, kleingeschrieben), damit weder Gross-/Klein-
     schreibung noch umlaufende Leerzeichen die Sperre umgehen - und absend-
     bar ist ausschliesslich der Status `wartet_auf_freigabe`: jeder andere
-    Wert (`offen`, `verworfen`, `angehalten`, Tippfehler, `None`, ...)
-    blockiert ebenso wie `abgeschickt`."""
+    Wert (`offen`, `verworfen`, `angehalten`, `ungewiss`, Tippfehler, `None`,
+    ...) blockiert ebenso wie `abgeschickt`."""
     status = str(lauf.get("status") or "").strip().casefold()
     if status == "abgeschickt":
         raise BrowserError(f"Lauf {lauf.get('lauf_id')} wurde bereits abgeschickt")
@@ -142,10 +173,33 @@ def sende_ab(page, lauf: dict, lauf_id: str, token: str) -> None:
     except LaufError as fehler:
         raise BrowserError(str(fehler)) from fehler
 
-    knopf = page.query_selector("button[type=submit], input[type=submit]")
+    try:
+        # Die Suche nach dem Knopf ist eine Sondierung wie in fuelle_seite
+        # (I6-Zwilling): Wirft sie, ist klar, dass nichts geklickt wurde -
+        # keine rohe Playwright-Ausnahme darf hier entkommen, aber der
+        # Lauf bleibt absendbar fuer einen erneuten Versuch.
+        knopf = page.query_selector("button[type=submit], input[type=submit]")
+    except Exception as fehler:
+        raise BrowserError(f"Suche nach dem Absenden-Knopf fehlgeschlagen: {fehler}") from fehler
     if knopf is None:
         raise BrowserError("Kein Absenden-Knopf gefunden")
-    knopf.click()
+
+    try:
+        knopf.click()
+    except Exception as fehler:
+        # Anders als bei der Knopfsuche ist hier unklar, ob der Klick schon
+        # durchging: click() wirft typischerweise gerade WEIL die Seite
+        # waehrenddessen navigiert - der Klick kann also bereits abgesetzt
+        # sein. Ein zweiter Versuch waere die gefaehrlichere Wette
+        # (Doppeleinreichung), deshalb wird nicht "abgeschickt" behauptet
+        # und auch nicht stillschweigend wieder freigegeben, sondern
+        # "ungewiss" - nicht absendbar, wie "abgeschickt". Der Mensch muss
+        # von Hand nachsehen, ob die Bewerbung ankam.
+        lauf["status"] = "ungewiss"
+        raise BrowserError(
+            f"Absenden von Lauf {lauf.get('lauf_id')} unklar - bitte von Hand pruefen: {fehler}"
+        ) from fehler
+
     # Ohne diese Zeile haengt die Zusage "wird nie wiederholt" an einem
     # Aufrufer, der den Status selbst zurueckschreibt - das darf nicht sein,
     # sende_ab ist die letzte Schranke und muss den Lauf selbst als

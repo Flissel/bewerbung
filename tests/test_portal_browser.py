@@ -97,6 +97,32 @@ class _SondierungAufzeichnendePage:
         pass
 
 
+class _KnopfWirftBeimKlick:
+    """Der Knopf wird gefunden, aber click() wirft - so wie ein echter
+    Playwright-Fehler, wenn die Seite waehrend des Klicks navigiert. Zaehlt
+    mit, wie oft tatsaechlich geklickt wurde."""
+
+    def __init__(self):
+        self.klicks = 0
+
+    def click(self):
+        self.klicks += 1
+        raise RuntimeError("Navigation unterbrach den Klick")
+
+
+class _PageMitKnopf:
+    """Liefert fuer den Absenden-Selektor immer denselben (ggf. werfenden)
+    Knopf."""
+
+    def __init__(self, knopf):
+        self._knopf = knopf
+
+    def query_selector(self, selector):
+        if selector == "button[type=submit], input[type=submit]":
+            return self._knopf
+        return None
+
+
 def test_captcha_wird_erkannt():
     """Wird nie geloest. Ein CAPTCHA ist die ausdrueckliche Aussage der Seite,
     dass hier ein Mensch handeln soll."""
@@ -241,6 +267,75 @@ def test_reiner_fliesstext_ueber_passwort_loest_nichts_aus():
     kein Anmeldefeld - es gibt kein tatsaechliches Eingabefeld, ueber das man
     sich anmelden koennte."""
     pruefe_hindernisse("<p>Bitte waehlen Sie beim Registrieren ein sicheres Passwort.</p>")
+
+
+# -- Fix-Runde 2 --------------------------------------------------------------
+#
+# 1 (Critical) - felder_aus_html() verwirft jedes Feld ganz ohne id UND ohne
+# name (felder.py, _merke). Der Fallback-Regex faengt genau diese Faelle auf,
+# ohne die in Fix-Runde 1 gewonnene Eigenschaft zu verlieren, dass ein
+# Passwortfeld als reiner <script>-String nicht auslöst.
+@pytest.mark.parametrize(
+    "html",
+    [
+        # SPA-Login: nur placeholder, kein id/name.
+        '<form><input type="password" placeholder="Passwort"></form>',
+        # React-artiger controlled input: nur class, kein id/name.
+        '<form><input type="password" class="MuiInputBase-input css-abc123"></form>',
+        # Nur ueber autocomplete als Passwortfeld erkennbar, kein id/name.
+        '<form><input type="password" autocomplete="current-password"></form>',
+    ],
+)
+def test_passwortfeld_ohne_id_und_name_wird_erkannt(html):
+    with pytest.raises(AnmeldungNoetig):
+        pruefe_hindernisse(html)
+
+
+def test_passwortfeld_in_script_string_loest_weiterhin_nicht_aus():
+    """Muss aus Fix-Runde 1 erhalten bleiben: ein Passwortfeld, das nur als
+    JS-String innerhalb eines <script>-Blocks vorkommt (z.B. Template-Code),
+    ist kein echtes Feld auf der Seite. Weder felder_aus_html() noch der
+    neue Fallback-Regex duerfen darauf anspringen."""
+    html = "<script>document.write('<input type=\"password\" name=\"pw\">');</script>"
+    pruefe_hindernisse(html)
+
+
+# 3 (Important) - dieselbe Sondierung wie I6, nur in sende_ab statt
+# fuelle_seite: page.query_selector() fuer den Absenden-Knopf lag ausserhalb
+# jedes try. Wirft sie, muss ein BrowserError daraus werden, keine rohe
+# Playwright-Ausnahme - und der Lauf bleibt absendbar, weil klar ist, dass
+# noch nichts geklickt wurde.
+def test_werfende_knopfsuche_in_sende_ab_wird_zu_browsererror():
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    with pytest.raises(BrowserError):
+        sende_ab(_PageSondierungWirft(), lauf, lauf["lauf_id"], lauf["token"])
+    assert lauf["status"] == "wartet_auf_freigabe"
+
+
+# 2 (Important) - click() wirft haeufig gerade WEIL die Seite waehrenddessen
+# navigiert. Der Klick kann also bereits abgesetzt sein - "wird nie
+# wiederholt" darf sich in diesem Fall nicht auf "war schon abgeschickt"
+# verlassen (das waere falsch behauptet) und auch nicht stillschweigend
+# wieder freigeben (das waere die Doppeleinreichung, gegen die I3 existiert).
+# Der neue Status "ungewiss" haelt die Mitte: nicht absendbar, aber auch
+# nicht als abgeschickt behauptet.
+def test_click_wirft_setzt_ungewiss_und_verhindert_wiederholung():
+    lauf = {**neuer_lauf("job-1"), "status": "wartet_auf_freigabe"}
+    knopf = _KnopfWirftBeimKlick()
+    seite = _PageMitKnopf(knopf)
+
+    with pytest.raises(BrowserError):
+        sende_ab(seite, lauf, lauf["lauf_id"], lauf["token"])
+
+    assert knopf.klicks == 1
+    assert lauf["status"] == "ungewiss"
+
+    # Ein zweiter Versuch darf den Browser gar nicht mehr anfassen - die
+    # Statuspruefung muss vorher blocken, _WirftImmer beweist das.
+    with pytest.raises(BrowserError):
+        sende_ab(_WirftImmer(), lauf, lauf["lauf_id"], lauf["token"])
+
+    assert knopf.klicks == 1
 
 
 # I6 - Die Sondierung (#id vorhanden?) ist selbst ein Browserzugriff und muss

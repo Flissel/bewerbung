@@ -96,3 +96,14 @@ def test_leere_lauf_id_bei_gueltigem_token_wird_abgelehnt():
     lauf = neuer_lauf("job-1")
     with pytest.raises(LaufError):
         pruefe_token(lauf, "", lauf["token"])
+
+
+def test_status_ungewiss_ist_gueltig(tmp_path):
+    """Fix-Runde 2: browser.sende_ab schreibt "ungewiss", wenn der
+    Absenden-Klick warf und unklar ist, ob er durchging. append_lauf muss
+    diesen Status wie jeden anderen gueltigen akzeptieren."""
+    pfad = tmp_path / "laeufe.jsonl"
+    append_lauf(pfad, {**neuer_lauf("job-1"), "status": "ungewiss"})
+    gelesen = read_laeufe(pfad)
+    assert len(gelesen) == 1
+    assert gelesen[0]["status"] == "ungewiss"

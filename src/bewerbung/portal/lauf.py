@@ -13,7 +13,12 @@ import secrets
 from datetime import datetime
 from pathlib import Path
 
-_STATUS = ("offen", "wartet_auf_freigabe", "abgeschickt", "verworfen", "angehalten")
+# "ungewiss": der Absenden-Klick warf eine Ausnahme, nachdem der Knopf schon
+# gefunden war - z.B. weil die Seite waehrenddessen navigierte. Ob die
+# Bewerbung ankam, ist dann nicht bekannt. Wie "abgeschickt" nicht absendbar:
+# ein zweiter Versuch waere die gefaehrlichere Wette. Der Mensch muss von
+# Hand nachsehen (browser.sende_ab).
+_STATUS = ("offen", "wartet_auf_freigabe", "abgeschickt", "verworfen", "angehalten", "ungewiss")
 _PFLICHTFELDER = ("lauf_id", "job_id", "token", "status", "gestartet")
 
 
