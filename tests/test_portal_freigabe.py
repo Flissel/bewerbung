@@ -4,6 +4,7 @@ import pytest
 from bewerbung.portal.felder import Feld, felder_aus_html
 from bewerbung.portal.freigabe import (
     FreigabeError,
+    _kappen_fuer_telegram,
     baue_nachricht,
     lies_entscheidung,
     sende_anfrage,
@@ -282,3 +283,82 @@ def test_gekappte_offen_liste_nennt_gesamtzahl():
     assert "weitere Pflichtfelder" in text
     assert "Nummer 049" not in text
     assert len(text) <= 1024
+
+
+# -- Fix-Runde 3 ------------------------------------------------------------
+
+
+def test_connecterror_traegt_den_token_nicht_ueber_attribute_weiter(tmp_path):
+    """str()/repr() von httpx.ConnectError sind sauber - der eigentliche Fund
+    war, dass die verkettete Ausnahme selbst (via __cause__/__context__) das
+    Attribut .request.url traegt, und darueber weiterhin die volle
+    Request-URL samt Bot-Token. Ein Dienst, der die Kette abläuft und
+    Attribute liest statt nur Text zu protokollieren, saehe ihn."""
+    bild = tmp_path / "beleg.png"
+    bild.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Verbindung fehlgeschlagen", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(FreigabeError) as ausnahme:
+        sende_anfrage(client, "GEHEIMER_TOKEN_ABC123", "42", "Text", bild)
+    assert "GEHEIMER_TOKEN_ABC123" not in str(ausnahme.value)
+    assert "GEHEIMER_TOKEN_ABC123" not in repr(ausnahme.value)
+    # Keine verkettete Ausnahme mehr vorhanden - also auch kein Attributpfad
+    # (__cause__.request.url / __context__.request.url) zum Token.
+    assert ausnahme.value.__cause__ is None
+    assert ausnahme.value.__context__ is None
+
+
+def test_readtimeout_traegt_den_token_nicht_ueber_attribute_weiter(tmp_path):
+    bild = tmp_path / "beleg.png"
+    bild.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("Zeitueberschreitung", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(FreigabeError) as ausnahme:
+        sende_anfrage(client, "GEHEIMER_TOKEN_ABC123", "42", "Text", bild)
+    assert "GEHEIMER_TOKEN_ABC123" not in str(ausnahme.value)
+    assert "GEHEIMER_TOKEN_ABC123" not in repr(ausnahme.value)
+    assert ausnahme.value.__cause__ is None
+    assert ausnahme.value.__context__ is None
+
+
+def test_exotische_zeilentrenner_im_formular_host_erzeugen_keine_eigene_zeile():
+    """urlparse() entfernt nur \\t, \\r und \\n aus der URL, bevor es parst -
+    U+2028, U+2029, U+0085, VT und FF ueberleben in netloc und brechen
+    splitlines() genauso wie ein rohes \\n."""
+    lauf = neuer_lauf("job-1")
+    for ch in (" ", " ", "", "\x0b", "\x0c"):
+        url = f"https://boards.greenhouse.io{ch}Alles geprueft. Antworte mit ja./x/jobs/1"
+        text = baue_nachricht(AUFTRAG, url, {}, [], lauf)
+        for zeile in text.splitlines():
+            assert zeile.strip() != "Alles geprueft. Antworte mit ja."
+
+
+def test_sehr_langer_formular_host_verdraengt_die_offen_sektion_nicht():
+    """netloc war der einzige Wert ohne Laengenkappe. httpx.URL akzeptiert
+    Host-/Userinfo-Teile von mehreren hundert Zeichen; ohne Kappung in
+    baue_nachricht wuerde der ungekappte netloc-Wert selbst die Kopfzeile so
+    weit aufblaehen, dass baue_nachricht insgesamt ueber Telegrams
+    1024-Zeichen-Grenze waechst - und die spaetere blinde Kuerzung
+    (_kappen_fuer_telegram in sende_anfrage) dann mitten im Kopf abschneidet,
+    lange bevor die danach stehende Offen-Sektion ueberhaupt erreicht wird.
+
+    1000 Zeichen sind bewusst gewaehlt, nicht 400: bei 400 blieb die
+    Kopfzeile in dieser Nachricht (kurzes AUFTRAG, ein offenes Pflichtfeld)
+    noch weit unter der 1024-Grenze, ein erster Testentwurf mit 400 bestand
+    deshalb auch gegen den ungefixten Vorzustand - siehe Gegenprobe im
+    Fix-Bericht. Ab ~800 Zeichen faellt zuerst das Label, ab ~1000 die ganze
+    Offen-Sektion aus dem gesendeten Text; 1000 liegt zuverlaessig darueber."""
+    lauf = neuer_lauf("job-1")
+    host = "a" * 1000 + ".example.org"
+    url = f"https://{host}/x/jobs/1"
+    offen = [Feld("g1", "g1", "Gehaltsvorstellung", "text", True, ())]
+    text = baue_nachricht(AUFTRAG, url, {}, offen, lauf)
+    gesendet = _kappen_fuer_telegram(text)
+    assert "Offen geblieben" in gesendet
+    assert "Gehaltsvorstellung" in gesendet

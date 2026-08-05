@@ -116,7 +116,14 @@ def baue_nachricht(
         "Bewerbung bereit zum Absenden",
         f"Firma: {_sichern(auftrag.get('firma', ''), 200)}",
         f"Rolle: {_sichern(auftrag.get('rolle', ''), 200)}",
-        f"Formular: {urlparse(formular_url).netloc}",
+        # urlparse() entfernt nur \t, \r und \n aus der URL, bevor es
+        # parst - U+2028, U+2029, U+0085, VT und FF ueberleben in netloc und
+        # brechen splitlines() genauso wie ein rohes \n. netloc ist ausserdem
+        # der einzige Wert ganz ohne Laengenkappe: httpx.URL akzeptiert
+        # Host-/Userinfo-Teile von mehreren hundert Zeichen, was allein durch
+        # _kappen_fuer_telegram in sende_anfrage spaeter die Offen-Sektion
+        # verdraengen kann. _sichern() schliesst beides.
+        f"Formular: {_sichern(urlparse(formular_url).netloc, 120)}",
         f"Lauf: {_sichern(lauf.get('lauf_id', ''), 200)}",
     ]
     fuss = ["", "Antworte mit ja zum Absenden oder nein zum Verwerfen."]
@@ -155,6 +162,7 @@ def sende_anfrage(
     """Schickt Screenshot und Text an den Telegram-Chat."""
     url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
     status_bei_fehler: int | None = None
+    netzwerkfehler: str | None = None
     try:
         with Path(screenshot).open("rb") as bild:
             antwort = client.post(
@@ -177,13 +185,29 @@ def sende_anfrage(
         # trotzdem sehen. Nur ausserhalb jeder except-Klausel bleibt
         # __context__ tatsaechlich None.
         status_bei_fehler = fehler.response.status_code
-    except (httpx.HTTPError, OSError) as fehler:
+    except httpx.HTTPError as fehler:
+        # Netzwerkfehler (ConnectError, ReadTimeout, ConnectTimeout, ...):
+        # str()/repr() sind hier zwar sauber, aber das Attribut .request.url
+        # traegt weiterhin die volle Request-URL - und damit den Bot-Token -
+        # auch wenn nichts davon in der Textdarstellung auftaucht. Deshalb
+        # gilt dieselbe Regel wie im HTTPStatusError-Zweig: nur der
+        # Ausnahmetyp wird gemerkt (kein Interpolieren von {fehler}, keine
+        # Verkettung), und geworfen wird erst ausserhalb jeder except-Klausel
+        # - sonst traegen __cause__/__context__ die Ausnahme samt
+        # .request.url weiter.
+        netzwerkfehler = type(fehler).__name__
+    except OSError as fehler:
+        # Kein Telegram-Request beteiligt (z.B. die Screenshot-Datei laesst
+        # sich nicht oeffnen) - kein .request-Attribut, keine URL, kein
+        # Token. str(fehler) darf hier stehen bleiben.
         raise FreigabeError(f"Freigabe-Anfrage nicht zugestellt: {fehler}") from fehler
     if status_bei_fehler is not None:
         raise FreigabeError(
             f"Freigabe-Anfrage nicht zugestellt: Telegram antwortete mit Status "
             f"{status_bei_fehler}"
         )
+    if netzwerkfehler is not None:
+        raise FreigabeError(f"Freigabe-Anfrage nicht zugestellt: {netzwerkfehler}")
 
 
 def lies_entscheidung(antwort: str) -> bool | None:
