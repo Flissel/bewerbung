@@ -8,7 +8,11 @@ from pathlib import Path
 import httpx
 import yaml
 
+from . import profil
 from .filter import split
+from .formular import felder_fuer
+from .portal.auftrag import schnuere_auftrag
+from .portal.dienst import uebernimm_laeufe
 from .report import weekly
 from .sources import fetch_all
 from .store import (
@@ -132,6 +136,29 @@ def cmd_notiere(args) -> int:
     return 0
 
 
+def cmd_portal_paket(args) -> int:
+    """Schnuert ein Auftragspaket fuer den Container."""
+    daten = profil.load(Path(args.profil))
+    ordner = schnuere_auftrag(
+        Path(args.ziel),
+        args.job_id,
+        args.firma,
+        args.rolle,
+        args.url,
+        felder_fuer(daten, Path(args.lebenslauf), Path(args.anschreiben)),
+    )
+    print(f"Paket geschnuert: {ordner}")
+    return 0
+
+
+def cmd_portal_import(args) -> int:
+    """Uebernimmt abgeschickte Laeufe in die Bewerbungshistorie."""
+    jobs = {j.id: {"firma": j.company, "rolle": j.title} for j in read_jobs(Path(args.jobs))}
+    geschrieben = uebernimm_laeufe(Path(args.laeufe), Path(args.historie), jobs)
+    print(f"{len(geschrieben)} Bewerbung(en) uebernommen")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
     # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
@@ -166,6 +193,16 @@ def main(argv: list[str] | None = None) -> int:
                          help="JJJJ-MM-TT, Vorgabe: zwei Wochen nach Versand")
     notiere.add_argument("--notiz", default="")
 
+    paket = subparsers.add_parser("portal-paket", help="Auftragspaket fuer den Container schnueren")
+    for name in ("job-id", "firma", "rolle", "url", "lebenslauf", "anschreiben", "ziel"):
+        paket.add_argument(f"--{name}", required=True)
+    paket.add_argument("--profil", default="profil/master.yaml")
+
+    imp = subparsers.add_parser("portal-import", help="Abgeschickte Laeufe in die Historie uebernehmen")
+    imp.add_argument("--laeufe", required=True)
+    imp.add_argument("--jobs", default="state/jobs.jsonl")
+    imp.add_argument("--historie", default="state/applications.jsonl")
+
     args = parser.parse_args(argv)
     if args.command == "fetch":
         return cmd_fetch()
@@ -173,6 +210,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_report(args.tage)
     if args.command == "notiere":
         return cmd_notiere(args)
+    if args.command == "portal-paket":
+        return cmd_portal_paket(args)
+    if args.command == "portal-import":
+        return cmd_portal_import(args)
     return 2
 
 

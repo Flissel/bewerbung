@@ -136,6 +136,40 @@ def test_letzte_bewerbung_je_firma_keeps_the_most_recent(tmp_path):
     assert letzte_bewerbung_je_firma(path)["acme gmbh"] == date(2026, 8, 4)
 
 
+def test_lauf_id_wird_uebernommen(tmp_path):
+    """Der Rueckimport aus dem Container braucht einen echten Schluessel fuer
+    die Doppelerkennung. Das Freitextfeld notiz dafuer zu missbrauchen waere
+    zerbrechlich: Der Nutzer pflegt die Datei auch von Hand."""
+    pfad = tmp_path / "applications.jsonl"
+    eintrag = append_application(
+        pfad,
+        {
+            "job_id": "j1",
+            "firma": "ADAC",
+            "rolle": "R",
+            "kanal": "portal",
+            "versendet_am": "2026-08-05",
+            "lauf_id": "abc123",
+        },
+    )
+    assert eintrag["lauf_id"] == "abc123"
+    assert read_applications(pfad)[0]["lauf_id"] == "abc123"
+
+
+def test_lauf_id_ist_optional(tmp_path):
+    eintrag = append_application(
+        tmp_path / "applications.jsonl",
+        {
+            "job_id": "j1",
+            "firma": "ADAC",
+            "rolle": "R",
+            "kanal": "email",
+            "versendet_am": "2026-08-05",
+        },
+    )
+    assert eintrag["lauf_id"] == ""
+
+
 def test_the_reapply_block_actually_bites_after_an_entry(tmp_path):
     """Der eigentliche Zweck der Datei: dieselbe Firma faellt danach aus dem
     Report."""

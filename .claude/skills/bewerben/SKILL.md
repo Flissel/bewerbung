@@ -235,6 +235,31 @@ Beide Funktionen brechen ab, wenn ein Anhang fehlt — lieber gar nichts als ein
 Mappe, bei der still ein Zeugnis fehlt. Diesen Abbruch nicht umgehen, sondern
 melden, welche Datei fehlt.
 
+### Portalweg über den Container
+
+Steht der Container `bewerbung-portal` auf der `.65`, läuft der Portalweg
+nicht mehr von Hand:
+
+1. Paket schnüren: `bewerbung portal-paket --job-id ... --ziel ...`
+2. Paket auf die VM schieben (scp). **Windows schiebt, der Container holt nie.**
+3. In Telegram: „bewirb dich auf <job-id>"
+4. Screenshot und Feldtabelle kommen zurück. Antwort `ja` schickt ab, `nein`
+   verwirft, alles andere gilt als keine Entscheidung.
+5. Nach dem Lauf: `bewerbung portal-import` zieht die abgeschickten Läufe in
+   die Historie.
+
+**Nie umgehen:** Offene Pflichtfelder, CAPTCHA und Anmeldewand halten den Lauf
+an. Das ist keine Störung, sondern der Zweck. Ein angehaltener Lauf wird dem
+Nutzer gemeldet, nicht durch einen zweiten Versuch ersetzt.
+
+**Nur die aufgelöste Formular-Adresse geht in die Freigabe-Nachricht.** Was
+`aufloesen.finde_formular` zurückgibt (`str(antwort.url)`, von httpx
+normalisiert), nie die rohe Stellen-URL aus dem Auftragspaket (die
+Aggregator-Adresse, z. B. arbeitsagentur.de). Eine rohe Stellen-URL ließe
+zwei Angriffswege offen: einen Rückstrich im netloc, den Python und ein
+Browser unterschiedlich lesen, und IDN-Homographen, die erst beim Abrufen zu
+sichtbarem Punycode werden.
+
 **Hinweis zum Öffnen der `.eml`:** Ein Doppelklick öffnet auf dieser Maschine
 nicht direkt Outlook — Windows zeigt zuerst eine App-Auswahl, weil klassisches
 Outlook und die neue Outlook-App beide installiert sind. Das ist kein Fehler
