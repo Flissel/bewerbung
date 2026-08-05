@@ -11,9 +11,13 @@ dem Menschen, nicht der Automatisierung. Begruendung je Feld:
 
 from __future__ import annotations
 
+import re
+
 from .felder import Feld
 
 # Gegen Beschriftung, name und id geprueft, alles kleingeschrieben.
+# Genutzt mit Wortgrenzen in ist_gesperrt(), daher keine False-Positives
+# von Teilwoertern (z.B. "male" trifft nicht "Maximale").
 GESPERRT: tuple[str, ...] = (
     "gehalt",
     "salary",
@@ -21,6 +25,7 @@ GESPERRT: tuple[str, ...] = (
     "verguetung",
     "vergütung",
     "wage",
+    "pay",
     "remuneration",
     "ctc",
     "arbeitserlaubnis",
@@ -39,12 +44,15 @@ GESPERRT: tuple[str, ...] = (
     "eintrittstermin",
     "verfuegbar ab",
     "verfügbar ab",
-    "ab wann",
+    "ab wann sind",
+    "ab wann koennen",
+    "ab wann können",
     "start date",
     "when can you start",
     "earliest possible joining",
     "earliest join",
-    "availability",
+    "available to start",
+    "able to start",
     "notice period",
     "kuendigungsfrist",
     "kündigungsfrist",
@@ -80,9 +88,35 @@ _WERTQUELLE = {
 
 
 def ist_gesperrt(feld: Feld) -> bool:
-    """Wahr, wenn dieses Feld unter keinen Umstaenden befuellt werden darf."""
+    """Wahr, wenn dieses Feld unter keinen Umstaenden befuellt werden darf.
+
+    Hybrid-Ansatz: Wortgrenzen für problematische Woerter (um False-Positives
+    zu vermeiden), Substring-Matching für andere (um Zusammensetzungen wie
+    "Gehaltsvorstellung" und Snake_case wie "salary_expectation" zu treffen):
+    - "male"/"female"/"diverse": Wortgrenzen → "Male" ja, "Maximale" nein
+    - "gehalt"/"salary"/"wage": Substring → "Gehaltsvorstellung" ja
+    - "ab wann sind": Wortgrenzen → "Ab wann sind Sie" ja, "Ab wann haben Sie" nein
+    """
     heuhaufen = f"{feld.label} {feld.name} {feld.feld_id} {' '.join(feld.optionen)}".casefold()
-    return any(nadel in heuhaufen for nadel in GESPERRT)
+
+    # Woerter, die Wortgrenzen brauchen (zu False-Positives anfaellig)
+    wortgrenzen_woerter = {
+        "male", "female", "diverse",
+        "ab wann sind", "ab wann koennen", "ab wann können",
+    }
+
+    for nadel in GESPERRT:
+        if nadel in wortgrenzen_woerter:
+            # Nutze Wortgrenzen fuer problem-aetische Woerter
+            pattern = r'\b' + re.escape(nadel) + r'\b'
+            if re.search(pattern, heuhaufen):
+                return True
+        else:
+            # Nutze Substring-Matching fuer andere (z.B. Zusammensetzungen)
+            if nadel in heuhaufen:
+                return True
+
+    return False
 
 
 def fuellplan(

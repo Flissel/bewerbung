@@ -198,3 +198,53 @@ def test_geschlecht_optionen_pruefung():
     plan, offen = fuellplan(felder, {"q1": "vorname"}, WERTE)
     assert plan == {}
     assert offen == []
+
+
+# --- Fix Round 2: Fehlende Muster und Überblockungen ---
+
+
+def test_gehalt_pay():
+    """Fix R2: 'pay' war vergessen, muss gesperrt sein."""
+    felder = [Feld("exp_pay", "exp_pay", "Expected pay", "text", True, ())]
+    plan, offen = fuellplan(felder, {"exp_pay": "vorname"}, WERTE)
+    assert plan == {}
+    assert {f.feld_id for f in offen} == {"exp_pay"}
+
+
+# --- Regressionstests: Überblockungen vermeiden ---
+
+
+def test_optimale_kontaktzeit_nicht_gesperrt():
+    """Fix R2: 'Optimale Kontaktzeit' sollte NICHT gesperrt sein.
+    'male' in GESPERRT trifft nicht 'Optimale' durch Wortgrenzen."""
+    felder = [Feld("opt", "opt", "Optimale Kontaktzeit", "text", False, ())]
+    plan, offen = fuellplan(felder, {"opt": "vorname"}, WERTE)
+    assert plan == {"opt": "Felix"}
+    assert offen == []
+
+
+def test_diverses_sonstiges_nicht_gesperrt():
+    """Fix R2: 'Sonstiges / Diverses' sollte NICHT gesperrt sein.
+    'diverse' in GESPERRT trifft nicht 'diverses' durch Wortgrenzen."""
+    felder = [Feld("misc", "misc", "Sonstiges / Diverses", "select", False, ())]
+    plan, offen = fuellplan(felder, {"misc": "vorname"}, WERTE)
+    assert plan == {"misc": "Felix"}
+    assert offen == []
+
+
+def test_interview_availability_nicht_gesperrt():
+    """Fix R2: 'Interview availability' sollte NICHT gesperrt sein.
+    'availability' wurde entfernt, 'available to start' ist spezifischer."""
+    felder = [Feld("avail", "avail", "Interview availability", "text", False, ())]
+    plan, offen = fuellplan(felder, {"avail": "vorname"}, WERTE)
+    assert plan == {"avail": "Felix"}
+    assert offen == []
+
+
+def test_ab_wann_erfahrung_nicht_gesperrt():
+    """Fix R2: 'Ab wann haben Sie Erfahrung...' sollte NICHT gesperrt sein.
+    'ab wann sind' ist spezifischer als nur 'ab wann'."""
+    felder = [Feld("exp", "exp", "Ab wann haben Sie Erfahrung in der Softwareentwicklung?", "text", False, ())]
+    plan, offen = fuellplan(felder, {"exp": "vorname"}, WERTE)
+    assert plan == {"exp": "Felix"}
+    assert offen == []
