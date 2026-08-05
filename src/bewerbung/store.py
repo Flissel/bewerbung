@@ -153,6 +153,18 @@ def append_application(path: Path, eintrag: dict) -> dict:
     else:
         follow_up = (versendet + timedelta(days=_NACHFASS_TAGE)).isoformat()
 
+    # lauf_id ist kein Pflichtfeld (E-Mail- und Hand-Bewerbungen haben keinen
+    # Lauf), muss aber, wenn gesetzt, eine Zeichenkette sein - sonst wirft
+    # .strip() weiter unten ein rohes AttributeError statt eines
+    # ApplicationError. Erreichbar ueber den Rueckimport aus dem Container:
+    # eine von Hand gepflegte laeufe.jsonl kann lauf_id z. B. als Zahl
+    # fuehren.
+    lauf_id = eintrag.get("lauf_id")
+    if lauf_id is not None and not isinstance(lauf_id, str):
+        raise ApplicationError(
+            f"lauf_id muss eine Zeichenkette sein, bekommen: {lauf_id!r}"
+        )
+
     datensatz = {
         "job_id": eintrag["job_id"].strip(),
         "firma": eintrag["firma"].strip(),
@@ -162,6 +174,7 @@ def append_application(path: Path, eintrag: dict) -> dict:
         "status": (eintrag.get("status") or "versendet").strip(),
         "follow_up_am": follow_up,
         "notiz": (eintrag.get("notiz") or "").strip(),
+        "lauf_id": (lauf_id or "").strip(),
     }
 
     path.parent.mkdir(parents=True, exist_ok=True)

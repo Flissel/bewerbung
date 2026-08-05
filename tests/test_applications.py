@@ -136,6 +136,62 @@ def test_letzte_bewerbung_je_firma_keeps_the_most_recent(tmp_path):
     assert letzte_bewerbung_je_firma(path)["acme gmbh"] == date(2026, 8, 4)
 
 
+def test_lauf_id_wird_uebernommen(tmp_path):
+    """Der Rueckimport aus dem Container braucht einen echten Schluessel fuer
+    die Doppelerkennung. Das Freitextfeld notiz dafuer zu missbrauchen waere
+    zerbrechlich: Der Nutzer pflegt die Datei auch von Hand."""
+    pfad = tmp_path / "applications.jsonl"
+    eintrag = append_application(
+        pfad,
+        {
+            "job_id": "j1",
+            "firma": "ADAC",
+            "rolle": "R",
+            "kanal": "portal",
+            "versendet_am": "2026-08-05",
+            "lauf_id": "abc123",
+        },
+    )
+    assert eintrag["lauf_id"] == "abc123"
+    assert read_applications(pfad)[0]["lauf_id"] == "abc123"
+
+
+def test_lauf_id_ist_optional(tmp_path):
+    eintrag = append_application(
+        tmp_path / "applications.jsonl",
+        {
+            "job_id": "j1",
+            "firma": "ADAC",
+            "rolle": "R",
+            "kanal": "email",
+            "versendet_am": "2026-08-05",
+        },
+    )
+    assert eintrag["lauf_id"] == ""
+
+
+# -- Schlusspruefung: rohes AttributeError bei nicht-String lauf_id ---------
+#
+# Befund: (eintrag.get("lauf_id") or "").strip() nahm an, lauf_id sei immer
+# eine Zeichenkette oder leer. Eine von Hand gepflegte laeufe.jsonl (der
+# Rueckimport-Pfad aus dem Container) kann lauf_id aber z.B. als Zahl
+# fuehren - das liess ein rohes AttributeError durch cmd_portal_import
+# entkommen statt eines gefangenen ApplicationError, anders als bei jedem
+# anderen Feld dieser Funktion.
+
+
+def test_a_non_string_lauf_id_is_refused(tmp_path):
+    with pytest.raises(ApplicationError, match="lauf_id"):
+        append_application(tmp_path / "a.jsonl", eintrag(lauf_id=12345))
+
+
+def test_nothing_is_written_when_lauf_id_is_not_a_string(tmp_path):
+    path = tmp_path / "a.jsonl"
+    with pytest.raises(ApplicationError):
+        append_application(path, eintrag(lauf_id=12345))
+    assert not path.exists()
+
+
 def test_the_reapply_block_actually_bites_after_an_entry(tmp_path):
     """Der eigentliche Zweck der Datei: dieselbe Firma faellt danach aus dem
     Report."""

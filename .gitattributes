@@ -1,0 +1,6 @@
+# Shell-Skripte laufen im Linux-Container (COPY ins Image, dann direkt
+# ausgefuehrt). core.autocrlf=true auf diesem Windows-Rechner wuerde sie
+# beim Auschecken sonst auf CRLF umstellen - "#!/bin/sh\r" ist im
+# Container kein gueltiger Interpreterpfad mehr. eol=lf erzwingt LF im
+# Arbeitsverzeichnis unabhaengig von der lokalen autocrlf-Einstellung.
+*.sh text eol=lf
