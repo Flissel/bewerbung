@@ -1,37 +1,96 @@
 {
-  "stellenangebote": [
+ "maxErgebnisse": 100,
+ "page": 1,
+ "size": 2,
+ "ergebnisliste": [
+  {
+   "stellenangebotsart": "ARBEIT",
+   "stellenangebotsTitel": "AI Engineer (m/w/d)",
+   "quereinstiegGeeignet": false,
+   "arbeitszeitSchichtNachtWochenende": false,
+   "arbeitszeitTeilzeitAbend": false,
+   "arbeitszeitTeilzeitNachmittag": false,
+   "arbeitszeitTeilzeitVormittag": false,
+   "arbeitszeitTeilzeitFlexibel": false,
+   "arbeitszeitVollzeit": false,
+   "eintrittszeitraum": {
+    "von": "2026-08-01"
+   },
+   "verguetungsangabe": "KEINE_ANGABEN",
+   "vertragsdauer": "KEINE_ANGABE",
+   "istGeringfuegigeBeschaeftigung": false,
+   "stellenlokationen": [
     {
-      "beruf": "IT-Systemadministrator/in",
-      "titel": "AI Engineer (m/w/d)",
-      "refnr": "13644-308118-S",
-      "arbeitsort": {
-        "plz": "80331",
-        "ort": "München",
-        "strasse": "null",
-        "region": "Bayern",
-        "land": "Deutschland",
-        "entfernung": "1"
-      },
-      "arbeitgeber": "Cs2 ITEC",
-      "aktuelleVeroeffentlichungsdatum": "2026-07-03",
-      "externeUrl": "https://www.get-in-it.de/jobsuche/p308118"
-    },
-    {
-      "beruf": "Softwareentwickler/in",
-      "titel": "Python Entwickler (m/w/d)",
-      "refnr": "10000-111111-S",
-      "arbeitsort": {
-        "plz": "85354",
-        "ort": "Freising",
-        "region": "Bayern",
-        "land": "Deutschland",
-        "entfernung": "31"
-      },
-      "arbeitgeber": "Beispiel GmbH",
-      "aktuelleVeroeffentlichungsdatum": "2026-08-01"
+     "adresse": {
+      "plz": "80331",
+      "ort": "München",
+      "region": "BAYERN",
+      "land": "DEUTSCHLAND"
+     },
+     "breite": 48.1355827,
+     "laenge": 11.5739758
     }
-  ],
-  "maxErgebnisse": 101,
-  "page": 1,
-  "size": 2
+   ],
+   "homeofficemoeglich": false,
+   "chiffrenummer": "308118",
+   "veroeffentlichungszeitraum": {
+    "von": "2026-07-03"
+   },
+   "datumErsteVeroeffentlichung": "2026-07-03",
+   "aenderungsdatum": "2026-08-01T07:02:31.199",
+   "externeURL": "https://www.get-in-it.de/jobsuche/p308118?utm_source=arbeitsagentur&utm_medium=organic&utm_campaign=launch-basic",
+   "hauptberuf": "IT-Systemadministrator/in",
+   "firma": "Cs2 ITEC",
+   "referenznummer": "13644-308118-S",
+   "entfernung": 1,
+   "alleBerufe": [
+    "IT-Systemadministrator/in"
+   ]
+  },
+  {
+   "stellenangebotsart": "ARBEIT",
+   "stellenangebotsTitel": "Senior AI Engineer (w/m/d)",
+   "quereinstiegGeeignet": false,
+   "arbeitszeitSchichtNachtWochenende": false,
+   "arbeitszeitTeilzeitAbend": false,
+   "arbeitszeitTeilzeitNachmittag": false,
+   "arbeitszeitTeilzeitVormittag": false,
+   "arbeitszeitTeilzeitFlexibel": false,
+   "arbeitszeitVollzeit": true,
+   "eintrittszeitraum": {
+    "von": "2026-08-04"
+   },
+   "verguetungsangabe": "KEINE_ANGABEN",
+   "vertragsdauer": "UNBEFRISTET",
+   "istGeringfuegigeBeschaeftigung": false,
+   "stellenlokationen": [
+    {
+     "adresse": {
+      "plz": "80331",
+      "ort": "München",
+      "region": "BAYERN",
+      "land": "DEUTSCHLAND"
+     },
+     "breite": 48.1355827,
+     "laenge": 11.5739758
+    }
+   ],
+   "homeofficemoeglich": true,
+   "homeofficetyp": "NACH_VEREINBARUNG",
+   "chiffrenummer": "65511",
+   "veroeffentlichungszeitraum": {
+    "von": "2026-03-25"
+   },
+   "datumErsteVeroeffentlichung": "2026-03-25",
+   "aenderungsdatum": "2026-08-04T14:05:08.272",
+   "hauptberuf": "Fachinformatiker/in - Anwendungsentwicklung",
+   "firma": "BWI GmbH",
+   "arbeitgeberKundennummerHash": "YllzIWAR0MdjVsi5dNGOXHuiLy55xF0e_EGmKFbGKr4=",
+   "referenznummer": "13509-000021100c7002-S",
+   "entfernung": 1,
+   "alleBerufe": [
+    "Fachinformatiker/in - Anwendungsentwicklung"
+   ]
+  }
+ ]
 }
