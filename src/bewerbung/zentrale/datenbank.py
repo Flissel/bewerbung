@@ -76,6 +76,62 @@ class ZentraleRepository:
             )
         return record
 
+    def import_legacy_application(
+        self, value: NewApplication, status: ApplicationStatus
+    ) -> ApplicationRecord:
+        """Atomically preserves one already-sent legacy application.
+
+        This is deliberately separate from ``transition_status``: a legacy
+        import records historical truth and must not fabricate current runtime
+        state transitions or their audit trail.
+        """
+        if status is not ApplicationStatus.VERSENDET:
+            raise ValueError("Only sent legacy applications may be imported")
+
+        created_at = _utc_now()
+        record = ApplicationRecord(
+            application_id=value.application_id,
+            job_id=value.job_id,
+            company=value.company,
+            role=value.role,
+            channel=value.channel,
+            status=status,
+            run_id=value.run_id,
+            artifact_version=0,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO applications (
+                    application_id, job_id, company, role, channel, status, run_id,
+                    artifact_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.application_id,
+                    record.job_id,
+                    record.company,
+                    record.role,
+                    record.channel,
+                    record.status,
+                    record.run_id,
+                    record.artifact_version,
+                    record.created_at,
+                    record.updated_at,
+                ),
+            )
+            self._insert_event(
+                application_id=record.application_id,
+                run_id=record.run_id,
+                event_type="application.imported",
+                actor="migration",
+                payload={"application_id": record.application_id, "status": record.status},
+                created_at=created_at,
+            )
+        return record
+
     def upsert_job(self, value: JobRecord) -> JobRecord:
         with self.connection:
             self.connection.execute(
