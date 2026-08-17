@@ -103,6 +103,7 @@ def _legacy_application(value: dict) -> NewApplication | None:
     company = _normalized_string(value.get("firma"))
     role = _normalized_string(value.get("rolle"))
     channel = _normalized_string(value.get("kanal"))
+    status = _normalized_string(value.get("status"))
     sent_on = _legacy_date(value.get("versendet_am"))
     run_id = value.get("lauf_id")
     if (
@@ -110,6 +111,8 @@ def _legacy_application(value: dict) -> NewApplication | None:
         or company is None
         or role is None
         or channel not in {"email", "portal"}
+        or status is None
+        or status.casefold() != "versendet"
         or sent_on is None
         or (run_id is not None and not isinstance(run_id, str))
     ):
@@ -119,12 +122,9 @@ def _legacy_application(value: dict) -> NewApplication | None:
     normalized_run_id = run_id.strip() if isinstance(run_id, str) else ""
     if not normalized_run_id:
         normalized_run_id = f"legacy-{stable_suffix}"
-        application_id = f"app-legacy-{stable_suffix}"
-    else:
-        application_id = f"app-{normalized_run_id}"
 
     return NewApplication(
-        application_id=application_id,
+        application_id=f"app-legacy-{stable_suffix}",
         job_id=job_key,
         company=company,
         role=role,

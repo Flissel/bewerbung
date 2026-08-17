@@ -90,6 +90,54 @@ def test_invalid_legacy_send_date_is_skipped_without_creating_an_application(tmp
     assert repository.list_applications() == []
 
 
+def test_shared_legacy_run_id_keeps_distinct_job_date_application_identities(tmp_path: Path) -> None:
+    applications = tmp_path / "applications.jsonl"
+    write_jsonl(applications, [
+        {
+            "job_id": "job-first", "firma": "Acme", "rolle": "Engineer", "kanal": "portal",
+            "versendet_am": "2026-08-10", "status": "versendet", "lauf_id": "run-shared",
+        },
+        {
+            "job_id": "job-second", "firma": "Beta", "rolle": "Developer", "kanal": "email",
+            "versendet_am": "2026-08-11", "status": "versendet", "lauf_id": "run-shared",
+        },
+    ])
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+    report = import_legacy_state(
+        repository, tmp_path / "jobs.jsonl", applications, tmp_path / "ranked.jsonl"
+    )
+
+    assert report.imported_applications == 2
+    assert report.skipped_applications == 0
+    assert [application.application_id for application in repository.list_applications()] == [
+        "app-legacy-61da1697e889188c",
+        "app-legacy-a6e84b3b7e70f28c",
+    ]
+    assert [application.run_id for application in repository.list_applications()] == [
+        "run-shared",
+        "run-shared",
+    ]
+
+
+def test_non_sent_legacy_status_is_skipped_without_creating_an_event(tmp_path: Path) -> None:
+    applications = tmp_path / "applications.jsonl"
+    write_jsonl(applications, [{
+        "job_id": "job-legacy", "firma": "Acme", "rolle": "Engineer", "kanal": "portal",
+        "versendet_am": "2026-08-10", "status": "neu", "lauf_id": "run-not-sent",
+    }])
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+    report = import_legacy_state(
+        repository, tmp_path / "jobs.jsonl", applications, tmp_path / "ranked.jsonl"
+    )
+
+    assert report.imported_applications == 0
+    assert report.skipped_applications == 1
+    assert repository.list_applications() == []
+    assert repository.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+
+
 def test_historical_import_rolls_back_the_application_when_its_event_write_fails(tmp_path: Path) -> None:
     repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
     repository.connection.execute(
