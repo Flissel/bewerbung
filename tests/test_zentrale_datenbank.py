@@ -1,4 +1,7 @@
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import (
@@ -70,6 +73,40 @@ def test_enqueue_command_is_atomic_with_audit_event(tmp_path: Path) -> None:
     assert command.command_type == "documents.approve"
     assert repository.list_pending_commands()[0].command_id == command.command_id
     assert repository.list_events("app-1")[-1].event_type == "command.queued"
+
+
+def test_enqueue_command_rolls_back_when_audit_write_fails(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path)
+    repository.create_application(
+        NewApplication("app-1", "job-1", "Exxeta AG", "Engineer", "portal", "run-1")
+    )
+    repository.connection.execute(
+        """
+        CREATE TRIGGER reject_queued_command_event
+        BEFORE INSERT ON events
+        WHEN NEW.event_type = 'command.queued'
+        BEGIN
+            SELECT RAISE(ABORT, 'audit write rejected');
+        END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="audit write rejected"):
+        repository.enqueue_command(
+            application_id="app-1",
+            run_id="run-1",
+            command_type="documents.approve",
+            payload={"artifact_version": 2},
+            actor="user",
+        )
+
+    command_count = repository.connection.execute(
+        "SELECT COUNT(*) FROM commands WHERE application_id = ?", ("app-1",)
+    ).fetchone()[0]
+    assert command_count == 0
+    assert [event.event_type for event in repository.list_events("app-1")] == [
+        "application.created"
+    ]
 
 
 def test_upsert_job_replaces_values_for_stable_job_id(tmp_path: Path) -> None:
