@@ -276,7 +276,6 @@ async def test_one_completed_rewrite_can_be_approved() -> None:
         "evidence_matrix": matrix.model_dump(mode="json"),
         "issues": ["Issue 1"],
         "previous_draft": initial.model_dump(mode="json"),
-        "unsupported_claims": ["Claim 1"],
     }
 
 
@@ -348,7 +347,6 @@ async def test_revision_payload_excludes_research_and_raw_transcript() -> None:
         "evidence_matrix": _matrix().model_dump(mode="json"),
         "issues": ["Issue 1"],
         "previous_draft": initial.model_dump(mode="json"),
-        "unsupported_claims": ["Claim 1"],
     }
     assert "UNRELATED-RAW-RESEARCH-TRANSCRIPT" not in revision_task
     assert "research" not in _payload(revision_task)

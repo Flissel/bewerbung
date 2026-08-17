@@ -149,7 +149,6 @@ async def _run_reflection_sequence(
                     "evidence_matrix": matrix.model_dump(mode="json"),
                     "issues": list(review.issues),
                     "previous_draft": draft.model_dump(mode="json"),
-                    "unsupported_claims": list(review.unsupported_claims),
                 }
             ),
             DraftBundleV1,
