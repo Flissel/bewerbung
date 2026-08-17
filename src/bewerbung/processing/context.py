@@ -7,8 +7,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Protocol
 
-import yaml
-
 from bewerbung import profil
 from bewerbung.processing.contracts import FactV1
 
@@ -87,27 +85,13 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
         if not name:
             continue
 
-        facts.append(
-            _profile_fact(
-                kind="project-name",
-                claim=f"Projektname: {name}",
-                coordinate=f"projekte/{project_index}/name",
-                source_version=source_version,
-            )
-        )
+        parts = [f"Projekt: {name}"]
         description = raw_project.get("beschreibung")
         if description is not None:
             if not isinstance(description, str):
                 raise TypeError("project description must be text")
             if description.strip():
-                facts.append(
-                    _profile_fact(
-                        kind="project-description",
-                        claim=f"Projektbeschreibung: {description.strip()}",
-                        coordinate=f"projekte/{project_index}/beschreibung",
-                        source_version=source_version,
-                    )
-                )
+                parts.append(f"Beschreibung: {description.strip()}")
 
         technologies = raw_project.get("technologien")
         if technologies is not None:
@@ -117,25 +101,17 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
                 raise TypeError("project technologies must be a list of text")
             named_technologies = [item.strip() for item in technologies if item.strip()]
             if named_technologies:
-                facts.append(
-                    _profile_fact(
-                        kind="project-technologies",
-                        claim=f"Projekttechnologien: {', '.join(named_technologies)}",
-                        coordinate=f"projekte/{project_index}/technologien",
-                        source_version=source_version,
-                    )
-                )
+                parts.append(f"Technologien: {', '.join(named_technologies)}")
+
+        facts.append(
+            _profile_fact(
+                kind="project",
+                claim=" | ".join(parts),
+                coordinate=f"projekte/{project_index}",
+                source_version=source_version,
+            )
+        )
     return facts
-
-
-def _load_profile_snapshot(profile_path: Path) -> tuple[dict[str, object], str]:
-    snapshot = profile_path.read_bytes()
-    source_version = f"sha256:{sha256(snapshot).hexdigest()}"
-    data = yaml.safe_load(snapshot.decode("utf-8")) or {}
-    profil.validate(data)
-    if not isinstance(data, dict):
-        raise TypeError("validated profile must be a mapping")
-    return data, source_version
 
 
 def _note_facts(note: SecondBrainNote) -> list[FactV1]:
@@ -202,7 +178,8 @@ def build_verified_context(
         raise ContextUnavailable("Second Brain ist nicht verfügbar.") from exc
 
     try:
-        profile_data, source_version = _load_profile_snapshot(profile_path)
+        profile_data, profile_snapshot = profil.load_snapshot(profile_path)
+        source_version = f"sha256:{sha256(profile_snapshot).hexdigest()}"
         profile_facts = _profile_facts(profile_data, source_version)
     except Exception as exc:
         raise ContextUnavailable("Master-Profil ist nicht verfügbar.") from exc

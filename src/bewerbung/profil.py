@@ -85,10 +85,16 @@ def fact_corpus(data: dict) -> set[str]:
     return corpus
 
 
-def load(path: Path) -> dict:
+def load_snapshot(path: Path) -> tuple[dict, bytes]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        snapshot = path.read_bytes()
+        data = yaml.safe_load(snapshot.decode("utf-8")) or {}
         validate(data)
     except ProfileError as exc:
         raise ProfileError(f"{path.name}: {exc}") from exc
+    return data, snapshot
+
+
+def load(path: Path) -> dict:
+    data, _snapshot = load_snapshot(path)
     return data

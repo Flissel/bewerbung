@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 import yaml
 
@@ -122,3 +124,44 @@ def test_load_reports_the_path_when_the_file_is_invalid(tmp_path):
     with pytest.raises(schema.ProfileError) as excinfo:
         schema.load(path)
     assert "master.yaml" in str(excinfo.value)
+
+
+def test_load_snapshot_reads_once_and_returns_the_validated_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "master.yaml"
+    snapshot = yaml.safe_dump(MINIMAL, allow_unicode=True).encode("utf-8")
+    path.write_bytes(snapshot)
+    original_open = Path.open
+    reads = 0
+
+    def guarded_open(
+        self: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ):
+        nonlocal reads
+        if self == path:
+            reads += 1
+            if reads > 1:
+                raise AssertionError("profile snapshot was read more than once")
+        return original_open(self, mode, buffering, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+
+    data, returned_snapshot = schema.load_snapshot(path)
+
+    assert reads == 1
+    assert returned_snapshot == snapshot
+    assert data["kontakt"]["name"] == "Felix Baumann"
+
+
+def test_load_snapshot_preserves_profile_error_path_context(tmp_path: Path) -> None:
+    path = tmp_path / "master.yaml"
+    path.write_text("kontakt: {}\n", encoding="utf-8")
+
+    with pytest.raises(schema.ProfileError, match="master.yaml"):
+        schema.load_snapshot(path)

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from bewerbung.processing import context as context_module
 from bewerbung.processing.context import (
     ContextUnavailable,
     SecondBrainNote,
@@ -73,12 +74,21 @@ def test_context_uses_only_explicit_profile_facts_and_exact_evergreen_notes(
 
     facts = build_verified_context(path, "Automation", Reader(notes))
     claims = {fact.claim for fact in facts}
+    project_facts = tuple(
+        fact
+        for fact in facts
+        if fact.source_ref.startswith("profile:master.yaml#projekte/")
+    )
 
     assert "Skill: Python" in claims
     assert "Skill: Docker" in claims
-    assert "Projektname: Aurora" in claims
-    assert "Projektbeschreibung: Offline-Automatisierung" in claims
-    assert "Projekttechnologien: Python" in claims
+    assert [(fact.claim, fact.source_ref) for fact in project_facts] == [
+        (
+            "Projekt: Aurora | Beschreibung: Offline-Automatisierung | "
+            "Technologien: Python",
+            "profile:master.yaml#projekte/0",
+        )
+    ]
     assert 'Second Brain "Automation": Bestätigter Workflow.' in claims
     assert all(fact.confirmed for fact in facts)
     assert "9000" not in " ".join(claims)
@@ -156,7 +166,16 @@ def test_identical_profile_values_keep_stable_distinct_source_coordinates(
 
     facts = build_verified_context(path, "Profil", Reader())
     skill_facts = tuple(fact for fact in facts if fact.claim == "Skill: Python")
-    profile_refs = {fact.source_ref for fact in facts}
+    project_claim = (
+        "Projekt: Aurora | Beschreibung: Offline-Automatisierung | "
+        "Technologien: Python"
+    )
+    project_facts = tuple(fact for fact in facts if fact.claim == project_claim)
+    all_project_facts = tuple(
+        fact
+        for fact in facts
+        if fact.source_ref.startswith("profile:master.yaml#projekte/")
+    )
 
     assert len(skill_facts) == 2
     assert {fact.source_ref for fact in skill_facts} == {
@@ -164,14 +183,40 @@ def test_identical_profile_values_keep_stable_distinct_source_coordinates(
         "profile:master.yaml#skills/1",
     }
     assert len({fact.claim_id for fact in skill_facts}) == 2
-    assert {
-        "profile:master.yaml#projekte/0/name",
-        "profile:master.yaml#projekte/0/beschreibung",
-        "profile:master.yaml#projekte/0/technologien",
-        "profile:master.yaml#projekte/1/name",
-        "profile:master.yaml#projekte/1/beschreibung",
-        "profile:master.yaml#projekte/1/technologien",
-    } <= profile_refs
+    assert all_project_facts == project_facts
+    assert len(project_facts) == 2
+    assert {fact.source_ref for fact in project_facts} == {
+        "profile:master.yaml#projekte/0",
+        "profile:master.yaml#projekte/1",
+    }
+    assert len({fact.claim_id for fact in project_facts}) == 2
+
+
+def test_context_consumes_the_canonical_profile_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_profile(tmp_path)
+    snapshot = path.read_bytes()
+    data = yaml.safe_load(snapshot.decode("utf-8"))
+    path.unlink()
+
+    def load_snapshot(received_path: Path) -> tuple[dict[str, object], bytes]:
+        assert received_path == path
+        return data, snapshot
+
+    monkeypatch.setattr(
+        context_module.profil, "load_snapshot", load_snapshot, raising=False
+    )
+
+    facts = build_verified_context(path, "Profil", Reader())
+    profile_facts = tuple(
+        fact for fact in facts if fact.source_ref.startswith("profile:")
+    )
+
+    assert profile_facts
+    assert {fact.source_version for fact in profile_facts} == {
+        f"sha256:{sha256(snapshot).hexdigest()}"
+    }
 
 
 def test_search_query_is_used_to_obtain_evergreen_context(tmp_path: Path) -> None:
