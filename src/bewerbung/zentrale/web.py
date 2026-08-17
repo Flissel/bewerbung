@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from .abfragen import ApplicationDetail, get_detail, list_queue
 from .datenbank import ZentraleRepository
 from .freigaben import ApprovalBinding, ApprovalError, consume_approval
+from .schema import SCHEMA_VERSION
 
 
 class ConsumeApprovalRequest(BaseModel):
@@ -96,7 +97,7 @@ def create_app(database_path: Path) -> FastAPI:
 
     @app.get("/healthz")
     def health() -> dict[str, object]:
-        return {"status": "ok", "schema_version": 1}
+        return {"status": "ok", "schema_version": SCHEMA_VERSION}
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard(

@@ -28,6 +28,24 @@ nicht fertig, egal wie viele Tests grün sind.
 
 Was ich ohne dich erledigen kann.
 
+### Bewerbungszentrale lokal bedienen
+
+```powershell
+uv sync --extra ui
+uv run bewerbung zentrale-init
+uv run bewerbung zentrale-start
+```
+
+`zentrale-init` übernimmt den bisherigen JSONL-Zustand idempotent in die lokale
+SQLite-Datenbank. `zentrale-start` bindet die Oberfläche standardmäßig
+ausschließlich an `127.0.0.1:8765`; `/healthz` meldet den aktuellen
+Datenbank-Schemastand 2.
+
+Das Phase-1-Fundament endet bewusst an der Outbox: Eine Freigabe erzeugt genau
+ein gebundenes Kommando, lässt den wartenden Bewerbungsstatus aber unverändert.
+Phase 1 importiert oder startet keine OpenFang- oder AutoGen-Laufzeit und ruft
+weder Bewerbungsportale noch SMTP-, Gmail-, Graph- oder IMAP-Mailkonten auf.
+
 ### 1.1 Die Anleitung kennt den Portalweg
 `build_mappe` ist gebaut und getestet, aber `SKILL.md` beschreibt weiterhin nur
 den E-Mail-Weg. Ein Modell, das die Anleitung liest, würde die neue Funktion nie

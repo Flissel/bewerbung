@@ -33,6 +33,7 @@ APPLICATIONS_PATH = ROOT / "state" / "applications.jsonl"
 RANKED_PATH = ROOT / "state" / "ranked.jsonl"
 FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 MASTER_PROFIL_PATH = ROOT / "profil" / "master.yaml"
+DATABASE_PATH = ROOT / "state" / "zentrale.sqlite3"
 
 
 def load_config() -> dict:
@@ -184,6 +185,51 @@ def cmd_portal_import(args) -> int:
     return 1 if uebersprungen else 0
 
 
+def cmd_zentrale_init(args) -> int:
+    from .zentrale.datenbank import ZentraleRepository
+    from .zentrale.migration import import_legacy_state
+
+    repository = ZentraleRepository.open(Path(args.database))
+    try:
+        report = import_legacy_state(
+            repository,
+            Path(args.jobs),
+            Path(args.applications),
+            Path(args.rankings),
+        )
+    finally:
+        repository.connection.close()
+    print(
+        "Bewerbungszentrale initialisiert: "
+        f"{report.imported_jobs} Stelle(n), "
+        f"{report.imported_rankings} Ranking(s), "
+        f"{report.imported_applications} Bewerbung(en) importiert; "
+        f"{report.skipped_applications} Bewerbung(en) übersprungen."
+    )
+    return 0
+
+
+def cmd_zentrale_start(args) -> int:
+    if args.host not in {"127.0.0.1", "localhost"}:
+        print(
+            "FEHLER  Bewerbungszentrale bindet nur an 127.0.0.1 oder localhost.",
+            file=sys.stderr,
+        )
+        return 1
+
+    import uvicorn
+
+    from .zentrale.web import create_app
+
+    uvicorn.run(
+        create_app(Path(args.database)),
+        host=args.host,
+        port=args.port,
+        log_level="info",
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
     # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
@@ -238,6 +284,21 @@ def main(argv: list[str] | None = None) -> int:
     imp.add_argument("--jobs", default=JOBS_PATH)
     imp.add_argument("--historie", default=APPLICATIONS_PATH)
 
+    zentrale_init = subparsers.add_parser(
+        "zentrale-init", help="Bewerbungszentrale initialisieren und Legacy-Daten importieren"
+    )
+    zentrale_init.add_argument("--database", default=DATABASE_PATH)
+    zentrale_init.add_argument("--jobs", default=JOBS_PATH)
+    zentrale_init.add_argument("--applications", default=APPLICATIONS_PATH)
+    zentrale_init.add_argument("--rankings", default=RANKED_PATH)
+
+    zentrale_start = subparsers.add_parser(
+        "zentrale-start", help="Bewerbungszentrale lokal starten"
+    )
+    zentrale_start.add_argument("--database", default=DATABASE_PATH)
+    zentrale_start.add_argument("--host", default="127.0.0.1")
+    zentrale_start.add_argument("--port", type=int, default=8765)
+
     args = parser.parse_args(argv)
     if args.command == "fetch":
         return cmd_fetch()
@@ -249,6 +310,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_portal_paket(args)
     if args.command == "portal-import":
         return cmd_portal_import(args)
+    if args.command == "zentrale-init":
+        return cmd_zentrale_init(args)
+    if args.command == "zentrale-start":
+        return cmd_zentrale_start(args)
     return 2
 
 

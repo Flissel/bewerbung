@@ -1,7 +1,9 @@
 import io
 import json
+import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from bewerbung import cli
 from bewerbung.models import Job
@@ -357,3 +359,182 @@ def test_cmd_report_does_not_crash_when_the_error_state_file_is_corrupted(
     exit_code = cli.main(["report", "--tage", "7"])
 
     assert exit_code == 0
+
+
+def _write_legacy_state(tmp_path):
+    jobs = tmp_path / "jobs.jsonl"
+    applications = tmp_path / "applications.jsonl"
+    rankings = tmp_path / "ranked.jsonl"
+    jobs.write_text(
+        json.dumps(
+            {
+                "id": "f9aa247f8745f310",
+                "source": "inbox",
+                "company": "Acme",
+                "title": "Engineer",
+                "location": "München",
+                "remote": False,
+                "url": "https://jobs.invalid/legacy",
+                "description": "Build systems",
+                "posted_at": None,
+                "fetched_at": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    applications.write_text(
+        json.dumps(
+            {
+                "job_id": "f9aa247f8745f310",
+                "firma": "Acme",
+                "rolle": "Engineer",
+                "kanal": "portal",
+                "versendet_am": "2026-08-10",
+                "status": "versendet",
+                "lauf_id": "run-legacy",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rankings.write_text(
+        json.dumps(
+            {
+                "job_id": "f9aa247f8745f310",
+                "fit": 88,
+                "begruendung": "gut",
+                "bewertet_am": "2026-08-09",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return jobs, applications, rankings
+
+
+def test_zentrale_init_imports_legacy_state_idempotently(tmp_path, capsys):
+    database = tmp_path / "zentrale.sqlite3"
+    jobs, applications, rankings = _write_legacy_state(tmp_path)
+    arguments = [
+        "zentrale-init",
+        "--database",
+        str(database),
+        "--jobs",
+        str(jobs),
+        "--applications",
+        str(applications),
+        "--rankings",
+        str(rankings),
+    ]
+
+    first_exit_code = cli.main(arguments)
+    first_output = capsys.readouterr().out
+    second_exit_code = cli.main(arguments)
+    second_output = capsys.readouterr().out
+
+    assert first_exit_code == 0
+    assert second_exit_code == 0
+    assert "Bewerbungszentrale initialisiert" in first_output
+    assert "1 Stelle(n), 1 Ranking(s), 1 Bewerbung(en) importiert" in first_output
+    assert "0 Stelle(n), 0 Ranking(s), 0 Bewerbung(en) importiert" in second_output
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM rankings").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM applications").fetchone()[0] == 1
+
+
+def test_zentrale_init_closes_repository_connection(tmp_path):
+    database = tmp_path / "zentrale.sqlite3"
+    jobs, applications, rankings = _write_legacy_state(tmp_path)
+
+    exit_code = cli.main(
+        [
+            "zentrale-init",
+            "--database",
+            str(database),
+            "--jobs",
+            str(jobs),
+            "--applications",
+            str(applications),
+            "--rankings",
+            str(rankings),
+        ]
+    )
+
+    assert exit_code == 0
+    database.unlink()
+    assert not database.exists()
+
+
+def test_zentrale_init_defaults_are_absolute_repo_paths(monkeypatch, tmp_path):
+    state_directory = tmp_path / "project" / "state"
+    state_directory.mkdir(parents=True)
+    monkeypatch.setattr(cli, "DATABASE_PATH", state_directory / "zentrale.sqlite3")
+    monkeypatch.setattr(cli, "JOBS_PATH", state_directory / "jobs.jsonl")
+    monkeypatch.setattr(cli, "APPLICATIONS_PATH", state_directory / "applications.jsonl")
+    monkeypatch.setattr(cli, "RANKED_PATH", state_directory / "ranked.jsonl")
+    foreign_directory = tmp_path / "elsewhere"
+    foreign_directory.mkdir()
+    monkeypatch.chdir(foreign_directory)
+
+    exit_code = cli.main(["zentrale-init"])
+
+    assert exit_code == 0
+    assert cli.DATABASE_PATH.exists()
+    assert not (foreign_directory / "state").exists()
+
+
+def test_zentrale_start_refuses_every_non_literal_loopback_host(
+    monkeypatch, tmp_path, capsys
+):
+    imported_uvicorn = False
+
+    def reject_import(name, *args, **kwargs):
+        nonlocal imported_uvicorn
+        if name == "uvicorn":
+            imported_uvicorn = True
+            raise AssertionError("uvicorn must not be imported for a rejected host")
+        return original_import(name, *args, **kwargs)
+
+    original_import = __import__
+    monkeypatch.setattr("builtins.__import__", reject_import)
+
+    for host in ("0.0.0.0", "::1", "127.0.0.2", "LOCALHOST"):
+        exit_code = cli.main(
+            [
+                "zentrale-start",
+                "--database",
+                str(tmp_path / "db.sqlite3"),
+                "--host",
+                host,
+            ]
+        )
+        assert exit_code == 1
+
+    assert "nur an 127.0.0.1 oder localhost" in capsys.readouterr().err
+    assert imported_uvicorn is False
+
+
+def test_zentrale_start_runs_local_app_without_real_server(monkeypatch, tmp_path):
+    calls = []
+    fake_uvicorn = SimpleNamespace(run=lambda app, **options: calls.append((app, options)))
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+
+    exit_code = cli.main(
+        [
+            "zentrale-start",
+            "--database",
+            str(tmp_path / "db.sqlite3"),
+            "--host",
+            "localhost",
+            "--port",
+            "9876",
+        ]
+    )
+
+    assert exit_code == 0
+    assert len(calls) == 1
+    app, options = calls[0]
+    assert app.title == "Bewerbungszentrale"
+    assert options == {"host": "localhost", "port": 9876, "log_level": "info"}
