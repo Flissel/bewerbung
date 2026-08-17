@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -59,6 +60,22 @@ def prepared_client(
                 "openfang",
                 "portal.filled",
             )
+        repository.connection.execute(
+            """
+            INSERT INTO artifacts
+                (application_id, kind, version, path, sha256, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "app-1",
+                "approval-binding",
+                0,
+                "applications/app-1/approval-binding.json",
+                "artifact-sha256",
+                "2026-08-17T10:00:00+00:00",
+            ),
+        )
+        repository.connection.commit()
         approval_id, token = issue_approval(
             repository,
             ApprovalBinding("app-1", "run-1", stage, 0, "artifact-sha256", decision),
@@ -146,6 +163,88 @@ def test_exact_decision_binding_rejects_ui_substitution(tmp_path: Path) -> None:
     repository = ZentraleRepository.open(database)
     try:
         assert repository.list_pending_commands() == []
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize(
+    "rejected_token",
+    ["short-secret", "long-secret-" + ("x" * 300)],
+    ids=["too-short", "too-long"],
+)
+def test_validation_error_never_echoes_rejected_token(
+    tmp_path: Path,
+    rejected_token: str,
+) -> None:
+    client, database, approval_id, _ = prepared_client(tmp_path)
+    payload = approval_payload(rejected_token)
+
+    response = client.post(
+        f"/api/applications/app-1/approvals/{approval_id}/decision",
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    assert rejected_token not in response.text
+    assert "input" not in response.json()["detail"][0]
+    repository = ZentraleRepository.open(database)
+    try:
+        assert repository.list_pending_commands() == []
+    finally:
+        repository.connection.close()
+
+
+def test_action_selection_skips_stale_bindings_and_consumes_current_approval(
+    tmp_path: Path,
+) -> None:
+    client, database, current_approval_id, current_token = prepared_client(tmp_path)
+    repository = ZentraleRepository.open(database)
+    try:
+        stale_bindings = (
+            ApprovalBinding(
+                "app-1", "stale-run", "documents", 0, "artifact-sha256", "approve"
+            ),
+            ApprovalBinding(
+                "app-1", "run-1", "documents", 1, "artifact-sha256", "approve"
+            ),
+            ApprovalBinding(
+                "app-1", "run-1", "documents", 0, "stale-sha256", "approve"
+            ),
+        )
+        stale_approval_ids = []
+        for index, binding in enumerate(stale_bindings):
+            stale_approval_id, _ = issue_approval(repository, binding)
+            stale_approval_ids.append(stale_approval_id)
+            repository.connection.execute(
+                "UPDATE approvals SET created_at = ? WHERE approval_id = ?",
+                (f"2000-01-0{index + 1}T00:00:00+00:00", stale_approval_id),
+            )
+        repository.connection.commit()
+    finally:
+        repository.connection.close()
+
+    dashboard = client.get("/?selected=app-1")
+
+    assert dashboard.status_code == 200
+    assert f'data-approval-id="{current_approval_id}"' in dashboard.text
+    for stale_approval_id in stale_approval_ids:
+        assert f'data-approval-id="{stale_approval_id}"' not in dashboard.text
+
+    response = client.post(
+        f"/api/applications/app-1/approvals/{current_approval_id}/decision",
+        json=approval_payload(current_token),
+    )
+
+    assert response.status_code == 202
+    assert response.json()["command_type"] == "documents.approve"
+    repository = ZentraleRepository.open(database)
+    try:
+        rows = repository.connection.execute(
+            "SELECT approval_id, consumed_at FROM approvals"
+        ).fetchall()
+        consumed_by_id = {row["approval_id"]: row["consumed_at"] for row in rows}
+        assert consumed_by_id[current_approval_id] is not None
+        assert all(consumed_by_id[approval_id] is None for approval_id in stale_approval_ids)
     finally:
         repository.connection.close()
 

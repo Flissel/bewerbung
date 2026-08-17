@@ -4,7 +4,8 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -45,6 +46,24 @@ def create_app(database_path: Path) -> FastAPI:
         name="static",
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def sanitized_validation_error(
+        _request: Request,
+        error: RequestValidationError,
+    ) -> JSONResponse:
+        safe_errors = [
+            {
+                key: item[key]
+                for key in ("type", "loc", "msg")
+                if key in item
+            }
+            for item in error.errors()
+        ]
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": safe_errors},
+        )
+
     def open_repository() -> Iterator[ZentraleRepository]:
         repository = ZentraleRepository.open(database_path)
         try:
@@ -63,12 +82,15 @@ def create_app(database_path: Path) -> FastAPI:
         selected_id = selected or (queue[0].application_id if queue else None)
         detail = get_detail(repository, selected_id) if selected_id is not None else None
         return templates.TemplateResponse(
-            request=request,
-            name="index.html",
-            context={
+            request,
+            "index.html",
+            {
                 "queue": queue,
                 "detail": detail,
-                "action_controls": _action_controls(detail),
+                "action_controls": _action_controls(
+                    detail,
+                    _current_approval_ids(repository, detail),
+                ),
             },
         )
 
@@ -151,7 +173,37 @@ def create_app(database_path: Path) -> FastAPI:
     return app
 
 
-def _action_controls(detail: ApplicationDetail | None) -> list[dict[str, object]]:
+def _current_approval_ids(
+    repository: ZentraleRepository,
+    detail: ApplicationDetail | None,
+) -> set[str]:
+    if detail is None:
+        return set()
+    rows = repository.connection.execute(
+        """
+        SELECT approval_id
+        FROM approvals AS approval
+        WHERE approval.application_id = ?
+          AND approval.run_id = ?
+          AND approval.artifact_version = ?
+          AND approval.consumed_at IS NULL
+          AND EXISTS (
+              SELECT 1
+              FROM artifacts AS artifact
+              WHERE artifact.application_id = approval.application_id
+                AND artifact.version = approval.artifact_version
+                AND artifact.sha256 = approval.binding_sha256
+          )
+        """,
+        (detail.application_id, detail.run_id, detail.artifact_version),
+    ).fetchall()
+    return {row["approval_id"] for row in rows}
+
+
+def _action_controls(
+    detail: ApplicationDetail | None,
+    current_approval_ids: set[str],
+) -> list[dict[str, object]]:
     if detail is None:
         return []
     controls: list[dict[str, object]] = []
@@ -166,7 +218,7 @@ def _action_controls(detail: ApplicationDetail | None) -> list[dict[str, object]
             (
                 candidate
                 for candidate in detail.approvals
-                if candidate.consumed_at is None
+                if candidate.approval_id in current_approval_ids
                 and candidate.approved_decision == decision
                 and (stage is None or candidate.stage == stage)
             ),
