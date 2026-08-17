@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 import secrets
-from typing import Sequence
+from typing import Literal, Sequence
 
 from bewerbung.processing.contracts import FactV1, ProcessingRequestV1
 from bewerbung.processing.pipeline import ReflectionOutcome
@@ -51,6 +51,11 @@ def _manifest_bytes(
     payload = {
         "draft": outcome.draft.model_dump(mode="json"),
         "matrix": outcome.matrix.model_dump(mode="json"),
+        "outcome": {
+            "revision_count": outcome.revision_count,
+            "status": outcome.status,
+            "warnings": list(outcome.warnings),
+        },
         "request": {
             "application_id": request.application_id,
             "artifact_version": request.artifact_version,
@@ -211,6 +216,54 @@ def publish_processing_result(
     validation: ValidationReport | None = None,
     max_cover_letter_words: int = 450,
 ) -> PublishedBundle:
+    """Publish one recomputed, review-ready result."""
+
+    return _publish_validated_processing_result(
+        repository,
+        output_root,
+        request,
+        outcome,
+        facts,
+        required_status="pruefbereit",
+        validation=validation,
+        max_cover_letter_words=max_cover_letter_words,
+    )
+
+
+def publish_blocked_processing_result(
+    repository: ZentraleRepository,
+    output_root: Path,
+    request: ProcessingRequestV1,
+    outcome: ReflectionOutcome,
+    facts: Sequence[FactV1],
+    validation: ValidationReport | None = None,
+    max_cover_letter_words: int = 450,
+) -> PublishedBundle:
+    """Publish one deterministically blocked outcome for local audit and UI."""
+
+    return _publish_validated_processing_result(
+        repository,
+        output_root,
+        request,
+        outcome,
+        facts,
+        required_status="blockiert",
+        validation=validation,
+        max_cover_letter_words=max_cover_letter_words,
+    )
+
+
+def _publish_validated_processing_result(
+    repository: ZentraleRepository,
+    output_root: Path,
+    request: ProcessingRequestV1,
+    outcome: ReflectionOutcome,
+    facts: Sequence[FactV1],
+    *,
+    required_status: Literal["pruefbereit", "blockiert"],
+    validation: ValidationReport | None,
+    max_cover_letter_words: int,
+) -> PublishedBundle:
     """Publish once, with deterministic reconciliation on later invocations.
 
     SQLite and the filesystem do not share a transaction. Bytes are staged,
@@ -234,8 +287,8 @@ def publish_processing_result(
     recomputed_validation = validate_outcome(
         outcome, facts, max_cover_letter_words=max_cover_letter_words
     )
-    if recomputed_validation.status != "pruefbereit":
-        raise PublishRejected("validation is not approved for publication")
+    if recomputed_validation.status != required_status:
+        raise PublishRejected("validation status is not eligible for publication")
     if validation is not None:
         if not isinstance(validation, ValidationReport):
             raise TypeError("validation must be a ValidationReport")

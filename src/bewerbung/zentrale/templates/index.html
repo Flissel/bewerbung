@@ -78,6 +78,28 @@
             </section>
           {% endif %}
 
+          {% if detail.processing %}
+            <section aria-labelledby="processing-heading">
+              <h3 id="processing-heading">Verarbeitungsergebnis</h3>
+              <ul class="fact-list">
+                <li>
+                  <strong>{{ detail.processing.status or 'nicht verfügbar' }}</strong>
+                  <span>
+                    {% if detail.processing.revision_count is not none %}Revisionen {{ detail.processing.revision_count }} · {% endif %}
+                    SHA-256 {{ detail.processing.sha256 }}
+                  </span>
+                  <span>{{ detail.processing.manifest_path }}</span>
+                </li>
+                {% for issue in detail.processing.review_issues %}
+                  <li><strong>Review-Hinweis</strong><span>{{ issue }}</span></li>
+                {% endfor %}
+                {% for warning in detail.processing.warnings %}
+                  <li><strong>Warnung</strong><span>{{ warning }}</span></li>
+                {% endfor %}
+              </ul>
+            </section>
+          {% endif %}
+
           <div class="facts-grid">
             <section>
               <h3>Artefakte</h3>

@@ -39,7 +39,7 @@ uv run bewerbung zentrale-start
 `zentrale-init` übernimmt den bisherigen JSONL-Zustand idempotent in die lokale
 SQLite-Datenbank. `zentrale-start` bindet die Oberfläche standardmäßig
 ausschließlich an `127.0.0.1:8765`; `/healthz` meldet den aktuellen
-Datenbank-Schemastand 2 nur dann als gesund, wenn die konfigurierte Datenbank
+Datenbank-Schemastand 3 nur dann als gesund, wenn die konfigurierte Datenbank
 existiert, kompatibel ist und gelesen werden kann. Nach dem Cutover ist SQLite
 für Bewerbungen, Wiedervorlagen und die Wiederbewerbungssperre autoritativ;
 JSONL bleibt ausschließlich ein expliziter Import-/Export-Kompatibilitätsweg.
@@ -91,7 +91,24 @@ diese Woche nicht erneut zur Bewertung auf.
 
 ---
 
-## Phase 2 — Der erste echte Durchlauf
+## Phase 2 — Offline-Verarbeitung und der erste echte Durchlauf
+
+Die AutoGen-Verarbeitung ist in Phase 2 ausschließlich offline und
+zusammensetzbar. `autogen-agentchat` und `autogen-ext[openai]` sind auf 0.7.5
+gepinnt; der Adapter kapselt diese Abhängigkeit und erhält Modellclients nur
+injiziert. Die sechs Rollen besitzen keine Ausführungswerkzeuge. Weder UI, CLI
+noch OpenFang konstruieren oder starten in dieser Phase einen produktiven
+Modell-/Provideraufruf.
+
+Der lokale `ProcessingService` kann mit einem injizierten Second-Brain-Reader
+und injizierten strukturierten Agenten einen belegten Kontext recherchieren,
+Writer und Reviewer höchstens zweimal reflektieren lassen, deterministisch
+validieren und ein versioniertes Manifest für die read-only Anzeige
+veröffentlichen. Er ändert keinen Bewerbungsstatus und erzeugt keine Freigabe,
+kein Outbox-Kommando, keinen Portal-/Mailversand und keine externe Aktion.
+
+Produktionsstart, Modell-/Providerkonfiguration, OpenFang-Anbindung und
+Checkpoint-Steuerung gehören ausdrücklich in Phase 3.
 
 Hier brauche ich dich. Ohne diese Punkte bleibt das System ungetestet, wo es
 darauf ankommt.
@@ -113,9 +130,12 @@ Der Punkt, an dem sich alles entscheidet.
 
 ---
 
-## Phase 3 — Die Maschinerie
+## Phase 3 — Produktive Laufzeit und Maschinerie
 
-Formularautomatisierung für die zwei Portale, die zusammen 671 der Stellen
+Phase 3 verbindet den bislang nur injizierbaren Processing-Service mit dem
+produktiven Start, der Modellkonfiguration, OpenFang und einer kontrollierten
+Checkpoint-Steuerung. Erst danach folgt die Formularautomatisierung für die
+zwei Portale, die zusammen 671 der Stellen
 abdecken. Erst sinnvoll, wenn Phase 2 gezeigt hat, wo es in der Praxis hakt.
 
 Empfehlung für Phase 3: Pro aktueller Bindung, Stufe und Entscheidung sollte

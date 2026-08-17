@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+from hashlib import sha256
+from hmac import compare_digest
+import json
+from pathlib import Path
+import re
 import sqlite3
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .modelle import ApplicationStatus
 
@@ -38,6 +45,16 @@ class EvidenceSummary:
     source_ref: str
     source_version: str
     covered: bool
+
+
+@dataclass(frozen=True)
+class ProcessingSummary:
+    status: Literal["pruefbereit", "blockiert"] | None
+    revision_count: int | None
+    review_issues: tuple[str, ...]
+    warnings: tuple[str, ...]
+    manifest_path: str
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -83,6 +100,7 @@ class ApplicationDetail:
     artifacts: tuple[ArtifactSummary, ...]
     evidence: tuple[EvidenceSummary, ...]
     allowed_actions: tuple[str, ...]
+    processing: ProcessingSummary | None = None
     approvals: tuple[ApprovalSummary, ...] = ()
     commands: tuple[CommandSummary, ...] = ()
 
@@ -98,6 +116,107 @@ _ACTIONS: dict[ApplicationStatus, tuple[str, ...]] = {
         "application.archive",
     ),
 }
+
+_PROCESSING_ARTIFACT_KIND = "processing-result"
+_PROCESSING_MANIFEST_MAX_BYTES = 2_000_000
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class _ManifestContractV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["1.0"] = "1.0"
+
+
+class _ManifestRequestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    application_id: str = Field(min_length=1, max_length=100)
+    artifact_version: int = Field(ge=1, le=1_000_000)
+    run_id: str = Field(min_length=1, max_length=100)
+
+
+class _ManifestOutcomeV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["pruefbereit", "blockiert"]
+    revision_count: int = Field(ge=0, le=2)
+    warnings: tuple[Literal["revision_limit_reached"], ...] = Field(
+        default=(), max_length=100
+    )
+
+
+class _ManifestDraftV1(_ManifestContractV1):
+    cover_letter: str = Field(min_length=1, max_length=20_000)
+    cv_adjustments: tuple[str, ...] = Field(max_length=100)
+    used_fact_ids: tuple[str, ...] = Field(max_length=500)
+
+
+class _ManifestEvidenceRowV1(_ManifestContractV1):
+    requirement: str = Field(min_length=1, max_length=1_000)
+    fact_ids: tuple[str, ...] = Field(max_length=100)
+    coverage: Literal["strong", "partial", "none"]
+    allowed_wording: str = Field(max_length=1_000)
+
+
+class _ManifestMatrixV1(_ManifestContractV1):
+    rows: tuple[_ManifestEvidenceRowV1, ...] = Field(max_length=200)
+
+
+class _ManifestReviewV1(_ManifestContractV1):
+    verdict: Literal["approved", "revise", "blocked"]
+    issues: tuple[str, ...] = Field(max_length=100)
+    unsupported_claims: tuple[str, ...] = Field(max_length=100)
+    word_count: int = Field(ge=0, le=20_000)
+
+
+class _ManifestEvidenceV1(_ManifestContractV1):
+    fact_id: str = Field(min_length=1, max_length=100)
+    claim: str = Field(min_length=1, max_length=1_000)
+    source_ref: str = Field(min_length=1, max_length=500)
+    source_version: str = Field(pattern=r"^sha256:[0-9a-f]{3,64}$")
+    covered: bool
+
+
+class _ManifestValidationV1(_ManifestContractV1):
+    status: Literal["pruefbereit", "blockiert"]
+    unsupported_fact_ids: tuple[str, ...] = Field(max_length=25_000)
+    findings: tuple[str, ...] = Field(max_length=25_000)
+    warnings: tuple[Literal["revision_limit_reached"], ...] = Field(
+        default=(), max_length=100
+    )
+    cover_letter_word_count: int = Field(ge=0, le=20_000)
+    outcome_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    evidence: tuple[_ManifestEvidenceV1, ...] = Field(max_length=25_000)
+
+    @model_validator(mode="after")
+    def require_status_to_match_findings(self) -> "_ManifestValidationV1":
+        if self.status == "pruefbereit" and (
+            self.findings or self.unsupported_fact_ids
+        ):
+            raise ValueError("ready processing manifest contains blocking findings")
+        if self.status == "blockiert" and not self.findings:
+            raise ValueError("blocked processing manifest has no finding")
+        return self
+
+
+class _ProcessingManifestV1(_ManifestContractV1):
+    draft: _ManifestDraftV1
+    matrix: _ManifestMatrixV1
+    outcome: _ManifestOutcomeV1
+    request: _ManifestRequestV1
+    review: _ManifestReviewV1
+    validation: _ManifestValidationV1
+
+    @model_validator(mode="after")
+    def require_ready_review_and_exact_warnings(self) -> "_ProcessingManifestV1":
+        if self.validation.status == "pruefbereit" and (
+            self.review.verdict != "approved" or self.review.unsupported_claims
+        ):
+            raise ValueError("ready processing manifest has no clean approval")
+        if self.outcome.warnings != self.validation.warnings:
+            raise ValueError("processing manifest warnings do not match")
+        return self
 
 
 def list_queue(repository: ZentraleRepository) -> list[QueueItem]:
@@ -166,6 +285,16 @@ def get_detail(
         """,
         (application_id,),
     ).fetchall()
+    processing_artifact = repository.connection.execute(
+        """
+        SELECT version, path, sha256
+        FROM artifacts
+        WHERE application_id = ? AND kind = ?
+        ORDER BY version DESC, created_at DESC
+        LIMIT 1
+        """,
+        (application_id, _PROCESSING_ARTIFACT_KIND),
+    ).fetchone()
     evidence = repository.connection.execute(
         """
         SELECT evidence_id, claim, source_ref, source_version, covered
@@ -221,6 +350,11 @@ def get_detail(
         artifacts=tuple(_artifact_from_row(row) for row in artifacts),
         evidence=tuple(_evidence_from_row(row) for row in evidence),
         allowed_actions=_ACTIONS.get(status, ()),
+        processing=_processing_summary(
+            processing_artifact,
+            application_id=application_row["application_id"],
+            run_id=application_row["run_id"],
+        ),
         approvals=tuple(_approval_from_row(row) for row in approvals),
         commands=tuple(_command_from_row(row) for row in commands),
     )
@@ -257,6 +391,64 @@ def _evidence_from_row(row: sqlite3.Row) -> EvidenceSummary:
         source_ref=row["source_ref"],
         source_version=row["source_version"],
         covered=bool(row["covered"]),
+    )
+
+
+def _processing_summary(
+    row: sqlite3.Row | None,
+    *,
+    application_id: str,
+    run_id: str,
+) -> ProcessingSummary | None:
+    if row is None:
+        return None
+
+    manifest_path = row["path"]
+    stored_sha256 = row["sha256"]
+    unavailable = ProcessingSummary(
+        status=None,
+        revision_count=None,
+        review_issues=(),
+        warnings=("processing_manifest_unavailable",),
+        manifest_path=manifest_path,
+        sha256=stored_sha256,
+    )
+    try:
+        path = Path(manifest_path)
+        if path.is_symlink():
+            return unavailable
+        declared_parent = path.parent.resolve(strict=True)
+        resolved_path = path.resolve(strict=True)
+        if resolved_path.parent != declared_parent or not resolved_path.is_file():
+            return unavailable
+        with resolved_path.open("rb") as handle:
+            content = handle.read(_PROCESSING_MANIFEST_MAX_BYTES + 1)
+        if len(content) > _PROCESSING_MANIFEST_MAX_BYTES:
+            return unavailable
+        if not _SHA256.fullmatch(stored_sha256):
+            return unavailable
+        if not compare_digest(sha256(content).hexdigest(), stored_sha256):
+            return unavailable
+        manifest = _ProcessingManifestV1.model_validate(json.loads(content))
+        if (
+            manifest.request.application_id != application_id
+            or manifest.request.run_id != run_id
+            or manifest.request.artifact_version != row["version"]
+        ):
+            return unavailable
+    except (OSError, TypeError, ValueError, ValidationError):
+        return unavailable
+
+    warnings = tuple(manifest.validation.warnings)
+    if manifest.validation.status == "blockiert":
+        warnings = ("validation_blocked", *warnings)
+    return ProcessingSummary(
+        status=manifest.validation.status,
+        revision_count=manifest.outcome.revision_count,
+        review_issues=tuple(manifest.review.issues),
+        warnings=warnings,
+        manifest_path=manifest_path,
+        sha256=stored_sha256,
     )
 
 

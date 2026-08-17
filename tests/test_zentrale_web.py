@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from pathlib import Path
 
@@ -96,6 +97,72 @@ def approval_payload(token: str, *, decision: str = "approve") -> dict[str, obje
     }
 
 
+def attach_processing_manifest(database: Path, tmp_path: Path) -> tuple[str, str]:
+    manifest = {
+        "draft": {
+            "schema_version": "1.0",
+            "cover_letter": "DRAFT-MUST-NOT-BE-EXPOSED",
+            "cv_adjustments": [],
+            "used_fact_ids": [],
+        },
+        "matrix": {"schema_version": "1.0", "rows": []},
+        "outcome": {
+            "status": "blockiert",
+            "revision_count": 2,
+            "warnings": ["revision_limit_reached"],
+        },
+        "request": {
+            "application_id": "app-1",
+            "artifact_version": 1,
+            "run_id": "run-1",
+        },
+        "review": {
+            "schema_version": "1.0",
+            "verdict": "blocked",
+            "issues": ["Quellenabdeckung prüfen"],
+            "unsupported_claims": [],
+            "word_count": 1,
+        },
+        "schema_version": "1.0",
+        "validation": {
+            "schema_version": "1.0",
+            "status": "blockiert",
+            "unsupported_fact_ids": [],
+            "findings": ["review_not_approved:blocked"],
+            "warnings": ["revision_limit_reached"],
+            "cover_letter_word_count": 1,
+            "outcome_sha256": "sha256:" + ("a" * 64),
+            "evidence": [],
+        },
+    }
+    content = (
+        json.dumps(
+            manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    path = tmp_path / "processing.json"
+    path.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    repository = ZentraleRepository.open(database)
+    try:
+        repository.connection.execute(
+            """
+            INSERT INTO artifacts
+                (application_id, kind, version, path, sha256, created_at)
+            VALUES ('app-1', 'processing-result', 1, ?, ?, ?)
+            """,
+            (str(path), digest, "2026-08-17T10:05:00+00:00"),
+        )
+        repository.connection.commit()
+    finally:
+        repository.connection.close()
+    return str(path), digest
+
+
 def test_dashboard_renders_queue_and_detail_with_only_allowed_actions(
     tmp_path: Path,
 ) -> None:
@@ -108,6 +175,35 @@ def test_dashboard_renders_queue_and_detail_with_only_allowed_actions(
     assert "Forward Deployed Engineer" in response.text
     assert "Unterlagen freigeben" in response.text
     assert "Jetzt absenden" not in response.text
+
+
+def test_dashboard_and_json_show_processing_summary_read_only(
+    tmp_path: Path,
+) -> None:
+    client, database, _, _ = prepared_client(tmp_path)
+    manifest_path, digest = attach_processing_manifest(database, tmp_path)
+
+    dashboard = client.get("/?selected=app-1")
+    detail = client.get("/api/applications/app-1")
+
+    assert dashboard.status_code == 200
+    assert "Verarbeitungsergebnis" in dashboard.text
+    assert "blockiert" in dashboard.text
+    assert "Revisionen 2" in dashboard.text
+    assert "Quellenabdeckung prüfen" in dashboard.text
+    assert "validation_blocked" in dashboard.text
+    assert "revision_limit_reached" in dashboard.text
+    assert digest in dashboard.text
+    assert manifest_path in dashboard.text
+    assert "DRAFT-MUST-NOT-BE-EXPOSED" not in dashboard.text
+    assert detail.json()["processing"] == {
+        "status": "blockiert",
+        "revision_count": 2,
+        "review_issues": ["Quellenabdeckung prüfen"],
+        "warnings": ["validation_blocked", "revision_limit_reached"],
+        "manifest_path": manifest_path,
+        "sha256": digest,
+    }
 
 
 def test_send_action_uses_native_dialog_and_unfilled_password_input(
@@ -385,6 +481,7 @@ def test_json_routes_expose_only_read_model_fields_without_token_material(
         "allowed_actions",
         "approvals",
         "commands",
+        "processing",
     }
     assert set(detail["approvals"][0]) == {
         "approval_id",
@@ -424,6 +521,13 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
     serialized = str(schema).casefold()
     for forbidden in ("issue_approval", "smtp", "playwright", "sendmail"):
         assert forbidden not in serialized
+    for forbidden_path in (
+        "/api/processing",
+        "/processing/start",
+        "/models/configure",
+        "/approvals/issue",
+    ):
+        assert forbidden_path not in schema["paths"]
 
 
 def test_health_and_assets_are_local(tmp_path: Path) -> None:

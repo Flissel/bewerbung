@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sqlite3
 from dataclasses import asdict, fields, is_dataclass
 from pathlib import Path
@@ -12,6 +13,90 @@ from bewerbung.zentrale.modelle import (
     NewApplication,
     RankingRecord,
 )
+
+
+def _processing_manifest_bytes(
+    *,
+    status: str = "pruefbereit",
+    revision_count: int = 1,
+    issues: tuple[str, ...] = ("Anrede prüfen",),
+    warnings: tuple[str, ...] = (),
+) -> bytes:
+    verdict = "approved" if status == "pruefbereit" else "blocked"
+    payload = {
+        "draft": {
+            "schema_version": "1.0",
+            "cover_letter": "Belegtes Anschreiben.",
+            "cv_adjustments": [],
+            "used_fact_ids": [],
+        },
+        "matrix": {"schema_version": "1.0", "rows": []},
+        "outcome": {
+            "status": status,
+            "revision_count": revision_count,
+            "warnings": list(warnings),
+        },
+        "request": {
+            "application_id": "app-review",
+            "artifact_version": 1,
+            "run_id": "run-review",
+        },
+        "review": {
+            "schema_version": "1.0",
+            "verdict": verdict,
+            "issues": list(issues),
+            "unsupported_claims": [],
+            "word_count": 2,
+        },
+        "schema_version": "1.0",
+        "validation": {
+            "schema_version": "1.0",
+            "status": status,
+            "unsupported_fact_ids": [],
+            "findings": [] if status == "pruefbereit" else ["review_not_approved:blocked"],
+            "warnings": list(warnings),
+            "cover_letter_word_count": 2,
+            "outcome_sha256": "sha256:" + ("a" * 64),
+            "evidence": [],
+        },
+    }
+    return (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _insert_processing_artifact(
+    repository: ZentraleRepository,
+    tmp_path: Path,
+    content: bytes,
+    *,
+    version: int = 1,
+    stored_sha256: str | None = None,
+) -> Path:
+    path = tmp_path / f"processing-v{version}.json"
+    path.write_bytes(content)
+    repository.connection.execute(
+        """
+        INSERT INTO artifacts
+            (application_id, kind, version, path, sha256, created_at)
+        VALUES (?, 'processing-result', ?, ?, ?, ?)
+        """,
+        (
+            "app-review",
+            version,
+            str(path),
+            stored_sha256 or hashlib.sha256(content).hexdigest(),
+            f"2026-08-17T10:0{version}:00+00:00",
+        ),
+    )
+    repository.connection.commit()
+    return path
 
 
 def _repository_with_queue(tmp_path: Path) -> ZentraleRepository:
@@ -193,6 +278,119 @@ def test_detail_projects_persisted_facts_and_exact_actions(tmp_path: Path) -> No
     ]
     assert detail.events[-1].actor == "openfang"
     assert not hasattr(detail.events[-1], "payload")
+
+
+def test_detail_reads_only_latest_verified_processing_manifest_summary(
+    tmp_path: Path,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    older = _processing_manifest_bytes(revision_count=0, issues=("Alt",))
+    _insert_processing_artifact(repository, tmp_path, older, version=0)
+    latest = _processing_manifest_bytes(
+        status="blockiert",
+        revision_count=2,
+        issues=("Quellenabdeckung prüfen",),
+        warnings=("revision_limit_reached",),
+    )
+    latest_path = _insert_processing_artifact(repository, tmp_path, latest, version=1)
+
+    detail = get_detail(repository, "app-review")
+
+    assert detail is not None
+    assert detail.processing is not None
+    assert detail.processing.status == "blockiert"
+    assert detail.processing.revision_count == 2
+    assert detail.processing.review_issues == ("Quellenabdeckung prüfen",)
+    assert detail.processing.warnings == (
+        "validation_blocked",
+        "revision_limit_reached",
+    )
+    assert detail.processing.manifest_path == str(latest_path)
+    assert detail.processing.sha256 == hashlib.sha256(latest).hexdigest()
+    projection = asdict(detail.processing)
+    assert "draft" not in projection
+    assert "matrix" not in projection
+    assert "evidence" not in projection
+
+
+def test_detail_rejects_corrupt_latest_manifest_without_falling_back_or_leaking(
+    tmp_path: Path,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    _insert_processing_artifact(
+        repository,
+        tmp_path,
+        _processing_manifest_bytes(revision_count=0, issues=("Alt",)),
+        version=0,
+    )
+    secret = b'{"raw_prompt":"DO-NOT-EXPOSE"}'
+    corrupt_path = _insert_processing_artifact(
+        repository,
+        tmp_path,
+        secret,
+        version=1,
+        stored_sha256="0" * 64,
+    )
+
+    detail = get_detail(repository, "app-review")
+
+    assert detail is not None
+    assert detail.processing is not None
+    assert detail.processing.status is None
+    assert detail.processing.revision_count is None
+    assert detail.processing.review_issues == ()
+    assert detail.processing.warnings == ("processing_manifest_unavailable",)
+    assert detail.processing.manifest_path == str(corrupt_path)
+    assert "DO-NOT-EXPOSE" not in repr(asdict(detail))
+    assert "Alt" not in repr(asdict(detail.processing))
+
+
+def test_detail_rejects_schema_valid_but_internally_inconsistent_manifest(
+    tmp_path: Path,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    payload = json.loads(_processing_manifest_bytes())
+    payload["validation"]["findings"] = ["SECRET-FINDING"]
+    content = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    _insert_processing_artifact(repository, tmp_path, content)
+
+    detail = get_detail(repository, "app-review")
+
+    assert detail is not None and detail.processing is not None
+    assert detail.processing.status is None
+    assert detail.processing.warnings == ("processing_manifest_unavailable",)
+    assert "SECRET-FINDING" not in repr(asdict(detail.processing))
+
+
+def test_detail_rejects_missing_and_oversize_processing_manifests(
+    tmp_path: Path,
+) -> None:
+    for case in ("missing", "oversize"):
+        case_root = tmp_path / case
+        case_root.mkdir()
+        repository = _repository_with_queue(case_root)
+        if case == "missing":
+            path = _insert_processing_artifact(
+                repository, case_root, _processing_manifest_bytes()
+            )
+            path.unlink()
+        else:
+            content = b"x" * 5_000_000
+            _insert_processing_artifact(repository, case_root, content)
+
+        detail = get_detail(repository, "app-review")
+
+        assert detail is not None and detail.processing is not None
+        assert detail.processing.status is None
+        assert detail.processing.warnings == ("processing_manifest_unavailable",)
 
 
 def test_detail_is_read_only_and_does_not_expose_approval_token_material(
