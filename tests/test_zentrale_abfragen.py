@@ -1,3 +1,6 @@
+import hashlib
+import sqlite3
+from dataclasses import asdict, fields, is_dataclass
 from pathlib import Path
 
 from bewerbung.zentrale.abfragen import get_detail, list_queue
@@ -172,6 +175,8 @@ def test_detail_projects_persisted_facts_and_exact_actions(tmp_path: Path) -> No
         "status.changed",
         "status.changed",
     ]
+    assert detail.events[-1].actor == "openfang"
+    assert not hasattr(detail.events[-1], "payload")
 
 
 def test_detail_is_read_only_and_does_not_expose_approval_token_material(
@@ -193,15 +198,50 @@ def test_detail_is_read_only_and_does_not_expose_approval_token_material(
         ),
         "approve",
     )
-    before = repository.connection.execute(
-        "SELECT COUNT(*) FROM events"
-    ).fetchone()[0]
+    def deny_writes(
+        action: int,
+        _arg1: str | None,
+        _arg2: str | None,
+        _database: str | None,
+        _source: str | None,
+    ) -> int:
+        if action in (
+            sqlite3.SQLITE_INSERT,
+            sqlite3.SQLITE_UPDATE,
+            sqlite3.SQLITE_DELETE,
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
 
-    detail = get_detail(repository, "app-review")
+    repository.connection.set_authorizer(deny_writes)
+    try:
+        items = list_queue(repository)
+        detail = get_detail(repository, "app-review")
+    finally:
+        repository.connection.set_authorizer(None)
 
+    assert [item.application_id for item in items] == ["app-review", "app-sent"]
     assert detail is not None
-    assert repository.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == before
-    assert "token_sha256" not in repr(detail)
+    field_names = {
+        field.name
+        for value in (detail, *detail.events, *detail.approvals, *detail.commands)
+        if is_dataclass(value)
+        for field in fields(value)
+    }
+    projection_values = asdict(detail)
+
+    def leaves(value: object) -> list[object]:
+        if isinstance(value, dict):
+            return [leaf for child in value.values() for leaf in leaves(child)]
+        if isinstance(value, (list, tuple)):
+            return [leaf for child in value for leaf in leaves(child)]
+        return [value]
+
+    assert "token" not in field_names
+    assert "token_sha256" not in field_names
+    assert token not in leaves(projection_values)
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    assert token_digest not in leaves(projection_values)
     assert detail.approvals[0].approval_id == approval_id
     assert detail.approvals[0].binding_sha256 == "documents-sha256"
     assert detail.commands[0].command_id == command.command_id

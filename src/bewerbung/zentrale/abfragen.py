@@ -4,7 +4,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .modelle import ApplicationStatus, EventRecord
+from .modelle import ApplicationStatus
 
 if TYPE_CHECKING:
     from .datenbank import ZentraleRepository
@@ -41,6 +41,13 @@ class EvidenceSummary:
 
 
 @dataclass(frozen=True)
+class AuditSummary:
+    event_type: str
+    actor: str
+    created_at: str
+
+
+@dataclass(frozen=True)
 class ApprovalSummary:
     approval_id: str
     stage: str
@@ -72,7 +79,7 @@ class ApplicationDetail:
     updated_at: str
     run_id: str
     channel: str
-    events: tuple[EventRecord, ...]
+    events: tuple[AuditSummary, ...]
     artifacts: tuple[ArtifactSummary, ...]
     evidence: tuple[EvidenceSummary, ...]
     allowed_actions: tuple[str, ...]
@@ -188,6 +195,15 @@ def get_detail(
         """,
         (application_id,),
     ).fetchall()
+    events = repository.connection.execute(
+        """
+        SELECT event_type, actor, created_at
+        FROM events
+        WHERE application_id = ?
+        ORDER BY event_id
+        """,
+        (application_id,),
+    ).fetchall()
 
     status = ApplicationStatus(application_row["status"])
     needs_user = status in _ACTIONS
@@ -202,7 +218,7 @@ def get_detail(
         updated_at=application_row["updated_at"],
         run_id=application_row["run_id"],
         channel=application_row["channel"],
-        events=tuple(repository.list_events(application_id)),
+        events=tuple(_audit_from_row(row) for row in events),
         artifacts=tuple(_artifact_from_row(row) for row in artifacts),
         evidence=tuple(_evidence_from_row(row) for row in evidence),
         allowed_actions=_ACTIONS.get(status, ()),
@@ -242,6 +258,14 @@ def _evidence_from_row(row: sqlite3.Row) -> EvidenceSummary:
         source_ref=row["source_ref"],
         source_version=row["source_version"],
         covered=bool(row["covered"]),
+    )
+
+
+def _audit_from_row(row: sqlite3.Row) -> AuditSummary:
+    return AuditSummary(
+        event_type=row["event_type"],
+        actor=row["actor"],
+        created_at=row["created_at"],
     )
 
 
