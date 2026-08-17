@@ -8,12 +8,13 @@ import json
 from pathlib import Path
 import re
 import secrets
+from typing import Sequence
 
-from bewerbung.processing.contracts import ProcessingRequestV1
+from bewerbung.processing.contracts import FactV1, ProcessingRequestV1
 from bewerbung.processing.pipeline import ReflectionOutcome
 from bewerbung.processing.validation import (
     ValidationReport,
-    outcome_sha256,
+    validate_outcome,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository
 
@@ -39,6 +40,7 @@ class PublishedBundle:
     artifact_version: int
     manifest_path: Path
     sha256: str
+    validation: ValidationReport
 
 
 def _manifest_bytes(
@@ -205,7 +207,9 @@ def publish_processing_result(
     output_root: Path,
     request: ProcessingRequestV1,
     outcome: ReflectionOutcome,
-    validation: ValidationReport,
+    facts: Sequence[FactV1],
+    validation: ValidationReport | None = None,
+    max_cover_letter_words: int = 450,
 ) -> PublishedBundle:
     """Publish once, with deterministic reconciliation on later invocations.
 
@@ -214,7 +218,9 @@ def publish_processing_result(
     exposed with an atomic same-directory replacement. Caught promotion
     failures are compensated. A process crash can still leave either an exact
     orphan staging file plus committed rows or an identical final without
-    rows; both states are reconciled on the next call.
+    rows; both states are reconciled on the next call. Validation is always
+    recomputed from ``outcome`` and ``facts``. An optional caller report is only
+    accepted when it exactly equals that recomputed truth.
     """
 
     if not isinstance(repository, ZentraleRepository):
@@ -225,12 +231,17 @@ def publish_processing_result(
         raise TypeError("request must be a ProcessingRequestV1")
     if not isinstance(outcome, ReflectionOutcome):
         raise TypeError("outcome must be a ReflectionOutcome")
-    if not isinstance(validation, ValidationReport):
-        raise TypeError("validation must be a ValidationReport")
-    if validation.status != "pruefbereit":
+    recomputed_validation = validate_outcome(
+        outcome, facts, max_cover_letter_words=max_cover_letter_words
+    )
+    if recomputed_validation.status != "pruefbereit":
         raise PublishRejected("validation is not approved for publication")
-    if validation.outcome_sha256 != outcome_sha256(outcome):
-        raise PublishRejected("validation does not match the processing outcome")
+    if validation is not None:
+        if not isinstance(validation, ValidationReport):
+            raise TypeError("validation must be a ValidationReport")
+        if validation != recomputed_validation:
+            raise PublishRejected("validation does not match recomputed truth")
+    validation = recomputed_validation
 
     final_path = _artifact_path(output_root, request)
     content = _manifest_bytes(request, outcome, validation)
@@ -241,6 +252,7 @@ def publish_processing_result(
         artifact_version=request.artifact_version,
         manifest_path=final_path,
         sha256=digest,
+        validation=validation,
     )
     expected_evidence = _expected_evidence(validation)
     row = _artifact_row(repository, request)

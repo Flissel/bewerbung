@@ -22,7 +22,7 @@ from bewerbung.processing.publish import (
     PublishRejected,
     publish_processing_result,
 )
-from bewerbung.processing.validation import ValidationReport, validate_outcome
+from bewerbung.processing.validation import ValidatedEvidenceV1, validate_outcome
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
 
@@ -103,11 +103,11 @@ def _outcome(cover_letter: str = "Ich bringe belegte Python-Erfahrung mit.") -> 
 
 
 def _publish_inputs() -> tuple[
-    ProcessingRequestV1, ReflectionOutcome, ValidationReport
+    ProcessingRequestV1, ReflectionOutcome, tuple[FactV1, ...]
 ]:
     request = _request()
     outcome = _outcome()
-    return request, outcome, validate_outcome(outcome, _facts())
+    return request, outcome, _facts()
 
 
 def _final_path(output_root: Path, version: int = 1) -> Path:
@@ -132,16 +132,16 @@ def test_publish_is_versioned_idempotent_canonical_and_side_effect_bounded(
 ) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
     before = repository.get_application("app-1")
     event_count = len(repository.list_events("app-1"))
 
     first = publish_processing_result(
-        repository, output_root, request, outcome, validation
+        repository, output_root, request, outcome, facts
     )
     first_bytes = first.manifest_path.read_bytes()
     second = publish_processing_result(
-        repository, output_root, request, outcome, validation
+        repository, output_root, request, outcome, facts
     )
 
     assert first == second
@@ -207,36 +207,31 @@ def test_publish_rejects_unsafe_path_components_before_writing(
 ) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
     request = request.model_copy(
         update={"application_id": application_id, "run_id": run_id}
     )
 
     with pytest.raises(ValueError, match="safe path component"):
         publish_processing_result(
-            repository, output_root, request, outcome, validation
+            repository, output_root, request, outcome, facts
         )
 
     assert not output_root.exists()
     assert _row_counts(repository) == (0, 0)
 
 
-def test_publish_rejects_blocked_or_stale_validation(tmp_path: Path) -> None:
+def test_publish_rejects_recomputed_blocked_validation(tmp_path: Path) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
-    changed = _outcome("Ein anderer, aber weiterhin belegter Entwurf.")
-
-    with pytest.raises(PublishRejected, match="outcome"):
-        publish_processing_result(
-            repository, output_root, request, changed, validation
-        )
-
-    blocked = validate_outcome(
-        outcome.model_copy(update={"status": "blockiert"}), _facts()
+    request, outcome, facts = _publish_inputs()
+    blocked_outcome = outcome.model_copy(
+        update={"status": "blockiert"}
     )
     with pytest.raises(PublishRejected, match="validation"):
-        publish_processing_result(repository, output_root, request, outcome, blocked)
+        publish_processing_result(
+            repository, output_root, request, blocked_outcome, facts
+        )
 
     assert _row_counts(repository) == (0, 0)
     assert not output_root.exists()
@@ -247,17 +242,15 @@ def test_publish_conflict_never_overwrites_existing_identity_version(
 ) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
     first = publish_processing_result(
-        repository, output_root, request, outcome, validation
+        repository, output_root, request, outcome, facts
     )
     original_bytes = first.manifest_path.read_bytes()
     changed = _outcome("Ich bringe zusätzlich belegte Automatisierung mit.")
-    changed_validation = validate_outcome(changed, _facts())
-
     with pytest.raises(PublishConflict, match="different bytes"):
         publish_processing_result(
-            repository, output_root, request, changed, changed_validation
+            repository, output_root, request, changed, facts
         )
 
     assert first.manifest_path.read_bytes() == original_bytes
@@ -278,11 +271,11 @@ def test_artifact_insert_failure_leaves_no_partial_state(tmp_path: Path) -> None
     )
     repository.connection.commit()
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
 
     with pytest.raises(sqlite3.IntegrityError, match="artifact rejected"):
         publish_processing_result(
-            repository, output_root, request, outcome, validation
+            repository, output_root, request, outcome, facts
         )
 
     final_path = _final_path(output_root)
@@ -305,11 +298,11 @@ def test_evidence_insert_failure_rolls_back_artifact_and_file(tmp_path: Path) ->
     )
     repository.connection.commit()
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
 
     with pytest.raises(sqlite3.IntegrityError, match="evidence rejected"):
         publish_processing_result(
-            repository, output_root, request, outcome, validation
+            repository, output_root, request, outcome, facts
         )
 
     final_path = _final_path(output_root)
@@ -338,11 +331,11 @@ def test_commit_failure_rolls_back_rows_before_file_promotion(tmp_path: Path) ->
     repository.connection.commit()
     repository.connection.execute("PRAGMA defer_foreign_keys = ON")
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
 
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         publish_processing_result(
-            repository, output_root, request, outcome, validation
+            repository, output_root, request, outcome, facts
         )
 
     final_path = _final_path(output_root)
@@ -356,7 +349,7 @@ def test_rename_failure_compensates_committed_rows(
 ) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
 
     def fail_rename(source: Path, destination: Path) -> Path:
         raise OSError("forced rename failure")
@@ -365,7 +358,7 @@ def test_rename_failure_compensates_committed_rows(
 
     with pytest.raises(OSError, match="forced rename failure"):
         publish_processing_result(
-            repository, output_root, request, outcome, validation
+            repository, output_root, request, outcome, facts
         )
 
     final_path = _final_path(output_root)
@@ -379,9 +372,9 @@ def test_retry_failure_does_not_delete_preexisting_identical_final(
 ) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
     first = publish_processing_result(
-        repository, output_root, request, outcome, validation
+        repository, output_root, request, outcome, facts
     )
     original_bytes = first.manifest_path.read_bytes()
     with repository.connection:
@@ -404,7 +397,7 @@ def test_retry_failure_does_not_delete_preexisting_identical_final(
 
     with pytest.raises(sqlite3.IntegrityError, match="retry rejected"):
         publish_processing_result(
-            repository, output_root, request, outcome, validation
+            repository, output_root, request, outcome, facts
         )
 
     assert first.manifest_path.read_bytes() == original_bytes
@@ -416,9 +409,9 @@ def test_next_invocation_recovers_committed_rows_without_final_and_cleans_stagin
 ) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
-    request, outcome, validation = _publish_inputs()
+    request, outcome, facts = _publish_inputs()
     first = publish_processing_result(
-        repository, output_root, request, outcome, validation
+        repository, output_root, request, outcome, facts
     )
     expected_bytes = first.manifest_path.read_bytes()
     first.manifest_path.unlink()
@@ -428,7 +421,7 @@ def test_next_invocation_recovers_committed_rows_without_final_and_cleans_stagin
     stale_orphan.write_bytes(b"stale")
 
     recovered = publish_processing_result(
-        repository, output_root, request, outcome, validation
+        repository, output_root, request, outcome, facts
     )
 
     assert recovered == first
@@ -451,16 +444,16 @@ def test_evidence_replacement_is_scoped_to_application_kind_and_version(
     repository.connection.commit()
     output_root = tmp_path / "output"
     outcome = _outcome()
-    validation = validate_outcome(outcome, _facts())
+    facts = _facts()
 
     publish_processing_result(
-        repository, output_root, _request(1), outcome, validation
+        repository, output_root, _request(1), outcome, facts
     )
     publish_processing_result(
-        repository, output_root, _request(2), outcome, validation
+        repository, output_root, _request(2), outcome, facts
     )
     publish_processing_result(
-        repository, output_root, _request(2), outcome, validation
+        repository, output_root, _request(2), outcome, facts
     )
 
     rows = repository.connection.execute(
@@ -478,3 +471,224 @@ def test_evidence_replacement_is_scoped_to_application_kind_and_version(
     ]
     assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 2
     assert repository.get_application("app-1").status is ApplicationStatus.NEU
+
+
+def test_publish_recomputes_and_returns_the_only_persisted_validation_report(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    output_root = tmp_path / "output"
+    request = _request()
+    outcome = _outcome()
+    facts = _facts()
+    expected = validate_outcome(outcome, facts)
+
+    published = publish_processing_result(
+        repository, output_root, request, outcome, facts
+    )
+
+    assert published.validation == expected
+    manifest = json.loads(published.manifest_path.read_bytes())
+    assert manifest["validation"] == expected.model_dump(mode="json")
+    assert _row_counts(repository) == (1, 2)
+
+
+@pytest.mark.parametrize(
+    "tampering",
+    [
+        "hidden_findings",
+        "arbitrary_evidence",
+        "altered_fact_version",
+        "mismatched_outcome",
+    ],
+)
+def test_publish_rejects_every_caller_report_that_differs_from_recomputed_truth(
+    tmp_path: Path, tampering: str
+) -> None:
+    repository = _repository(tmp_path)
+    output_root = tmp_path / "output"
+    request = _request()
+    outcome = _outcome()
+    facts = _facts()
+    supplied = validate_outcome(outcome, facts)
+
+    if tampering == "hidden_findings":
+        supplied = supplied.model_copy(update={"findings": ("hidden_finding",)})
+    elif tampering == "arbitrary_evidence":
+        supplied = supplied.model_copy(
+            update={
+                "evidence": (
+                    ValidatedEvidenceV1(
+                        fact_id="fabricated",
+                        claim="Fabricated claim",
+                        source_ref="fabricated:source",
+                        source_version="sha256:999",
+                        covered=True,
+                    ),
+                )
+            }
+        )
+    elif tampering == "altered_fact_version":
+        facts = (
+            facts[0].model_copy(update={"source_version": "sha256:999"}),
+            facts[1],
+        )
+    elif tampering == "mismatched_outcome":
+        outcome = _outcome("Ein anderer belegter Entwurf.")
+    else:
+        raise AssertionError(f"unknown tampering fixture: {tampering}")
+
+    with pytest.raises(PublishRejected, match="validation"):
+        publish_processing_result(
+            repository, output_root, request, outcome, facts, supplied
+        )
+
+    assert not output_root.exists()
+    assert _row_counts(repository) == (0, 0)
+
+
+def test_identical_retry_performs_zero_artifact_or_evidence_writes(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    output_root = tmp_path / "output"
+    request = _request()
+    outcome = _outcome()
+    facts = _facts()
+    first = publish_processing_result(
+        repository, output_root, request, outcome, facts
+    )
+    before_changes = repository.connection.total_changes
+    before_artifacts = repository.connection.execute(
+        "SELECT rowid, * FROM artifacts ORDER BY rowid"
+    ).fetchall()
+    before_evidence = repository.connection.execute(
+        "SELECT rowid, * FROM evidence ORDER BY rowid"
+    ).fetchall()
+    repository.connection.executescript(
+        """
+        CREATE TRIGGER reject_artifact_insert_on_noop
+        BEFORE INSERT ON artifacts BEGIN SELECT RAISE(ABORT, 'artifact insert'); END;
+        CREATE TRIGGER reject_artifact_update_on_noop
+        BEFORE UPDATE ON artifacts BEGIN SELECT RAISE(ABORT, 'artifact update'); END;
+        CREATE TRIGGER reject_artifact_delete_on_noop
+        BEFORE DELETE ON artifacts BEGIN SELECT RAISE(ABORT, 'artifact delete'); END;
+        CREATE TRIGGER reject_evidence_insert_on_noop
+        BEFORE INSERT ON evidence BEGIN SELECT RAISE(ABORT, 'evidence insert'); END;
+        CREATE TRIGGER reject_evidence_update_on_noop
+        BEFORE UPDATE ON evidence BEGIN SELECT RAISE(ABORT, 'evidence update'); END;
+        CREATE TRIGGER reject_evidence_delete_on_noop
+        BEFORE DELETE ON evidence BEGIN SELECT RAISE(ABORT, 'evidence delete'); END;
+        """
+    )
+    before_retry_changes = repository.connection.total_changes
+
+    second = publish_processing_result(
+        repository, output_root, request, outcome, facts
+    )
+
+    assert second == first
+    assert before_retry_changes == before_changes
+    assert repository.connection.total_changes == before_retry_changes
+    assert repository.connection.execute(
+        "SELECT rowid, * FROM artifacts ORDER BY rowid"
+    ).fetchall() == before_artifacts
+    assert repository.connection.execute(
+        "SELECT rowid, * FROM evidence ORDER BY rowid"
+    ).fetchall() == before_evidence
+
+
+def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    repository.create_application(
+        NewApplication(
+            "app-2", "job-2", "Andere GmbH", "Engineer", "email", "run-2"
+        )
+    )
+    output_root = tmp_path / "output"
+    outcome = _outcome()
+    facts = _facts()
+    first = publish_processing_result(
+        repository, output_root, _request(1), outcome, facts
+    )
+    expected_bytes = first.manifest_path.read_bytes()
+    publish_processing_result(
+        repository, output_root, _request(2), outcome, facts
+    )
+    other_request = _request(1).model_copy(
+        update={"application_id": "app-2", "run_id": "run-2"}
+    )
+    publish_processing_result(
+        repository, output_root, other_request, outcome, facts
+    )
+    unrelated_artifacts = repository.connection.execute(
+        """
+        SELECT rowid, * FROM artifacts
+        WHERE NOT (application_id = 'app-1' AND version = 1)
+        ORDER BY application_id, version
+        """
+    ).fetchall()
+    unrelated_evidence = repository.connection.execute(
+        """
+        SELECT rowid, * FROM evidence
+        WHERE NOT (
+            application_id = 'app-1'
+            AND artifact_kind = 'processing-result'
+            AND artifact_version = 1
+        )
+        ORDER BY application_id, artifact_version, evidence_id
+        """
+    ).fetchall()
+    first.manifest_path.unlink()
+    corrupt_staging = first.manifest_path.parent / ".processing-corrupt.tmp"
+    corrupt_staging.write_bytes(b"corrupt")
+    repository.connection.executescript(
+        """
+        CREATE TABLE recovery_writes (operation TEXT NOT NULL);
+        CREATE TRIGGER log_stale_artifact_delete
+        AFTER DELETE ON artifacts
+        WHEN OLD.application_id = 'app-1'
+         AND OLD.kind = 'processing-result'
+         AND OLD.version = 1
+        BEGIN INSERT INTO recovery_writes VALUES ('delete-stale-artifact'); END;
+        CREATE TRIGGER log_republished_artifact_insert
+        AFTER INSERT ON artifacts
+        WHEN NEW.application_id = 'app-1'
+         AND NEW.kind = 'processing-result'
+         AND NEW.version = 1
+        BEGIN INSERT INTO recovery_writes VALUES ('insert-fresh-artifact'); END;
+        """
+    )
+
+    recovered = publish_processing_result(
+        repository, output_root, _request(1), outcome, facts
+    )
+
+    assert recovered.manifest_path.read_bytes() == expected_bytes
+    assert [
+        row["operation"]
+        for row in repository.connection.execute(
+            "SELECT operation FROM recovery_writes ORDER BY rowid"
+        )
+    ] == ["delete-stale-artifact", "insert-fresh-artifact"]
+    assert not corrupt_staging.exists()
+    assert repository.connection.execute(
+        """
+        SELECT rowid, * FROM artifacts
+        WHERE NOT (application_id = 'app-1' AND version = 1)
+        ORDER BY application_id, version
+        """
+    ).fetchall() == unrelated_artifacts
+    assert repository.connection.execute(
+        """
+        SELECT rowid, * FROM evidence
+        WHERE NOT (
+            application_id = 'app-1'
+            AND artifact_kind = 'processing-result'
+            AND artifact_version = 1
+        )
+        ORDER BY application_id, artifact_version, evidence_id
+        """
+    ).fetchall() == unrelated_evidence

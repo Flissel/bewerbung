@@ -432,7 +432,7 @@ git commit -m "feat: Writer-Reviewer-Reflexion begrenzen"
 
 **Interfaces:**
 - Consumes: `ReflectionOutcome`, zulässige `FactV1`, `ZentraleRepository`, Ausgabewurzel.
-- Produces: `ValidationReport`, `validate_outcome(outcome, facts, max_cover_letter_words=450)`, `PublishedBundle`, `publish_processing_result(repository, output_root, request, outcome, validation)`.
+- Produces: `ValidationReport`, `validate_outcome(outcome, facts, max_cover_letter_words=450)`, `PublishedBundle`, `publish_processing_result(repository, output_root, request, outcome, facts, validation=None, max_cover_letter_words=450)`; der Publisher persistiert und liefert ausschließlich seinen aus den Fakten neu berechneten Report.
 
 - [ ] **Step 1: Ungedeckte Behauptung und atomaren Publish rot testen**
 
@@ -446,9 +446,9 @@ def test_validation_blocks_unknown_fact_ids(approved_outcome, verified_facts) ->
     assert report.unsupported_fact_ids == ("unknown",)
 
 
-def test_publish_is_versioned_idempotent_and_stores_evidence(tmp_path, repository, request_v1, outcome, validation) -> None:
-    first = publish_processing_result(repository, tmp_path, request_v1, outcome, validation)
-    second = publish_processing_result(repository, tmp_path, request_v1, outcome, validation)
+def test_publish_is_versioned_idempotent_and_stores_evidence(tmp_path, repository, request_v1, outcome, verified_facts) -> None:
+    first = publish_processing_result(repository, tmp_path, request_v1, outcome, verified_facts)
+    second = publish_processing_result(repository, tmp_path, request_v1, outcome, verified_facts)
     assert first == second
     assert first.manifest_path.read_bytes() == second.manifest_path.read_bytes()
     assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 1
@@ -465,7 +465,7 @@ Expected: FAIL mit fehlenden Modulen.
 
 `validate_outcome` blockiert bei unbekannten/nicht bestätigten Fact-IDs, Matrixzeilen mit `coverage=none` und behaupteter Formulierung, Quellenreferenzen außerhalb der zulässigen Fakten, Reviewer-Unsupported-Claims sowie mehr als 450 Wörtern im Anschreiben. Es verändert keinen Modelltext.
 
-`publish_processing_result` serialisiert ein Manifest aus Request-Identität, Matrix, Draft, Review und Validation per `model_dump_json`, schreibt es zuerst in einen eindeutigen Temp-Ordner und ersetzt atomar `output_root/application_id/run_id/vNNN/processing.json`. SHA-256 wird über die finalen Bytes berechnet. Danach schreibt eine Repository-Transaktion genau einen Artifact-Eintrag vom Typ `processing-result` und ersetzt die Evidence-Zeilen dieser Version. Bei Datenbankfehler wird ein neu veröffentlichtes Artefakt entfernt; ein bereits identisches Artefakt bleibt. Weder Status, Approval noch Command wird verändert.
+`publish_processing_result` berechnet die Validation aus Outcome und zulässigen Fakten neu, serialisiert ein Manifest aus Request-Identität, Matrix, Draft, Review und dieser Validation und staged kanonische Bytes in einer eindeutigen versteckten Datei. Eine Repository-Transaktion schreibt genau einen Artifact-Eintrag vom Typ `processing-result` und ersetzt die Evidence-Zeilen dieser Version; erst nach Commit wird atomar nach `output_root/application_id/run_id/vNNN/processing.json` promotet. SHA-256 wird über die finalen Bytes berechnet. Bei Rename-Fehler werden die exakt neu geschriebenen DB-Zeilen kompensiert; ein bereits identisches Artefakt bleibt. Weder Status, Approval noch Command wird verändert.
 
 - [ ] **Step 4: GREEN und Rollback verifizieren**
 

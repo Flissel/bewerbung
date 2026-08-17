@@ -1,3 +1,6 @@
+import pytest
+from pydantic import ValidationError
+
 from bewerbung.processing.contracts import (
     DraftBundleV1,
     EvidenceMatrixV1,
@@ -6,7 +9,7 @@ from bewerbung.processing.contracts import (
     ReviewResultV1,
 )
 from bewerbung.processing.pipeline import ReflectionOutcome
-from bewerbung.processing.validation import validate_outcome
+from bewerbung.processing.validation import ValidationReport, validate_outcome
 
 
 def _fact(
@@ -176,3 +179,28 @@ def test_validation_rejects_invalid_word_limit() -> None:
             assert str(exc) == "max_cover_letter_words must be a positive integer"
         else:
             raise AssertionError(f"invalid limit accepted: {invalid!r}")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"findings": ("hidden_finding",)},
+        {"unsupported_fact_ids": ("hidden-fact",)},
+    ],
+)
+def test_ready_validation_report_rejects_hidden_blocking_state(
+    changes: dict[str, tuple[str, ...]],
+) -> None:
+    honest = validate_outcome(_outcome(), (_fact("fact-1"),))
+
+    with pytest.raises(ValidationError, match="pruefbereit"):
+        ValidationReport.model_validate({**honest.model_dump(), **changes})
+
+
+def test_blocked_validation_report_requires_a_blocking_finding() -> None:
+    honest = validate_outcome(_outcome(), (_fact("fact-1"),))
+
+    with pytest.raises(ValidationError, match="blockiert"):
+        ValidationReport.model_validate(
+            {**honest.model_dump(), "status": "blockiert"}
+        )

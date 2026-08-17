@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from typing import Literal, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from bewerbung.processing.contracts import FactV1
 from bewerbung.processing.pipeline import ReflectionOutcome
@@ -38,6 +38,18 @@ class ValidationReport(BaseModel):
     cover_letter_word_count: int = Field(ge=0, le=20_000)
     outcome_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     evidence: tuple[ValidatedEvidenceV1, ...] = Field(max_length=25_000)
+
+    @model_validator(mode="after")
+    def require_status_to_match_blocking_state(self) -> "ValidationReport":
+        if self.status == "pruefbereit" and (
+            self.findings or self.unsupported_fact_ids
+        ):
+            raise ValueError(
+                "pruefbereit forbids findings and unsupported fact ids"
+            )
+        if self.status == "blockiert" and not self.findings:
+            raise ValueError("blockiert requires at least one finding")
+        return self
 
 
 def _canonical_json_bytes(value: object) -> bytes:
