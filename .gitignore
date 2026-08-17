@@ -3,6 +3,7 @@ profil/master.yaml
 inbox.md
 __pycache__/
 .venv/
+.worktrees/
 
 # Echte Lebenslauf-Dateien enthalten Adresse, Telefonnummer, Geburtsdatum und
 # private E-Mail (verifiziert im Probedurchlauf zu Task 12) - dieselbe Art
