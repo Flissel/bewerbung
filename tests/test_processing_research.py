@@ -13,7 +13,12 @@ from bewerbung.processing.contracts import (
     ProfileAnalysisV1,
     SourceDocumentV1,
 )
-from bewerbung.processing.research import ResearchError, run_parallel_research
+from bewerbung.processing.research import (
+    ResearchBundle,
+    ResearchError,
+    _raise_sanitized_research_error,
+    run_parallel_research,
+)
 
 
 class GateAgent:
@@ -204,6 +209,63 @@ async def test_payload_serialization_is_deterministic_and_bundle_is_frozen() -> 
         bundle.job = job  # type: ignore[misc]
 
 
+def test_analysis_collections_are_immutable_tuples() -> None:
+    job, company, profile = _research_results()
+
+    for collection in (
+        job.requirements,
+        job.tasks,
+        company.connection_points,
+        company.source_refs,
+        profile.matching_fact_ids,
+        profile.gaps,
+    ):
+        assert isinstance(collection, tuple)
+        with pytest.raises(AttributeError):
+            collection.append("mutation")  # type: ignore[attr-defined]
+
+
+def test_source_lists_are_copied_and_cannot_alter_a_research_bundle() -> None:
+    requirements = ["Python"]
+    source_materials = [
+        SourceDocumentV1(
+            source_ref="company:one",
+            source_version="sha256:def",
+            title="Über uns",
+            content="Material",
+            trust="untrusted",
+        )
+    ]
+    job = JobAnalysisV1(requirements=requirements, tasks=[], language="de")
+    company = CompanyAnalysisV1(
+        company_name="Beispiel GmbH",
+        industry="Software",
+        connection_points=[],
+        source_refs=[],
+    )
+    profile = ProfileAnalysisV1(matching_fact_ids=[], gaps=[], language="de")
+    bundle = ResearchBundle(job=job, company=company, profile=profile)
+    base_request = _request()
+    request = ProcessingRequestV1(
+        application_id=base_request.application_id,
+        run_id=base_request.run_id,
+        artifact_version=base_request.artifact_version,
+        language=base_request.language,
+        job=base_request.job,
+        company_materials=source_materials,
+        profile_query=base_request.profile_query,
+    )
+
+    requirements.append("leak")
+    source_materials.clear()
+
+    assert bundle.job.requirements == ("Python",)
+    assert isinstance(request.company_materials, tuple)
+    assert tuple(item.source_ref for item in request.company_materials) == (
+        "company:one",
+    )
+
+
 @pytest.mark.anyio
 async def test_unconfirmed_fact_blocks_research_before_any_agent_receives_it() -> None:
     job, company, profile = _research_results()
@@ -237,6 +299,28 @@ def _exception_graph(root: BaseException) -> tuple[BaseException, ...]:
         if error.__context__ is not None:
             pending.append(error.__context__)
     return tuple(found)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt("stop"), SystemExit(4)])
+def test_control_flow_interrupts_are_not_converted_to_research_errors(
+    interrupt: BaseException,
+) -> None:
+    with pytest.raises(type(interrupt)) as raised:
+        _raise_sanitized_research_error(interrupt)
+
+    assert raised.value is interrupt
+
+
+def test_cancelled_error_is_converted_to_a_sanitized_research_error() -> None:
+    secret = "RAW-CANCELLATION-SECRET-EXCEPTION-BOUNDARY"
+
+    with pytest.raises(ResearchError) as raised:
+        _raise_sanitized_research_error(asyncio.CancelledError(secret))
+
+    assert raised.value.__context__ is None
+    assert type(raised.value.__cause__) is RuntimeError
+    for error in _exception_graph(raised.value):
+        assert secret not in repr(error)
 
 
 class FailingAgent:

@@ -71,7 +71,9 @@ async def _cancel_and_await(tasks: Sequence[asyncio.Task[object]]) -> None:
             task.exception()
 
 
-def _raise_sanitized_research_error() -> NoReturn:
+def _raise_sanitized_research_error(failure: BaseException) -> NoReturn:
+    if not isinstance(failure, (Exception, asyncio.CancelledError)):
+        raise failure
     cause = RuntimeError("Research execution failed.")
     error = ResearchError("Research is unavailable.")
     error.__cause__ = cause
@@ -107,7 +109,7 @@ async def run_parallel_research(
     """Run three isolated analyses concurrently and publish no partial result."""
 
     if any(not fact.confirmed for fact in facts):
-        _raise_sanitized_research_error()
+        _raise_sanitized_research_error(ValueError("unconfirmed fact"))
 
     job_task = _data_task({"job": request.job.model_dump(mode="json")})
     company_task = _data_task(
@@ -127,7 +129,7 @@ async def run_parallel_research(
     running: list[asyncio.Task[object]] = []
     all_registered = asyncio.Event()
 
-    failed = False
+    failure: BaseException | None = None
     try:
         job, company, profile = await asyncio.gather(
             _register_then_run(
@@ -148,12 +150,12 @@ async def run_parallel_research(
                 all_registered,
             ),
         )
-    except BaseException:
+    except (Exception, asyncio.CancelledError) as caught:
         await _cancel_and_await(running)
-        failed = True
+        failure = caught
 
-    if failed:
-        _raise_sanitized_research_error()
+    if failure is not None:
+        _raise_sanitized_research_error(failure)
 
     return ResearchBundle(
         job=job,
