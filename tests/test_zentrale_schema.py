@@ -14,7 +14,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
     assert {
         "schema_migrations",
         "jobs",
@@ -75,5 +75,62 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 2
-    assert versions == [1, 2]
+    assert SCHEMA_VERSION == 3
+    assert versions == [1, 2, 3]
+
+
+def test_initialize_schema_scopes_existing_evidence_by_artifact_version_idempotently(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    connection.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
+        INSERT INTO schema_migrations(version, applied_at)
+        VALUES (1, '2026-08-17T00:00:00+00:00');
+        CREATE TABLE evidence (
+            evidence_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            application_id TEXT NOT NULL,
+            claim TEXT NOT NULL,
+            source_ref TEXT NOT NULL,
+            source_version TEXT NOT NULL,
+            covered INTEGER NOT NULL CHECK (covered IN (0, 1))
+        );
+        INSERT INTO evidence (
+            application_id, claim, source_ref, source_version, covered
+        ) VALUES ('app-legacy', 'Legacy claim', 'legacy:source', 'sha256:abc', 1);
+        """
+    )
+
+    initialize_schema(connection)
+    initialize_schema(connection)
+
+    columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(evidence)")
+    }
+    row = connection.execute(
+        """
+        SELECT claim, source_ref, source_version, covered,
+               artifact_kind, artifact_version
+        FROM evidence
+        """
+    ).fetchone()
+    versions = [
+        item["version"]
+        for item in connection.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        )
+    ]
+    assert {"artifact_kind", "artifact_version"} <= columns
+    assert tuple(row) == (
+        "Legacy claim",
+        "legacy:source",
+        "sha256:abc",
+        1,
+        "legacy",
+        0,
+    )
+    assert versions == [1, 2, 3]

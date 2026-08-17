@@ -290,6 +290,141 @@ class ZentraleRepository:
             )
         return value
 
+    def replace_artifact_evidence(
+        self,
+        *,
+        application_id: str,
+        run_id: str,
+        kind: str,
+        version: int,
+        path: str,
+        sha256: str,
+        evidence: tuple[tuple[str, str, str, bool], ...],
+    ) -> None:
+        """Replace one artifact reference and only its versioned evidence.
+
+        The filesystem cannot participate in this SQLite transaction. Callers
+        stage bytes first and promote them only after this explicit transaction
+        commits; a failed promotion must be compensated with
+        ``remove_artifact_evidence``.
+        """
+
+        if self.connection.in_transaction:
+            raise RuntimeError("artifact publication requires no active transaction")
+        created_at = _utc_now()
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            application = self.connection.execute(
+                "SELECT run_id FROM applications WHERE application_id = ?",
+                (application_id,),
+            ).fetchone()
+            if application is None or application["run_id"] != run_id:
+                raise sqlite3.IntegrityError(
+                    "application and processing run identity do not match"
+                )
+
+            existing = self.connection.execute(
+                """
+                SELECT path, sha256 FROM artifacts
+                WHERE application_id = ? AND kind = ? AND version = ?
+                """,
+                (application_id, kind, version),
+            ).fetchone()
+            if existing is None:
+                self.connection.execute(
+                    """
+                    INSERT INTO artifacts (
+                        application_id, kind, version, path, sha256, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (application_id, kind, version, path, sha256, created_at),
+                )
+            elif existing["path"] != path or existing["sha256"] != sha256:
+                raise sqlite3.IntegrityError(
+                    "artifact identity is already bound to different bytes"
+                )
+
+            self.connection.execute(
+                """
+                DELETE FROM evidence
+                WHERE application_id = ? AND artifact_kind = ?
+                  AND artifact_version = ?
+                """,
+                (application_id, kind, version),
+            )
+            self.connection.executemany(
+                """
+                INSERT INTO evidence (
+                    application_id, claim, source_ref, source_version, covered,
+                    artifact_kind, artifact_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (
+                        application_id,
+                        claim,
+                        source_ref,
+                        source_version,
+                        covered,
+                        kind,
+                        version,
+                    )
+                    for claim, source_ref, source_version, covered in evidence
+                ),
+            )
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
+    def remove_artifact_evidence(
+        self,
+        *,
+        application_id: str,
+        kind: str,
+        version: int,
+        path: str,
+        sha256: str,
+    ) -> None:
+        """Compensate only the exact artifact/evidence identity supplied."""
+
+        if self.connection.in_transaction:
+            raise RuntimeError("artifact compensation requires no active transaction")
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            existing = self.connection.execute(
+                """
+                SELECT path, sha256 FROM artifacts
+                WHERE application_id = ? AND kind = ? AND version = ?
+                """,
+                (application_id, kind, version),
+            ).fetchone()
+            if (
+                existing is not None
+                and existing["path"] == path
+                and existing["sha256"] == sha256
+            ):
+                self.connection.execute(
+                    """
+                    DELETE FROM evidence
+                    WHERE application_id = ? AND artifact_kind = ?
+                      AND artifact_version = ?
+                    """,
+                    (application_id, kind, version),
+                )
+                self.connection.execute(
+                    """
+                    DELETE FROM artifacts
+                    WHERE application_id = ? AND kind = ? AND version = ?
+                      AND path = ? AND sha256 = ?
+                    """,
+                    (application_id, kind, version, path, sha256),
+                )
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
     def get_application(self, application_id: str) -> ApplicationRecord | None:
         row = self.connection.execute(
             "SELECT * FROM applications WHERE application_id = ?", (application_id,)

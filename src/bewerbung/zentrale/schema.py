@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -104,6 +104,11 @@ BEGIN
 END;
 """
 
+_MIGRATION_3_INDEX = """
+CREATE INDEX IF NOT EXISTS evidence_artifact_scope
+ON evidence(application_id, artifact_kind, artifact_version);
+"""
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,5 +141,28 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
-            (SCHEMA_VERSION,),
+            (2,),
+        )
+        evidence_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(evidence)")
+        }
+        if "artifact_kind" not in evidence_columns:
+            connection.execute(
+                """
+                ALTER TABLE evidence ADD COLUMN artifact_kind TEXT NOT NULL
+                DEFAULT 'legacy'
+                """
+            )
+        if "artifact_version" not in evidence_columns:
+            connection.execute(
+                """
+                ALTER TABLE evidence ADD COLUMN artifact_version INTEGER NOT NULL
+                DEFAULT 0 CHECK (artifact_version >= 0)
+                """
+            )
+        connection.executescript(_MIGRATION_3_INDEX)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (3,),
         )

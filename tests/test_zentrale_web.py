@@ -433,7 +433,7 @@ def test_health_and_assets_are_local(tmp_path: Path) -> None:
     dashboard = client.get("/")
     stylesheet = client.get("/static/app.css")
 
-    assert health.json() == {"status": "ok", "schema_version": 2}
+    assert health.json() == {"status": "ok", "schema_version": 3}
     assert dashboard.status_code == 200
     assert stylesheet.status_code == 200
     assert 'href="http://testserver/static/app.css"' in dashboard.text
