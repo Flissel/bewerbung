@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+_MIGRATION_1 = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    company TEXT NOT NULL,
+    title TEXT NOT NULL,
+    location TEXT NOT NULL,
+    remote INTEGER NOT NULL CHECK (remote IN (0, 1)),
+    url TEXT NOT NULL,
+    description TEXT NOT NULL,
+    posted_at TEXT,
+    fetched_at TEXT
+);
+CREATE TABLE IF NOT EXISTS rankings (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
+    fit INTEGER NOT NULL CHECK (fit BETWEEN 0 AND 100),
+    reason TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS applications (
+    application_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    company TEXT NOT NULL,
+    role TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('email', 'portal')),
+    status TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    artifact_version INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    kind TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (application_id, kind, version)
+);
+CREATE TABLE IF NOT EXISTS evidence (
+    evidence_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    claim TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    source_version TEXT NOT NULL,
+    covered INTEGER NOT NULL CHECK (covered IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    run_id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('documents', 'send')),
+    artifact_version INTEGER NOT NULL,
+    binding_sha256 TEXT NOT NULL,
+    token_sha256 TEXT NOT NULL,
+    decision TEXT,
+    created_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    run_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commands (
+    command_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    run_id TEXT NOT NULL,
+    command_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS follow_ups (
+    application_id TEXT PRIMARY KEY REFERENCES applications(application_id),
+    due_on TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+"""
+
+
+def open_database(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+    return connection
+
+
+def initialize_schema(connection: sqlite3.Connection) -> None:
+    with connection:
+        connection.executescript(_MIGRATION_1)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (SCHEMA_VERSION,),
+        )
