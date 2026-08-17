@@ -263,41 +263,8 @@ class ZentraleRepository:
         payload: dict[str, object],
         actor: str,
     ) -> CommandRecord:
-        command_id = secrets.token_urlsafe(18)
-        created_at = _utc_now()
-        command = CommandRecord(
-            command_id=command_id,
-            application_id=application_id,
-            run_id=run_id,
-            command_type=command_type,
-            payload=payload,
-            created_at=created_at,
-        )
         with self.connection:
-            self.connection.execute(
-                """
-                INSERT INTO commands (
-                    command_id, application_id, run_id, command_type, payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    command.command_id,
-                    command.application_id,
-                    command.run_id,
-                    command.command_type,
-                    _encode_payload(command.payload),
-                    command.created_at,
-                ),
-            )
-            self._insert_event(
-                application_id=application_id,
-                run_id=run_id,
-                event_type="command.queued",
-                actor=actor,
-                payload={"command_id": command_id, "command_type": command_type},
-                created_at=created_at,
-            )
-        return command
+            return self._enqueue_command(application_id, run_id, command_type, payload, actor)
 
     def list_pending_commands(self) -> list[CommandRecord]:
         rows = self.connection.execute(
@@ -326,6 +293,50 @@ class ZentraleRepository:
             """,
             (application_id, run_id, event_type, actor, _encode_payload(payload), created_at),
         )
+
+    def _enqueue_command(
+        self,
+        application_id: str,
+        run_id: str,
+        command_type: str,
+        payload: dict[str, object],
+        actor: str,
+    ) -> CommandRecord:
+        """Insert one command and its audit event in the caller's transaction."""
+        command_id = secrets.token_urlsafe(18)
+        created_at = _utc_now()
+        command = CommandRecord(
+            command_id=command_id,
+            application_id=application_id,
+            run_id=run_id,
+            command_type=command_type,
+            payload=payload,
+            created_at=created_at,
+        )
+        self.connection.execute(
+            """
+            INSERT INTO commands (
+                command_id, application_id, run_id, command_type, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                command.command_id,
+                command.application_id,
+                command.run_id,
+                command.command_type,
+                _encode_payload(command.payload),
+                command.created_at,
+            ),
+        )
+        self._insert_event(
+            application_id=application_id,
+            run_id=run_id,
+            event_type="command.queued",
+            actor=actor,
+            payload={"command_id": command_id, "command_type": command_type},
+            created_at=created_at,
+        )
+        return command
 
 
 def _utc_now() -> str:

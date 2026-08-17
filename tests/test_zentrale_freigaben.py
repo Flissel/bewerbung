@@ -1,0 +1,305 @@
+import hashlib
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.freigaben import (
+    ApprovalBinding,
+    ApprovalError,
+    consume_approval,
+    issue_approval,
+)
+from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
+
+
+def ready_repository(tmp_path: Path) -> ZentraleRepository:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    repository.create_application(
+        NewApplication("app-1", "job-1", "Acme", "Engineer", "portal", "run-1")
+    )
+    repository.transition_status(
+        "app-1",
+        ApplicationStatus.NEU,
+        ApplicationStatus.VERARBEITUNG_LAEUFT,
+        "openfang",
+        "start",
+    )
+    repository.transition_status(
+        "app-1",
+        ApplicationStatus.VERARBEITUNG_LAEUFT,
+        ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+        "openfang",
+        "documents.ready",
+    )
+    return repository
+
+
+def send_ready_repository(tmp_path: Path) -> ZentraleRepository:
+    repository = ready_repository(tmp_path)
+    repository.transition_status(
+        "app-1",
+        ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+        ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
+        "openfang",
+        "documents.approved",
+    )
+    repository.transition_status(
+        "app-1",
+        ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
+        ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE,
+        "openfang",
+        "portal.filled",
+    )
+    return repository
+
+
+def assert_approval_is_unchanged(
+    repository: ZentraleRepository, approval_id: str
+) -> None:
+    row = repository.connection.execute(
+        "SELECT decision, consumed_at FROM approvals WHERE approval_id = ?",
+        (approval_id,),
+    ).fetchone()
+    assert tuple(row) == (None, None)
+    assert repository.list_pending_commands() == []
+
+
+def test_document_approval_is_single_use_and_version_bound(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, token = issue_approval(repository, binding)
+
+    command = consume_approval(repository, approval_id, token, binding, "approve")
+
+    assert command.command_type == "documents.approve"
+    with pytest.raises(ApprovalError):
+        consume_approval(repository, approval_id, token, binding, "approve")
+
+
+def test_changed_binding_rejects_old_token(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    old = ApprovalBinding("app-1", "run-1", "documents", 0, "old")
+    approval_id, token = issue_approval(repository, old)
+    changed = ApprovalBinding("app-1", "run-1", "documents", 1, "new")
+
+    with pytest.raises(ApprovalError):
+        consume_approval(repository, approval_id, token, changed, "approve")
+
+
+def test_issuance_persists_only_token_digest_and_audits_without_token(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+
+    approval_id, token = issue_approval(repository, binding)
+
+    row = repository.connection.execute(
+        "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+    ).fetchone()
+    assert row["token_sha256"] == hashlib.sha256(token.encode("utf-8")).hexdigest()
+    assert token not in tuple(str(value) for value in row)
+    issued = repository.list_events("app-1")[-1]
+    assert issued.event_type == "approval.issued"
+    assert issued.actor == "control-plane"
+    assert issued.payload == {
+        "approval_id": approval_id,
+        "artifact_version": 0,
+        "binding_sha256": "documents-sha256",
+        "stage": "documents",
+    }
+    assert token not in str(issued.payload)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        ApprovalBinding("app-2", "run-1", "documents", 0, "documents-sha256"),
+        ApprovalBinding("app-1", "run-2", "documents", 0, "documents-sha256"),
+        ApprovalBinding("app-1", "run-1", "send", 0, "documents-sha256"),
+        ApprovalBinding("app-1", "run-1", "documents", 1, "documents-sha256"),
+        ApprovalBinding("app-1", "run-1", "documents", 0, "changed-sha256"),
+    ],
+    ids=["application", "run", "stage", "version", "hash"],
+)
+def test_each_changed_binding_field_is_rejected_without_mutation(
+    tmp_path: Path, changed: ApprovalBinding
+) -> None:
+    repository = ready_repository(tmp_path)
+    original = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, token = issue_approval(repository, original)
+
+    with pytest.raises(ApprovalError, match="binding"):
+        consume_approval(repository, approval_id, token, changed, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+
+
+def test_wrong_token_is_rejected_without_mutation(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, _token = issue_approval(repository, binding)
+
+    with pytest.raises(ApprovalError, match="token"):
+        consume_approval(repository, approval_id, "wrong-token", binding, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+
+
+def test_current_application_version_invalidates_old_approval(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, token = issue_approval(repository, binding)
+    repository.connection.execute(
+        "UPDATE applications SET artifact_version = 1 WHERE application_id = 'app-1'"
+    )
+    repository.connection.commit()
+
+    with pytest.raises(ApprovalError, match="binding"):
+        consume_approval(repository, approval_id, token, binding, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+
+
+def test_current_application_run_invalidates_old_approval(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, token = issue_approval(repository, binding)
+    repository.connection.execute(
+        "UPDATE applications SET run_id = 'run-2' WHERE application_id = 'app-1'"
+    )
+    repository.connection.commit()
+
+    with pytest.raises(ApprovalError, match="binding"):
+        consume_approval(repository, approval_id, token, binding, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+
+
+@pytest.mark.parametrize(
+    ("decision", "command_type"),
+    [
+        ("approve", "documents.approve"),
+        ("revise", "documents.revise"),
+        ("reject", "application.archive"),
+    ],
+)
+def test_document_decisions_enqueue_exact_bound_command(
+    tmp_path: Path, decision: str, command_type: str
+) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, token = issue_approval(repository, binding)
+
+    command = consume_approval(repository, approval_id, token, binding, decision)
+
+    assert command.command_type == command_type
+    assert command.application_id == "app-1"
+    assert command.run_id == "run-1"
+    assert command.payload == {
+        "approval_id": approval_id,
+        "artifact_version": 0,
+        "binding_sha256": "documents-sha256",
+        "decision": decision,
+    }
+    row = repository.connection.execute(
+        "SELECT decision, consumed_at FROM approvals WHERE approval_id = ?",
+        (approval_id,),
+    ).fetchone()
+    assert row["decision"] == decision
+    assert row["consumed_at"] is not None
+    consumed = repository.list_events("app-1")[-1]
+    assert consumed.event_type == "approval.consumed"
+    assert consumed.payload == {
+        "approval_id": approval_id,
+        "command_id": command.command_id,
+        "command_type": command_type,
+        "decision": decision,
+    }
+
+
+@pytest.mark.parametrize(
+    ("decision", "command_type"),
+    [("approve", "send.approve"), ("reject", "application.archive")],
+)
+def test_send_decisions_enqueue_exact_bound_command(
+    tmp_path: Path, decision: str, command_type: str
+) -> None:
+    repository = send_ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "send", 0, "form-sha256")
+    approval_id, token = issue_approval(repository, binding)
+
+    command = consume_approval(repository, approval_id, token, binding, decision)
+
+    assert command.command_type == command_type
+
+
+@pytest.mark.parametrize("decision", ["ship", "revise"])
+def test_wrong_action_for_stage_is_rejected_without_mutation(
+    tmp_path: Path, decision: str
+) -> None:
+    repository = send_ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "send", 0, "form-sha256")
+    approval_id, token = issue_approval(repository, binding)
+
+    with pytest.raises(ApprovalError, match="decision"):
+        consume_approval(repository, approval_id, token, binding, decision)
+
+    assert_approval_is_unchanged(repository, approval_id)
+
+
+def test_status_for_other_stage_is_rejected_without_mutation(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "send", 0, "form-sha256")
+    approval_id, token = issue_approval(repository, binding)
+
+    with pytest.raises(ApprovalError, match="status"):
+        consume_approval(repository, approval_id, token, binding, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+
+
+def test_consumption_rolls_back_decision_and_command_when_audit_fails(
+    tmp_path: Path,
+) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+    approval_id, token = issue_approval(repository, binding)
+    repository.connection.execute(
+        """
+        CREATE TRIGGER reject_consumed_approval_event
+        BEFORE INSERT ON events
+        WHEN NEW.event_type = 'approval.consumed'
+        BEGIN
+            SELECT RAISE(ABORT, 'approval audit rejected');
+        END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="approval audit rejected"):
+        consume_approval(repository, approval_id, token, binding, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+    assert [event.event_type for event in repository.list_events("app-1")][-1] == (
+        "approval.issued"
+    )
+
+
+def test_issuance_rolls_back_approval_when_audit_fails(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    repository.connection.execute(
+        """
+        CREATE TRIGGER reject_issued_approval_event
+        BEFORE INSERT ON events
+        WHEN NEW.event_type = 'approval.issued'
+        BEGIN
+            SELECT RAISE(ABORT, 'approval audit rejected');
+        END
+        """
+    )
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256")
+
+    with pytest.raises(sqlite3.IntegrityError, match="approval audit rejected"):
+        issue_approval(repository, binding)
+
+    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
