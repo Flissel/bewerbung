@@ -35,6 +35,7 @@ class ApprovalBinding:
     stage: ApprovalStage
     artifact_version: int
     binding_sha256: str
+    decision: ApprovalDecision
 
 
 class ApprovalError(ValueError):
@@ -44,6 +45,9 @@ class ApprovalError(ValueError):
 def issue_approval(
     repository: ZentraleRepository, binding: ApprovalBinding
 ) -> tuple[str, str]:
+    allowed_decisions = _COMMAND_TYPES.get(binding.stage)
+    if allowed_decisions is None or binding.decision not in allowed_decisions:
+        raise ApprovalError("Approval decision is not allowed for this stage")
     approval_id = secrets.token_urlsafe(32)
     token = secrets.token_urlsafe(32)
     created_at = _utc_now()
@@ -52,8 +56,8 @@ def issue_approval(
             """
             INSERT INTO approvals (
                 approval_id, application_id, run_id, stage, artifact_version,
-                binding_sha256, token_sha256, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                binding_sha256, token_sha256, created_at, approved_decision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 approval_id,
@@ -64,6 +68,7 @@ def issue_approval(
                 binding.binding_sha256,
                 _token_digest(token),
                 created_at,
+                binding.decision,
             ),
         )
         repository._insert_event(
@@ -76,6 +81,7 @@ def issue_approval(
                 "stage": binding.stage,
                 "artifact_version": binding.artifact_version,
                 "binding_sha256": binding.binding_sha256,
+                "decision": binding.decision,
             },
             created_at,
         )
@@ -101,11 +107,14 @@ def consume_approval(
             row["stage"],
             row["artifact_version"],
             row["binding_sha256"],
+            row["approved_decision"],
         )
         if stored_binding != binding:
             raise ApprovalError("Approval binding does not match")
         if not secrets.compare_digest(row["token_sha256"], _token_digest(token)):
             raise ApprovalError("Approval token does not match")
+        if decision != binding.decision:
+            raise ApprovalError("Approval decision does not match")
         command_type = _COMMAND_TYPES[binding.stage].get(decision)
         if command_type is None:
             raise ApprovalError("Approval decision is not allowed for this stage")
@@ -125,6 +134,7 @@ def consume_approval(
             UPDATE approvals SET decision = ?, consumed_at = ?
             WHERE approval_id = ?
               AND consumed_at IS NULL
+              AND approved_decision = ?
               AND EXISTS (
                   SELECT 1 FROM applications
                   WHERE application_id = ?
@@ -137,6 +147,7 @@ def consume_approval(
                 decision,
                 consumed_at,
                 approval_id,
+                decision,
                 binding.application_id,
                 binding.run_id,
                 binding.artifact_version,

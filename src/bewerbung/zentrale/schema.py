@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS follow_ups (
 );
 """
 
+_MIGRATION_2_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS approvals_require_approved_decision
+BEFORE INSERT ON approvals
+WHEN NEW.approved_decision IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'approved decision is required');
+END;
+"""
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +117,22 @@ def open_database(path: Path) -> sqlite3.Connection:
 def initialize_schema(connection: sqlite3.Connection) -> None:
     with connection:
         connection.executescript(_MIGRATION_1)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (1,),
+        )
+        approval_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(approvals)")
+        }
+        if "approved_decision" not in approval_columns:
+            connection.execute(
+                """
+                ALTER TABLE approvals ADD COLUMN approved_decision TEXT
+                CHECK (approved_decision IN ('approve', 'revise', 'reject'))
+                """
+            )
+        connection.executescript(_MIGRATION_2_TRIGGER)
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",

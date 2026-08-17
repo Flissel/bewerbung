@@ -14,7 +14,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
     assert {
         "schema_migrations",
         "jobs",
@@ -33,3 +33,47 @@ def test_open_database_enables_foreign_keys_and_wal(tmp_path: Path) -> None:
     connection = open_database(tmp_path / "zentrale.sqlite3")
     assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    connection.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
+        INSERT INTO schema_migrations(version, applied_at)
+        VALUES (1, '2026-08-17T00:00:00+00:00');
+        CREATE TABLE approvals (
+            approval_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            stage TEXT NOT NULL CHECK (stage IN ('documents', 'send')),
+            artifact_version INTEGER NOT NULL,
+            binding_sha256 TEXT NOT NULL,
+            token_sha256 TEXT NOT NULL,
+            decision TEXT,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT
+        );
+        """
+    )
+
+    initialize_schema(connection)
+    initialize_schema(connection)
+
+    columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(approvals)")
+    }
+    versions = [
+        row["version"]
+        for row in connection.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        )
+    ]
+    assert "approved_decision" in columns
+    assert SCHEMA_VERSION == 2
+    assert versions == [1, 2]
