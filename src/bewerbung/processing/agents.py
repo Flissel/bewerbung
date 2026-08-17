@@ -45,6 +45,8 @@ class AutoGenStructuredAgent(Generic[T]):
         self._owns_model_client = owns_model_client
 
     async def run_structured(self, task: str) -> T:
+        failed = False
+        output: T | None = None
         try:
             agent = AssistantAgent(
                 name=self._name,
@@ -66,10 +68,14 @@ class AutoGenStructuredAgent(Generic[T]):
             content = message.content
             if type(content) is not self._output_type:
                 raise TypeError("Agent returned an unexpected structured type.")
-            return content
+            output = content
         except Exception:
+            failed = True
+
+        if failed or output is None:
             sanitized_cause = RuntimeError("Agent execution failed.")
             raise AgentOutputError("Agent output is unavailable.") from sanitized_cause
+        return output
 
     async def close(self) -> None:
         """Close the model client only when this adapter owns it."""
