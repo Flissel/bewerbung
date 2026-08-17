@@ -76,10 +76,9 @@ def test_context_uses_only_explicit_profile_facts_and_exact_evergreen_notes(
 
     assert "Skill: Python" in claims
     assert "Skill: Docker" in claims
-    assert (
-        "Projekt: Aurora | Beschreibung: Offline-Automatisierung | "
-        "Technologien: Python"
-    ) in claims
+    assert "Projektname: Aurora" in claims
+    assert "Projektbeschreibung: Offline-Automatisierung" in claims
+    assert "Projekttechnologien: Python" in claims
     assert 'Second Brain "Automation": Bestätigter Workflow.' in claims
     assert all(fact.confirmed for fact in facts)
     assert "9000" not in " ".join(claims)
@@ -103,6 +102,76 @@ def test_profile_facts_have_file_hash_and_exclude_contact_fields(tmp_path: Path)
     assert "0000" not in rendered
     assert "Musterweg" not in rendered
     assert "1990-01-01" not in rendered
+
+
+def test_profile_snapshot_is_read_once_for_both_facts_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_profile(tmp_path)
+    snapshot = path.read_bytes()
+    expected_version = f"sha256:{sha256(snapshot).hexdigest()}"
+    original_open = Path.open
+    reads = 0
+
+    def guarded_open(
+        self: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ):
+        nonlocal reads
+        if self == path:
+            reads += 1
+            if reads > 1:
+                raise AssertionError("Master Profile was read more than once")
+        return original_open(self, mode, buffering, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+
+    facts = build_verified_context(path, "Profil", Reader())
+    profile_facts = tuple(
+        fact for fact in facts if fact.source_ref.startswith("profile:")
+    )
+
+    assert reads == 1
+    assert "Skill: Python" in {fact.claim for fact in profile_facts}
+    assert {fact.source_version for fact in profile_facts} == {expected_version}
+
+
+def test_identical_profile_values_keep_stable_distinct_source_coordinates(
+    tmp_path: Path,
+) -> None:
+    repeated_project = {
+        "name": "Aurora",
+        "beschreibung": "Offline-Automatisierung",
+        "technologien": ["Python"],
+    }
+    path = _write_profile(
+        tmp_path,
+        skills=["Python", "Python"],
+        projekte=[repeated_project, dict(repeated_project)],
+    )
+
+    facts = build_verified_context(path, "Profil", Reader())
+    skill_facts = tuple(fact for fact in facts if fact.claim == "Skill: Python")
+    profile_refs = {fact.source_ref for fact in facts}
+
+    assert len(skill_facts) == 2
+    assert {fact.source_ref for fact in skill_facts} == {
+        "profile:master.yaml#skills/0",
+        "profile:master.yaml#skills/1",
+    }
+    assert len({fact.claim_id for fact in skill_facts}) == 2
+    assert {
+        "profile:master.yaml#projekte/0/name",
+        "profile:master.yaml#projekte/0/beschreibung",
+        "profile:master.yaml#projekte/0/technologien",
+        "profile:master.yaml#projekte/1/name",
+        "profile:master.yaml#projekte/1/beschreibung",
+        "profile:master.yaml#projekte/1/technologien",
+    } <= profile_refs
 
 
 def test_search_query_is_used_to_obtain_evergreen_context(tmp_path: Path) -> None:

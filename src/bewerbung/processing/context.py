@@ -7,6 +7,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Protocol
 
+import yaml
+
 from bewerbung import profil
 from bewerbung.processing.contracts import FactV1
 
@@ -40,13 +42,13 @@ def _hash_text(value: str) -> str:
 
 
 def _profile_fact(
-    *, kind: str, claim: str, field: str, source_version: str
+    *, kind: str, claim: str, coordinate: str, source_version: str
 ) -> FactV1:
-    fingerprint = _hash_text(f"{field}\0{claim}")[:20]
+    fingerprint = _hash_text(f"{coordinate}\0{claim}")[:20]
     return FactV1(
         claim_id=f"profile-{kind}-{fingerprint}",
         claim=claim,
-        source_ref=f"profile:master.yaml#{field}/{fingerprint}",
+        source_ref=f"profile:master.yaml#{coordinate}",
         source_version=source_version,
         confirmed=True,
     )
@@ -58,7 +60,7 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
     skills = data.get("skills")
     if not isinstance(skills, list):
         raise TypeError("skills must be a list")
-    for raw_skill in skills:
+    for skill_index, raw_skill in enumerate(skills):
         if not isinstance(raw_skill, str):
             raise TypeError("each skill must be text")
         skill = raw_skill.strip()
@@ -67,7 +69,7 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
                 _profile_fact(
                     kind="skill",
                     claim=f"Skill: {skill}",
-                    field="skills",
+                    coordinate=f"skills/{skill_index}",
                     source_version=source_version,
                 )
             )
@@ -75,7 +77,7 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
     projects = data.get("projekte")
     if not isinstance(projects, list):
         raise TypeError("projekte must be a list")
-    for raw_project in projects:
+    for project_index, raw_project in enumerate(projects):
         if not isinstance(raw_project, dict):
             raise TypeError("each project must be a mapping")
         raw_name = raw_project.get("name")
@@ -85,13 +87,27 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
         if not name:
             continue
 
-        parts = [f"Projekt: {name}"]
+        facts.append(
+            _profile_fact(
+                kind="project-name",
+                claim=f"Projektname: {name}",
+                coordinate=f"projekte/{project_index}/name",
+                source_version=source_version,
+            )
+        )
         description = raw_project.get("beschreibung")
         if description is not None:
             if not isinstance(description, str):
                 raise TypeError("project description must be text")
             if description.strip():
-                parts.append(f"Beschreibung: {description.strip()}")
+                facts.append(
+                    _profile_fact(
+                        kind="project-description",
+                        claim=f"Projektbeschreibung: {description.strip()}",
+                        coordinate=f"projekte/{project_index}/beschreibung",
+                        source_version=source_version,
+                    )
+                )
 
         technologies = raw_project.get("technologien")
         if technologies is not None:
@@ -101,17 +117,25 @@ def _profile_facts(data: dict[str, object], source_version: str) -> list[FactV1]
                 raise TypeError("project technologies must be a list of text")
             named_technologies = [item.strip() for item in technologies if item.strip()]
             if named_technologies:
-                parts.append(f"Technologien: {', '.join(named_technologies)}")
-
-        facts.append(
-            _profile_fact(
-                kind="project",
-                claim=" | ".join(parts),
-                field="projekte",
-                source_version=source_version,
-            )
-        )
+                facts.append(
+                    _profile_fact(
+                        kind="project-technologies",
+                        claim=f"Projekttechnologien: {', '.join(named_technologies)}",
+                        coordinate=f"projekte/{project_index}/technologien",
+                        source_version=source_version,
+                    )
+                )
     return facts
+
+
+def _load_profile_snapshot(profile_path: Path) -> tuple[dict[str, object], str]:
+    snapshot = profile_path.read_bytes()
+    source_version = f"sha256:{sha256(snapshot).hexdigest()}"
+    data = yaml.safe_load(snapshot.decode("utf-8")) or {}
+    profil.validate(data)
+    if not isinstance(data, dict):
+        raise TypeError("validated profile must be a mapping")
+    return data, source_version
 
 
 def _note_facts(note: SecondBrainNote) -> list[FactV1]:
@@ -178,8 +202,7 @@ def build_verified_context(
         raise ContextUnavailable("Second Brain ist nicht verfügbar.") from exc
 
     try:
-        profile_data = profil.load(profile_path)
-        source_version = f"sha256:{sha256(profile_path.read_bytes()).hexdigest()}"
+        profile_data, source_version = _load_profile_snapshot(profile_path)
         profile_facts = _profile_facts(profile_data, source_version)
     except Exception as exc:
         raise ContextUnavailable("Master-Profil ist nicht verfügbar.") from exc
