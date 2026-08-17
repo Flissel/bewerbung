@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from bewerbung.models import Job
-from bewerbung.store import append_new, read_ids, read_jobs
+from bewerbung.store import append_new, letzte_bewerbung_je_firma, read_ids, read_jobs
 
 NEL = ""
 NOW = datetime(2026, 8, 4, 9, 0, tzinfo=timezone.utc)
@@ -72,11 +72,8 @@ def test_splitlines_would_break_the_same_file(tmp_path):
     assert kaputt == 2
 
 
-def test_applied_companies_reads_a_nel_record(tmp_path, monkeypatch):
-    """cli.applied_companies speist die 90-Tage-Sperre. Zerbricht sie an einem
-    NEL-Zeichen im Firmennamen, stuerzt der Wochenreport ab."""
-    from bewerbung import cli
-
+def test_legacy_duplicate_reader_reads_a_nel_record(tmp_path):
+    """The explicit JSONL compatibility reader keeps its NEL guarantee."""
     path = tmp_path / "applications.jsonl"
     eintrag = {
         "job_id": "abc123",
@@ -87,10 +84,7 @@ def test_applied_companies_reads_a_nel_record(tmp_path, monkeypatch):
         "status": "versendet",
     }
     path.write_text(json.dumps(eintrag, ensure_ascii=False) + "\n", encoding="utf-8")
-    monkeypatch.setattr(cli, "ROOT", tmp_path.parent)
-    monkeypatch.setattr(cli, "APPLICATIONS_PATH", path, raising=False)
-
-    ergebnis = cli.applied_companies()
+    ergebnis = letzte_bewerbung_je_firma(path)
 
     assert len(ergebnis) == 1
     assert list(ergebnis.values())[0] == date(2026, 8, 1)

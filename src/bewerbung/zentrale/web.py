@@ -1,3 +1,4 @@
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -12,7 +13,12 @@ from pydantic import BaseModel, Field
 
 from .abfragen import ApplicationDetail, get_detail, list_queue
 from .datenbank import ZentraleRepository
-from .freigaben import ApprovalBinding, ApprovalError, consume_approval
+from .freigaben import (
+    ApprovalBinding,
+    ApprovalError,
+    consume_approval,
+    current_binding_exists_sql,
+)
 from .schema import SCHEMA_VERSION
 
 
@@ -96,8 +102,30 @@ def create_app(database_path: Path) -> FastAPI:
         )
 
     @app.get("/healthz")
-    def health() -> dict[str, object]:
-        return {"status": "ok", "schema_version": SCHEMA_VERSION}
+    def health() -> JSONResponse:
+        connection: sqlite3.Connection | None = None
+        try:
+            database_uri = f"{database_path.resolve().as_uri()}?mode=ro"
+            connection = sqlite3.connect(database_uri, uri=True)
+            version_row = connection.execute(
+                "SELECT MAX(version) FROM schema_migrations"
+            ).fetchone()
+            if version_row is None or version_row[0] != SCHEMA_VERSION:
+                raise sqlite3.DatabaseError("incompatible schema")
+            connection.execute(
+                "SELECT application_id, status FROM applications LIMIT 1"
+            ).fetchone()
+        except (OSError, sqlite3.Error):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "unavailable"},
+            )
+        finally:
+            if connection is not None:
+                connection.close()
+        return JSONResponse(
+            content={"status": "ok", "schema_version": SCHEMA_VERSION}
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard(
@@ -181,20 +209,19 @@ def _current_approval_ids(
     if detail is None:
         return set()
     rows = repository.connection.execute(
-        """
+        f"""
         SELECT approval_id
         FROM approvals AS approval
         WHERE approval.application_id = ?
           AND approval.run_id = ?
           AND approval.artifact_version = ?
           AND approval.consumed_at IS NULL
-          AND EXISTS (
-              SELECT 1
-              FROM artifacts AS artifact
-              WHERE artifact.application_id = approval.application_id
-                AND artifact.version = approval.artifact_version
-                AND artifact.sha256 = approval.binding_sha256
-          )
+          AND {current_binding_exists_sql(
+              'approval.application_id',
+              'approval.run_id',
+              'approval.artifact_version',
+              'approval.binding_sha256',
+          )}
         """,
         (detail.application_id, detail.run_id, detail.artifact_version),
     ).fetchall()

@@ -39,7 +39,10 @@ uv run bewerbung zentrale-start
 `zentrale-init` übernimmt den bisherigen JSONL-Zustand idempotent in die lokale
 SQLite-Datenbank. `zentrale-start` bindet die Oberfläche standardmäßig
 ausschließlich an `127.0.0.1:8765`; `/healthz` meldet den aktuellen
-Datenbank-Schemastand 2.
+Datenbank-Schemastand 2 nur dann als gesund, wenn die konfigurierte Datenbank
+existiert, kompatibel ist und gelesen werden kann. Nach dem Cutover ist SQLite
+für Bewerbungen, Wiedervorlagen und die Wiederbewerbungssperre autoritativ;
+JSONL bleibt ausschließlich ein expliziter Import-/Export-Kompatibilitätsweg.
 
 Das Phase-1-Fundament endet bewusst an der Outbox: Eine Freigabe erzeugt genau
 ein gebundenes Kommando, lässt den wartenden Bewerbungsstatus aber unverändert.
@@ -114,6 +117,12 @@ Der Punkt, an dem sich alles entscheidet.
 
 Formularautomatisierung für die zwei Portale, die zusammen 671 der Stellen
 abdecken. Erst sinnvoll, wenn Phase 2 gezeigt hat, wo es in der Praxis hakt.
+
+Empfehlung für Phase 3: Pro aktueller Bindung, Stufe und Entscheidung sollte
+nur eine unverbrauchte Freigabe ausgestellt werden. Phase 1 erzwingt bereits
+die exakte aktuelle Artefaktbindung bei Ausstellung und Verbrauch, führt aber
+bewusst noch keine zusätzliche Duplikat-Policy für gleichwertige aktuelle
+Freigaben ein.
 
 **Grenze, die nicht verhandelbar ist:** Die Automatisierung füllt aus, sie
 schickt nicht ab. Der letzte Klick bleibt bei dir — dieselbe Regel wie beim

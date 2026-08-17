@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import cast
 
@@ -12,6 +12,7 @@ from bewerbung.zentrale.modelle import (
     ApplicationStatus,
     Channel,
     CommandRecord,
+    DueFollowUp,
     EventRecord,
     JobRecord,
     NewApplication,
@@ -77,7 +78,13 @@ class ZentraleRepository:
         return record
 
     def import_legacy_application(
-        self, value: NewApplication, status: ApplicationStatus
+        self,
+        value: NewApplication,
+        status: ApplicationStatus,
+        *,
+        sent_on: str,
+        follow_up_on: str | None = None,
+        note: str = "",
     ) -> ApplicationRecord:
         """Atomically preserves one already-sent legacy application.
 
@@ -87,6 +94,15 @@ class ZentraleRepository:
         """
         if status is not ApplicationStatus.VERSENDET:
             raise ValueError("Only sent legacy applications may be imported")
+        normalized_sent_on = _validated_date(sent_on, "sent_on")
+        normalized_follow_up = (
+            _validated_date(follow_up_on, "follow_up_on")
+            if follow_up_on is not None
+            else None
+        )
+        if not isinstance(note, str):
+            raise ValueError("note must be a string")
+        normalized_note = note.strip()
 
         created_at = _utc_now()
         record = ApplicationRecord(
@@ -122,14 +138,34 @@ class ZentraleRepository:
                     record.updated_at,
                 ),
             )
+            event_payload: dict[str, object] = {
+                "application_id": record.application_id,
+                "status": record.status,
+                "versendet_am": normalized_sent_on,
+                "notiz": normalized_note,
+            }
+            if normalized_follow_up is not None:
+                event_payload["follow_up_am"] = normalized_follow_up
             self._insert_event(
                 application_id=record.application_id,
                 run_id=record.run_id,
                 event_type="application.imported",
                 actor="migration",
-                payload={"application_id": record.application_id, "status": record.status},
+                payload=event_payload,
                 created_at=created_at,
             )
+            if normalized_follow_up is not None:
+                self.connection.execute(
+                    """
+                    INSERT INTO follow_ups (application_id, due_on, status, note)
+                    VALUES (?, ?, 'offen', ?)
+                    ON CONFLICT(application_id) DO UPDATE SET
+                        due_on = excluded.due_on,
+                        status = excluded.status,
+                        note = excluded.note
+                    """,
+                    (record.application_id, normalized_follow_up, normalized_note),
+                )
         return record
 
     def upsert_job(self, value: JobRecord) -> JobRecord:
@@ -166,6 +202,79 @@ class ZentraleRepository:
             )
         return value
 
+    def refresh_legacy_operational_data(
+        self,
+        value: NewApplication,
+        *,
+        sent_on: str,
+        follow_up_on: str | None = None,
+        note: str = "",
+    ) -> None:
+        """Backfill an existing deterministic legacy row without adding events."""
+        normalized_sent_on = _validated_date(sent_on, "sent_on")
+        normalized_follow_up = (
+            _validated_date(follow_up_on, "follow_up_on")
+            if follow_up_on is not None
+            else None
+        )
+        if not isinstance(note, str):
+            raise ValueError("note must be a string")
+        normalized_note = note.strip()
+        payload: dict[str, object] = {
+            "application_id": value.application_id,
+            "status": ApplicationStatus.VERSENDET,
+            "versendet_am": normalized_sent_on,
+            "notiz": normalized_note,
+        }
+        if normalized_follow_up is not None:
+            payload["follow_up_am"] = normalized_follow_up
+
+        with self.connection:
+            existing = self.connection.execute(
+                """
+                SELECT 1 FROM applications
+                WHERE application_id = ? AND job_id = ? AND company = ? AND role = ?
+                  AND channel = ? AND run_id = ? AND status = ?
+                """,
+                (
+                    value.application_id,
+                    value.job_id,
+                    value.company,
+                    value.role,
+                    value.channel,
+                    value.run_id,
+                    ApplicationStatus.VERSENDET,
+                ),
+            ).fetchone()
+            if existing is None:
+                raise sqlite3.IntegrityError(
+                    "existing legacy application identity does not match"
+                )
+            event_cursor = self.connection.execute(
+                """
+                UPDATE events SET payload_json = ?
+                WHERE application_id = ? AND run_id = ?
+                  AND event_type = 'application.imported'
+                """,
+                (_encode_payload(payload), value.application_id, value.run_id),
+            )
+            if event_cursor.rowcount != 1:
+                raise sqlite3.IntegrityError(
+                    "existing legacy application audit event is missing"
+                )
+            if normalized_follow_up is not None:
+                self.connection.execute(
+                    """
+                    INSERT INTO follow_ups (application_id, due_on, status, note)
+                    VALUES (?, ?, 'offen', ?)
+                    ON CONFLICT(application_id) DO UPDATE SET
+                        due_on = excluded.due_on,
+                        status = excluded.status,
+                        note = excluded.note
+                    """,
+                    (value.application_id, normalized_follow_up, normalized_note),
+                )
+
     def upsert_ranking(self, value: RankingRecord) -> RankingRecord:
         with self.connection:
             self.connection.execute(
@@ -192,6 +301,72 @@ class ZentraleRepository:
             "SELECT * FROM applications ORDER BY created_at, application_id"
         ).fetchall()
         return [_application_from_row(row) for row in rows]
+
+    def last_application_dates_by_company(self) -> dict[str, date]:
+        rows = self.connection.execute(
+            """
+            SELECT application.company, event.payload_json
+            FROM applications AS application
+            JOIN events AS event
+              ON event.application_id = application.application_id
+             AND event.event_type = 'application.imported'
+            WHERE application.status = ?
+            """,
+            (ApplicationStatus.VERSENDET,),
+        ).fetchall()
+        latest: dict[str, date] = {}
+        for row in rows:
+            payload = _decode_payload(row["payload_json"])
+            sent_on = date.fromisoformat(str(payload["versendet_am"]))
+            company = row["company"].strip().casefold()
+            if company and (company not in latest or sent_on > latest[company]):
+                latest[company] = sent_on
+        return latest
+
+    def list_due_follow_ups(self, as_of: date) -> list[DueFollowUp]:
+        rows = self.connection.execute(
+            """
+            SELECT application.application_id, application.company, application.role,
+                   follow_up.due_on, follow_up.status, follow_up.note,
+                   event.payload_json
+            FROM follow_ups AS follow_up
+            JOIN applications AS application
+              ON application.application_id = follow_up.application_id
+            JOIN events AS event
+              ON event.application_id = application.application_id
+             AND event.event_type = 'application.imported'
+            WHERE follow_up.status = 'offen' AND follow_up.due_on <= ?
+            ORDER BY follow_up.due_on, application.application_id
+            """,
+            (as_of.isoformat(),),
+        ).fetchall()
+        return [
+            DueFollowUp(
+                application_id=row["application_id"],
+                company=row["company"],
+                role=row["role"],
+                sent_on=date.fromisoformat(
+                    str(_decode_payload(row["payload_json"])["versendet_am"])
+                ),
+                due_on=date.fromisoformat(row["due_on"]),
+                status=row["status"],
+                note=row["note"],
+            )
+            for row in rows
+        ]
+
+    def list_application_run_ids(self) -> set[str]:
+        rows = self.connection.execute("SELECT run_id FROM applications").fetchall()
+        return {row["run_id"] for row in rows}
+
+    def job_identities(self) -> dict[str, dict[str, str]]:
+        rows = self.connection.execute(
+            "SELECT job_id, company, title FROM jobs"
+        ).fetchall()
+        return {
+            row["job_id"]: {"firma": row["company"], "rolle": row["title"]}
+            for row in rows
+        }
 
     def transition_status(
         self,
@@ -341,6 +516,15 @@ class ZentraleRepository:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _validated_date(value: str, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be an ISO date")
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        raise ValueError(f"{field} must be an ISO date") from None
 
 
 def _encode_payload(payload: dict[str, object]) -> str:

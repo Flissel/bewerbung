@@ -20,6 +20,14 @@ class ImportReport:
     skipped_applications: int
 
 
+@dataclass(frozen=True)
+class LegacyApplicationData:
+    application: NewApplication
+    sent_on: str
+    follow_up_on: str | None
+    note: str
+
+
 def import_legacy_state(
     repository: ZentraleRepository,
     jobs_path: Path,
@@ -65,17 +73,27 @@ def import_legacy_state(
     imported_applications = 0
     skipped_applications = 0
     for application in read_applications(applications_path):
-        legacy_application = _legacy_application(application)
-        if legacy_application is None:
+        legacy = legacy_application_data(application)
+        if legacy is None:
             skipped_applications += 1
             continue
         try:
             repository.import_legacy_application(
-                legacy_application, ApplicationStatus.VERSENDET
+                legacy.application,
+                ApplicationStatus.VERSENDET,
+                sent_on=legacy.sent_on,
+                follow_up_on=legacy.follow_up_on,
+                note=legacy.note,
             )
         except sqlite3.IntegrityError as error:
             if not _is_application_duplicate(error):
                 raise
+            repository.refresh_legacy_operational_data(
+                legacy.application,
+                sent_on=legacy.sent_on,
+                follow_up_on=legacy.follow_up_on,
+                note=legacy.note,
+            )
         else:
             imported_applications += 1
 
@@ -98,13 +116,16 @@ def _existing_ids(
     return {row["job_id"] for row in rows}
 
 
-def _legacy_application(value: dict) -> NewApplication | None:
+def legacy_application_data(value: dict) -> LegacyApplicationData | None:
     job_key = _normalized_string(value.get("job_id"))
     company = _normalized_string(value.get("firma"))
     role = _normalized_string(value.get("rolle"))
     channel = _normalized_string(value.get("kanal"))
     status = _normalized_string(value.get("status"))
     sent_on = _legacy_date(value.get("versendet_am"))
+    raw_follow_up = value.get("follow_up_am")
+    follow_up_on = None if raw_follow_up in (None, "") else _legacy_date(raw_follow_up)
+    raw_note = value.get("notiz", "")
     run_id = value.get("lauf_id")
     if (
         job_key is None
@@ -114,6 +135,8 @@ def _legacy_application(value: dict) -> NewApplication | None:
         or status is None
         or status.casefold() != "versendet"
         or sent_on is None
+        or (raw_follow_up not in (None, "") and follow_up_on is None)
+        or not isinstance(raw_note, str)
         or (run_id is not None and not isinstance(run_id, str))
     ):
         return None
@@ -123,13 +146,18 @@ def _legacy_application(value: dict) -> NewApplication | None:
     if not normalized_run_id:
         normalized_run_id = f"legacy-{stable_suffix}"
 
-    return NewApplication(
-        application_id=f"app-legacy-{stable_suffix}",
-        job_id=job_key,
-        company=company,
-        role=role,
-        channel=channel,
-        run_id=normalized_run_id,
+    return LegacyApplicationData(
+        application=NewApplication(
+            application_id=f"app-legacy-{stable_suffix}",
+            job_id=job_key,
+            company=company,
+            role=role,
+            channel=channel,
+            run_id=normalized_run_id,
+        ),
+        sent_on=sent_on,
+        follow_up_on=follow_up_on,
+        note=raw_note.strip(),
     )
 
 

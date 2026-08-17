@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -12,17 +13,14 @@ from . import profil
 from .filter import split
 from .formular import felder_fuer
 from .portal.auftrag import schnuere_auftrag
-from .portal.dienst import uebernimm_laeufe
+from .portal.dienst import sammle_abgeschickte_laeufe, uebernimm_laeufe
 from .report import weekly
 from .sources import fetch_all
 from .store import (
     ApplicationError,
-    append_application,
     append_errors,
     append_new,
     bereits_bewertet,
-    letzte_bewerbung_je_firma,
-    read_applications,
     read_errors,
     read_jobs,
 )
@@ -65,12 +63,12 @@ def cmd_fetch() -> int:
     return 1 if result.errors else 0
 
 
-def cmd_report(tage: int) -> int:
+def cmd_report(tage: int, database: Path | None = None) -> int:
     rules = yaml.safe_load((ROOT / "config" / "filters.yaml").read_text(encoding="utf-8")) or {}
     today = date.today()
     since = today - timedelta(days=tage)
     jobs = [j for j in read_jobs(JOBS_PATH) if j.fetched_at and j.fetched_at.date() >= since]
-    kept, rejected = split(jobs, rules, applied_companies(), today)
+    kept, rejected = split(jobs, rules, applied_companies(database), today)
     # Was in einem frueheren Lauf schon bewertet wurde, kostet sonst jede Woche
     # erneut Modellkontext fuer dieselbe Arbeit.
     bewertet = bereits_bewertet(RANKED_PATH)
@@ -83,40 +81,55 @@ def cmd_report(tage: int) -> int:
     errors = [error for error, when in read_errors(FETCH_ERRORS_PATH) if when.date() >= since]
     print(weekly(kept, rejected, errors, since,
                  schon_bewertet=uebersprungen,
-                 nachfassen=faellige_nachfassungen(today)))
+                 nachfassen=faellige_nachfassungen(today, database)))
     return 0
 
 
-def faellige_nachfassungen(heute: date) -> list[dict]:
+def faellige_nachfassungen(
+    heute: date, database: Path | None = None
+) -> list[dict]:
     """Bewerbungen, deren Nachfassdatum erreicht ist und die noch auf Antwort
     warten. Standen bisher nur in der Anleitung — wer den Report las, sah sie
     nicht, und eine Bewerbung ohne Nachfassen verschwindet oft einfach."""
-    faellig: list[dict] = []
-    for eintrag in read_applications(APPLICATIONS_PATH):
-        if (eintrag.get("status") or "versendet") != "versendet":
-            continue
-        wann = eintrag.get("follow_up_am")
-        if not isinstance(wann, str):
-            continue
-        try:
-            if date.fromisoformat(wann) <= heute:
-                faellig.append(eintrag)
-        except ValueError:
-            continue
-    return faellig
+    from .zentrale.datenbank import ZentraleRepository
+
+    repository = ZentraleRepository.open(database or DATABASE_PATH)
+    try:
+        return [
+            {
+                "firma": item.company,
+                "rolle": item.role,
+                "versendet_am": item.sent_on.isoformat(),
+                "follow_up_am": item.due_on.isoformat(),
+                "status": item.status,
+                "notiz": item.note,
+            }
+            for item in repository.list_due_follow_ups(heute)
+        ]
+    finally:
+        repository.connection.close()
 
 
-def applied_companies() -> dict[str, date]:
-    """Speist die Wiederbewerbungssperre im Vorfilter. Die Logik liegt in
-    `store.letzte_bewerbung_je_firma` — dort, wo auch geschrieben wird."""
-    return letzte_bewerbung_je_firma(APPLICATIONS_PATH)
+def applied_companies(database: Path | None = None) -> dict[str, date]:
+    """Read the authoritative SQLite history for duplicate prevention."""
+    from .zentrale.datenbank import ZentraleRepository
+
+    repository = ZentraleRepository.open(database or DATABASE_PATH)
+    try:
+        return repository.last_application_dates_by_company()
+    finally:
+        repository.connection.close()
 
 
 def cmd_notiere(args) -> int:
     """Traegt eine versendete Bewerbung in die Historie ein."""
+    from .store import normalize_application
+    from .zentrale.datenbank import ZentraleRepository
+    from .zentrale.migration import legacy_application_data
+    from .zentrale.modelle import ApplicationStatus
+
     try:
-        datensatz = append_application(
-            APPLICATIONS_PATH,
+        datensatz = normalize_application(
             {
                 "job_id": args.job_id,
                 "firma": args.firma,
@@ -127,7 +140,21 @@ def cmd_notiere(args) -> int:
                 "notiz": args.notiz,
             },
         )
-    except ApplicationError as fehler:
+        legacy = legacy_application_data(datensatz)
+        if legacy is None:
+            raise ApplicationError("Bewerbung konnte nicht normalisiert werden")
+        repository = ZentraleRepository.open(Path(args.database))
+        try:
+            repository.import_legacy_application(
+                legacy.application,
+                ApplicationStatus.VERSENDET,
+                sent_on=legacy.sent_on,
+                follow_up_on=legacy.follow_up_on,
+                note=legacy.note,
+            )
+        finally:
+            repository.connection.close()
+    except (ApplicationError, sqlite3.IntegrityError, ValueError) as fehler:
         print(f"FEHLER  Bewerbung nicht eingetragen: {fehler}", file=sys.stderr)
         return 1
     print(
@@ -164,9 +191,64 @@ def cmd_portal_import(args) -> int:
         # abgeschickte Bewerbungen.
         print(f"FEHLER  --laeufe zeigt auf keine vorhandene Datei: {laeufe_pfad}", file=sys.stderr)
         return 1
-    jobs = {j.id: {"firma": j.company, "rolle": j.title} for j in read_jobs(Path(args.jobs))}
+    if args.historie is not None:
+        jobs_path = Path(args.jobs) if args.jobs is not None else JOBS_PATH
+        jobs = {j.id: {"firma": j.company, "rolle": j.title} for j in read_jobs(jobs_path)}
+        uebersprungen: list[dict] = []
+        geschrieben = uebernimm_laeufe(
+            laeufe_pfad, Path(args.historie), jobs, uebersprungen
+        )
+        return _report_portal_import(geschrieben, uebersprungen)
+    if args.jobs is not None:
+        print("FEHLER  --jobs erfordert den expliziten JSONL-Export --historie.", file=sys.stderr)
+        return 1
+
+    from .zentrale.datenbank import ZentraleRepository
+    from .zentrale.migration import legacy_application_data
+    from .zentrale.modelle import ApplicationStatus
+
     uebersprungen: list[dict] = []
-    geschrieben = uebernimm_laeufe(laeufe_pfad, Path(args.historie), jobs, uebersprungen)
+    geschrieben: list[dict] = []
+    repository = ZentraleRepository.open(Path(args.database))
+    try:
+        candidates = sammle_abgeschickte_laeufe(
+            laeufe_pfad,
+            repository.job_identities(),
+            repository.list_application_run_ids(),
+            uebersprungen,
+        )
+        for candidate in candidates:
+            legacy = legacy_application_data(candidate)
+            if legacy is None:
+                uebersprungen.append(
+                    {
+                        "lauf_id": candidate.get("lauf_id", ""),
+                        "job_id": candidate.get("job_id", ""),
+                        "grund": "Historieneintrag ungueltig",
+                    }
+                )
+                continue
+            try:
+                repository.import_legacy_application(
+                    legacy.application,
+                    ApplicationStatus.VERSENDET,
+                    sent_on=legacy.sent_on,
+                    follow_up_on=legacy.follow_up_on,
+                    note=legacy.note,
+                )
+            except sqlite3.IntegrityError as error:
+                if "UNIQUE constraint failed: applications.application_id" not in str(error):
+                    raise
+            else:
+                geschrieben.append(candidate)
+    finally:
+        repository.connection.close()
+    return _report_portal_import(geschrieben, uebersprungen)
+
+
+def _report_portal_import(
+    geschrieben: list[dict], uebersprungen: list[dict]
+) -> int:
     print(f"{len(geschrieben)} Bewerbung(en) uebernommen")
     if uebersprungen:
         # Ein abgeschickter Lauf, der hier landet, ging tatsaechlich raus,
@@ -250,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("fetch", help="Alle Quellen abfragen und neue Stellen speichern")
     report_parser = subparsers.add_parser("report", help="Wochenreport der neuen Stellen")
     report_parser.add_argument("--tage", type=int, default=7)
+    report_parser.add_argument("--database", default=DATABASE_PATH)
 
     notiere = subparsers.add_parser(
         "notiere", help="Eine versendete Bewerbung in die Historie eintragen"
@@ -263,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     notiere.add_argument("--follow-up-am", dest="follow_up_am",
                          help="JJJJ-MM-TT, Vorgabe: zwei Wochen nach Versand")
     notiere.add_argument("--notiz", default="")
+    notiere.add_argument("--database", default=DATABASE_PATH)
 
     paket = subparsers.add_parser("portal-paket", help="Auftragspaket fuer den Container schnueren")
     for name in ("job-id", "firma", "rolle", "url", "lebenslauf", "anschreiben", "ziel"):
@@ -276,13 +360,12 @@ def main(argv: list[str] | None = None) -> int:
 
     imp = subparsers.add_parser("portal-import", help="Abgeschickte Laeufe in die Historie uebernehmen")
     imp.add_argument("--laeufe", required=True)
-    # Dieselbe Regel wie bei --profil oben: absolute Konstanten statt
-    # cwd-relativer Strings. Ein Import ohne --jobs/--historie schrieb sonst
-    # in eine Schatten-Historie im Arbeitsverzeichnis, meldete trotzdem
-    # Erfolg, und die echte 90-Tage-Sperre (liest APPLICATIONS_PATH) sah die
-    # Bewerbung nie.
-    imp.add_argument("--jobs", default=JOBS_PATH)
-    imp.add_argument("--historie", default=APPLICATIONS_PATH)
+    # SQLite ist der normale, autoritative Pfad. --historie schaltet bewusst
+    # den alten JSONL-Kompatibilitaetsweg ein; --jobs darf deshalb nicht allein
+    # stillschweigend eine zweite Zustandsquelle aktivieren.
+    imp.add_argument("--database", default=DATABASE_PATH)
+    imp.add_argument("--jobs")
+    imp.add_argument("--historie")
 
     zentrale_init = subparsers.add_parser(
         "zentrale-init", help="Bewerbungszentrale initialisieren und Legacy-Daten importieren"
@@ -303,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "fetch":
         return cmd_fetch()
     if args.command == "report":
-        return cmd_report(args.tage)
+        return cmd_report(args.tage, Path(args.database))
     if args.command == "notiere":
         return cmd_notiere(args)
     if args.command == "portal-paket":

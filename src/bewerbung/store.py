@@ -132,6 +132,15 @@ def append_application(path: Path, eintrag: dict) -> dict:
     spaetere Lesung stoeren. Fehlt das Nachfassdatum, wird es auf zwei Wochen
     nach dem Versand gesetzt - ohne Datum erschiene die Bewerbung nie in der
     Wiedervorlage."""
+    datensatz = normalize_application(eintrag)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(datensatz, ensure_ascii=False) + "\n")
+    return datensatz
+
+
+def normalize_application(eintrag: dict) -> dict:
+    """Validate and normalize one compatibility history record without writing it."""
     for feld in _PFLICHTFELDER:
         wert = eintrag.get(feld)
         if not isinstance(wert, str) or not wert.strip():
@@ -177,9 +186,6 @@ def append_application(path: Path, eintrag: dict) -> dict:
         "lauf_id": (lauf_id or "").strip(),
     }
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(datensatz, ensure_ascii=False) + "\n")
     return datensatz
 
 

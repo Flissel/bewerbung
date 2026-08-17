@@ -42,6 +42,33 @@ class ApprovalError(ValueError):
     pass
 
 
+def current_binding_exists_sql(
+    application_id_sql: str,
+    run_id_sql: str,
+    artifact_version_sql: str,
+    binding_sha256_sql: str,
+) -> str:
+    """Return the shared SQL predicate for the authoritative current binding.
+
+    The expressions are fixed by the callers in this module and ``web``;
+    external values are still passed as SQL parameters.
+    """
+    return f"""
+        EXISTS (
+            SELECT 1
+            FROM applications AS current_application
+            JOIN artifacts AS current_artifact
+              ON current_artifact.application_id = current_application.application_id
+             AND current_artifact.kind = 'approval-binding'
+             AND current_artifact.version = current_application.artifact_version
+            WHERE current_application.application_id = {application_id_sql}
+              AND current_application.run_id = {run_id_sql}
+              AND current_application.artifact_version = {artifact_version_sql}
+              AND current_artifact.sha256 = {binding_sha256_sql}
+        )
+    """
+
+
 def issue_approval(
     repository: ZentraleRepository, binding: ApprovalBinding
 ) -> tuple[str, str]:
@@ -52,6 +79,20 @@ def issue_approval(
     token = secrets.token_urlsafe(32)
     created_at = _utc_now()
     with repository.connection:
+        current_binding = repository.connection.execute(
+            f"""
+            SELECT 1
+            WHERE {current_binding_exists_sql('?', '?', '?', '?')}
+            """,
+            (
+                binding.application_id,
+                binding.run_id,
+                binding.artifact_version,
+                binding.binding_sha256,
+            ),
+        ).fetchone()
+        if current_binding is None:
+            raise ApprovalError("Approval requires the current persisted binding")
         repository.connection.execute(
             """
             INSERT INTO approvals (
@@ -130,7 +171,7 @@ def consume_approval(
 
         consumed_at = _utc_now()
         cursor = repository.connection.execute(
-            """
+            f"""
             UPDATE approvals SET decision = ?, consumed_at = ?
             WHERE approval_id = ?
               AND consumed_at IS NULL
@@ -142,6 +183,12 @@ def consume_approval(
                     AND artifact_version = ?
                     AND status = ?
               )
+              AND {current_binding_exists_sql(
+                  'approvals.application_id',
+                  'approvals.run_id',
+                  'approvals.artifact_version',
+                  'approvals.binding_sha256',
+              )}
             """,
             (
                 decision,

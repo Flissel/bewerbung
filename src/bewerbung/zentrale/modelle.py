@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from typing import Literal
 
@@ -82,3 +83,14 @@ class CommandRecord:
     command_type: str
     payload: dict[str, object]
     created_at: str
+
+
+@dataclass(frozen=True)
+class DueFollowUp:
+    application_id: str
+    company: str
+    role: str
+    sent_on: date
+    due_on: date
+    status: str
+    note: str

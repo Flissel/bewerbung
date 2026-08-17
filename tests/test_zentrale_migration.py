@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,7 @@ def test_legacy_import_is_idempotent(tmp_path: Path) -> None:
     write_jsonl(applications, [{
         "job_id": legacy_job_id, "firma": "Acme", "rolle": "Engineer", "kanal": "portal",
         "versendet_am": "2026-08-10", "status": "versendet", "follow_up_am": "2026-08-24",
-        "notiz": "", "lauf_id": "run-legacy",
+        "notiz": "Recruiter nach zwei Wochen anrufen", "lauf_id": "run-legacy",
     }])
     write_jsonl(rankings, [{"job_id": legacy_job_id, "fit": 88, "begruendung": "gut", "bewertet_am": "2026-08-09"}])
     repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
@@ -48,6 +49,29 @@ def test_legacy_import_is_idempotent(tmp_path: Path) -> None:
     assert application.status.value == "versendet"
     assert [event.event_type for event in repository.list_events(application.application_id)] == [
         "application.imported"
+    ]
+    assert repository.list_events(application.application_id)[0].payload == {
+        "application_id": application.application_id,
+        "follow_up_am": "2026-08-24",
+        "notiz": "Recruiter nach zwei Wochen anrufen",
+        "status": "versendet",
+        "versendet_am": "2026-08-10",
+    }
+    follow_up = repository.connection.execute(
+        "SELECT due_on, status, note FROM follow_ups WHERE application_id = ?",
+        (application.application_id,),
+    ).fetchone()
+    assert tuple(follow_up) == (
+        "2026-08-24",
+        "offen",
+        "Recruiter nach zwei Wochen anrufen",
+    )
+    assert repository.connection.execute("SELECT COUNT(*) FROM follow_ups").fetchone()[0] == 1
+    assert repository.last_application_dates_by_company() == {
+        "acme": date(2026, 8, 10)
+    }
+    assert [item.company for item in repository.list_due_follow_ups(date(2026, 8, 24))] == [
+        "Acme"
     ]
 
 
@@ -88,6 +112,95 @@ def test_invalid_legacy_send_date_is_skipped_without_creating_an_application(tmp
     assert report.imported_applications == 0
     assert report.skipped_applications == 1
     assert repository.list_applications() == []
+
+
+def test_invalid_legacy_follow_up_date_is_skipped_without_partial_history(
+    tmp_path: Path,
+) -> None:
+    applications = tmp_path / "applications.jsonl"
+    write_jsonl(applications, [{
+        "job_id": "job-legacy", "firma": "Acme", "rolle": "Engineer", "kanal": "portal",
+        "versendet_am": "2026-08-10", "status": "versendet",
+        "follow_up_am": "in zwei Wochen", "lauf_id": "run-invalid-follow-up",
+    }])
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+    report = import_legacy_state(
+        repository, tmp_path / "jobs.jsonl", applications, tmp_path / "ranked.jsonl"
+    )
+
+    assert report.imported_applications == 0
+    assert report.skipped_applications == 1
+    assert repository.list_applications() == []
+    assert repository.connection.execute("SELECT COUNT(*) FROM follow_ups").fetchone()[0] == 0
+
+
+def test_note_without_follow_up_is_preserved_in_import_event(tmp_path: Path) -> None:
+    applications = tmp_path / "applications.jsonl"
+    write_jsonl(applications, [{
+        "job_id": "job-legacy", "firma": "Acme", "rolle": "Engineer", "kanal": "email",
+        "versendet_am": "2026-08-10", "status": "versendet",
+        "notiz": "Antwort kam telefonisch", "lauf_id": "run-note-only",
+    }])
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+    report = import_legacy_state(
+        repository, tmp_path / "jobs.jsonl", applications, tmp_path / "ranked.jsonl"
+    )
+
+    assert report.imported_applications == 1
+    application = repository.list_applications()[0]
+    assert repository.list_events(application.application_id)[0].payload == {
+        "application_id": application.application_id,
+        "notiz": "Antwort kam telefonisch",
+        "status": "versendet",
+        "versendet_am": "2026-08-10",
+    }
+    assert repository.connection.execute("SELECT COUNT(*) FROM follow_ups").fetchone()[0] == 0
+
+
+def test_idempotent_reimport_backfills_pre_remediation_operational_data(
+    tmp_path: Path,
+) -> None:
+    applications = tmp_path / "applications.jsonl"
+    write_jsonl(applications, [{
+        "job_id": "job-legacy", "firma": "Acme", "rolle": "Engineer", "kanal": "email",
+        "versendet_am": "2026-08-10", "status": "versendet",
+        "follow_up_am": "2026-08-24", "notiz": "call recruiter",
+        "lauf_id": "run-backfill",
+    }])
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    import_legacy_state(
+        repository, tmp_path / "jobs.jsonl", applications, tmp_path / "ranked.jsonl"
+    )
+    application = repository.list_applications()[0]
+    repository.connection.execute(
+        "UPDATE events SET payload_json = ? WHERE application_id = ?",
+        (
+            json.dumps(
+                {"application_id": application.application_id, "status": "versendet"}
+            ),
+            application.application_id,
+        ),
+    )
+    repository.connection.execute("DELETE FROM follow_ups")
+    repository.connection.commit()
+
+    report = import_legacy_state(
+        repository, tmp_path / "jobs.jsonl", applications, tmp_path / "ranked.jsonl"
+    )
+
+    assert report.imported_applications == 0
+    assert repository.list_events(application.application_id)[0].payload[
+        "versendet_am"
+    ] == "2026-08-10"
+    follow_up = repository.connection.execute(
+        "SELECT due_on, status, note FROM follow_ups"
+    ).fetchone()
+    assert tuple(follow_up) == ("2026-08-24", "offen", "call recruiter")
+    assert [event.event_type for event in repository.list_events(application.application_id)] == [
+        "application.imported"
+    ]
 
 
 def test_shared_legacy_run_id_keeps_distinct_job_date_application_identities(tmp_path: Path) -> None:
@@ -155,9 +268,40 @@ def test_historical_import_rolls_back_the_application_when_its_event_write_fails
         repository.import_legacy_application(
             NewApplication("app-legacy-1", "job-1", "Acme", "Engineer", "portal", "legacy-1"),
             ApplicationStatus.VERSENDET,
+            sent_on="2026-08-10",
+            follow_up_on="2026-08-24",
+            note="call recruiter",
         )
 
     assert repository.get_application("app-legacy-1") is None
+    assert repository.connection.execute("SELECT COUNT(*) FROM follow_ups").fetchone()[0] == 0
+
+
+def test_historical_import_rolls_back_event_when_follow_up_write_fails(
+    tmp_path: Path,
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    repository.connection.execute(
+        """
+        CREATE TRIGGER reject_follow_up
+        BEFORE INSERT ON follow_ups
+        BEGIN
+            SELECT RAISE(ABORT, 'follow-up rejected');
+        END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="follow-up rejected"):
+        repository.import_legacy_application(
+            NewApplication("app-legacy-1", "job-1", "Acme", "Engineer", "portal", "legacy-1"),
+            ApplicationStatus.VERSENDET,
+            sent_on="2026-08-10",
+            follow_up_on="2026-08-24",
+            note="call recruiter",
+        )
+
+    assert repository.get_application("app-legacy-1") is None
+    assert repository.list_events("app-legacy-1") == []
 
 
 def test_historical_import_refuses_a_runtime_status(tmp_path: Path) -> None:
@@ -167,6 +311,7 @@ def test_historical_import_refuses_a_runtime_status(tmp_path: Path) -> None:
         repository.import_legacy_application(
             NewApplication("app-legacy-1", "job-1", "Acme", "Engineer", "portal", "legacy-1"),
             ApplicationStatus.NEU,
+            sent_on="2026-08-10",
         )
 
     assert repository.get_application("app-legacy-1") is None

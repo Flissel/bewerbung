@@ -74,6 +74,21 @@ def _repository_with_queue(tmp_path: Path) -> ZentraleRepository:
         "openfang",
         "documents.ready",
     )
+    repository.connection.execute(
+        """
+        INSERT INTO artifacts
+            (application_id, kind, version, path, sha256, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "app-review",
+            "approval-binding",
+            0,
+            "applications/app-review/approval-binding.json",
+            "documents-sha256",
+            "2026-08-17T10:00:00+00:00",
+        ),
+    )
     repository.import_legacy_application(
         NewApplication(
             "app-sent",
@@ -84,6 +99,7 @@ def _repository_with_queue(tmp_path: Path) -> ZentraleRepository:
             "run-sent",
         ),
         ApplicationStatus.VERSENDET,
+        sent_on="2026-08-10",
     )
     repository.connection.execute(
         "UPDATE applications SET updated_at = ? WHERE application_id = ?",
@@ -269,7 +285,8 @@ def test_detail_uses_exact_actions_for_send_wait_and_blocked(tmp_path: Path) -> 
     blocked_detail = get_detail(repository, "app-review")
 
     assert blocked_detail is not None
-    assert blocked_detail.allowed_actions == ("application.archive",)
+    assert blocked_detail.allowed_actions == ()
+    assert blocked_detail.needs_user is False
 
 
 def test_detail_returns_none_for_unknown_application(tmp_path: Path) -> None:

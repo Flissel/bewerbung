@@ -97,7 +97,6 @@ _ACTIONS: dict[ApplicationStatus, tuple[str, ...]] = {
         "send.approve",
         "application.archive",
     ),
-    ApplicationStatus.BLOCKIERT: ("application.archive",),
 }
 
 

@@ -33,6 +33,7 @@ def ready_repository(tmp_path: Path) -> ZentraleRepository:
         "openfang",
         "documents.ready",
     )
+    persist_current_binding(repository, "documents-sha256")
     return repository
 
 
@@ -52,7 +53,31 @@ def send_ready_repository(tmp_path: Path) -> ZentraleRepository:
         "openfang",
         "portal.filled",
     )
+    persist_current_binding(repository, "form-sha256")
     return repository
+
+
+def persist_current_binding(
+    repository: ZentraleRepository, binding_sha256: str
+) -> None:
+    repository.connection.execute(
+        """
+        INSERT INTO artifacts
+            (application_id, kind, version, path, sha256, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(application_id, kind, version) DO UPDATE SET
+            sha256 = excluded.sha256
+        """,
+        (
+            "app-1",
+            "approval-binding",
+            0,
+            "applications/app-1/approval-binding.json",
+            binding_sha256,
+            "2026-08-17T10:00:00+00:00",
+        ),
+    )
+    repository.connection.commit()
 
 
 def assert_approval_is_unchanged(
@@ -83,6 +108,7 @@ def test_document_approval_is_single_use_and_version_bound(tmp_path: Path) -> No
 def test_changed_binding_rejects_old_token(tmp_path: Path) -> None:
     repository = ready_repository(tmp_path)
     old = ApprovalBinding("app-1", "run-1", "documents", 0, "old", "approve")
+    persist_current_binding(repository, "old")
     approval_id, token = issue_approval(repository, old)
     changed = ApprovalBinding("app-1", "run-1", "documents", 1, "new", "approve")
 
@@ -295,12 +321,66 @@ def test_wrong_action_for_stage_is_rejected_without_mutation(
 def test_status_for_other_stage_is_rejected_without_mutation(tmp_path: Path) -> None:
     repository = ready_repository(tmp_path)
     binding = ApprovalBinding("app-1", "run-1", "send", 0, "form-sha256", "approve")
+    persist_current_binding(repository, "form-sha256")
     approval_id, token = issue_approval(repository, binding)
 
     with pytest.raises(ApprovalError, match="status"):
         consume_approval(repository, approval_id, token, binding, "approve")
 
     assert_approval_is_unchanged(repository, approval_id)
+
+
+@pytest.mark.parametrize("artifact_kind", [None, "anschreiben"])
+def test_issuance_requires_exact_current_approval_binding_artifact(
+    tmp_path: Path, artifact_kind: str | None
+) -> None:
+    repository = ready_repository(tmp_path)
+    repository.connection.execute("DELETE FROM artifacts")
+    if artifact_kind is not None:
+        repository.connection.execute(
+            """
+            INSERT INTO artifacts
+                (application_id, kind, version, path, sha256, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "app-1",
+                artifact_kind,
+                0,
+                "applications/app-1/not-a-binding.pdf",
+                "documents-sha256",
+                "2026-08-17T10:00:00+00:00",
+            ),
+        )
+    repository.connection.commit()
+    events_before = repository.list_events("app-1")
+    binding = ApprovalBinding(
+        "app-1", "run-1", "documents", 0, "documents-sha256", "approve"
+    )
+
+    with pytest.raises(ApprovalError, match="current.*binding"):
+        issue_approval(repository, binding)
+
+    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+    assert repository.list_events("app-1") == events_before
+
+
+def test_changed_persisted_binding_rejects_consumption_without_mutation(
+    tmp_path: Path,
+) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding(
+        "app-1", "run-1", "documents", 0, "documents-sha256", "approve"
+    )
+    approval_id, token = issue_approval(repository, binding)
+    events_before = repository.list_events("app-1")
+    persist_current_binding(repository, "replacement-sha256")
+
+    with pytest.raises(ApprovalError, match="consumable|binding"):
+        consume_approval(repository, approval_id, token, binding, "approve")
+
+    assert_approval_is_unchanged(repository, approval_id)
+    assert repository.list_events("app-1") == events_before
 
 
 def test_consumption_rolls_back_decision_and_command_when_audit_fails(

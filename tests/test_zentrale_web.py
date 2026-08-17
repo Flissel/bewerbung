@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -167,6 +168,51 @@ def test_exact_decision_binding_rejects_ui_substitution(tmp_path: Path) -> None:
         repository.connection.close()
 
 
+def test_changed_persisted_binding_rejects_post_without_mutation(
+    tmp_path: Path,
+) -> None:
+    client, database, approval_id, token = prepared_client(tmp_path)
+    repository = ZentraleRepository.open(database)
+    try:
+        events_before = repository.list_events("app-1")
+        approval_before = tuple(
+            repository.connection.execute(
+                "SELECT decision, consumed_at FROM approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        )
+        repository.connection.execute(
+            """
+            UPDATE artifacts SET sha256 = ?
+            WHERE application_id = ? AND kind = ? AND version = ?
+            """,
+            ("replacement-sha256", "app-1", "approval-binding", 0),
+        )
+        repository.connection.commit()
+    finally:
+        repository.connection.close()
+
+    response = client.post(
+        f"/api/applications/app-1/approvals/{approval_id}/decision",
+        json=approval_payload(token),
+    )
+
+    assert response.status_code == 409
+    repository = ZentraleRepository.open(database)
+    try:
+        approval_after = tuple(
+            repository.connection.execute(
+                "SELECT decision, consumed_at FROM approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        )
+        assert approval_after == approval_before == (None, None)
+        assert repository.list_pending_commands() == []
+        assert repository.list_events("app-1") == events_before
+    finally:
+        repository.connection.close()
+
+
 @pytest.mark.parametrize(
     "rejected_token",
     ["short-secret", "long-secret-" + ("x" * 300)],
@@ -213,11 +259,26 @@ def test_action_selection_skips_stale_bindings_and_consumes_current_approval(
         )
         stale_approval_ids = []
         for index, binding in enumerate(stale_bindings):
-            stale_approval_id, _ = issue_approval(repository, binding)
+            stale_approval_id = f"stale-approval-{index}"
             stale_approval_ids.append(stale_approval_id)
             repository.connection.execute(
-                "UPDATE approvals SET created_at = ? WHERE approval_id = ?",
-                (f"2000-01-0{index + 1}T00:00:00+00:00", stale_approval_id),
+                """
+                INSERT INTO approvals (
+                    approval_id, application_id, run_id, stage, artifact_version,
+                    binding_sha256, token_sha256, approved_decision, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stale_approval_id,
+                    binding.application_id,
+                    binding.run_id,
+                    binding.stage,
+                    binding.artifact_version,
+                    binding.binding_sha256,
+                    hashlib.sha256(f"stale-token-{index}".encode()).hexdigest(),
+                    binding.decision,
+                    f"2000-01-0{index + 1}T00:00:00+00:00",
+                ),
             )
         repository.connection.commit()
     finally:
@@ -382,6 +443,57 @@ def test_health_and_assets_are_local(tmp_path: Path) -> None:
     assert "@import" not in stylesheet.text
     assert "http://" not in stylesheet.text
     assert "https://" not in stylesheet.text
+
+
+def test_health_rejects_missing_database_without_creating_or_leaking_it(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "missing-secret-name.sqlite3"
+    client = TestClient(create_app(database))
+
+    response = client.get("/healthz")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable"}
+    assert str(database) not in response.text
+    assert not database.exists()
+
+
+def test_health_rejects_incompatible_schema_without_upgrading_it(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "old.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)"
+        )
+        connection.execute("INSERT INTO schema_migrations VALUES (1, '2026-08-17')")
+        connection.execute("CREATE TABLE applications (application_id TEXT PRIMARY KEY)")
+    client = TestClient(create_app(database))
+
+    response = client.get("/healthz")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable"}
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 1
+
+
+def test_health_rejects_current_version_without_minimal_read_model(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "incomplete.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)"
+        )
+        connection.execute("INSERT INTO schema_migrations VALUES (2, '2026-08-17')")
+    client = TestClient(create_app(database))
+
+    response = client.get("/healthz")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable"}
 
 
 def test_repository_connection_is_closed_after_request(tmp_path: Path) -> None:

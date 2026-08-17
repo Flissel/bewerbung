@@ -10,6 +10,8 @@ from bewerbung.models import Job
 from bewerbung.portal.lauf import append_lauf, neuer_lauf
 from bewerbung.sources import FetchResult, SourceError
 from bewerbung.store import append_errors, read_applications, read_errors
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.modelle import JobRecord
 
 NOW = datetime(2026, 8, 3, 9, 0, tzinfo=timezone.utc)
 
@@ -55,6 +57,7 @@ stimme: "kurze Saetze"
 
 def test_cmd_fetch_returns_1_when_a_source_failed(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "JOBS_PATH", tmp_path / "jobs.jsonl")
+    monkeypatch.setattr(cli, "DATABASE_PATH", tmp_path / "zentrale.sqlite3")
     monkeypatch.setattr(cli, "load_config", lambda: {})
     monkeypatch.setattr(
         cli,
@@ -110,7 +113,9 @@ def test_cmd_report_does_not_crash_on_non_latin_characters_under_a_restrictive_c
     restrictive_stdout = io.TextIOWrapper(buffer, encoding="cp850")
     monkeypatch.setattr(sys, "stdout", restrictive_stdout)
 
-    exit_code = cli.main(["report", "--tage", "7"])
+    exit_code = cli.main(
+        ["report", "--tage", "7", "--database", str(tmp_path / "zentrale.sqlite3")]
+    )
 
     restrictive_stdout.flush()
     assert exit_code == 0
@@ -131,6 +136,7 @@ def test_cmd_report_does_not_crash_on_non_latin_characters_under_a_restrictive_c
 def test_cmd_fetch_persists_source_errors_with_a_timestamp(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "JOBS_PATH", tmp_path / "jobs.jsonl")
     monkeypatch.setattr(cli, "FETCH_ERRORS_PATH", tmp_path / "fetch_errors.jsonl")
+    monkeypatch.setattr(cli, "DATABASE_PATH", tmp_path / "zentrale.sqlite3")
     monkeypatch.setattr(cli, "load_config", lambda: {})
     monkeypatch.setattr(
         cli,
@@ -155,6 +161,7 @@ def test_cmd_report_includes_a_persisted_source_error_inside_the_time_window(
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     monkeypatch.setattr(cli, "JOBS_PATH", tmp_path / "jobs.jsonl")
     monkeypatch.setattr(cli, "FETCH_ERRORS_PATH", tmp_path / "fetch_errors.jsonl")
+    monkeypatch.setattr(cli, "DATABASE_PATH", tmp_path / "zentrale.sqlite3")
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "filters.yaml").write_text("", encoding="utf-8")
 
@@ -165,7 +172,9 @@ def test_cmd_report_includes_a_persisted_source_error_inside_the_time_window(
         recent,
     )
 
-    exit_code = cli.main(["report", "--tage", "7"])
+    exit_code = cli.main(
+        ["report", "--tage", "7", "--database", str(tmp_path / "zentrale.sqlite3")]
+    )
 
     output = capsys.readouterr().out
     assert exit_code == 0
@@ -193,7 +202,9 @@ def test_cmd_report_excludes_a_persisted_source_error_outside_the_time_window(
         old,
     )
 
-    exit_code = cli.main(["report", "--tage", "7"])
+    exit_code = cli.main(
+        ["report", "--tage", "7", "--database", str(tmp_path / "zentrale.sqlite3")]
+    )
 
     output = capsys.readouterr().out
     assert exit_code == 0
@@ -214,14 +225,30 @@ def test_cmd_report_excludes_a_persisted_source_error_outside_the_time_window(
 # auch.
 
 
-def test_portal_import_default_pfade_sind_absolut_nicht_cwd_relativ(monkeypatch, tmp_path):
+def test_portal_import_default_database_is_absolute_not_cwd_relative(monkeypatch, tmp_path):
     echter_zustand = tmp_path / "echter_zustand"
     echter_zustand.mkdir()
-    monkeypatch.setattr(cli, "JOBS_PATH", echter_zustand / "jobs.jsonl")
-    monkeypatch.setattr(cli, "APPLICATIONS_PATH", echter_zustand / "applications.jsonl")
+    monkeypatch.setattr(cli, "DATABASE_PATH", echter_zustand / "zentrale.sqlite3")
 
     job = make_job("https://x.example/1")
-    cli.JOBS_PATH.write_text(json.dumps(job.to_dict(), ensure_ascii=False) + "\n", encoding="utf-8")
+    repository = ZentraleRepository.open(cli.DATABASE_PATH)
+    try:
+        repository.upsert_job(
+            JobRecord(
+                job.id,
+                job.source,
+                job.company,
+                job.title,
+                job.location,
+                job.remote,
+                job.url,
+                job.description,
+                job.posted_at.isoformat() if job.posted_at else None,
+                job.fetched_at.isoformat() if job.fetched_at else None,
+            )
+        )
+    finally:
+        repository.connection.close()
 
     laeufe = tmp_path / "laeufe.jsonl"
     append_lauf(laeufe, {**neuer_lauf(job.id), "status": "abgeschickt"})
@@ -233,11 +260,14 @@ def test_portal_import_default_pfade_sind_absolut_nicht_cwd_relativ(monkeypatch,
     exit_code = cli.main(["portal-import", "--laeufe", str(laeufe)])
 
     assert exit_code == 0
-    # Keine Schatten-Historie im fremden Arbeitsverzeichnis entstanden.
     assert not (fremdes_arbeitsverzeichnis / "state").exists()
-    eintraege = read_applications(cli.APPLICATIONS_PATH)
-    assert len(eintraege) == 1
-    assert eintraege[0]["firma"] == "Acme"
+    repository = ZentraleRepository.open(cli.DATABASE_PATH)
+    try:
+        eintraege = repository.list_applications()
+        assert len(eintraege) == 1
+        assert eintraege[0].company == "Acme"
+    finally:
+        repository.connection.close()
 
 
 def test_portal_paket_default_profil_pfad_ist_absolut_nicht_cwd_relativ(monkeypatch, tmp_path):
@@ -352,11 +382,14 @@ def test_cmd_report_does_not_crash_when_the_error_state_file_is_corrupted(
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     monkeypatch.setattr(cli, "JOBS_PATH", tmp_path / "jobs.jsonl")
     monkeypatch.setattr(cli, "FETCH_ERRORS_PATH", tmp_path / "fetch_errors.jsonl")
+    monkeypatch.setattr(cli, "DATABASE_PATH", tmp_path / "zentrale.sqlite3")
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "filters.yaml").write_text("", encoding="utf-8")
     (tmp_path / "fetch_errors.jsonl").write_text("das ist kein JSON{{{\n", encoding="utf-8")
 
-    exit_code = cli.main(["report", "--tage", "7"])
+    exit_code = cli.main(
+        ["report", "--tage", "7", "--database", str(tmp_path / "zentrale.sqlite3")]
+    )
 
     assert exit_code == 0
 
@@ -538,3 +571,111 @@ def test_zentrale_start_runs_local_app_without_real_server(monkeypatch, tmp_path
     app, options = calls[0]
     assert app.title == "Bewerbungszentrale"
     assert options == {"host": "localhost", "port": 9876, "log_level": "info"}
+
+
+def test_notiere_writes_only_sqlite_and_feeds_duplicate_and_follow_up_reads(
+    tmp_path, capsys
+):
+    database = tmp_path / "zentrale.sqlite3"
+    legacy_history = tmp_path / "applications.jsonl"
+    legacy_history.write_text("", encoding="utf-8")
+
+    exit_code = cli.main(
+        [
+            "notiere",
+            "--database",
+            str(database),
+            "--job-id",
+            "job-manual",
+            "--firma",
+            "Acme GmbH",
+            "--rolle",
+            "AI Engineer",
+            "--kanal",
+            "email",
+            "--versendet-am",
+            "2026-08-10",
+            "--follow-up-am",
+            "2026-08-24",
+            "--notiz",
+            "Recruiter anrufen",
+        ]
+    )
+
+    assert exit_code == 0
+    assert "Eingetragen: Acme GmbH" in capsys.readouterr().out
+    repository = ZentraleRepository.open(database)
+    try:
+        application = repository.list_applications()[0]
+        assert application.status.value == "versendet"
+        assert repository.list_events(application.application_id)[0].payload[
+            "versendet_am"
+        ] == "2026-08-10"
+    finally:
+        repository.connection.close()
+    assert cli.applied_companies(database) == {"acme gmbh": date(2026, 8, 10)}
+    assert cli.faellige_nachfassungen(date(2026, 8, 24), database) == [
+        {
+            "firma": "Acme GmbH",
+            "rolle": "AI Engineer",
+            "versendet_am": "2026-08-10",
+            "follow_up_am": "2026-08-24",
+            "status": "offen",
+            "notiz": "Recruiter anrufen",
+        }
+    ]
+    assert legacy_history.read_text(encoding="utf-8") == ""
+
+
+def test_portal_import_after_init_uses_sqlite_jobs_and_is_idempotent(
+    tmp_path, capsys
+):
+    database = tmp_path / "zentrale.sqlite3"
+    jobs, applications, rankings = _write_legacy_state(tmp_path)
+    applications.write_text("", encoding="utf-8")
+    cli.main(
+        [
+            "zentrale-init",
+            "--database",
+            str(database),
+            "--jobs",
+            str(jobs),
+            "--applications",
+            str(applications),
+            "--rankings",
+            str(rankings),
+        ]
+    )
+    capsys.readouterr()
+    laeufe = tmp_path / "laeufe.jsonl"
+    run = {
+        **neuer_lauf("f9aa247f8745f310"),
+        "status": "abgeschickt",
+        "beendet": "2026-08-12T15:30:00",
+    }
+    append_lauf(laeufe, run)
+
+    first = cli.main(
+        ["portal-import", "--database", str(database), "--laeufe", str(laeufe)]
+    )
+    first_output = capsys.readouterr()
+    second = cli.main(
+        ["portal-import", "--database", str(database), "--laeufe", str(laeufe)]
+    )
+    second_output = capsys.readouterr()
+
+    assert first == 0
+    assert second == 0
+    assert "1 Bewerbung(en) uebernommen" in first_output.out
+    assert "0 Bewerbung(en) uebernommen" in second_output.out
+    repository = ZentraleRepository.open(database)
+    try:
+        applications_in_database = repository.list_applications()
+        assert len(applications_in_database) == 1
+        assert applications_in_database[0].run_id == run["lauf_id"]
+        assert repository.last_application_dates_by_company() == {
+            "acme": date(2026, 8, 12)
+        }
+    finally:
+        repository.connection.close()
+    assert applications.read_text(encoding="utf-8") == ""

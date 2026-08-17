@@ -70,7 +70,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "fastapi", marker = "extra == 'ui'", specifier = "==0.139.2" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "httpx2", marker = "extra == 'ui'", specifier = ">=0.1.0" },
+    { name = "httpx2", marker = "extra == 'ui'", specifier = "==2.10.0" },
     { name = "jinja2", marker = "extra == 'ui'", specifier = "==3.1.6" },
     { name = "playwright", marker = "extra == 'portal'", specifier = ">=1.47" },
     { name = "pypdf", specifier = ">=5.0" },

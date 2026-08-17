@@ -1,8 +1,7 @@
-"""Rueckimport der Container-Laeufe in die Bewerbungshistorie.
+"""Validierung abgeschickter Container-Laeufe und JSONL-Kompatibilitaet.
 
-Der Container fuehrt keine eigene Buchhaltung. Was er abgeschickt hat, landet
-ueber `store.append_application` in derselben Historie wie alles andere -
-sonst liefe die 90-Tage-Sperre gegen Doppelbewerbungen ins Leere.
+Der normale CLI-Cutover persistiert die validierten Eintraege in SQLite.
+`uebernimm_laeufe` bleibt als expliziter JSONL-Import-/Exportweg erhalten.
 """
 
 from __future__ import annotations
@@ -10,7 +9,12 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from ..store import ApplicationError, append_application, read_applications
+from ..store import (
+    ApplicationError,
+    append_application,
+    normalize_application,
+    read_applications,
+)
 from .lauf import read_laeufe
 
 
@@ -48,6 +52,24 @@ def uebernimm_laeufe(
     bereits = {
         e["lauf_id"] for e in read_applications(historie_pfad) if e.get("lauf_id")
     }
+    geschrieben = sammle_abgeschickte_laeufe(
+        laeufe_pfad,
+        jobs,
+        bereits,
+        uebersprungene_abgeschickte,
+    )
+    for eintrag in geschrieben:
+        append_application(historie_pfad, eintrag)
+    return geschrieben
+
+
+def sammle_abgeschickte_laeufe(
+    laeufe_pfad: Path,
+    jobs: dict[str, dict],
+    bereits: set[str],
+    uebersprungene_abgeschickte: list[dict] | None = None,
+) -> list[dict]:
+    """Validate sent portal runs without selecting a persistence backend."""
     geschrieben: list[dict] = []
 
     for lauf in read_laeufe(laeufe_pfad):
@@ -85,8 +107,7 @@ def uebernimm_laeufe(
             continue
 
         try:
-            eintrag = append_application(
-                historie_pfad,
+            eintrag = normalize_application(
                 {
                     "job_id": lauf["job_id"],
                     "firma": job.get("firma", ""),
