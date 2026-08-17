@@ -28,7 +28,9 @@ def _source(**changes: object) -> SourceDocumentV1:
     return SourceDocumentV1(**data)
 
 
-def _result(*, status: str, review: ReviewResultV1) -> ProcessingResultV1:
+def _result(
+    *, status: str, review: ReviewResultV1 | None
+) -> ProcessingResultV1:
     return ProcessingResultV1(
         status=status,
         revision_count=0,
@@ -165,6 +167,11 @@ def test_pruefbereit_requires_approved_review_without_unsupported_claims(
 ) -> None:
     with pytest.raises(ValidationError, match=match):
         _result(status="pruefbereit", review=review)
+
+
+def test_pruefbereit_requires_a_review() -> None:
+    with pytest.raises(ValidationError, match="approved review"):
+        _result(status="pruefbereit", review=None)
 
 
 def test_blocked_processing_result_allows_non_approved_review() -> None:
