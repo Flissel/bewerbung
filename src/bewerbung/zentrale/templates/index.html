@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bewerbungszentrale</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='/app.css') }}">
+  </head>
+  <body>
+    <header class="page-header">
+      <div>
+        <p class="eyebrow">Lokale Kontrolle</p>
+        <h1>Bewerbungszentrale</h1>
+      </div>
+      <p class="header-note">Freigaben werden nur als Kommandos eingereiht.</p>
+    </header>
+
+    <main class="workspace">
+      <nav class="queue-panel" aria-label="Bewerbungswarteschlange">
+        <h2>Warteschlange</h2>
+        {% if queue %}
+          <ol class="queue-list">
+            {% for item in queue %}
+              <li>
+                <a
+                  href="/?selected={{ item.application_id | urlencode }}"
+                  class="queue-card{% if detail and detail.application_id == item.application_id %} selected{% endif %}"
+                  {% if detail and detail.application_id == item.application_id %}aria-current="page"{% endif %}
+                >
+                  <span class="queue-company">{{ item.company }}</span>
+                  <span>{{ item.role }}</span>
+                  <span class="queue-meta">
+                    {{ item.status.value.replace('_', ' ') }}
+                    {% if item.fit is not none %} · Fit {{ item.fit }}{% endif %}
+                  </span>
+                </a>
+              </li>
+            {% endfor %}
+          </ol>
+        {% else %}
+          <p class="empty-state">Keine Bewerbungen vorhanden.</p>
+        {% endif %}
+      </nav>
+
+      <section class="detail-panel" aria-labelledby="detail-heading">
+        {% if detail %}
+          <div class="detail-heading">
+            <div>
+              <p class="eyebrow">{{ detail.status.value.replace('_', ' ') }}</p>
+              <h2 id="detail-heading">{{ detail.company }}</h2>
+              <p class="role">{{ detail.role }}</p>
+            </div>
+            {% if detail.fit is not none %}<strong class="fit">Fit {{ detail.fit }}</strong>{% endif %}
+          </div>
+
+          {% if action_controls %}
+            <section class="actions" aria-labelledby="actions-heading">
+              <h3 id="actions-heading">Nächste Entscheidung</h3>
+              <div class="action-row">
+                {% for control in action_controls %}
+                  <button
+                    type="button"
+                    class="action-button{% if control.action == 'send.approve' %} primary{% endif %}"
+                    {% if control.approval %}
+                      data-approval-id="{{ control.approval.approval_id }}"
+                      data-stage="{{ control.stage }}"
+                      data-version="{{ control.approval.artifact_version }}"
+                      data-binding="{{ control.approval.binding_sha256 }}"
+                      data-decision="{{ control.decision }}"
+                      data-action="{{ control.action }}"
+                    {% else %}
+                      disabled
+                      title="Für diese Entscheidung liegt noch keine Freigabe vor."
+                    {% endif %}
+                  >{{ control.label }}</button>
+                {% endfor %}
+              </div>
+            </section>
+          {% endif %}
+
+          <div class="facts-grid">
+            <section>
+              <h3>Artefakte</h3>
+              {% if detail.artifacts %}
+                <ul class="fact-list">
+                  {% for artifact in detail.artifacts %}
+                    <li><strong>{{ artifact.kind }}</strong><span>Version {{ artifact.version }} · {{ artifact.path }}</span></li>
+                  {% endfor %}
+                </ul>
+              {% else %}<p class="empty-state">Noch keine Artefakte.</p>{% endif %}
+            </section>
+
+            <section>
+              <h3>Evidenz</h3>
+              {% if detail.evidence %}
+                <ul class="fact-list">
+                  {% for evidence in detail.evidence %}
+                    <li><strong>{{ evidence.claim }}</strong><span>{{ evidence.source_ref }} · {% if evidence.covered %}belegt{% else %}offen{% endif %}</span></li>
+                  {% endfor %}
+                </ul>
+              {% else %}<p class="empty-state">Noch keine Evidenz.</p>{% endif %}
+            </section>
+          </div>
+
+          <section>
+            <h3>Ereignisse</h3>
+            {% if detail.events %}
+              <ol class="timeline">
+                {% for event in detail.events %}
+                  <li><span>{{ event.event_type }}</span><small>{{ event.actor }} · {{ event.created_at }}</small></li>
+                {% endfor %}
+              </ol>
+            {% else %}<p class="empty-state">Noch keine Ereignisse.</p>{% endif %}
+          </section>
+
+          <dialog id="approval-dialog" aria-labelledby="approval-title">
+            <form method="dialog" id="approval-form">
+              <p class="eyebrow">Gebundene Freigabe</p>
+              <h2 id="approval-title">Entscheidung bestätigen</h2>
+              <p><strong>{{ detail.company }}</strong><br>{{ detail.role }}</p>
+              <label for="approval-token">Freigabe-Token</label>
+              <input
+                id="approval-token"
+                name="token"
+                type="password"
+                minlength="20"
+                maxlength="300"
+                autocomplete="off"
+                required
+              >
+              <p id="approval-status" class="dialog-status" role="status"></p>
+              <div class="dialog-actions">
+                <button type="button" id="approval-cancel">Abbrechen</button>
+                <button type="submit" class="primary">Bestätigen</button>
+              </div>
+            </form>
+          </dialog>
+        {% else %}
+          <h2 id="detail-heading">Keine Bewerbung ausgewählt</h2>
+          <p class="empty-state">Wähle links eine Bewerbung aus.</p>
+        {% endif %}
+      </section>
+    </main>
+
+    {% if detail %}
+      <script>
+        (() => {
+          const dialog = document.getElementById("approval-dialog");
+          const form = document.getElementById("approval-form");
+          const tokenInput = document.getElementById("approval-token");
+          const statusMessage = document.getElementById("approval-status");
+          const cancelButton = document.getElementById("approval-cancel");
+          let selectedAction = null;
+
+          document.querySelectorAll("[data-approval-id]").forEach((button) => {
+            button.addEventListener("click", () => {
+              selectedAction = button.dataset;
+              statusMessage.textContent = "";
+              tokenInput.value = "";
+              dialog.showModal();
+              tokenInput.focus();
+            });
+          });
+
+          cancelButton.addEventListener("click", () => {
+            tokenInput.value = "";
+            selectedAction = null;
+            dialog.close();
+          });
+
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            if (!selectedAction || !form.reportValidity()) return;
+            const token = tokenInput.value;
+            tokenInput.value = "";
+            const endpoint = `/api/applications/{{ detail.application_id | urlencode }}/approvals/${encodeURIComponent(selectedAction.approvalId)}/decision`;
+            const response = await fetch(endpoint, {
+              method: "POST",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({
+                token,
+                stage: selectedAction.stage,
+                artifact_version: Number(selectedAction.version),
+                binding_sha256: selectedAction.binding,
+                decision: selectedAction.decision
+              })
+            });
+            if (response.ok) {
+              statusMessage.textContent = "Kommando wurde eingereiht.";
+              selectedAction = null;
+              window.setTimeout(() => window.location.reload(), 350);
+            } else {
+              statusMessage.textContent = "Freigabe konnte nicht verarbeitet werden.";
+            }
+          });
+        })();
+      </script>
+    {% endif %}
+  </body>
+</html>
