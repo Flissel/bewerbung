@@ -339,6 +339,20 @@ class CancellingAgent(FailingAgent):
         raise asyncio.CancelledError(self.secret)
 
 
+class ControlFlowSignal(BaseException):
+    pass
+
+
+class ControlFlowAgent(FailingAgent):
+    def __init__(self, all_started: asyncio.Event, signal: ControlFlowSignal) -> None:
+        super().__init__(all_started, "unused")
+        self.signal = signal
+
+    async def run_structured(self, task: str) -> object:
+        await self.all_started.wait()
+        raise self.signal
+
+
 class WaitingAgent:
     def __init__(self, all_started: asyncio.Event, started: list[str], cleaned: list[str], name: str) -> None:
         self.all_started = all_started
@@ -405,6 +419,29 @@ async def test_agent_cancellation_cancels_and_awaits_siblings_without_leaking_de
     assert type(raised.value.__cause__) is RuntimeError
     for error in _exception_graph(raised.value):
         assert secret not in repr(error)
+
+
+@pytest.mark.anyio
+async def test_control_flow_failure_is_rethrown_after_sibling_cleanup() -> None:
+    all_started = asyncio.Event()
+    started: list[str] = []
+    cleaned: list[str] = []
+    signal = ControlFlowSignal("stop")
+
+    with pytest.raises(ControlFlowSignal) as raised:
+        await run_parallel_research(
+            _request(),
+            (),
+            ControlFlowAgent(all_started, signal),
+            WaitingAgent(all_started, started, cleaned, "company"),
+            WaitingAgent(all_started, started, cleaned, "profile"),
+        )
+
+    assert raised.value is signal
+    assert set(started) == {"company", "profile"}
+    assert set(cleaned) == {"company", "profile"}
+    assert signal.__cause__ is None
+    assert signal.__context__ is None
 
 
 @pytest.mark.anyio

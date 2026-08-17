@@ -150,7 +150,7 @@ async def run_parallel_research(
                 all_registered,
             ),
         )
-    except (Exception, asyncio.CancelledError) as caught:
+    except BaseException as caught:
         await _cancel_and_await(running)
         failure = caught
 
