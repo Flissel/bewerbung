@@ -11,7 +11,15 @@ import stat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    model_validator,
+)
 
 from .modelle import ApplicationStatus
 
@@ -134,7 +142,7 @@ class _ManifestRequestV1(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     application_id: str = Field(min_length=1, max_length=100)
-    artifact_version: int = Field(ge=1, le=1_000_000)
+    artifact_version: StrictInt = Field(ge=1, le=1_000_000)
     run_id: str = Field(min_length=1, max_length=100)
 
 
@@ -142,7 +150,7 @@ class _ManifestOutcomeV1(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     status: Literal["pruefbereit", "blockiert"]
-    revision_count: int = Field(ge=0, le=2)
+    revision_count: StrictInt = Field(ge=0, le=2)
     warnings: tuple[Literal["revision_limit_reached"], ...] = Field(
         default=(), max_length=100
     )
@@ -169,7 +177,7 @@ class _ManifestReviewV1(_ManifestContractV1):
     verdict: Literal["approved", "revise", "blocked"]
     issues: tuple[str, ...] = Field(max_length=100)
     unsupported_claims: tuple[str, ...] = Field(max_length=100)
-    word_count: int = Field(ge=0, le=20_000)
+    word_count: StrictInt = Field(ge=0, le=20_000)
 
 
 class _ManifestEvidenceV1(_ManifestContractV1):
@@ -177,7 +185,7 @@ class _ManifestEvidenceV1(_ManifestContractV1):
     claim: str = Field(min_length=1, max_length=1_000)
     source_ref: str = Field(min_length=1, max_length=500)
     source_version: str = Field(pattern=r"^sha256:[0-9a-f]{3,64}$")
-    covered: bool
+    covered: StrictBool
 
 
 class _ManifestValidationV1(_ManifestContractV1):
@@ -187,7 +195,7 @@ class _ManifestValidationV1(_ManifestContractV1):
     warnings: tuple[Literal["revision_limit_reached"], ...] = Field(
         default=(), max_length=100
     )
-    cover_letter_word_count: int = Field(ge=0, le=20_000)
+    cover_letter_word_count: StrictInt = Field(ge=0, le=20_000)
     outcome_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     evidence: tuple[_ManifestEvidenceV1, ...] = Field(max_length=25_000)
 
@@ -433,6 +441,8 @@ def _processing_summary(
         return unavailable
     configured_root = Path(artifact_root)
     path = Path(manifest_path)
+    if _is_remote_windows_drive(configured_root) or _is_remote_windows_drive(path):
+        return unavailable
     if not configured_root.is_absolute() or not path.is_absolute():
         return unavailable
     try:
@@ -484,6 +494,15 @@ def _processing_summary(
 
 def _is_network_path(value: str) -> bool:
     return value.replace("/", "\\").startswith("\\\\")
+
+
+def _is_remote_windows_drive(path: Path) -> bool:
+    if os.name != "nt" or not path.anchor or _is_network_path(str(path)):
+        return False
+    import ctypes
+
+    drive_remote = 4
+    return ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == drive_remote
 
 
 def _is_reparse_point(value: os.stat_result) -> bool:

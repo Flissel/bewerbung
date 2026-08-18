@@ -16,7 +16,10 @@ from bewerbung.processing.validation import (
     ValidationReport,
     validate_outcome,
 )
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import (
+    ArtifactPublicationConflictError,
+    ZentraleRepository,
+)
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 
@@ -328,16 +331,21 @@ def _publish_validated_processing_result(
                 "artifact identity and version already contain different bytes"
             )
         if row is None or _evidence_rows(repository, request) != expected_evidence:
-            repository.replace_artifact_evidence(
-                application_id=request.application_id,
-                run_id=request.run_id,
-                expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
-                kind=_ARTIFACT_KIND,
-                version=request.artifact_version,
-                path=str(final_path),
-                sha256=digest,
-                evidence=expected_evidence,
-            )
+            try:
+                repository.replace_artifact_evidence(
+                    application_id=request.application_id,
+                    run_id=request.run_id,
+                    expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
+                    kind=_ARTIFACT_KIND,
+                    version=request.artifact_version,
+                    path=str(final_path),
+                    sha256=digest,
+                    evidence=expected_evidence,
+                )
+            except ArtifactPublicationConflictError:
+                raise PublishConflict(
+                    "artifact identity and version already contain different bytes"
+                ) from None
         _remove_staging(_staging_paths(final_path))
         return result
 
@@ -366,16 +374,21 @@ def _publish_validated_processing_result(
     rows_committed = False
     promotion_completed = False
     try:
-        repository.replace_artifact_evidence(
-            application_id=request.application_id,
-            run_id=request.run_id,
-            expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
-            kind=_ARTIFACT_KIND,
-            version=request.artifact_version,
-            path=str(final_path),
-            sha256=digest,
-            evidence=expected_evidence,
-        )
+        try:
+            repository.replace_artifact_evidence(
+                application_id=request.application_id,
+                run_id=request.run_id,
+                expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
+                kind=_ARTIFACT_KIND,
+                version=request.artifact_version,
+                path=str(final_path),
+                sha256=digest,
+                evidence=expected_evidence,
+            )
+        except ArtifactPublicationConflictError:
+            raise PublishConflict(
+                "artifact identity and version already contain different bytes"
+            ) from None
         rows_committed = True
         if final_path.exists():
             if not final_path.is_file() or final_path.read_bytes() != content:

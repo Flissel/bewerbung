@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+import re
 from typing import Protocol
 
 from bewerbung import profil
@@ -13,6 +14,18 @@ from bewerbung.processing.contracts import FactV1
 
 _NOTE_CONTENT_LIMIT = 4_000
 _FACT_CLAIM_LIMIT = 1_000
+_MAX_EVERGREEN_NOTES = 8
+_MAX_EVERGREEN_TOTAL_CHARS = 8_000
+_MAX_CONTEXT_FACTS = 500
+_SENSITIVE_PATTERNS = (
+    re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE),
+    re.compile(
+        r"\b(?:api[_-]?key|secret|password|token)\s*[:=]",
+        re.IGNORECASE,
+    ),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----"),
+    re.compile(r"(?<!\w)\+\d[\d ()/-]{7,}\d(?!\w)"),
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +50,10 @@ class ContextUnavailable(RuntimeError):
 
 def _hash_text(value: str) -> str:
     return sha256(value.encode("utf-8")).hexdigest()
+
+
+def _contains_sensitive_text(value: str) -> bool:
+    return any(pattern.search(value) is not None for pattern in _SENSITIVE_PATTERNS)
 
 
 def _profile_fact(
@@ -128,8 +145,10 @@ def _note_facts(note: SecondBrainNote) -> list[FactV1]:
     content = note.content[:_NOTE_CONTENT_LIMIT].strip()
     if not content:
         return []
+    if _contains_sensitive_text(title) or _contains_sensitive_text(content):
+        raise ValueError("evergreen note contains sensitive text")
 
-    prefix = f'Second Brain "{title}": '
+    prefix = "Second Brain Fakt: "
     chunk_size = _FACT_CLAIM_LIMIT - len(prefix)
     if chunk_size < 1:
         raise ValueError("evergreen note title leaves no room for content")
@@ -137,7 +156,7 @@ def _note_facts(note: SecondBrainNote) -> list[FactV1]:
         content[start : start + chunk_size]
         for start in range(0, len(content), chunk_size)
     ]
-    source_ref = f"second-brain:{title}"
+    source_ref = f"second-brain:{_hash_text(title)[:20]}"
     note_fingerprint = _hash_text(
         f"{source_ref}\0{note.source_version}\0{content}"
     )[:20]
@@ -185,16 +204,27 @@ def build_verified_context(
         raise ContextUnavailable("Master-Profil ist nicht verfügbar.") from exc
 
     try:
+        evergreen_notes = tuple(note for note in notes if note.status == "evergreen")
+        if len(evergreen_notes) > _MAX_EVERGREEN_NOTES:
+            raise ValueError("too many evergreen notes")
+        total_note_chars = sum(
+            len(note.content[:_NOTE_CONTENT_LIMIT].strip())
+            for note in evergreen_notes
+        )
+        if total_note_chars > _MAX_EVERGREEN_TOTAL_CHARS:
+            raise ValueError("evergreen context is too large")
         note_facts = [
             fact
-            for note in notes
-            if note.status == "evergreen"
+            for note in evergreen_notes
             for fact in _note_facts(note)
         ]
     except Exception as exc:
         raise ContextUnavailable("Second Brain lieferte keinen gültigen Kontext.") from exc
 
     facts = _deduplicate([*profile_facts, *note_facts])
+    if len(facts) > _MAX_CONTEXT_FACTS:
+        error = ValueError("verified context has too many facts")
+        raise ContextUnavailable("Der geprüfte Kontext ist zu groß.") from error
     if not facts:
         error = ValueError("verified context is empty")
         raise ContextUnavailable("Der geprüfte Kontext ist leer.") from error

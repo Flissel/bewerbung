@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from bewerbung.zentrale import abfragen as abfragen_module
 from bewerbung.zentrale.abfragen import get_detail, list_queue
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval, issue_approval
@@ -466,6 +467,29 @@ def test_detail_rejects_relative_and_unc_paths_before_filesystem_access(
     _assert_processing_unavailable(detail, stored_path)
 
 
+def test_detail_rejects_mapped_remote_drive_before_resolve_or_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    path = _insert_processing_artifact(
+        repository, tmp_path, _processing_manifest_bytes()
+    )
+
+    monkeypatch.setattr(
+        abfragen_module, "_is_remote_windows_drive", lambda _path: True
+    )
+
+    def reject_resolve(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("remote drive must be rejected before resolve")
+
+    monkeypatch.setattr(Path, "resolve", reject_resolve)
+
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
+
+    assert detail is not None
+    _assert_processing_unavailable(detail, str(path))
+
+
 def test_detail_rejects_absolute_processing_path_outside_trusted_root(
     tmp_path: Path,
 ) -> None:
@@ -584,6 +608,52 @@ def test_detail_sanitizes_manifest_and_binding_failures(
         "other-run",
         "not-a-sha256",
     )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "artifact_version",
+        "revision_count",
+        "review_word_count",
+        "validation_word_count",
+        "evidence_covered",
+    ],
+)
+def test_detail_rejects_coerced_manifest_scalars(
+    tmp_path: Path, field: str
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    payload = json.loads(_processing_manifest_bytes())
+    if field == "artifact_version":
+        payload["request"]["artifact_version"] = "1"
+    elif field == "revision_count":
+        payload["outcome"]["revision_count"] = "1"
+    elif field == "review_word_count":
+        payload["review"]["word_count"] = "2"
+    elif field == "validation_word_count":
+        payload["validation"]["cover_letter_word_count"] = "2"
+    else:
+        payload["validation"]["evidence"] = [
+            {
+                "schema_version": "1.0",
+                "fact_id": "fact-1",
+                "claim": "Beleg",
+                "source_ref": "profile:master#1",
+                "source_version": "sha256:abc",
+                "covered": "true",
+            }
+        ]
+    content = (
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        + b"\n"
+    )
+    _insert_processing_artifact(repository, tmp_path, content)
+
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
+
+    assert detail is not None
+    _assert_processing_unavailable(detail)
 
 
 def test_detail_rejects_ready_validation_for_blocked_outcome(

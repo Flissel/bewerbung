@@ -18,6 +18,7 @@ from bewerbung.processing import service as service_module
 from bewerbung.processing.context import SecondBrainNote
 from bewerbung.processing.contracts import (
     CompanyAnalysisV1,
+    CompanyClaimV1,
     DraftBundleV1,
     EvidenceMatrixV1,
     EvidenceRowV1,
@@ -172,7 +173,7 @@ def _agents() -> ProcessingAgents:
                     requirement="Python",
                     fact_ids=(selected_fact_id[0],),
                     coverage="strong",
-                    allowed_wording="Belegte Python-Erfahrung.",
+                    allowed_wording="Skill: Python",
                 ),
             )
         )
@@ -194,8 +195,13 @@ def _agents() -> ProcessingAgents:
             lambda _task: CompanyAnalysisV1(
                 company_name="Beispiel GmbH",
                 industry="Software",
-                connection_points=("Lokale Automatisierung",),
-                source_refs=("company:1",),
+                connection_points=(
+                    CompanyClaimV1(
+                        claim="Lokale Automatisierung",
+                        source_ref="company:1",
+                        source_version="sha256:c0ffee",
+                    ),
+                ),
             )
         ),
         profile=ScriptedAgent(profile),
@@ -543,10 +549,12 @@ async def test_concurrent_identical_processing_is_one_idempotent_publication(
     ).fetchone()
     content = Path(artifact["path"]).read_bytes()
     assert sha256(content).hexdigest() == artifact["sha256"]
+    assert service._processing_locks == {}
+    assert service._processing_lock_users == {}
 
 
 @pytest.mark.anyio
-async def test_concurrent_conflicting_processing_blocks_without_overwrite(
+async def test_cross_instance_conflicting_processing_blocks_without_overwrite(
     tmp_path: Path,
 ) -> None:
     class SequencedWriter:
@@ -571,8 +579,15 @@ async def test_concurrent_conflicting_processing_blocks_without_overwrite(
 
     repository = _repository(tmp_path)
     agents = replace(_agents(), writer=SequencedWriter())
-    service = ProcessingService(
+    second_repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    first_service = ProcessingService(
         repository=repository,
+        output_root=tmp_path / "applications",
+        second_brain=EvergreenReader(),
+        agents=agents,
+    )
+    second_service = ProcessingService(
+        repository=second_repository,
         output_root=tmp_path / "applications",
         second_brain=EvergreenReader(),
         agents=agents,
@@ -581,8 +596,8 @@ async def test_concurrent_conflicting_processing_blocks_without_overwrite(
     profile_path = _profile_path(tmp_path)
 
     results = await asyncio.gather(
-        service.process(request, profile_path),
-        service.process(request, profile_path),
+        first_service.process(request, profile_path),
+        second_service.process(request, profile_path),
     )
 
     assert sorted(result.status for result in results) == ["blockiert", "pruefbereit"]
@@ -595,6 +610,8 @@ async def test_concurrent_conflicting_processing_blocks_without_overwrite(
     content = Path(artifact["path"]).read_bytes()
     assert sha256(content).hexdigest() == artifact["sha256"]
     assert content.count(b"Konfliktvariante") == 1
+    assert first_service._processing_locks == {}
+    assert second_service._processing_locks == {}
 
 
 @pytest.mark.anyio

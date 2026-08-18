@@ -76,6 +76,7 @@ class ProcessingService:
         self._second_brain = second_brain
         self._agents = agents
         self._processing_locks: dict[tuple[str, str, int], asyncio.Lock] = {}
+        self._processing_lock_users: dict[tuple[str, str, int], int] = {}
 
     async def process(
         self, request: ProcessingRequestV1, profile_path: Path
@@ -86,8 +87,20 @@ class ProcessingService:
             request.artifact_version,
         )
         lock = self._processing_locks.setdefault(identity, asyncio.Lock())
-        async with lock:
-            return await self._process_once(request, profile_path)
+        self._processing_lock_users[identity] = (
+            self._processing_lock_users.get(identity, 0) + 1
+        )
+        try:
+            async with lock:
+                return await self._process_once(request, profile_path)
+        finally:
+            remaining = self._processing_lock_users[identity] - 1
+            if remaining:
+                self._processing_lock_users[identity] = remaining
+            else:
+                self._processing_lock_users.pop(identity, None)
+                if self._processing_locks.get(identity) is lock:
+                    self._processing_locks.pop(identity, None)
 
     async def _process_once(
         self, request: ProcessingRequestV1, profile_path: Path
@@ -125,6 +138,7 @@ class ProcessingService:
                 self._agents.match,
                 self._agents.writer,
                 self._agents.reviewer,
+                facts=facts,
             )
         except (ReflectionError, AgentOutputError):
             return _blocked_result("agent_output_invalid")

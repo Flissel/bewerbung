@@ -8,9 +8,11 @@ from pydantic import ValidationError
 from bewerbung.processing.agents import AgentOutputError
 from bewerbung.processing.contracts import (
     CompanyAnalysisV1,
+    CompanyClaimV1,
     DraftBundleV1,
     EvidenceMatrixV1,
     EvidenceRowV1,
+    FactV1,
     JobAnalysisV1,
     ProfileAnalysisV1,
     ReviewResultV1,
@@ -74,8 +76,13 @@ def _research() -> ResearchBundle:
         company=CompanyAnalysisV1(
             company_name="Beispiel GmbH",
             industry="Software",
-            connection_points=["Lokale Automatisierung"],
-            source_refs=["company:site"],
+            connection_points=[
+                CompanyClaimV1(
+                    claim="Lokale Automatisierung",
+                    source_ref="company:site",
+                    source_version="sha256:abc",
+                )
+            ],
         ),
         profile=ProfileAnalysisV1(
             matching_fact_ids=["fact-1"],
@@ -197,6 +204,7 @@ async def test_direct_approval_matches_once_before_writer_and_returns_frozen_out
         warnings=(),
     )
     assert _payload(match.tasks[0]) == {
+        "fact_catalog": [],
         "research": {
             "company": research.company.model_dump(mode="json"),
             "job": research.job.model_dump(mode="json"),
@@ -205,6 +213,7 @@ async def test_direct_approval_matches_once_before_writer_and_returns_frozen_out
     }
     assert _payload(writer.tasks[0]) == {
         "evidence_matrix": matrix.model_dump(mode="json"),
+        "fact_catalog": [],
         "research": {
             "company": research.company.model_dump(mode="json"),
             "job": research.job.model_dump(mode="json"),
@@ -214,9 +223,31 @@ async def test_direct_approval_matches_once_before_writer_and_returns_frozen_out
     assert _payload(reviewer.tasks[0]) == {
         "draft": draft.model_dump(mode="json"),
         "evidence_matrix": matrix.model_dump(mode="json"),
+        "fact_catalog": [],
     }
     with pytest.raises(ValidationError):
         outcome.revision_count = 1  # type: ignore[misc]
+
+
+@pytest.mark.anyio
+async def test_every_reflection_role_receives_the_same_versioned_fact_catalog() -> None:
+    fact = FactV1(
+        claim_id="fact-1",
+        claim="Belegte Python-Erfahrung",
+        source_ref="profile:master#1",
+        source_version="sha256:abc",
+        confirmed=True,
+    )
+    match, writer, reviewer, _ = _agents([_draft(0)], [_review("approved")])
+
+    await run_reflection(
+        _research(), match, writer, reviewer, facts=(fact,)
+    )
+
+    expected = [fact.model_dump(mode="json")]
+    assert _payload(match.tasks[0])["fact_catalog"] == expected
+    assert _payload(writer.tasks[0])["fact_catalog"] == expected
+    assert _payload(reviewer.tasks[0])["fact_catalog"] == expected
 
 
 @pytest.mark.anyio
@@ -274,6 +305,7 @@ async def test_one_completed_rewrite_can_be_approved() -> None:
     assert outcome.revision_count == 1
     assert _payload(writer.tasks[1]) == {
         "evidence_matrix": matrix.model_dump(mode="json"),
+        "fact_catalog": [],
         "issues": ["Issue 1"],
         "previous_draft": initial.model_dump(mode="json"),
     }
@@ -345,6 +377,7 @@ async def test_revision_payload_excludes_research_and_raw_transcript() -> None:
     revision_task = writer.tasks[1]
     assert _payload(revision_task) == {
         "evidence_matrix": _matrix().model_dump(mode="json"),
+        "fact_catalog": [],
         "issues": ["Issue 1"],
         "previous_draft": initial.model_dump(mode="json"),
     }
@@ -393,7 +426,6 @@ async def test_wrong_agent_output_type_fails_closed(
         company_name="SECRET-WRONG-OUTPUT",
         industry="Software",
         connection_points=[],
-        source_refs=[],
     )
     match = RecordingAgent(
         "match", [wrong if bad_role == "match" else matrix], events

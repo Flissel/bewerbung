@@ -6,12 +6,13 @@ import asyncio
 import json
 from typing import Literal, NoReturn, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from bewerbung.processing.agents import StructuredAgent
 from bewerbung.processing.contracts import (
     DraftBundleV1,
     EvidenceMatrixV1,
+    FactV1,
     ReviewResultV1,
 )
 from bewerbung.processing.research import ResearchBundle
@@ -34,7 +35,7 @@ class ReflectionOutcome(BaseModel):
     matrix: EvidenceMatrixV1
     draft: DraftBundleV1
     review: ReviewResultV1
-    revision_count: int = Field(ge=0, le=2)
+    revision_count: StrictInt = Field(ge=0, le=2)
     status: Literal["pruefbereit", "blockiert"]
     warnings: tuple[Literal["revision_limit_reached"], ...] = Field(
         default=(), max_length=100
@@ -82,15 +83,17 @@ def _raise_sanitized_reflection_error(failure: BaseException) -> NoReturn:
 
 async def _run_reflection_sequence(
     research: ResearchBundle,
+    facts: tuple[FactV1, ...],
     match_agent: StructuredAgent[EvidenceMatrixV1],
     writer_agent: StructuredAgent[DraftBundleV1],
     reviewer_agent: StructuredAgent[ReviewResultV1],
     max_revisions: int,
 ) -> ReflectionOutcome:
     research_payload = _research_payload(research)
+    fact_catalog = [fact.model_dump(mode="json") for fact in facts]
     matrix = await _run_checked(
         match_agent,
-        _data_task({"research": research_payload}),
+        _data_task({"fact_catalog": fact_catalog, "research": research_payload}),
         EvidenceMatrixV1,
     )
     draft = await _run_checked(
@@ -98,6 +101,7 @@ async def _run_reflection_sequence(
         _data_task(
             {
                 "evidence_matrix": matrix.model_dump(mode="json"),
+                "fact_catalog": fact_catalog,
                 "research": research_payload,
             }
         ),
@@ -112,6 +116,7 @@ async def _run_reflection_sequence(
                 {
                     "draft": draft.model_dump(mode="json"),
                     "evidence_matrix": matrix.model_dump(mode="json"),
+                    "fact_catalog": fact_catalog,
                 }
             ),
             ReviewResultV1,
@@ -147,6 +152,7 @@ async def _run_reflection_sequence(
             _data_task(
                 {
                     "evidence_matrix": matrix.model_dump(mode="json"),
+                    "fact_catalog": fact_catalog,
                     "issues": list(review.issues),
                     "previous_draft": draft.model_dump(mode="json"),
                 }
@@ -162,17 +168,22 @@ async def run_reflection(
     writer_agent: StructuredAgent[DraftBundleV1],
     reviewer_agent: StructuredAgent[ReviewResultV1],
     max_revisions: int = 2,
+    *,
+    facts: tuple[FactV1, ...] = (),
 ) -> ReflectionOutcome:
     """Match once, then write and review with at most two completed rewrites."""
 
     if type(max_revisions) is not int or not 0 <= max_revisions <= 2:
         raise ValueError("max_revisions must be between 0 and 2.")
+    if any(not fact.confirmed for fact in facts):
+        raise ValueError("facts must be confirmed.")
 
     failure: BaseException | None = None
     outcome: ReflectionOutcome | None = None
     try:
         outcome = await _run_reflection_sequence(
             research,
+            facts,
             match_agent,
             writer_agent,
             reviewer_agent,

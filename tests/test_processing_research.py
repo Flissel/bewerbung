@@ -7,6 +7,7 @@ import pytest
 from bewerbung.processing.agents import AgentOutputError
 from bewerbung.processing.contracts import (
     CompanyAnalysisV1,
+    CompanyClaimV1,
     FactV1,
     JobAnalysisV1,
     ProcessingRequestV1,
@@ -68,7 +69,6 @@ async def test_three_researchers_start_before_any_finishes() -> None:
         company_name="Beispiel GmbH",
         industry="Software",
         connection_points=[],
-        source_refs=[],
     )
     profile = ProfileAnalysisV1(matching_fact_ids=[], gaps=[], language="de")
 
@@ -100,8 +100,13 @@ def _research_results() -> tuple[JobAnalysisV1, CompanyAnalysisV1, ProfileAnalys
         CompanyAnalysisV1(
             company_name="Beispiel GmbH",
             industry="Software",
-            connection_points=["Automatisierung"],
-            source_refs=["company:one"],
+            connection_points=[
+                CompanyClaimV1(
+                    claim="Automatisierung",
+                    source_ref="company:one",
+                    source_version="sha256:def",
+                )
+            ],
         ),
         ProfileAnalysisV1(matching_fact_ids=["fact-1"], gaps=[], language="de"),
     )
@@ -195,9 +200,52 @@ async def test_research_agents_receive_only_their_separated_json_contexts() -> N
 
 
 @pytest.mark.anyio
+async def test_company_claim_must_match_an_exact_request_source_version() -> None:
+    request = _request_with_separated_sources()
+    job, company, profile = _research_results()
+    profile = profile.model_copy(update={"matching_fact_ids": ()})
+    mismatched = company.model_copy(
+        update={
+            "connection_points": (
+                CompanyClaimV1(
+                    claim="Automatisierung",
+                    source_ref="company:one",
+                    source_version="sha256:bad",
+                ),
+            )
+        }
+    )
+
+    with pytest.raises(ResearchError, match="Research is unavailable"):
+        await run_parallel_research(
+            request,
+            (),
+            CapturingAgent(job),
+            CapturingAgent(mismatched),
+            CapturingAgent(profile),
+        )
+
+
+@pytest.mark.anyio
+async def test_profile_analysis_cannot_reference_an_unknown_fact() -> None:
+    request = _request_with_separated_sources()
+    job, company, profile = _research_results()
+
+    with pytest.raises(ResearchError, match="Research is unavailable"):
+        await run_parallel_research(
+            request,
+            (),
+            CapturingAgent(job),
+            CapturingAgent(company),
+            CapturingAgent(profile),
+        )
+
+
+@pytest.mark.anyio
 async def test_payload_serialization_is_deterministic_and_bundle_is_frozen() -> None:
     request = _request_with_separated_sources()
     job, company, profile = _research_results()
+    profile = profile.model_copy(update={"matching_fact_ids": ()})
     first_agents = tuple(CapturingAgent(result) for result in (job, company, profile))
     second_agents = tuple(CapturingAgent(result) for result in (job, company, profile))
 
@@ -216,7 +264,6 @@ def test_analysis_collections_are_immutable_tuples() -> None:
         job.requirements,
         job.tasks,
         company.connection_points,
-        company.source_refs,
         profile.matching_fact_ids,
         profile.gaps,
     ):
@@ -241,7 +288,6 @@ def test_source_lists_are_copied_and_cannot_alter_a_research_bundle() -> None:
         company_name="Beispiel GmbH",
         industry="Software",
         connection_points=[],
-        source_refs=[],
     )
     profile = ProfileAnalysisV1(matching_fact_ids=[], gaps=[], language="de")
     bundle = ResearchBundle(job=job, company=company, profile=profile)

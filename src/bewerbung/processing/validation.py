@@ -6,7 +6,14 @@ from hashlib import sha256
 import json
 from typing import Literal, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    model_validator,
+)
 
 from bewerbung.processing.contracts import FactV1
 from bewerbung.processing.pipeline import ReflectionOutcome
@@ -22,7 +29,7 @@ class ValidatedEvidenceV1(BaseModel):
     claim: str = Field(min_length=1, max_length=1_000)
     source_ref: str = Field(min_length=1, max_length=500)
     source_version: str = Field(pattern=r"^sha256:[0-9a-f]{3,64}$")
-    covered: bool
+    covered: StrictBool
 
 
 class ValidationReport(BaseModel):
@@ -35,7 +42,7 @@ class ValidationReport(BaseModel):
     unsupported_fact_ids: tuple[str, ...] = Field(max_length=25_000)
     findings: tuple[str, ...] = Field(max_length=25_000)
     warnings: tuple[str, ...] = Field(max_length=100)
-    cover_letter_word_count: int = Field(ge=0, le=20_000)
+    cover_letter_word_count: StrictInt = Field(ge=0, le=20_000)
     outcome_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     evidence: tuple[ValidatedEvidenceV1, ...] = Field(max_length=25_000)
 
@@ -121,9 +128,30 @@ def validate_outcome(
     findings = {
         f"fact_not_allowed:{fact_id}" for fact_id in unsupported_fact_ids
     }
+    supported_matrix_fact_ids: set[str] = set()
     for index, row in enumerate(outcome.matrix.rows):
-        if row.coverage == "none" and row.allowed_wording.strip():
-            findings.add(f"matrix_none_has_wording:{index:03d}")
+        if row.coverage == "none":
+            if row.fact_ids:
+                findings.add(f"matrix_none_has_facts:{index:03d}")
+            if row.allowed_wording.strip():
+                findings.add(f"matrix_none_has_wording:{index:03d}")
+            continue
+        if not row.fact_ids:
+            findings.add(f"matrix_covered_missing_facts:{index:03d}")
+            continue
+        row_facts = [catalog.get(fact_id) for fact_id in sorted(set(row.fact_ids))]
+        if any(fact is None or not fact.confirmed for fact in row_facts):
+            continue
+        canonical_wording = "; ".join(
+            fact.claim for fact in row_facts if fact is not None
+        )
+        if row.allowed_wording.strip() != canonical_wording:
+            findings.add(f"matrix_wording_mismatch:{index:03d}")
+            continue
+        supported_matrix_fact_ids.update(row.fact_ids)
+
+    for fact_id in sorted(used_fact_ids - supported_matrix_fact_ids):
+        findings.add(f"draft_fact_not_supported:{fact_id}")
 
     if outcome.review.verdict != "approved":
         findings.add(f"review_not_approved:{outcome.review.verdict}")

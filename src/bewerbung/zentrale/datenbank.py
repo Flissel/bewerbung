@@ -26,6 +26,10 @@ class ArtifactPublicationPreconditionError(RuntimeError):
     """The processing artifact no longer matches current application state."""
 
 
+class ArtifactPublicationConflictError(RuntimeError):
+    """The artifact identity is already bound to different immutable bytes."""
+
+
 class ZentraleRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
@@ -343,7 +347,7 @@ class ZentraleRepository:
                     (application_id, kind, version, path, sha256, created_at),
                 )
             elif existing["path"] != path or existing["sha256"] != sha256:
-                raise sqlite3.IntegrityError(
+                raise ArtifactPublicationConflictError(
                     "artifact identity is already bound to different bytes"
                 )
 

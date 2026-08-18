@@ -3,6 +3,7 @@ from pydantic import ValidationError
 
 from bewerbung.processing.contracts import (
     CompanyAnalysisV1,
+    CompanyClaimV1,
     DraftBundleV1,
     EvidenceMatrixV1,
     EvidenceRowV1,
@@ -40,8 +41,13 @@ def _result(
         company_analysis=CompanyAnalysisV1(
             company_name="Beispiel GmbH",
             industry="Software",
-            connection_points=["Lokale Automatisierung"],
-            source_refs=["company:site"],
+            connection_points=[
+                CompanyClaimV1(
+                    claim="Lokale Automatisierung",
+                    source_ref="company:site",
+                    source_version="sha256:abc",
+                )
+            ],
         ),
         profile_analysis=ProfileAnalysisV1(
             matching_fact_ids=["fact-1"], gaps=[], language="de"
@@ -113,6 +119,58 @@ def test_contracts_reject_unknown_schema_versions() -> None:
         _source(schema_version="2.0")
 
 
+@pytest.mark.parametrize(
+    ("coverage", "fact_ids", "allowed_wording"),
+    [
+        ("strong", (), "Belegte Aussage"),
+        ("partial", (), "Belegte Aussage"),
+        ("none", ("fact-1",), ""),
+        ("none", (), "Unbelegte Aussage"),
+    ],
+)
+def test_evidence_rows_enforce_coverage_fact_and_wording_invariants(
+    coverage: str,
+    fact_ids: tuple[str, ...],
+    allowed_wording: str,
+) -> None:
+    with pytest.raises(ValidationError):
+        EvidenceRowV1(
+            requirement="Python",
+            fact_ids=fact_ids,
+            coverage=coverage,
+            allowed_wording=allowed_wording,
+        )
+
+
+def test_security_relevant_scalars_reject_pydantic_coercion() -> None:
+    request_payload = {
+        "application_id": "app-1",
+        "run_id": "run-1",
+        "artifact_version": "1",
+        "language": "de",
+        "job": _source().model_dump(mode="json"),
+        "company_materials": [],
+        "profile_query": "AI Automation",
+    }
+    with pytest.raises(ValidationError):
+        ProcessingRequestV1.model_validate(request_payload)
+    with pytest.raises(ValidationError):
+        FactV1(
+            claim_id="fact-1",
+            claim="Python",
+            source_ref="profile:master",
+            source_version="sha256:abc",
+            confirmed=1,
+        )
+    with pytest.raises(ValidationError):
+        ReviewResultV1(
+            verdict="approved",
+            issues=(),
+            unsupported_claims=(),
+            word_count="5",
+        )
+
+
 def test_public_collections_normalize_to_tuples() -> None:
     request = ProcessingRequestV1(
         application_id="app-1",
@@ -133,7 +191,6 @@ def test_public_collections_normalize_to_tuples() -> None:
     assert isinstance(result.job_analysis.requirements, tuple)
     assert isinstance(result.job_analysis.tasks, tuple)
     assert isinstance(result.company_analysis.connection_points, tuple)
-    assert isinstance(result.company_analysis.source_refs, tuple)
     assert isinstance(result.profile_analysis.matching_fact_ids, tuple)
     assert isinstance(result.profile_analysis.gaps, tuple)
     assert isinstance(result.evidence_matrix.rows, tuple)

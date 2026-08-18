@@ -226,7 +226,6 @@ async def test_autogen_adapter_sanitizes_model_client_errors(
                     company_name="Example GmbH",
                     industry="Software",
                     connection_points=[],
-                    source_refs=[],
                 ),
             )
         ],

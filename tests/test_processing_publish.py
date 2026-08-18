@@ -100,7 +100,9 @@ def _outcome(cover_letter: str = "Ich bringe belegte Python-Erfahrung mit.") -> 
                     requirement="Python",
                     fact_ids=("fact-2", "fact-1"),
                     coverage="strong",
-                    allowed_wording="Belegte Python-Erfahrung.",
+                    allowed_wording=(
+                        "Belegte Python-Erfahrung; Belegtes Automationsprojekt"
+                    ),
                 ),
             )
         ),

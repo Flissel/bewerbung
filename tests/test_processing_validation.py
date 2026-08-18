@@ -33,12 +33,21 @@ def _outcome(
     matrix_fact_ids: tuple[str, ...] = ("fact-1",),
     used_fact_ids: tuple[str, ...] = ("fact-1",),
     coverage: str = "strong",
-    wording: str = "Belegte Python-Erfahrung.",
+    wording: str | None = None,
     cover_letter: str = "Ich bringe belegte Python-Erfahrung mit.",
     verdict: str = "approved",
     unsupported_claims: tuple[str, ...] = (),
     status: str = "pruefbereit",
 ) -> ReflectionOutcome:
+    if wording is None:
+        wording = (
+            "; ".join(
+                f"Belegte Aussage {fact_id}"
+                for fact_id in sorted(set(matrix_fact_ids))
+            )
+            if coverage != "none"
+            else ""
+        )
     return ReflectionOutcome(
         matrix=EvidenceMatrixV1(
             rows=(
@@ -100,15 +109,42 @@ def test_validation_blocks_ambiguous_fact_source_or_version() -> None:
     assert report.evidence == ()
 
 
-def test_validation_accumulates_matrix_review_status_and_length_findings() -> None:
+def test_validation_blocks_fabricated_wording_and_draft_ids_outside_matrix() -> None:
     outcome = _outcome(
+        matrix_fact_ids=("fact-1",),
+        used_fact_ids=("fact-2",),
+        wording="Frei erfundene Behauptung",
+    )
+
+    report = validate_outcome(outcome, (_fact("fact-1"), _fact("fact-2")))
+
+    assert report.status == "blockiert"
+    assert "matrix_wording_mismatch:000" in report.findings
+    assert "draft_fact_not_supported:fact-2" in report.findings
+
+
+def test_validation_accumulates_matrix_review_status_and_length_findings() -> None:
+    valid = _outcome(
         coverage="none",
-        wording="Trotzdem behauptete Formulierung.",
+        matrix_fact_ids=(),
+        used_fact_ids=(),
         cover_letter=" ".join(f"wort-{index}" for index in range(451)),
         verdict="revise",
         unsupported_claims=("Nicht belegt",),
         status="blockiert",
     )
+    invalid_row = EvidenceRowV1.model_construct(
+        schema_version="1.0",
+        requirement="Python",
+        fact_ids=(),
+        coverage="none",
+        allowed_wording="Trotzdem behauptete Formulierung.",
+    )
+    invalid_matrix = EvidenceMatrixV1.model_construct(
+        schema_version="1.0",
+        rows=(invalid_row,),
+    )
+    outcome = valid.model_copy(update={"matrix": invalid_matrix})
 
     report = validate_outcome(outcome, (_fact("fact-1"),))
 
@@ -204,3 +240,22 @@ def test_blocked_validation_report_requires_a_blocking_finding() -> None:
         ValidationReport.model_validate(
             {**honest.model_dump(), "status": "blockiert"}
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cover_letter_word_count", "5"),
+        ("evidence.0.covered", "true"),
+    ],
+)
+def test_validation_reports_reject_coerced_scalars(field: str, value: object) -> None:
+    honest = validate_outcome(_outcome(), (_fact("fact-1"),))
+    payload = honest.model_dump(mode="json")
+    if field == "cover_letter_word_count":
+        payload[field] = value
+    else:
+        payload["evidence"][0]["covered"] = value
+
+    with pytest.raises(ValidationError):
+        ValidationReport.model_validate(payload)

@@ -157,6 +157,23 @@ async def run_parallel_research(
     if failure is not None:
         _raise_sanitized_research_error(failure)
 
+    allowed_company_sources = {
+        (material.source_ref, material.source_version)
+        for material in request.company_materials
+    }
+    if any(
+        (point.source_ref, point.source_version) not in allowed_company_sources
+        for point in company.connection_points
+    ):
+        _raise_sanitized_research_error(ValueError("unbound company claim"))
+
+    allowed_fact_ids = {fact.claim_id for fact in facts}
+    if any(
+        fact_id not in allowed_fact_ids
+        for fact_id in profile.matching_fact_ids
+    ):
+        _raise_sanitized_research_error(ValueError("unknown profile fact"))
+
     return ResearchBundle(
         job=job,
         company=company,

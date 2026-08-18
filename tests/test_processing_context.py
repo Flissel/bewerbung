@@ -89,7 +89,10 @@ def test_context_uses_only_explicit_profile_facts_and_exact_evergreen_notes(
             "profile:master.yaml#projekte/0",
         )
     ]
-    assert 'Second Brain "Automation": Bestätigter Workflow.' in claims
+    assert "Second Brain Fakt: Bestätigter Workflow." in claims
+    assert "Automation" not in " ".join(
+        fact.claim for fact in facts if fact.source_ref.startswith("second-brain:")
+    )
     assert all(fact.confirmed for fact in facts)
     assert "9000" not in " ".join(claims)
     assert "Nicht bestätigt" not in " ".join(claims)
@@ -237,7 +240,7 @@ def test_search_query_is_used_to_obtain_evergreen_context(tmp_path: Path) -> Non
         )
     }
 
-    assert 'Second Brain "Query match": Passender Beleg.' in claims
+    assert "Second Brain Fakt: Passender Beleg." in claims
 
 
 def test_note_content_is_bounded_to_4000_characters(tmp_path: Path) -> None:
@@ -253,6 +256,57 @@ def test_note_content_is_bounded_to_4000_characters(tmp_path: Path) -> None:
     assert "DO_NOT_COPY" not in "".join(note_claims)
     assert sum(claim.count("A") for claim in note_claims) == 4_000
     assert all(len(claim) <= 1_000 for claim in note_claims)
+
+
+@pytest.mark.parametrize(
+    "sensitive",
+    [
+        "kontakt@example.invalid",
+        "API_KEY=super-secret-value",
+        "-----BEGIN PRIVATE KEY-----",
+        "+49 170 1234567",
+    ],
+)
+def test_sensitive_evergreen_content_blocks_without_echoing_it(
+    tmp_path: Path, sensitive: str
+) -> None:
+    note = SecondBrainNote(
+        "Sicherheitsnotiz", "evergreen", sensitive, "sha256:abc"
+    )
+
+    with pytest.raises(ContextUnavailable) as exc_info:
+        build_verified_context(_write_profile(tmp_path), "Sicherheit", Reader((note,)))
+
+    assert sensitive not in str(exc_info.value)
+    assert sensitive not in repr(exc_info.value.__cause__)
+
+
+def test_evergreen_note_count_and_total_size_are_bounded(tmp_path: Path) -> None:
+    too_many = tuple(
+        SecondBrainNote(f"Notiz {index}", "evergreen", "Beleg.", "sha256:abc")
+        for index in range(9)
+    )
+    oversized = tuple(
+        SecondBrainNote(f"Lang {index}", "evergreen", "A" * 3_000, "sha256:abc")
+        for index in range(3)
+    )
+
+    for notes in (too_many, oversized):
+        with pytest.raises(ContextUnavailable, match="Second Brain"):
+            build_verified_context(_write_profile(tmp_path), "Beleg", Reader(notes))
+
+
+def test_evergreen_title_is_replaced_by_an_opaque_source_reference(tmp_path: Path) -> None:
+    title = "Vertraulicher interner Titel"
+    note = SecondBrainNote(title, "evergreen", "Belegbarer Fakt.", "sha256:abc")
+
+    facts = build_verified_context(_write_profile(tmp_path), "Beleg", Reader((note,)))
+    note_facts = tuple(
+        fact for fact in facts if fact.source_ref.startswith("second-brain:")
+    )
+
+    assert note_facts
+    assert all(title not in fact.claim and title not in fact.source_ref for fact in note_facts)
 
 
 def test_duplicates_collapse_without_losing_distinct_source_references(

@@ -6,7 +6,14 @@ tools, approval operations, filesystem access, or workflow state transitions.
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    model_validator,
+)
 
 
 Language = Literal["de", "en"]
@@ -48,7 +55,7 @@ class FactV1(ContractV1):
     claim: Text
     source_ref: SourceRef
     source_version: SourceVersion
-    confirmed: bool
+    confirmed: StrictBool
 
 
 class ProcessingRequestV1(ContractV1):
@@ -56,7 +63,7 @@ class ProcessingRequestV1(ContractV1):
 
     application_id: Identifier
     run_id: Identifier
-    artifact_version: int = Field(ge=1, le=1_000_000)
+    artifact_version: StrictInt = Field(ge=1, le=1_000_000)
     language: Language
     job: SourceDocumentV1
     company_materials: tuple[SourceDocumentV1, ...] = Field(max_length=100)
@@ -71,13 +78,20 @@ class JobAnalysisV1(ContractV1):
     language: Language
 
 
+class CompanyClaimV1(ContractV1):
+    """One company claim bound to the exact material version that supports it."""
+
+    claim: Text
+    source_ref: SourceRef
+    source_version: SourceVersion
+
+
 class CompanyAnalysisV1(ContractV1):
     """Structured, source-referenced company research."""
 
     company_name: ShortText
     industry: ShortText
-    connection_points: tuple[Text, ...] = Field(max_length=100)
-    source_refs: tuple[SourceRef, ...] = Field(max_length=100)
+    connection_points: tuple[CompanyClaimV1, ...] = Field(max_length=100)
 
 
 class ProfileAnalysisV1(ContractV1):
@@ -95,6 +109,16 @@ class EvidenceRowV1(ContractV1):
     fact_ids: tuple[Identifier, ...] = Field(max_length=100)
     coverage: Coverage
     allowed_wording: OptionalWording
+
+    @model_validator(mode="after")
+    def require_evidence_for_covered_rows(self) -> "EvidenceRowV1":
+        wording = self.allowed_wording.strip()
+        if self.coverage == "none":
+            if self.fact_ids or wording:
+                raise ValueError("none coverage forbids facts and wording")
+        elif not self.fact_ids or not wording:
+            raise ValueError("covered rows require facts and wording")
+        return self
 
 
 class EvidenceMatrixV1(ContractV1):
@@ -117,14 +141,14 @@ class ReviewResultV1(ContractV1):
     verdict: ReviewVerdict
     issues: tuple[Text, ...] = Field(max_length=100)
     unsupported_claims: tuple[Text, ...] = Field(max_length=100)
-    word_count: int = Field(ge=0, le=20_000)
+    word_count: StrictInt = Field(ge=0, le=20_000)
 
 
 class ProcessingResultV1(ContractV1):
     """Complete or partial data-only outcome of a processing run."""
 
     status: ProcessingStatus
-    revision_count: int = Field(ge=0, le=2)
+    revision_count: StrictInt = Field(ge=0, le=2)
     job_analysis: JobAnalysisV1 | None = None
     company_analysis: CompanyAnalysisV1 | None = None
     profile_analysis: ProfileAnalysisV1 | None = None
