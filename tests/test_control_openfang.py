@@ -126,6 +126,27 @@ def test_verify_executes_only_resolved_binary_path(tmp_path: Path) -> None:
     assert runner.calls == [(str(resolved), "--version")]
 
 
+def test_verify_rejects_binary_changed_during_version_call(tmp_path: Path) -> None:
+    binary = _binary(tmp_path).resolve(strict=True)
+
+    class MutatingRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        def run(self, argv: tuple[str, ...]) -> CommandResult:
+            self.calls.append(argv)
+            binary.write_bytes(b"changed binary during verification")
+            return CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)
+
+    runner = MutatingRunner()
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        verify_openfang(binary, runner)
+
+    assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
+    assert runner.calls == [(str(binary), "--version")]
+
+
 @pytest.mark.parametrize(
     "result",
     [
@@ -351,6 +372,23 @@ def test_manipulated_verified_runtime_is_rejected_before_runner_call(
     assert str(caught.value) == "OpenFang agent bootstrap failed."
     expected_calls = calls_before if field != "runner" else []
     assert runtime.runner.calls == expected_calls
+
+
+def test_bootstrap_rejects_binary_replaced_after_verification_before_spawn(
+    tmp_path: Path,
+) -> None:
+    runtime = _verified_runtime(tmp_path)
+    manifest = tmp_path / "agent.toml"
+    manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
+    calls_before = list(runtime.runner.calls)
+    runtime.binary.unlink()
+    runtime.binary.write_bytes(b"replacement binary at identical resolved path")
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        bootstrap_manifest(runtime, manifest)
+
+    assert str(caught.value) == "OpenFang agent bootstrap failed."
+    assert runtime.runner.calls == calls_before
 
 
 @pytest.mark.parametrize("result", [None, object(), ExplodingResult()])

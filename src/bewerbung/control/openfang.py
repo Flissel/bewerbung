@@ -85,16 +85,20 @@ class _RuntimeSeal:
     marker: object
     binary: Path
     runner: CommandRunner
+    binary_fingerprint: tuple[int, int, int, int, int, int]
 
 
 def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
     try:
         resolved = _validated_local_file(binary)
+        binary_fingerprint = _file_fingerprint(resolved)
     except (OSError, RuntimeError, ValueError):
         raise OpenFangUnavailable(_VERSION_ERROR) from None
 
     try:
         raw_result = runner.run((str(resolved), "--version"))
+        if _file_fingerprint(resolved) != binary_fingerprint:
+            raise RuntimeError("binary identity changed")
         result = _validated_command_result(raw_result)
     except Exception:
         raise OpenFangUnavailable(_VERSION_ERROR) from None
@@ -111,7 +115,12 @@ def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
     object.__setattr__(
         runtime,
         "_seal",
-        _RuntimeSeal(marker=_RUNTIME_MARKER, binary=resolved, runner=runner),
+        _RuntimeSeal(
+            marker=_RUNTIME_MARKER,
+            binary=resolved,
+            runner=runner,
+            binary_fingerprint=binary_fingerprint,
+        ),
     )
     return runtime
 
@@ -131,11 +140,11 @@ def bootstrap_manifest(runtime: OpenFangRuntime, manifest: Path) -> str:
         raise OpenFangUnavailable(_BOOTSTRAP_ERROR) from None
 
     try:
+        if _file_fingerprint(resolved_manifest) != fingerprint:
+            raise RuntimeError("manifest identity changed")
         current_binary, current_runner = _validated_runtime(runtime)
         if current_binary != runtime_binary or current_runner is not runtime_runner:
             raise RuntimeError("runtime identity changed")
-        if _file_fingerprint(resolved_manifest) != fingerprint:
-            raise RuntimeError("manifest identity changed")
         argv = (
             str(runtime_binary),
             "agent",
@@ -186,6 +195,7 @@ def _validated_runtime(runtime: OpenFangRuntime) -> tuple[Path, CommandRunner]:
         or seal.marker is not _RUNTIME_MARKER
         or runtime.binary != seal.binary
         or runtime.runner is not seal.runner
+        or _file_fingerprint(runtime.binary) != seal.binary_fingerprint
     ):
         raise ValueError("unverified runtime")
     return runtime.binary, runtime.runner
