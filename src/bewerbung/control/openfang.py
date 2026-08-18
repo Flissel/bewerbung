@@ -17,9 +17,11 @@ _VERSION_ERROR = "Pinned OpenFang runtime is unavailable."
 _BOOTSTRAP_ERROR = "OpenFang agent bootstrap failed."
 _AGENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?im)^\s*(?:[A-Za-z0-9_.-]*(?:api[_-]?key|token|password|secret)"
-    r"[A-Za-z0-9_.-]*)\s*="
+    r"(?ix)(?<![A-Za-z0-9_.-])[\"']?[A-Za-z0-9_.-]*"
+    r"(?:api[_-]?key|authorization|token|password|secret)"
+    r"[A-Za-z0-9_.-]*[\"']?\s*(?:=|:)"
 )
+_BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 
 
 class OpenFangUnavailable(RuntimeError):
@@ -100,7 +102,7 @@ def bootstrap_manifest(runtime: OpenFangRuntime, manifest: Path) -> str:
     except (OSError, RuntimeError, UnicodeError, ValueError):
         raise OpenFangUnavailable(_BOOTSTRAP_ERROR) from None
 
-    if _contains_secret(content):
+    if _contains_secret_like_content(content):
         raise OpenFangUnavailable(_BOOTSTRAP_ERROR) from None
 
     argv = (str(runtime.binary), "agent", "spawn", str(manifest))
@@ -164,9 +166,10 @@ def _valid_unicode(value: str) -> bool:
     return True
 
 
-def _contains_secret(content: str) -> bool:
+def _contains_secret_like_content(content: str) -> bool:
     return bool(
         _SECRET_ASSIGNMENT.search(content)
+        or _BEARER_CREDENTIAL.search(content)
         or "-----BEGIN PRIVATE KEY-----" in content.upper()
         or "-----BEGIN OPENSSH PRIVATE KEY-----" in content.upper()
     )
