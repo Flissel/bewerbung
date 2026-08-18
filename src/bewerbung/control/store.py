@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import cast
+
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.modelle import ClaimedCommand
+
+
+class StaleCommandClaimError(RuntimeError):
+    """The supplied command lease is no longer current."""
+
+
+class EffectBindingConflictError(RuntimeError):
+    """An effect key is already bound to a different immutable identity."""
+
+
+_RESULT_CODES = frozenset({"ok", "failed"})
+_ERROR_CODES = frozenset(
+    {"transient_failure", "invalid_command", "stale_command", "effect_uncertain"}
+)
+_CHECKPOINTS = frozenset(
+    {
+        "processing_reserved",
+        "processing_published",
+        "awaiting_documents_approval",
+        "portal_prepared",
+        "awaiting_send_approval",
+        "send_reserved",
+        "completed",
+        "effect_uncertain",
+    }
+)
+_EFFECT_TYPES = frozenset({"portal_prepare", "send"})
+_EFFECT_STATES = frozenset({"reserved", "completed", "effect_uncertain"})
+_OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
+
+def claim_next_command(
+    repository: ZentraleRepository,
+    worker_id: str,
+    now: datetime,
+    lease_seconds: int,
+) -> ClaimedCommand | None:
+    worker = _require_opaque_id(worker_id, "worker_id")
+    claimed_at = _timestamp(now)
+    if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int):
+        raise ValueError("lease_seconds must be an integer")
+    if lease_seconds <= 0:
+        raise ValueError("lease_seconds must be positive")
+    lease_until = _timestamp(now + timedelta(seconds=lease_seconds))
+    connection = repository.connection
+    _require_transaction_boundary(connection)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """
+            SELECT command_id
+            FROM commands
+            WHERE consumed_at IS NULL
+              AND (claimed_by IS NULL OR lease_until <= ?)
+            ORDER BY created_at, command_id
+            LIMIT 1
+            """,
+            (claimed_at,),
+        ).fetchone()
+        if row is None:
+            connection.commit()
+            return None
+        cursor = connection.execute(
+            """
+            UPDATE commands
+            SET claimed_by = ?, claimed_at = ?, lease_until = ?,
+                attempt_count = attempt_count + 1
+            WHERE command_id = ? AND consumed_at IS NULL
+              AND (claimed_by IS NULL OR lease_until <= ?)
+            """,
+            (worker, claimed_at, lease_until, row["command_id"], claimed_at),
+        )
+        if cursor.rowcount != 1:
+            connection.rollback()
+            return None
+        claimed = connection.execute(
+            "SELECT * FROM commands WHERE command_id = ?",
+            (row["command_id"],),
+        ).fetchone()
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    if claimed is None:
+        raise RuntimeError("claimed command is unavailable")
+    return _claimed_command_from_row(claimed)
+
+
+def complete_command(
+    repository: ZentraleRepository,
+    claim: ClaimedCommand,
+    *,
+    result_code: str,
+    now: datetime,
+) -> None:
+    result = _require_member(result_code, _RESULT_CODES, "result_code")
+    if result != "ok":
+        raise ValueError("complete_command requires result_code 'ok'")
+    completed_at = _timestamp(now)
+    connection = repository.connection
+    _require_transaction_boundary(connection)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        cursor = connection.execute(
+            """
+            UPDATE commands
+            SET consumed_at = ?, result_code = ?, last_error_code = NULL
+            WHERE command_id = ? AND consumed_at IS NULL
+              AND claimed_by = ? AND claimed_at = ? AND lease_until = ?
+              AND attempt_count = ? AND lease_until > ?
+            """,
+            (
+                completed_at,
+                result,
+                claim.command_id,
+                claim.claimed_by,
+                claim.claimed_at,
+                claim.lease_until,
+                claim.attempt_count,
+                completed_at,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise StaleCommandClaimError("command claim is no longer current")
+        _insert_command_event(
+            connection,
+            claim,
+            event_type="command.completed",
+            actor=claim.claimed_by,
+            payload={"command_id": claim.command_id, "result_code": result},
+            created_at=completed_at,
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def fail_command(
+    repository: ZentraleRepository,
+    claim: ClaimedCommand,
+    *,
+    error_code: str,
+    retry_safe: bool,
+    now: datetime,
+) -> None:
+    error = _require_member(error_code, _ERROR_CODES, "error_code")
+    if not isinstance(retry_safe, bool):
+        raise ValueError("retry_safe must be a boolean")
+    failed_at = _timestamp(now)
+    connection = repository.connection
+    _require_transaction_boundary(connection)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if retry_safe:
+            assignment = (
+                "last_error_code = ?, claimed_by = NULL, claimed_at = NULL, "
+                "lease_until = NULL, result_code = NULL"
+            )
+            values: tuple[object, ...] = (error,)
+        else:
+            assignment = "last_error_code = ?, consumed_at = ?, result_code = 'failed'"
+            values = (error, failed_at)
+        cursor = connection.execute(
+            f"""
+            UPDATE commands SET {assignment}
+            WHERE command_id = ? AND consumed_at IS NULL
+              AND claimed_by = ? AND claimed_at = ? AND lease_until = ?
+              AND attempt_count = ? AND lease_until > ?
+            """,
+            values
+            + (
+                claim.command_id,
+                claim.claimed_by,
+                claim.claimed_at,
+                claim.lease_until,
+                claim.attempt_count,
+                failed_at,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise StaleCommandClaimError("command claim is no longer current")
+        _insert_command_event(
+            connection,
+            claim,
+            event_type="command.failed",
+            actor=claim.claimed_by,
+            payload={
+                "command_id": claim.command_id,
+                "error_code": error,
+                "retry_safe": retry_safe,
+            },
+            created_at=failed_at,
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def save_checkpoint(
+    repository: ZentraleRepository,
+    *,
+    application_id: str,
+    run_id: str,
+    checkpoint: str,
+    artifact_version: int,
+    payload_sha256: str,
+    now: datetime,
+) -> None:
+    application = _require_opaque_id(application_id, "application_id")
+    run = _require_opaque_id(run_id, "run_id")
+    closed_checkpoint = _require_member(checkpoint, _CHECKPOINTS, "checkpoint")
+    if isinstance(artifact_version, bool) or not isinstance(artifact_version, int):
+        raise ValueError("artifact_version must be an integer")
+    if artifact_version < 0:
+        raise ValueError("artifact_version must not be negative")
+    payload_hash = _require_sha256(payload_sha256, "payload_sha256")
+    updated_at = _timestamp(now)
+    with repository.connection:
+        repository.connection.execute(
+            """
+            INSERT INTO workflow_checkpoints (
+                application_id, run_id, checkpoint, artifact_version,
+                payload_sha256, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(application_id, run_id) DO UPDATE SET
+                checkpoint = excluded.checkpoint,
+                artifact_version = excluded.artifact_version,
+                payload_sha256 = excluded.payload_sha256,
+                updated_at = excluded.updated_at
+            """,
+            (
+                application,
+                run,
+                closed_checkpoint,
+                artifact_version,
+                payload_hash,
+                updated_at,
+            ),
+        )
+
+
+def record_effect_once(
+    repository: ZentraleRepository,
+    *,
+    effect_key: str,
+    application_id: str,
+    run_id: str,
+    effect_type: str,
+    binding_sha256: str,
+    state: str,
+    receipt_ref: str | None,
+    now: datetime,
+) -> bool:
+    key = _require_opaque_id(effect_key, "effect_key")
+    application = _require_opaque_id(application_id, "application_id")
+    run = _require_opaque_id(run_id, "run_id")
+    kind = _require_member(effect_type, _EFFECT_TYPES, "effect_type")
+    binding = _require_sha256(binding_sha256, "binding_sha256")
+    closed_state = _require_member(state, _EFFECT_STATES, "state")
+    receipt = (
+        _require_opaque_id(receipt_ref, "receipt_ref") if receipt_ref is not None else None
+    )
+    created_at = _timestamp(now)
+    connection = repository.connection
+    _require_transaction_boundary(connection)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            """
+            SELECT application_id, run_id, effect_type, binding_sha256
+            FROM effects WHERE effect_key = ?
+            """,
+            (key,),
+        ).fetchone()
+        if existing is not None:
+            identity = (application, run, kind, binding)
+            stored_identity = tuple(existing)
+            if stored_identity != identity:
+                raise EffectBindingConflictError(
+                    "effect key is already bound to a different identity"
+                )
+            connection.commit()
+            return False
+        connection.execute(
+            """
+            INSERT INTO effects (
+                effect_key, application_id, run_id, effect_type, binding_sha256,
+                state, receipt_ref, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                key,
+                application,
+                run,
+                kind,
+                binding,
+                closed_state,
+                receipt,
+                created_at,
+                created_at,
+            ),
+        )
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _claimed_command_from_row(row: sqlite3.Row) -> ClaimedCommand:
+    decoded = json.loads(row["payload_json"])
+    if not isinstance(decoded, dict):
+        raise ValueError("stored command payload must be a JSON object")
+    return ClaimedCommand(
+        command_id=row["command_id"],
+        application_id=row["application_id"],
+        run_id=row["run_id"],
+        command_type=row["command_type"],
+        payload=cast(dict[str, object], decoded),
+        created_at=row["created_at"],
+        claimed_by=row["claimed_by"],
+        claimed_at=row["claimed_at"],
+        lease_until=row["lease_until"],
+        attempt_count=row["attempt_count"],
+    )
+
+
+def _insert_command_event(
+    connection: sqlite3.Connection,
+    claim: ClaimedCommand,
+    *,
+    event_type: str,
+    actor: str,
+    payload: dict[str, object],
+    created_at: str,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO events (
+            application_id, run_id, event_type, actor, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            claim.application_id,
+            claim.run_id,
+            event_type,
+            actor,
+            json.dumps(payload, sort_keys=True, ensure_ascii=False),
+            created_at,
+        ),
+    )
+
+
+def _require_transaction_boundary(connection: sqlite3.Connection) -> None:
+    if connection.in_transaction:
+        raise RuntimeError("control store operation requires no active transaction")
+
+
+def _timestamp(value: datetime) -> str:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _require_member(value: str, allowed: frozenset[str], field: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{field} is not an allowed closed code")
+    return value
+
+
+def _require_opaque_id(value: str, field: str) -> str:
+    if not isinstance(value, str) or _OPAQUE_ID.fullmatch(value) is None:
+        raise ValueError(f"{field} must be an opaque identifier")
+    return value
+
+
+def _require_sha256(value: str, field: str) -> str:
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+        raise ValueError(f"{field} must be a canonical SHA-256 reference")
+    return value

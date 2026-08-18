@@ -86,6 +86,20 @@ class CommandRecord:
 
 
 @dataclass(frozen=True)
+class ClaimedCommand:
+    command_id: str
+    application_id: str
+    run_id: str
+    command_type: str
+    payload: dict[str, object]
+    created_at: str
+    claimed_by: str
+    claimed_at: str
+    lease_until: str
+    attempt_count: int
+
+
+@dataclass(frozen=True)
 class DueFollowUp:
     application_id: str
     company: str

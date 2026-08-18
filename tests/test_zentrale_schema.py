@@ -14,7 +14,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 3
+    assert SCHEMA_VERSION == 4
     assert {
         "schema_migrations",
         "jobs",
@@ -26,6 +26,8 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         "events",
         "commands",
         "follow_ups",
+        "workflow_checkpoints",
+        "effects",
     } <= names
 
 
@@ -75,8 +77,8 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 3
-    assert versions == [1, 2, 3]
+    assert SCHEMA_VERSION == 4
+    assert versions == [1, 2, 3, 4]
 
 
 def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempotently(
@@ -167,4 +169,71 @@ def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempoten
         "legacy",
         0,
     )
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
+
+
+def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "app-1", "job-1", "Example GmbH", "Engineer", "portal", "neu",
+            "run-1", 0, "2026-08-17T00:00:00+00:00", "2026-08-17T00:00:00+00:00",
+        ),
+    )
+    connection.execute(
+        "INSERT INTO commands (command_id, application_id, run_id, command_type, "
+        "payload_json, created_at, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "command-1", "app-1", "run-1", "processing.start", "{}",
+            "2026-08-17T00:00:00+00:00", None,
+        ),
+    )
+    connection.executescript(
+        """
+        CREATE TABLE commands_v3 (
+            command_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES applications(application_id),
+            run_id TEXT NOT NULL,
+            command_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT
+        );
+        INSERT INTO commands_v3 (
+            command_id, application_id, run_id, command_type, payload_json,
+            created_at, consumed_at
+        ) SELECT command_id, application_id, run_id, command_type, payload_json,
+                 created_at, consumed_at FROM commands;
+        DROP TABLE commands;
+        ALTER TABLE commands_v3 RENAME TO commands;
+        DROP TABLE workflow_checkpoints;
+        DROP TABLE effects;
+        DELETE FROM schema_migrations WHERE version = 4;
+        """
+    )
+
+    initialize_schema(connection)
+    initialize_schema(connection)
+
+    columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(commands)")
+    }
+    row = connection.execute(
+        "SELECT command_id, attempt_count, claimed_by, result_code FROM commands"
+    ).fetchone()
+    versions = [
+        item["version"]
+        for item in connection.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        )
+    ]
+    assert {
+        "claimed_by", "claimed_at", "lease_until", "attempt_count",
+        "result_code", "last_error_code",
+    } <= columns
+    assert tuple(row) == ("command-1", 0, None, None)
+    assert versions == [1, 2, 3, 4]

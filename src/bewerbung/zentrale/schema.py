@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -109,6 +109,29 @@ CREATE INDEX IF NOT EXISTS evidence_artifact_scope
 ON evidence(application_id, artifact_kind, artifact_version);
 """
 
+_MIGRATION_4_TABLES = """
+CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    run_id TEXT NOT NULL,
+    checkpoint TEXT NOT NULL,
+    artifact_version INTEGER NOT NULL CHECK (artifact_version >= 0),
+    payload_sha256 TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (application_id, run_id)
+);
+CREATE TABLE IF NOT EXISTS effects (
+    effect_key TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    run_id TEXT NOT NULL,
+    effect_type TEXT NOT NULL,
+    binding_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL,
+    receipt_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,4 +188,26 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (3,),
+        )
+        command_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(commands)")
+        }
+        migration_4_columns = (
+            ("claimed_by", "TEXT"),
+            ("claimed_at", "TEXT"),
+            ("lease_until", "TEXT"),
+            ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("result_code", "TEXT"),
+            ("last_error_code", "TEXT"),
+        )
+        for name, declaration in migration_4_columns:
+            if name not in command_columns:
+                connection.execute(
+                    f"ALTER TABLE commands ADD COLUMN {name} {declaration}"
+                )
+        connection.executescript(_MIGRATION_4_TABLES)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (4,),
         )
