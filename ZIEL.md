@@ -36,6 +36,12 @@ uv run bewerbung zentrale-init
 uv run bewerbung zentrale-start
 ```
 
+Der Start verwendet standardmaessig `state/applications` als absoluten,
+vertrauenswuerdigen Artefakt-Wurzelpfad. Ein abweichender lokaler Pfad wird
+explizit mit `--artifacts C:\\absoluter\\pfad` gesetzt. Verarbeitungsmanifeste
+aus relativen Pfaden, Netzwerkpfaden oder Symlink-/Junction-Ausbruechen werden
+nicht geoeffnet und in der UI nur als nicht verfuegbar angezeigt.
+
 `zentrale-init` übernimmt den bisherigen JSONL-Zustand idempotent in die lokale
 SQLite-Datenbank. `zentrale-start` bindet die Oberfläche standardmäßig
 ausschließlich an `127.0.0.1:8765`; `/healthz` meldet den aktuellen
@@ -106,6 +112,9 @@ Writer und Reviewer höchstens zweimal reflektieren lassen, deterministisch
 validieren und ein versioniertes Manifest für die read-only Anzeige
 veröffentlichen. Er ändert keinen Bewerbungsstatus und erzeugt keine Freigabe,
 kein Outbox-Kommando, keinen Portal-/Mailversand und keine externe Aktion.
+Die Anzeige liest dabei ausschliesslich Manifeste unter dem beim Start
+konfigurierten Artefakt-Wurzelpfad und prueft Pfad, Bindung und SHA-256
+fail-closed.
 
 Produktionsstart, Modell-/Providerkonfiguration, OpenFang-Anbindung und
 Checkpoint-Steuerung gehören ausdrücklich in Phase 3.

@@ -573,6 +573,73 @@ def test_zentrale_start_runs_local_app_without_real_server(monkeypatch, tmp_path
     assert options == {"host": "localhost", "port": 9876, "log_level": "info"}
 
 
+def test_zentrale_start_passes_explicit_trusted_artifact_root(
+    monkeypatch, tmp_path
+):
+    from bewerbung.zentrale import web
+
+    calls = []
+    fake_app = SimpleNamespace(title="Bewerbungszentrale")
+    monkeypatch.setattr(
+        web,
+        "create_app",
+        lambda database, *, artifact_root: calls.append(
+            (database, artifact_root)
+        )
+        or fake_app,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(run=lambda app, **options: None),
+    )
+    database = tmp_path / "state" / "zentrale.sqlite3"
+    artifact_root = tmp_path / "trusted-artifacts"
+
+    exit_code = cli.main(
+        [
+            "zentrale-start",
+            "--database",
+            str(database),
+            "--artifacts",
+            str(artifact_root),
+        ]
+    )
+
+    assert exit_code == 0
+    assert calls == [(database, artifact_root)]
+
+
+def test_zentrale_start_default_artifact_root_is_absolute_and_under_state(
+    monkeypatch, tmp_path
+):
+    from bewerbung.zentrale import web
+
+    calls = []
+    default_root = tmp_path / "project" / "state" / "applications"
+    monkeypatch.setattr(cli, "ARTIFACTS_PATH", default_root)
+    monkeypatch.setattr(
+        web,
+        "create_app",
+        lambda database, *, artifact_root: calls.append(artifact_root)
+        or SimpleNamespace(title="Bewerbungszentrale"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(run=lambda app, **options: None),
+    )
+
+    exit_code = cli.main(
+        ["zentrale-start", "--database", str(tmp_path / "zentrale.sqlite3")]
+    )
+
+    assert exit_code == 0
+    assert calls == [default_root]
+    assert calls[0].is_absolute()
+    assert calls[0].parent.name == "state"
+
+
 def test_notiere_writes_only_sqlite_and_feeds_duplicate_and_follow_up_reads(
     tmp_path, capsys
 ):

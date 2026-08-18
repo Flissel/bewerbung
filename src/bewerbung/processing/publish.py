@@ -17,6 +17,7 @@ from bewerbung.processing.validation import (
     validate_outcome,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.modelle import ApplicationStatus
 
 
 _ARTIFACT_KIND = "processing-result"
@@ -297,6 +298,13 @@ def _publish_validated_processing_result(
     validation = recomputed_validation
 
     final_path = _artifact_path(output_root, request)
+    repository.require_artifact_publication_precondition(
+        application_id=request.application_id,
+        run_id=request.run_id,
+        expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
+        version=request.artifact_version,
+    )
+
     content = _manifest_bytes(request, outcome, validation)
     digest = sha256(content).hexdigest()
     result = PublishedBundle(
@@ -323,6 +331,7 @@ def _publish_validated_processing_result(
             repository.replace_artifact_evidence(
                 application_id=request.application_id,
                 run_id=request.run_id,
+                expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
                 kind=_ARTIFACT_KIND,
                 version=request.artifact_version,
                 path=str(final_path),
@@ -360,6 +369,7 @@ def _publish_validated_processing_result(
         repository.replace_artifact_evidence(
             application_id=request.application_id,
             run_id=request.run_id,
+            expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
             kind=_ARTIFACT_KIND,
             version=request.artifact_version,
             path=str(final_path),

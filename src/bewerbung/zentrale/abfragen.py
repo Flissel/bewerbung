@@ -3,9 +3,11 @@ from __future__ import annotations
 from hashlib import sha256
 from hmac import compare_digest
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -211,7 +213,9 @@ class _ProcessingManifestV1(_ManifestContractV1):
     @model_validator(mode="after")
     def require_ready_review_and_exact_warnings(self) -> "_ProcessingManifestV1":
         if self.validation.status == "pruefbereit" and (
-            self.review.verdict != "approved" or self.review.unsupported_claims
+            self.outcome.status != "pruefbereit"
+            or self.review.verdict != "approved"
+            or self.review.unsupported_claims
         ):
             raise ValueError("ready processing manifest has no clean approval")
         if self.outcome.warnings != self.validation.warnings:
@@ -248,7 +252,10 @@ def list_queue(repository: ZentraleRepository) -> list[QueueItem]:
 
 
 def get_detail(
-    repository: ZentraleRepository, application_id: str
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_root: Path | None = None,
 ) -> ApplicationDetail | None:
     """Read one application and its persisted supporting projections.
 
@@ -354,6 +361,7 @@ def get_detail(
             processing_artifact,
             application_id=application_row["application_id"],
             run_id=application_row["run_id"],
+            artifact_root=artifact_root,
         ),
         approvals=tuple(_approval_from_row(row) for row in approvals),
         commands=tuple(_command_from_row(row) for row in commands),
@@ -399,27 +407,49 @@ def _processing_summary(
     *,
     application_id: str,
     run_id: str,
+    artifact_root: Path | None,
 ) -> ProcessingSummary | None:
     if row is None:
         return None
 
-    manifest_path = row["path"]
-    stored_sha256 = row["sha256"]
     unavailable = ProcessingSummary(
         status=None,
         revision_count=None,
         review_issues=(),
         warnings=("processing_manifest_unavailable",),
-        manifest_path=manifest_path,
-        sha256=stored_sha256,
+        manifest_path="",
+        sha256="",
     )
+    manifest_path = row["path"]
+    stored_sha256 = row["sha256"]
+    if (
+        artifact_root is None
+        or not isinstance(manifest_path, str)
+        or not isinstance(stored_sha256, str)
+    ):
+        return unavailable
+    root_text = str(artifact_root)
+    if _is_network_path(root_text) or _is_network_path(manifest_path):
+        return unavailable
+    configured_root = Path(artifact_root)
+    path = Path(manifest_path)
+    if not configured_root.is_absolute() or not path.is_absolute():
+        return unavailable
     try:
-        path = Path(manifest_path)
-        if path.is_symlink():
+        relative_path = path.relative_to(configured_root)
+        if not relative_path.parts or ".." in relative_path.parts:
             return unavailable
-        declared_parent = path.parent.resolve(strict=True)
+        resolved_root = configured_root.resolve(strict=True)
+        if not resolved_root.is_dir():
+            return unavailable
+        current = configured_root
+        for part in relative_path.parts:
+            current /= part
+            if _is_reparse_point(os.lstat(current)):
+                return unavailable
         resolved_path = path.resolve(strict=True)
-        if resolved_path.parent != declared_parent or not resolved_path.is_file():
+        resolved_relative = resolved_path.relative_to(resolved_root)
+        if not resolved_relative.parts or not resolved_path.is_file():
             return unavailable
         with resolved_path.open("rb") as handle:
             content = handle.read(_PROCESSING_MANIFEST_MAX_BYTES + 1)
@@ -450,6 +480,16 @@ def _processing_summary(
         manifest_path=manifest_path,
         sha256=stored_sha256,
     )
+
+
+def _is_network_path(value: str) -> bool:
+    return value.replace("/", "\\").startswith("\\\\")
+
+
+def _is_reparse_point(value: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    file_attributes = getattr(value, "st_file_attributes", 0)
+    return stat.S_ISLNK(value.st_mode) or bool(file_attributes & reparse_flag)
 
 
 def _audit_from_row(row: sqlite3.Row) -> AuditSummary:

@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from fastapi.testclient import TestClient
 
 from bewerbung.processing.agents import AgentOutputError
+from bewerbung.processing import service as service_module
 from bewerbung.processing.context import SecondBrainNote
 from bewerbung.processing.contracts import (
     CompanyAnalysisV1,
@@ -27,6 +28,8 @@ from bewerbung.processing.contracts import (
     SourceDocumentV1,
 )
 from bewerbung.processing.service import ProcessingAgents, ProcessingService
+from bewerbung.processing.pipeline import ReflectionError
+from bewerbung.processing.research import ResearchError
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
 from bewerbung.zentrale.web import create_app
@@ -254,7 +257,12 @@ async def test_processing_service_publishes_reviewed_bundle_without_authority_si
         expected_profile_version,
         1,
     ) in {tuple(row) for row in evidence}
-    client = TestClient(create_app(tmp_path / "zentrale.sqlite3"))
+    client = TestClient(
+        create_app(
+            tmp_path / "zentrale.sqlite3",
+            artifact_root=tmp_path / "applications",
+        )
+    )
     dashboard = client.get("/?selected=app-1")
     detail = client.get("/api/applications/app-1")
     assert dashboard.status_code == 200
@@ -384,6 +392,64 @@ async def test_processing_service_sanitizes_agent_schema_failure(
     assert result.warnings == ("research_unavailable",)
     assert secret not in result.model_dump_json()
     assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stage", "failure", "expected_warning"),
+    [
+        ("research", ResearchError("private research detail"), "research_unavailable"),
+        ("reflection", ReflectionError("private reflection detail"), "agent_output_invalid"),
+        ("reflection", AgentOutputError("private agent output"), "agent_output_invalid"),
+    ],
+    ids=["research-error", "reflection-error", "reflection-agent-output"],
+)
+async def test_processing_service_failure_paths_have_no_authority_side_effects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    failure: Exception,
+    expected_warning: str,
+) -> None:
+    async def fail(*args: object, **kwargs: object) -> object:
+        raise failure
+
+    if stage == "research":
+        monkeypatch.setattr(service_module, "run_parallel_research", fail)
+    else:
+        monkeypatch.setattr(service_module, "run_reflection", fail)
+
+    repository = _repository(tmp_path)
+    events_before = repository.list_events("app-1")
+    output_root = tmp_path / "applications"
+    service = ProcessingService(
+        repository=repository,
+        output_root=output_root,
+        second_brain=EvergreenReader(),
+        agents=_agents(),
+    )
+
+    result = await service.process(_request(), _profile_path(tmp_path))
+
+    assert result.status == "blockiert"
+    assert result.revision_count == 0
+    assert result.warnings == (expected_warning,)
+    assert result.job_analysis is None
+    assert result.company_analysis is None
+    assert result.profile_analysis is None
+    assert result.evidence_matrix is None
+    assert result.draft is None
+    assert result.review is None
+    application = repository.get_application("app-1")
+    assert application is not None
+    assert application.status is ApplicationStatus.VERARBEITUNG_LAEUFT
+    assert application.artifact_version == 1
+    assert repository.list_events("app-1") == events_before
+    for table in ("artifacts", "evidence", "approvals", "commands"):
+        assert repository.connection.execute(
+            f"SELECT count(*) FROM {table}"
+        ).fetchone()[0] == 0
+    assert not [path for path in output_root.rglob("*") if path.is_file()]
 
 
 @pytest.mark.anyio
@@ -529,3 +595,82 @@ async def test_concurrent_conflicting_processing_blocks_without_overwrite(
     content = Path(artifact["path"]).read_bytes()
     assert sha256(content).hexdigest() == artifact["sha256"]
     assert content.count(b"Konfliktvariante") == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("race", ["status", "artifact_version"])
+async def test_processing_race_rechecks_application_inside_publish_transaction(
+    tmp_path: Path,
+    race: str,
+) -> None:
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausingReviewer:
+        async def run_structured(self, task: str) -> ReviewResultV1:
+            paused.set()
+            await resume.wait()
+            return ReviewResultV1(
+                verdict="approved",
+                issues=(),
+                unsupported_claims=(),
+                word_count=6,
+            )
+
+    repository = _repository(tmp_path)
+    events_before = repository.list_events("app-1")
+    output_root = tmp_path / "applications"
+    service = ProcessingService(
+        repository=repository,
+        output_root=output_root,
+        second_brain=EvergreenReader(),
+        agents=replace(_agents(), reviewer=PausingReviewer()),
+    )
+    processing = asyncio.create_task(
+        service.process(_request(), _profile_path(tmp_path))
+    )
+    await asyncio.wait_for(paused.wait(), timeout=5)
+
+    external = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    try:
+        if race == "status":
+            external.connection.execute(
+                "UPDATE applications SET status = ? WHERE application_id = ?",
+                (ApplicationStatus.BLOCKIERT, "app-1"),
+            )
+        else:
+            external.connection.execute(
+                "UPDATE applications SET artifact_version = 2 WHERE application_id = ?",
+                ("app-1",),
+            )
+        external.connection.commit()
+    finally:
+        external.connection.close()
+    resume.set()
+
+    result = await processing
+
+    assert result.status == "blockiert"
+    assert result.revision_count == 0
+    assert result.warnings == ("processing_precondition_failed",)
+    assert result.job_analysis is None
+    assert result.company_analysis is None
+    assert result.profile_analysis is None
+    assert result.evidence_matrix is None
+    assert result.draft is None
+    assert result.review is None
+    application = repository.get_application("app-1")
+    assert application is not None
+    if race == "status":
+        assert application.status is ApplicationStatus.BLOCKIERT
+        assert application.artifact_version == 1
+    else:
+        assert application.status is ApplicationStatus.VERARBEITUNG_LAEUFT
+        assert application.artifact_version == 2
+    assert repository.list_events("app-1") == events_before
+    assert repository.list_pending_commands() == []
+    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+    assert repository.connection.execute("SELECT count(*) FROM evidence").fetchone()[0] == 0
+    assert repository.connection.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
+    assert repository.connection.execute("SELECT count(*) FROM commands").fetchone()[0] == 0
+    assert not [path for path in output_root.rglob("*") if path.is_file()]

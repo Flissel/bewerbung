@@ -34,7 +34,25 @@ def _repository(tmp_path: Path) -> ZentraleRepository:
             "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
         )
     )
+    _set_processing_identity(repository, "app-1")
     return repository
+
+
+def _set_processing_identity(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    version: int = 1,
+) -> None:
+    repository.connection.execute(
+        """
+        UPDATE applications
+        SET status = ?, artifact_version = ?
+        WHERE application_id = ?
+        """,
+        (ApplicationStatus.VERARBEITUNG_LAEUFT, version, application_id),
+    )
+    repository.connection.commit()
 
 
 def _request(version: int = 1) -> ProcessingRequestV1:
@@ -449,6 +467,7 @@ def test_evidence_replacement_is_scoped_to_application_kind_and_version(
     publish_processing_result(
         repository, output_root, _request(1), outcome, facts
     )
+    _set_processing_identity(repository, "app-1", version=2)
     publish_processing_result(
         repository, output_root, _request(2), outcome, facts
     )
@@ -470,7 +489,10 @@ def test_evidence_replacement_is_scoped_to_application_kind_and_version(
         ("processing-result", 2, 2),
     ]
     assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 2
-    assert repository.get_application("app-1").status is ApplicationStatus.NEU
+    assert (
+        repository.get_application("app-1").status
+        is ApplicationStatus.VERARBEITUNG_LAEUFT
+    )
 
 
 def test_publish_recomputes_and_returns_the_only_persisted_validation_report(
@@ -607,6 +629,7 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
             "app-2", "job-2", "Andere GmbH", "Engineer", "email", "run-2"
         )
     )
+    _set_processing_identity(repository, "app-2")
     output_root = tmp_path / "output"
     outcome = _outcome()
     facts = _facts()
@@ -614,6 +637,7 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
         repository, output_root, _request(1), outcome, facts
     )
     expected_bytes = first.manifest_path.read_bytes()
+    _set_processing_identity(repository, "app-1", version=2)
     publish_processing_result(
         repository, output_root, _request(2), outcome, facts
     )
@@ -661,6 +685,7 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
         BEGIN INSERT INTO recovery_writes VALUES ('insert-fresh-artifact'); END;
         """
     )
+    _set_processing_identity(repository, "app-1", version=1)
 
     recovered = publish_processing_result(
         repository, output_root, _request(1), outcome, facts

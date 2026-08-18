@@ -84,7 +84,12 @@ def prepared_client(
         )
     finally:
         repository.connection.close()
-    return TestClient(create_app(database)), database, approval_id, token
+    return (
+        TestClient(create_app(database, artifact_root=tmp_path)),
+        database,
+        approval_id,
+        token,
+    )
 
 
 def approval_payload(token: str, *, decision: str = "approve") -> dict[str, object]:

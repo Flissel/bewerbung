@@ -4,6 +4,8 @@ import sqlite3
 from dataclasses import asdict, fields, is_dataclass
 from pathlib import Path
 
+import pytest
+
 from bewerbung.zentrale.abfragen import get_detail, list_queue
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval, issue_approval
@@ -97,6 +99,20 @@ def _insert_processing_artifact(
     )
     repository.connection.commit()
     return path
+
+
+def _assert_processing_unavailable(detail: object, *secrets: str) -> None:
+    processing = getattr(detail, "processing")
+    assert processing is not None
+    assert processing.status is None
+    assert processing.revision_count is None
+    assert processing.review_issues == ()
+    assert processing.warnings == ("processing_manifest_unavailable",)
+    assert processing.manifest_path == ""
+    assert processing.sha256 == ""
+    rendered = repr(asdict(processing))
+    for secret in secrets:
+        assert secret not in rendered
 
 
 def _repository_with_queue(tmp_path: Path) -> ZentraleRepository:
@@ -255,7 +271,7 @@ def test_detail_projects_persisted_facts_and_exact_actions(tmp_path: Path) -> No
     )
     repository.connection.commit()
 
-    detail = get_detail(repository, "app-review")
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
 
     assert detail is not None
     assert detail.company == "Exxeta AG"
@@ -294,7 +310,7 @@ def test_detail_reads_only_latest_verified_processing_manifest_summary(
     )
     latest_path = _insert_processing_artifact(repository, tmp_path, latest, version=1)
 
-    detail = get_detail(repository, "app-review")
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
 
     assert detail is not None
     assert detail.processing is not None
@@ -332,15 +348,11 @@ def test_detail_rejects_corrupt_latest_manifest_without_falling_back_or_leaking(
         stored_sha256="0" * 64,
     )
 
-    detail = get_detail(repository, "app-review")
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
 
     assert detail is not None
     assert detail.processing is not None
-    assert detail.processing.status is None
-    assert detail.processing.revision_count is None
-    assert detail.processing.review_issues == ()
-    assert detail.processing.warnings == ("processing_manifest_unavailable",)
-    assert detail.processing.manifest_path == str(corrupt_path)
+    _assert_processing_unavailable(detail, str(corrupt_path), "DO-NOT-EXPOSE")
     assert "DO-NOT-EXPOSE" not in repr(asdict(detail))
     assert "Alt" not in repr(asdict(detail.processing))
 
@@ -362,12 +374,10 @@ def test_detail_rejects_schema_valid_but_internally_inconsistent_manifest(
     )
     _insert_processing_artifact(repository, tmp_path, content)
 
-    detail = get_detail(repository, "app-review")
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
 
     assert detail is not None and detail.processing is not None
-    assert detail.processing.status is None
-    assert detail.processing.warnings == ("processing_manifest_unavailable",)
-    assert "SECRET-FINDING" not in repr(asdict(detail.processing))
+    _assert_processing_unavailable(detail, "SECRET-FINDING")
 
 
 def test_detail_rejects_missing_and_oversize_processing_manifests(
@@ -386,11 +396,217 @@ def test_detail_rejects_missing_and_oversize_processing_manifests(
             content = b"x" * 5_000_000
             _insert_processing_artifact(repository, case_root, content)
 
-        detail = get_detail(repository, "app-review")
+        detail = get_detail(repository, "app-review", artifact_root=case_root)
 
-        assert detail is not None and detail.processing is not None
-        assert detail.processing.status is None
-        assert detail.processing.warnings == ("processing_manifest_unavailable",)
+        assert detail is not None
+        _assert_processing_unavailable(detail)
+
+
+def test_detail_does_not_read_processing_manifest_without_trusted_root(
+    tmp_path: Path,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    path = _insert_processing_artifact(
+        repository, tmp_path, _processing_manifest_bytes()
+    )
+
+    detail = get_detail(repository, "app-review")
+
+    assert detail is not None
+    _assert_processing_unavailable(detail, str(path))
+
+
+@pytest.mark.parametrize(
+    "stored_path",
+    ["relative-secret.json", r"\\never-contact.invalid\share\secret.json"],
+    ids=["relative", "unc"],
+)
+def test_detail_rejects_relative_and_unc_paths_before_filesystem_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_path: str,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    content = _processing_manifest_bytes()
+    repository.connection.execute(
+        """
+        INSERT INTO artifacts
+            (application_id, kind, version, path, sha256, created_at)
+        VALUES ('app-review', 'processing-result', 1, ?, ?, ?)
+        """,
+        (stored_path, hashlib.sha256(content).hexdigest(), "2026-08-17T10:01:00+00:00"),
+    )
+    repository.connection.commit()
+    original_resolve = Path.resolve
+    original_is_symlink = Path.is_symlink
+    original_open = Path.open
+
+    def reject_unc_resolve(path: Path, *args: object, **kwargs: object) -> Path:
+        if str(path).startswith("\\\\"):
+            raise AssertionError("UNC resolve must not be attempted")
+        return original_resolve(path, *args, **kwargs)
+
+    def reject_unc_symlink(path: Path) -> bool:
+        if str(path).startswith("\\\\"):
+            raise AssertionError("UNC stat must not be attempted")
+        return original_is_symlink(path)
+
+    def reject_untrusted_open(path: Path, *args: object, **kwargs: object):
+        if str(path) == stored_path:
+            raise AssertionError("untrusted path must not be opened")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", reject_unc_resolve)
+    monkeypatch.setattr(Path, "is_symlink", reject_unc_symlink)
+    monkeypatch.setattr(Path, "open", reject_untrusted_open)
+
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
+
+    assert detail is not None
+    _assert_processing_unavailable(detail, stored_path)
+
+
+def test_detail_rejects_absolute_processing_path_outside_trusted_root(
+    tmp_path: Path,
+) -> None:
+    trusted_root = tmp_path / "trusted"
+    trusted_root.mkdir()
+    outside_root = tmp_path / "outside-secret"
+    outside_root.mkdir()
+    repository = _repository_with_queue(tmp_path)
+    path = _insert_processing_artifact(
+        repository, outside_root, _processing_manifest_bytes()
+    )
+
+    detail = get_detail(repository, "app-review", artifact_root=trusted_root)
+
+    assert detail is not None
+    _assert_processing_unavailable(detail, str(path), "outside-secret")
+
+
+@pytest.mark.parametrize("link_kind", ["parent", "file"])
+def test_detail_rejects_parent_and_file_symlink_escapes(
+    tmp_path: Path,
+    link_kind: str,
+) -> None:
+    trusted_root = tmp_path / "trusted"
+    trusted_root.mkdir()
+    outside_root = tmp_path / "outside"
+    outside_root.mkdir()
+    target = outside_root / "processing.json"
+    content = _processing_manifest_bytes()
+    target.write_bytes(content)
+    if link_kind == "parent":
+        link = trusted_root / "linked"
+        try:
+            link.symlink_to(outside_root, target_is_directory=True)
+        except OSError as error:
+            pytest.skip(f"directory symlink unavailable: {error.__class__.__name__}")
+        stored_path = link / "processing.json"
+    else:
+        stored_path = trusted_root / "processing.json"
+        try:
+            stored_path.symlink_to(target)
+        except OSError as error:
+            pytest.skip(f"file symlink unavailable: {error.__class__.__name__}")
+    repository = _repository_with_queue(tmp_path)
+    repository.connection.execute(
+        """
+        INSERT INTO artifacts
+            (application_id, kind, version, path, sha256, created_at)
+        VALUES ('app-review', 'processing-result', 1, ?, ?, ?)
+        """,
+        (
+            str(stored_path),
+            hashlib.sha256(content).hexdigest(),
+            "2026-08-17T10:01:00+00:00",
+        ),
+    )
+    repository.connection.commit()
+
+    detail = get_detail(repository, "app-review", artifact_root=trusted_root)
+
+    assert detail is not None
+    _assert_processing_unavailable(detail, str(stored_path))
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["malformed_json", "unknown_field", "application", "run", "version", "sha"],
+)
+def test_detail_sanitizes_manifest_and_binding_failures(
+    tmp_path: Path,
+    corruption: str,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    payload = json.loads(_processing_manifest_bytes())
+    if corruption == "malformed_json":
+        content = b'{"secret":"MALFORMED-CONTENT"'
+    else:
+        if corruption == "unknown_field":
+            payload["raw_prompt"] = "UNKNOWN-FIELD-SECRET"
+        elif corruption == "application":
+            payload["request"]["application_id"] = "other-application"
+        elif corruption == "run":
+            payload["request"]["run_id"] = "other-run"
+        elif corruption == "version":
+            payload["request"]["artifact_version"] = 2
+        content = (
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+    stored_sha256 = (
+        "not-a-sha256"
+        if corruption == "sha"
+        else hashlib.sha256(content).hexdigest()
+    )
+    path = _insert_processing_artifact(
+        repository,
+        tmp_path,
+        content,
+        stored_sha256=stored_sha256,
+    )
+
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
+
+    assert detail is not None
+    _assert_processing_unavailable(
+        detail,
+        str(path),
+        "MALFORMED-CONTENT",
+        "UNKNOWN-FIELD-SECRET",
+        "other-application",
+        "other-run",
+        "not-a-sha256",
+    )
+
+
+def test_detail_rejects_ready_validation_for_blocked_outcome(
+    tmp_path: Path,
+) -> None:
+    repository = _repository_with_queue(tmp_path)
+    payload = json.loads(_processing_manifest_bytes())
+    payload["outcome"]["status"] = "blockiert"
+    content = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    _insert_processing_artifact(repository, tmp_path, content)
+
+    detail = get_detail(repository, "app-review", artifact_root=tmp_path)
+
+    assert detail is not None
+    _assert_processing_unavailable(detail)
 
 
 def test_detail_is_read_only_and_does_not_expose_approval_token_material(

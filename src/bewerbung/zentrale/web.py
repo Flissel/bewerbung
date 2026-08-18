@@ -43,7 +43,11 @@ _ACTION_PRESENTATION = {
 }
 
 
-def create_app(database_path: Path) -> FastAPI:
+def create_app(
+    database_path: Path,
+    *,
+    artifact_root: Path | None = None,
+) -> FastAPI:
     module_directory = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(module_directory / "templates"))
     app = FastAPI(title="Bewerbungszentrale")
@@ -87,7 +91,11 @@ def create_app(database_path: Path) -> FastAPI:
     ) -> HTMLResponse:
         queue = list_queue(repository)
         selected_id = selected or (queue[0].application_id if queue else None)
-        detail = get_detail(repository, selected_id) if selected_id is not None else None
+        detail = (
+            get_detail(repository, selected_id, artifact_root=artifact_root)
+            if selected_id is not None
+            else None
+        )
         return templates.TemplateResponse(
             request,
             "index.html",
@@ -141,7 +149,9 @@ def create_app(database_path: Path) -> FastAPI:
         request: Request,
         repository: Repository,
     ) -> HTMLResponse:
-        if get_detail(repository, application_id) is None:
+        if get_detail(
+            repository, application_id, artifact_root=artifact_root
+        ) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         return render_dashboard(request, repository, application_id)
 
@@ -154,7 +164,7 @@ def create_app(database_path: Path) -> FastAPI:
         application_id: str,
         repository: Repository,
     ) -> dict[str, object]:
-        detail = get_detail(repository, application_id)
+        detail = get_detail(repository, application_id, artifact_root=artifact_root)
         if detail is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         return asdict(detail)
@@ -170,7 +180,9 @@ def create_app(database_path: Path) -> FastAPI:
         body: ConsumeApprovalRequest,
         repository: Repository,
     ) -> CommandResponse:
-        detail = get_detail(repository, application_id)
+        detail = get_detail(
+            repository, application_id, artifact_root=artifact_root
+        )
         if detail is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         binding = ApprovalBinding(

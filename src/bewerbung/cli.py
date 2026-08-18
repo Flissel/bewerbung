@@ -32,6 +32,7 @@ RANKED_PATH = ROOT / "state" / "ranked.jsonl"
 FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 MASTER_PROFIL_PATH = ROOT / "profil" / "master.yaml"
 DATABASE_PATH = ROOT / "state" / "zentrale.sqlite3"
+ARTIFACTS_PATH = ROOT / "state" / "applications"
 
 
 def load_config() -> dict:
@@ -304,7 +305,10 @@ def cmd_zentrale_start(args) -> int:
     from .zentrale.web import create_app
 
     uvicorn.run(
-        create_app(Path(args.database)),
+        create_app(
+            Path(args.database),
+            artifact_root=Path(args.artifacts),
+        ),
         host=args.host,
         port=args.port,
         log_level="info",
@@ -379,6 +383,11 @@ def main(argv: list[str] | None = None) -> int:
         "zentrale-start", help="Bewerbungszentrale lokal starten"
     )
     zentrale_start.add_argument("--database", default=DATABASE_PATH)
+    zentrale_start.add_argument(
+        "--artifacts",
+        default=ARTIFACTS_PATH,
+        help="Vertrauenswuerdiger absoluter Wurzelpfad der Verarbeitungsartefakte",
+    )
     zentrale_start.add_argument("--host", default="127.0.0.1")
     zentrale_start.add_argument("--port", type=int, default=8765)
 

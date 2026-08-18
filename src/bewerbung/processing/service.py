@@ -31,7 +31,10 @@ from bewerbung.processing.publish import (
 )
 from bewerbung.processing.research import ResearchError, run_parallel_research
 from bewerbung.processing.validation import validate_outcome
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import (
+    ArtifactPublicationPreconditionError,
+    ZentraleRepository,
+)
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 
@@ -152,6 +155,8 @@ class ProcessingService:
                         ("validation_blocked", *published.validation.warnings)
                     )
                 )
+        except ArtifactPublicationPreconditionError:
+            return _blocked_result("processing_precondition_failed")
         except PublishConflict:
             return _blocked_result("publication_conflict")
         return ProcessingResultV1(

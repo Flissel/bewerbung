@@ -22,6 +22,10 @@ from bewerbung.zentrale.schema import initialize_schema, open_database
 from bewerbung.zentrale.status import StatusTransitionError, allowed_targets
 
 
+class ArtifactPublicationPreconditionError(RuntimeError):
+    """The processing artifact no longer matches current application state."""
+
+
 class ZentraleRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
@@ -295,6 +299,7 @@ class ZentraleRepository:
         *,
         application_id: str,
         run_id: str,
+        expected_status: ApplicationStatus,
         kind: str,
         version: int,
         path: str,
@@ -314,14 +319,12 @@ class ZentraleRepository:
         created_at = _utc_now()
         try:
             self.connection.execute("BEGIN IMMEDIATE")
-            application = self.connection.execute(
-                "SELECT run_id FROM applications WHERE application_id = ?",
-                (application_id,),
-            ).fetchone()
-            if application is None or application["run_id"] != run_id:
-                raise sqlite3.IntegrityError(
-                    "application and processing run identity do not match"
-                )
+            self._require_artifact_publication_precondition(
+                application_id=application_id,
+                run_id=run_id,
+                expected_status=expected_status,
+                version=version,
+            )
 
             existing = self.connection.execute(
                 """
@@ -376,6 +379,57 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
+
+    def require_artifact_publication_precondition(
+        self,
+        *,
+        application_id: str,
+        run_id: str,
+        expected_status: ApplicationStatus,
+        version: int,
+    ) -> None:
+        """Check the complete processing identity under a SQLite write lock."""
+
+        if self.connection.in_transaction:
+            raise RuntimeError("artifact publication requires no active transaction")
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._require_artifact_publication_precondition(
+                application_id=application_id,
+                run_id=run_id,
+                expected_status=expected_status,
+                version=version,
+            )
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
+    def _require_artifact_publication_precondition(
+        self,
+        *,
+        application_id: str,
+        run_id: str,
+        expected_status: ApplicationStatus,
+        version: int,
+    ) -> None:
+        application = self.connection.execute(
+            """
+            SELECT run_id, status, artifact_version
+            FROM applications
+            WHERE application_id = ?
+            """,
+            (application_id,),
+        ).fetchone()
+        if (
+            application is None
+            or application["run_id"] != run_id
+            or application["status"] != expected_status.value
+            or application["artifact_version"] != version
+        ):
+            raise ArtifactPublicationPreconditionError(
+                "artifact publication precondition failed"
+            )
 
     def remove_artifact_evidence(
         self,
