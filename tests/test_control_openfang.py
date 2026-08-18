@@ -31,6 +31,30 @@ class FakeRunner:
         return self.results.pop(0)
 
 
+class ArbitraryRunner:
+    def __init__(self, result: object) -> None:
+        self.result = result
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, argv: tuple[str, ...]) -> CommandResult:
+        self.calls.append(argv)
+        return self.result  # type: ignore[return-value]
+
+
+class ExplodingResult:
+    @property
+    def stdout(self) -> str:
+        raise RuntimeError("token=runner-secret")
+
+    @property
+    def stderr(self) -> str:
+        return ""
+
+    @property
+    def exit_code(self) -> int:
+        return 0
+
+
 def _binary(tmp_path: Path) -> Path:
     binary = tmp_path / "openfang.exe"
     binary.write_bytes(b"test binary")
@@ -88,6 +112,20 @@ def test_verify_accepts_only_exact_argv_version_and_resolves_binary(tmp_path: Pa
     assert runner.calls == [(str(binary), "--version")]
 
 
+def test_verify_executes_only_resolved_binary_path(tmp_path: Path) -> None:
+    (tmp_path / "bin").mkdir()
+    resolved = _binary(tmp_path).resolve(strict=True)
+    lexical = tmp_path / "bin" / ".." / "." / "openfang.exe"
+    runner = FakeRunner(
+        [CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)]
+    )
+
+    runtime = verify_openfang(lexical, runner)
+
+    assert runtime.binary == resolved
+    assert runner.calls == [(str(resolved), "--version")]
+
+
 @pytest.mark.parametrize(
     "result",
     [
@@ -121,6 +159,38 @@ def test_verify_sanitizes_runner_timeout(tmp_path: Path) -> None:
 
     with pytest.raises(OpenFangUnavailable) as caught:
         verify_openfang(_binary(tmp_path), runner)
+
+    assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        object(),
+        CommandResult(stdout=b"openfang 0.6.9", stderr="", exit_code=0),  # type: ignore[arg-type]
+        CommandResult(stdout="openfang 0.6.9", stderr=b"", exit_code=0),  # type: ignore[arg-type]
+        CommandResult(stdout="openfang 0.6.9", stderr="", exit_code="0"),  # type: ignore[arg-type]
+        CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=True),
+        ExplodingResult(),
+    ],
+)
+def test_verify_sanitizes_malformed_runner_results(
+    tmp_path: Path, result: object
+) -> None:
+    runner = ArbitraryRunner(result)
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        verify_openfang(_binary(tmp_path), runner)
+
+    assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
+    assert caught.value.__cause__ is None
+
+
+def test_verify_sanitizes_missing_runner(tmp_path: Path) -> None:
+    with pytest.raises(OpenFangUnavailable) as caught:
+        verify_openfang(_binary(tmp_path), None)  # type: ignore[arg-type]
 
     assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
     assert caught.value.__cause__ is None
@@ -182,6 +252,125 @@ def test_bootstrap_uses_only_expected_argv_and_returns_opaque_id(tmp_path: Path)
         str(manifest),
     )
     assert agent_id == "agent-1"
+
+
+def test_bootstrap_reads_and_spawns_only_resolved_manifest_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _verified_runtime(tmp_path)
+    (tmp_path / "config").mkdir()
+    resolved = tmp_path / "agent.toml"
+    resolved.write_text('name = "bewerbung"\n', encoding="utf-8")
+    lexical = tmp_path / "config" / ".." / "." / "agent.toml"
+    read_paths: list[Path] = []
+    original_read_bytes = Path.read_bytes
+
+    def tracked_read_bytes(path: Path) -> bytes:
+        read_paths.append(path)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", tracked_read_bytes)
+
+    assert bootstrap_manifest(runtime, lexical) == "agent-1"
+    assert read_paths == [resolved.resolve(strict=True)]
+    assert runtime.runner.calls[-1] == (
+        str(runtime.binary),
+        "agent",
+        "spawn",
+        str(resolved.resolve(strict=True)),
+    )
+
+
+@pytest.mark.parametrize(
+    "fingerprints",
+    [
+        ((1,), (2,)),
+        ((1,), (1,), (2,)),
+    ],
+)
+def test_bootstrap_rejects_manifest_identity_change_before_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fingerprints: tuple[tuple[int, ...], ...],
+) -> None:
+    runtime = _verified_runtime(tmp_path)
+    manifest = tmp_path / "agent.toml"
+    manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
+    calls_before = list(runtime.runner.calls)
+    values = iter(fingerprints)
+    monkeypatch.setattr(
+        openfang_module,
+        "_file_fingerprint",
+        lambda _path: next(values),
+        raising=False,
+    )
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        bootstrap_manifest(runtime, manifest)
+
+    assert str(caught.value) == "OpenFang agent bootstrap failed."
+    assert runtime.runner.calls == calls_before
+
+
+def test_directly_constructed_runtime_cannot_authorize_bootstrap(tmp_path: Path) -> None:
+    binary = _binary(tmp_path).resolve(strict=True)
+    runner = FakeRunner([CommandResult(stdout="agent-1", stderr="", exit_code=0)])
+    runtime = OpenFangRuntime(binary=binary, runner=runner)
+    manifest = tmp_path / "agent.toml"
+    manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        bootstrap_manifest(runtime, manifest)
+
+    assert str(caught.value) == "OpenFang agent bootstrap failed."
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("field", ["_seal", "binary", "runner"])
+def test_manipulated_verified_runtime_is_rejected_before_runner_call(
+    tmp_path: Path, field: str
+) -> None:
+    runtime = _verified_runtime(tmp_path)
+    manifest = tmp_path / "agent.toml"
+    manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
+    calls_before = list(runtime.runner.calls)
+    replacement: object
+    if field == "binary":
+        replacement = tmp_path / "different-openfang.exe"
+    elif field == "runner":
+        replacement = FakeRunner(
+            [CommandResult(stdout="agent-forged", stderr="", exit_code=0)]
+        )
+    else:
+        replacement = object()
+    object.__setattr__(runtime, field, replacement)
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        bootstrap_manifest(runtime, manifest)
+
+    assert str(caught.value) == "OpenFang agent bootstrap failed."
+    expected_calls = calls_before if field != "runner" else []
+    assert runtime.runner.calls == expected_calls
+
+
+@pytest.mark.parametrize("result", [None, object(), ExplodingResult()])
+def test_bootstrap_sanitizes_malformed_runner_results(
+    tmp_path: Path, result: object
+) -> None:
+    binary = _binary(tmp_path)
+    runner = ArbitraryRunner(
+        CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)
+    )
+    runtime = verify_openfang(binary, runner)
+    runner.result = result
+    manifest = tmp_path / "agent.toml"
+    manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        bootstrap_manifest(runtime, manifest)
+
+    assert str(caught.value) == "OpenFang agent bootstrap failed."
+    assert caught.value.__cause__ is None
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ import ctypes
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
@@ -22,6 +22,7 @@ _SECRET_ASSIGNMENT = re.compile(
     r"[A-Za-z0-9_.-]*[\"']?\s*(?:=|:)"
 )
 _BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_RUNTIME_MARKER = object()
 
 
 class OpenFangUnavailable(RuntimeError):
@@ -71,6 +72,19 @@ class OpenFangConfig:
 class OpenFangRuntime:
     binary: Path
     runner: CommandRunner
+    _seal: _RuntimeSeal | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+
+@dataclass(frozen=True)
+class _RuntimeSeal:
+    marker: object
+    binary: Path
+    runner: CommandRunner
 
 
 def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
@@ -80,7 +94,8 @@ def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
         raise OpenFangUnavailable(_VERSION_ERROR) from None
 
     try:
-        result = runner.run((str(binary), "--version"))
+        raw_result = runner.run((str(resolved), "--version"))
+        result = _validated_command_result(raw_result)
     except Exception:
         raise OpenFangUnavailable(_VERSION_ERROR) from None
 
@@ -92,22 +107,43 @@ def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
         or result.stdout.strip() != f"openfang {_VERSION}"
     ):
         raise OpenFangUnavailable(_VERSION_ERROR) from None
-    return OpenFangRuntime(binary=resolved, runner=runner)
+    runtime = OpenFangRuntime(binary=resolved, runner=runner)
+    object.__setattr__(
+        runtime,
+        "_seal",
+        _RuntimeSeal(marker=_RUNTIME_MARKER, binary=resolved, runner=runner),
+    )
+    return runtime
 
 
 def bootstrap_manifest(runtime: OpenFangRuntime, manifest: Path) -> str:
     try:
-        _validated_local_file(manifest)
-        content = manifest.read_bytes().decode("utf-8", errors="strict")
+        runtime_binary, runtime_runner = _validated_runtime(runtime)
+        resolved_manifest = _validated_local_file(manifest)
+        fingerprint = _file_fingerprint(resolved_manifest)
+        content = resolved_manifest.read_bytes().decode("utf-8", errors="strict")
+        if _file_fingerprint(resolved_manifest) != fingerprint:
+            raise RuntimeError("manifest identity changed")
     except (OSError, RuntimeError, UnicodeError, ValueError):
         raise OpenFangUnavailable(_BOOTSTRAP_ERROR) from None
 
     if _contains_secret_like_content(content):
         raise OpenFangUnavailable(_BOOTSTRAP_ERROR) from None
 
-    argv = (str(runtime.binary), "agent", "spawn", str(manifest))
     try:
-        result = runtime.runner.run(argv)
+        current_binary, current_runner = _validated_runtime(runtime)
+        if current_binary != runtime_binary or current_runner is not runtime_runner:
+            raise RuntimeError("runtime identity changed")
+        if _file_fingerprint(resolved_manifest) != fingerprint:
+            raise RuntimeError("manifest identity changed")
+        argv = (
+            str(runtime_binary),
+            "agent",
+            "spawn",
+            str(resolved_manifest),
+        )
+        raw_result = runtime_runner.run(argv)
+        result = _validated_command_result(raw_result)
     except Exception:
         raise OpenFangUnavailable(_BOOTSTRAP_ERROR) from None
 
@@ -130,7 +166,54 @@ def _validated_local_file(path: Path) -> Path:
         raise ValueError("unsafe path")
     if not path.is_file():
         raise ValueError("not a file")
-    return path.resolve(strict=True)
+    resolved = path.resolve(strict=True)
+    if (
+        _is_network_path(resolved)
+        or _is_remote_windows_drive(resolved)
+        or _is_reparse_path(resolved)
+        or not resolved.is_file()
+    ):
+        raise ValueError("unsafe resolved path")
+    return resolved
+
+
+def _validated_runtime(runtime: OpenFangRuntime) -> tuple[Path, CommandRunner]:
+    if type(runtime) is not OpenFangRuntime:
+        raise ValueError("unverified runtime")
+    seal = runtime._seal
+    if (
+        type(seal) is not _RuntimeSeal
+        or seal.marker is not _RUNTIME_MARKER
+        or runtime.binary != seal.binary
+        or runtime.runner is not seal.runner
+    ):
+        raise ValueError("unverified runtime")
+    return runtime.binary, runtime.runner
+
+
+def _validated_command_result(value: object) -> CommandResult:
+    stdout = value.stdout  # type: ignore[attr-defined]
+    stderr = value.stderr  # type: ignore[attr-defined]
+    exit_code = value.exit_code  # type: ignore[attr-defined]
+    if (
+        type(stdout) is not str
+        or type(stderr) is not str
+        or type(exit_code) is not int
+    ):
+        raise ValueError("invalid command result")
+    return CommandResult(stdout=stdout, stderr=stderr, exit_code=exit_code)
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int, int, int, int, int]:
+    value = path.stat(follow_symlinks=False)
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
 
 
 def _is_network_path(path: Path) -> bool:
