@@ -431,3 +431,19 @@ def test_issuance_rolls_back_approval_when_audit_fails(tmp_path: Path) -> None:
         issue_approval(repository, binding)
 
     assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+
+
+def test_legacy_issuance_cannot_return_a_second_plaintext_token(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding(
+        "app-1", "run-1", "documents", 0, "documents-sha256", "approve"
+    )
+    approval_id, token = issue_approval(repository, binding)
+
+    with pytest.raises(ApprovalError, match="plaintext token"):
+        issue_approval(repository, binding)
+
+    assert token
+    assert repository.connection.execute(
+        "SELECT approval_id FROM approvals"
+    ).fetchone()["approval_id"] == approval_id

@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -193,6 +193,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             (3,),
         )
     _initialize_v4(connection)
+    _initialize_v5(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -222,6 +223,41 @@ def _initialize_v4(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (4,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _initialize_v5(connection: sqlite3.Connection) -> None:
+    """Add revocation state and one-live-approval uniqueness atomically."""
+
+    try:
+        connection.execute("BEGIN")
+        approval_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(approvals)")
+        }
+        if "revoked_at" not in approval_columns:
+            connection.execute("ALTER TABLE approvals ADD COLUMN revoked_at TEXT")
+        if "revocation_reason" not in approval_columns:
+            connection.execute(
+                "ALTER TABLE approvals ADD COLUMN revocation_reason TEXT"
+            )
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS approvals_one_live_per_binding_decision
+            ON approvals (
+                application_id, run_id, stage, artifact_version, binding_sha256,
+                approved_decision
+            )
+            WHERE consumed_at IS NULL AND revoked_at IS NULL
+            """
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (5,),
         )
         connection.commit()
     except BaseException:

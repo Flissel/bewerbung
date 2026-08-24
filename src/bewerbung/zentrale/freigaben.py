@@ -72,61 +72,12 @@ def current_binding_exists_sql(
 def issue_approval(
     repository: ZentraleRepository, binding: ApprovalBinding
 ) -> tuple[str, str]:
-    allowed_decisions = _COMMAND_TYPES.get(binding.stage)
-    if allowed_decisions is None or binding.decision not in allowed_decisions:
-        raise ApprovalError("Approval decision is not allowed for this stage")
-    approval_id = secrets.token_urlsafe(32)
-    token = secrets.token_urlsafe(32)
-    created_at = _utc_now()
-    with repository.connection:
-        current_binding = repository.connection.execute(
-            f"""
-            SELECT 1
-            WHERE {current_binding_exists_sql('?', '?', '?', '?')}
-            """,
-            (
-                binding.application_id,
-                binding.run_id,
-                binding.artifact_version,
-                binding.binding_sha256,
-            ),
-        ).fetchone()
-        if current_binding is None:
-            raise ApprovalError("Approval requires the current persisted binding")
-        repository.connection.execute(
-            """
-            INSERT INTO approvals (
-                approval_id, application_id, run_id, stage, artifact_version,
-                binding_sha256, token_sha256, created_at, approved_decision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                approval_id,
-                binding.application_id,
-                binding.run_id,
-                binding.stage,
-                binding.artifact_version,
-                binding.binding_sha256,
-                _token_digest(token),
-                created_at,
-                binding.decision,
-            ),
-        )
-        repository._insert_event(
-            binding.application_id,
-            binding.run_id,
-            "approval.issued",
-            "control-plane",
-            {
-                "approval_id": approval_id,
-                "stage": binding.stage,
-                "artifact_version": binding.artifact_version,
-                "binding_sha256": binding.binding_sha256,
-                "decision": binding.decision,
-            },
-            created_at,
-        )
-    return approval_id, token
+    from bewerbung.control.approvals import ensure_current_approval
+
+    envelope = ensure_current_approval(repository, binding)
+    if envelope.token is None:
+        raise ApprovalError("Current approval exists; plaintext token is unavailable")
+    return envelope.approval_id, envelope.token
 
 
 def consume_approval(
@@ -140,7 +91,11 @@ def consume_approval(
         row = repository.connection.execute(
             "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
         ).fetchone()
-        if row is None or row["consumed_at"] is not None:
+        if (
+            row is None
+            or row["consumed_at"] is not None
+            or row["revoked_at"] is not None
+        ):
             raise ApprovalError("Approval is missing or has already been consumed")
         stored_binding = ApprovalBinding(
             row["application_id"],
@@ -175,6 +130,7 @@ def consume_approval(
             UPDATE approvals SET decision = ?, consumed_at = ?
             WHERE approval_id = ?
               AND consumed_at IS NULL
+              AND revoked_at IS NULL
               AND approved_decision = ?
               AND EXISTS (
                   SELECT 1 FROM applications
