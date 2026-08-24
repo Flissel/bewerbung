@@ -5,6 +5,17 @@ from pathlib import Path
 
 SCHEMA_VERSION = 5
 
+_LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
+_LIVE_APPROVAL_INDEX_COLUMNS = (
+    "application_id",
+    "run_id",
+    "stage",
+    "artifact_version",
+    "binding_sha256",
+    "approved_decision",
+)
+_LIVE_APPROVAL_INDEX_PREDICATE = "WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL"
+
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -244,16 +255,23 @@ def _initialize_v5(connection: sqlite3.Connection) -> None:
             connection.execute(
                 "ALTER TABLE approvals ADD COLUMN revocation_reason TEXT"
             )
-        connection.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS approvals_one_live_per_binding_decision
-            ON approvals (
-                application_id, run_id, stage, artifact_version, binding_sha256,
-                approved_decision
+        if _has_live_approval_binding_with_null(connection):
+            raise sqlite3.IntegrityError(
+                "live approval binding contains NULL unique key value"
             )
-            WHERE consumed_at IS NULL AND revoked_at IS NULL
-            """
-        )
+        if not _has_exact_live_approval_index(connection):
+            if _schema_object_exists(connection, _LIVE_APPROVAL_INDEX):
+                connection.execute(f"DROP INDEX {_LIVE_APPROVAL_INDEX}")
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX approvals_one_live_per_binding_decision
+                ON approvals (
+                    application_id, run_id, stage, artifact_version, binding_sha256,
+                    approved_decision
+                )
+                WHERE consumed_at IS NULL AND revoked_at IS NULL
+                """
+            )
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
@@ -273,3 +291,59 @@ def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _has_live_approval_binding_with_null(connection: sqlite3.Connection) -> bool:
+    return connection.execute(
+        """
+        SELECT 1 FROM approvals
+        WHERE consumed_at IS NULL AND revoked_at IS NULL
+          AND (
+                application_id IS NULL
+             OR run_id IS NULL
+             OR stage IS NULL
+             OR artifact_version IS NULL
+             OR binding_sha256 IS NULL
+             OR approved_decision IS NULL
+          )
+        LIMIT 1
+        """
+    ).fetchone() is not None
+
+
+def _has_exact_live_approval_index(connection: sqlite3.Connection) -> bool:
+    index = next(
+        (
+            row
+            for row in connection.execute("PRAGMA index_list(approvals)")
+            if row["name"] == _LIVE_APPROVAL_INDEX
+        ),
+        None,
+    )
+    if index is None or index["unique"] != 1 or index["partial"] != 1:
+        return False
+    columns = tuple(
+        row["name"]
+        for row in sorted(
+            connection.execute(f"PRAGMA index_info({_LIVE_APPROVAL_INDEX})"),
+            key=lambda row: row["seqno"],
+        )
+    )
+    if columns != _LIVE_APPROVAL_INDEX_COLUMNS:
+        return False
+    sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (_LIVE_APPROVAL_INDEX,),
+    ).fetchone()
+    return (
+        sql is not None
+        and "".join(sql["sql"].split()).upper().endswith(
+            _LIVE_APPROVAL_INDEX_PREDICATE
+        )
+    )
+
+
+def _schema_object_exists(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = ?", (name,)
+    ).fetchone() is not None

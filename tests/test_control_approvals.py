@@ -189,6 +189,179 @@ def test_issuance_audit_failure_rolls_back_rotation_and_insert(tmp_path: Path) -
     assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize(
+    ('current_binding', 'application_update'),
+    [
+        (documents_binding(run_id='run-2'), ('run-2', 0)),
+        (documents_binding(version=1), ('run-1', 1)),
+        (documents_binding(digest='replacement-sha256'), ('run-1', 0)),
+    ],
+)
+def test_binding_rotation_revokes_each_independent_stale_binding_mismatch(
+    tmp_path: Path,
+    current_binding: ApprovalBinding,
+    application_update: tuple[str, int],
+) -> None:
+    repository = ready_repository(tmp_path / 'zentrale.sqlite3')
+    old = ensure_current_approval(repository, documents_binding())
+    repository.connection.execute(
+        'UPDATE applications SET run_id = ?, artifact_version = ? WHERE application_id = ?',
+        (*application_update, 'app-1'),
+    )
+    persist_binding(
+        repository,
+        version=current_binding.artifact_version,
+        digest=current_binding.binding_sha256,
+    )
+
+    current = ensure_current_approval(repository, current_binding)
+
+    assert repository.connection.execute(
+        'SELECT revoked_at FROM approvals WHERE approval_id = ?', (old.approval_id,)
+    ).fetchone()['revoked_at'] is not None
+    assert repository.connection.execute(
+        """
+        SELECT COUNT(*) FROM approvals
+        WHERE application_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
+          AND (
+                run_id IS NOT ?
+             OR artifact_version IS NOT ?
+             OR binding_sha256 IS NOT ?
+          )
+        """,
+        (
+            current.application_id, current.run_id, current.artifact_version,
+            current.binding_sha256,
+        ),
+    ).fetchone()[0] == 0
+
+
+def test_binding_rotation_revokes_null_legacy_binding_mismatch(tmp_path: Path) -> None:
+    repository = ready_repository(tmp_path / 'zentrale.sqlite3')
+    old = ensure_current_approval(repository, documents_binding())
+    repository.connection.execute('DROP INDEX approvals_one_live_per_binding_decision')
+    repository.connection.execute('ALTER TABLE approvals RENAME TO approvals_strict')
+    repository.connection.execute(
+        """
+        CREATE TABLE approvals (
+            approval_id TEXT PRIMARY KEY,
+            application_id TEXT,
+            run_id TEXT,
+            stage TEXT,
+            artifact_version INTEGER,
+            binding_sha256 TEXT,
+            token_sha256 TEXT,
+            decision TEXT,
+            created_at TEXT,
+            consumed_at TEXT,
+            approved_decision TEXT,
+            revoked_at TEXT,
+            revocation_reason TEXT
+        )
+        """
+    )
+    repository.connection.execute(
+        'INSERT INTO approvals SELECT * FROM approvals_strict'
+    )
+    repository.connection.execute('DROP TABLE approvals_strict')
+    repository.connection.execute(
+        """
+        CREATE UNIQUE INDEX approvals_one_live_per_binding_decision
+        ON approvals (
+            application_id, run_id, stage, artifact_version, binding_sha256,
+            approved_decision
+        )
+        WHERE consumed_at IS NULL AND revoked_at IS NULL
+        """
+    )
+    repository.connection.execute(
+        'UPDATE approvals SET binding_sha256 = NULL WHERE approval_id = ?',
+        (old.approval_id,),
+    )
+    repository.connection.commit()
+
+    current = ensure_current_approval(repository, documents_binding())
+
+    assert current.approval_id != old.approval_id
+    assert repository.connection.execute(
+        'SELECT revoked_at FROM approvals WHERE approval_id = ?', (old.approval_id,)
+    ).fetchone()['revoked_at'] is not None
+    assert repository.connection.execute(
+        """
+        SELECT COUNT(*) FROM approvals
+        WHERE application_id = 'app-1' AND consumed_at IS NULL AND revoked_at IS NULL
+          AND binding_sha256 IS NULL
+        """
+    ).fetchone()[0] == 0
+
+
+def test_rotation_appends_one_closed_audit_event_when_current_approval_exists(
+    tmp_path: Path,
+) -> None:
+    repository = ready_repository(tmp_path / 'zentrale.sqlite3')
+    current = ensure_current_approval(repository, documents_binding())
+    repository.connection.execute(
+        """
+        INSERT INTO approvals (
+            approval_id, application_id, run_id, stage, artifact_version,
+            binding_sha256, token_sha256, created_at, approved_decision
+        ) VALUES (?, 'app-1', 'run-stale', 'send', 0, 'documents-sha256', ?, ?, 'approve')
+        """,
+        ('approval-stale', 'test-only-digest', '2026-08-17T10:01:00+00:00'),
+    )
+    repository.connection.commit()
+
+    returned = ensure_current_approval(repository, documents_binding())
+
+    events = [
+        event for event in repository.list_events('app-1')
+        if event.event_type in {'approval.issued', 'approval.revoked'}
+    ]
+    revoked = [event for event in events if event.event_type == 'approval.revoked']
+    assert returned.approval_id == current.approval_id
+    assert [event.event_type for event in events].count('approval.issued') == 1
+    assert len(revoked) == 1
+    assert revoked[0].payload == {
+        'approval_id': 'approval-stale',
+        'stage': 'send',
+        'artifact_version': 0,
+        'reason': 'binding_changed',
+    }
+
+
+def test_revocation_audit_failure_rolls_back_rotation_and_issuance(
+    tmp_path: Path,
+) -> None:
+    repository = ready_repository(tmp_path / 'zentrale.sqlite3')
+    old = ensure_current_approval(repository, documents_binding())
+    repository.connection.execute(
+        "UPDATE applications SET artifact_version = 1 WHERE application_id = 'app-1'"
+    )
+    persist_binding(repository, version=1, digest='replacement-sha256')
+    repository.connection.execute(
+        """
+        CREATE TRIGGER reject_revoked_approval_event
+        BEFORE INSERT ON events
+        WHEN NEW.event_type = 'approval.revoked'
+        BEGIN
+            SELECT RAISE(ABORT, 'revocation audit rejected');
+        END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match='revocation audit rejected'):
+        ensure_current_approval(
+            repository, documents_binding(version=1, digest='replacement-sha256')
+        )
+
+    row = repository.connection.execute(
+        'SELECT revoked_at, revocation_reason FROM approvals WHERE approval_id = ?',
+        (old.approval_id,),
+    ).fetchone()
+    assert tuple(row) == (None, None)
+    assert repository.connection.execute('SELECT COUNT(*) FROM approvals').fetchone()[0] == 1
+
+
 def test_revoked_consumed_and_replayed_tokens_never_enqueue_commands(tmp_path: Path) -> None:
     repository = ready_repository(tmp_path / "zentrale.sqlite3")
     old_binding = documents_binding()

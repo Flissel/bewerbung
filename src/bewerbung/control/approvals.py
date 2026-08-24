@@ -45,6 +45,26 @@ def ensure_current_approval(
         repository.connection.execute("BEGIN IMMEDIATE")
         _require_current_binding(repository, binding)
         created_at = _utc_now()
+        stale_approvals = repository.connection.execute(
+            """
+            SELECT approval_id, stage, artifact_version
+            FROM approvals
+            WHERE application_id = ?
+              AND consumed_at IS NULL
+              AND revoked_at IS NULL
+              AND (
+                    run_id IS NOT ?
+                 OR artifact_version IS NOT ?
+                 OR binding_sha256 IS NOT ?
+              )
+            """,
+            (
+                binding.application_id,
+                binding.run_id,
+                binding.artifact_version,
+                binding.binding_sha256,
+            ),
+        ).fetchall()
         repository.connection.execute(
             """
             UPDATE approvals
@@ -53,9 +73,9 @@ def ensure_current_approval(
               AND consumed_at IS NULL
               AND revoked_at IS NULL
               AND (
-                    run_id != ?
-                 OR artifact_version != ?
-                 OR binding_sha256 != ?
+                    run_id IS NOT ?
+                 OR artifact_version IS NOT ?
+                 OR binding_sha256 IS NOT ?
               )
             """,
             (
@@ -66,6 +86,20 @@ def ensure_current_approval(
                 binding.binding_sha256,
             ),
         )
+        for approval in stale_approvals:
+            repository._insert_event(
+                binding.application_id,
+                binding.run_id,
+                "approval.revoked",
+                "control-plane",
+                {
+                    "approval_id": approval["approval_id"],
+                    "stage": approval["stage"],
+                    "artifact_version": approval["artifact_version"],
+                    "reason": "binding_changed",
+                },
+                created_at,
+            )
         existing = repository.connection.execute(
             """
             SELECT approval_id, application_id, run_id, stage, artifact_version,

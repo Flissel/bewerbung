@@ -417,3 +417,175 @@ def test_v5_migration_fails_closed_when_live_duplicates_exist(tmp_path: Path) ->
         'SELECT 1 FROM schema_migrations WHERE version = 5'
     ).fetchone() is None
     assert connection.execute('SELECT COUNT(*) FROM approvals').fetchone()[0] == 2
+
+
+def test_v5_migration_rejects_named_wrong_index_with_live_duplicates(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute('DROP INDEX approvals_one_live_per_binding_decision')
+    connection.execute('ALTER TABLE approvals DROP COLUMN revocation_reason')
+    connection.execute('ALTER TABLE approvals DROP COLUMN revoked_at')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 5')
+    connection.execute(
+        'CREATE INDEX approvals_one_live_per_binding_decision ON approvals(application_id)'
+    )
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ('app-1', 'job-1', 'Acme', 'Engineer', 'portal', 'neu', 'run-1', 0,
+         '2026-08-17T00:00:00+00:00', '2026-08-17T00:00:00+00:00'),
+    )
+    connection.executemany(
+        """
+        INSERT INTO approvals (
+            approval_id, application_id, run_id, stage, artifact_version,
+            binding_sha256, token_sha256, approved_decision, created_at
+        ) VALUES (?, 'app-1', 'run-1', 'documents', 0, 'binding', ?, 'approve', ?)
+        """,
+        [('approval-1', 'digest-1', '2026-08-17T00:00:00+00:00'),
+         ('approval-2', 'digest-2', '2026-08-17T00:00:01+00:00')],
+    )
+    connection.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match='UNIQUE'):
+        initialize_schema(connection)
+
+    assert connection.execute(
+        'SELECT 1 FROM schema_migrations WHERE version = 5'
+    ).fetchone() is None
+    assert connection.execute('SELECT COUNT(*) FROM approvals').fetchone()[0] == 2
+
+
+def test_v5_migration_replaces_wrong_named_index_once_and_keeps_exact_index(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute('DROP INDEX approvals_one_live_per_binding_decision')
+    connection.execute('ALTER TABLE approvals DROP COLUMN revocation_reason')
+    connection.execute('ALTER TABLE approvals DROP COLUMN revoked_at')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 5')
+    connection.execute(
+        'CREATE UNIQUE INDEX approvals_one_live_per_binding_decision '
+        'ON approvals(application_id, run_id) WHERE consumed_at IS NULL'
+    )
+    connection.commit()
+
+    initialize_schema(connection)
+
+    index = connection.execute(
+        """
+        SELECT sql, rootpage FROM sqlite_master
+        WHERE type = 'index' AND name = 'approvals_one_live_per_binding_decision'
+        """
+    ).fetchone()
+    columns = [
+        row['name']
+        for row in connection.execute(
+            'PRAGMA index_info(approvals_one_live_per_binding_decision)'
+        )
+    ]
+    listed = connection.execute(
+        'PRAGMA index_list(approvals)'
+    ).fetchall()
+    properties = next(
+        row
+        for row in listed
+        if row['name'] == 'approvals_one_live_per_binding_decision'
+    )
+    assert properties['unique'] == 1
+    assert properties['partial'] == 1
+    assert columns == [
+        'application_id', 'run_id', 'stage', 'artifact_version',
+        'binding_sha256', 'approved_decision',
+    ]
+    assert ''.join(index['sql'].split()).upper().endswith(
+        'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL'
+    )
+
+    rootpage = index['rootpage']
+    initialize_schema(connection)
+    assert connection.execute(
+        """
+        SELECT rootpage FROM sqlite_master
+        WHERE type = 'index' AND name = 'approvals_one_live_per_binding_decision'
+        """
+    ).fetchone()['rootpage'] == rootpage
+
+
+@pytest.mark.parametrize(
+    'nullable_column',
+    [
+        'application_id', 'run_id', 'stage', 'artifact_version',
+        'binding_sha256', 'approved_decision',
+    ],
+)
+def test_v5_migration_rejects_live_legacy_approval_with_null_binding_key(
+    tmp_path: Path, nullable_column: str,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute('DROP INDEX approvals_one_live_per_binding_decision')
+    connection.execute('ALTER TABLE approvals DROP COLUMN revocation_reason')
+    connection.execute('ALTER TABLE approvals DROP COLUMN revoked_at')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 5')
+    connection.execute('DROP TRIGGER approvals_require_approved_decision')
+    connection.execute('DROP TABLE approvals')
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ('app-1', 'job-1', 'Acme', 'Engineer', 'portal', 'neu', 'run-1', 0,
+         '2026-08-17T00:00:00+00:00', '2026-08-17T00:00:00+00:00'),
+    )
+    connection.execute(
+        """
+        CREATE TABLE approvals (
+            approval_id TEXT PRIMARY KEY,
+            application_id TEXT REFERENCES applications(application_id),
+            run_id TEXT,
+            stage TEXT,
+            artifact_version INTEGER,
+            binding_sha256 TEXT,
+            token_sha256 TEXT,
+            decision TEXT,
+            created_at TEXT,
+            consumed_at TEXT,
+            approved_decision TEXT
+        )
+        """
+    )
+    values = {
+        'approval_id': 'approval-legacy',
+        'application_id': None if nullable_column == 'application_id' else 'app-1',
+        'run_id': None if nullable_column == 'run_id' else 'run-1',
+        'stage': None if nullable_column == 'stage' else 'documents',
+        'artifact_version': None if nullable_column == 'artifact_version' else 0,
+        'binding_sha256': None if nullable_column == 'binding_sha256' else 'binding',
+        'approved_decision': (
+            None if nullable_column == 'approved_decision' else 'approve'
+        ),
+    }
+    connection.execute(
+        """
+        INSERT INTO approvals (
+            approval_id, application_id, run_id, stage, artifact_version,
+            binding_sha256, token_sha256, decision, created_at, consumed_at,
+            approved_decision
+        ) VALUES (?, ?, ?, ?, ?, ?, 'digest', NULL, ?, NULL, ?)
+        """,
+        (
+            values['approval_id'], values['application_id'], values['run_id'],
+            values['stage'], values['artifact_version'], values['binding_sha256'],
+            '2026-08-17T00:00:00+00:00', values['approved_decision'],
+        ),
+    )
+    connection.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match='NULL'):
+        initialize_schema(connection)
+
+    columns = {row['name'] for row in connection.execute('PRAGMA table_info(approvals)')}
+    assert {'revoked_at', 'revocation_reason'}.isdisjoint(columns)
+    assert connection.execute(
+        'SELECT 1 FROM schema_migrations WHERE version = 5'
+    ).fetchone() is None
