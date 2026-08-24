@@ -1,8 +1,12 @@
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, BrokenBarrierError
 
 import pytest
 
+from bewerbung.zentrale import schema
+from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.schema import SCHEMA_VERSION, initialize_schema, open_database
 
 
@@ -512,6 +516,138 @@ def test_v5_migration_replaces_wrong_named_index_once_and_keeps_exact_index(
         WHERE type = 'index' AND name = 'approvals_one_live_per_binding_decision'
         """
     ).fetchone()['rootpage'] == rootpage
+
+
+def test_v5_migration_rebuilds_comment_spoofed_live_approval_index(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute('DROP INDEX approvals_one_live_per_binding_decision')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 5')
+    connection.execute(
+        """
+        CREATE UNIQUE INDEX approvals_one_live_per_binding_decision
+        ON approvals (
+            application_id, run_id, stage, artifact_version, binding_sha256,
+            approved_decision
+        )
+        WHERE consumed_at IS NULL AND revoked_at IS NOT NULL
+        -- WHERE consumed_at IS NULL AND revoked_at IS NULL
+        """
+    )
+    connection.commit()
+
+    initialize_schema(connection)
+
+    index = connection.execute(
+        """
+        SELECT sql FROM sqlite_master
+        WHERE type = 'index' AND name = 'approvals_one_live_per_binding_decision'
+        """
+    ).fetchone()
+    assert index is not None
+    assert ''.join(index['sql'].split()).upper() == (
+        'CREATEUNIQUEINDEXAPPROVALS_ONE_LIVE_PER_BINDING_DECISION'
+        'ONAPPROVALS(APPLICATION_ID,RUN_ID,STAGE,ARTIFACT_VERSION,'
+        'BINDING_SHA256,APPROVED_DECISION)'
+        'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL'
+    )
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            'app-1', 'job-1', 'Acme', 'Engineer', 'portal', 'neu', 'run-1', 0,
+            '2026-08-17T00:00:00+00:00', '2026-08-17T00:00:00+00:00',
+        ),
+    )
+    for stage in ('documents', 'send'):
+        connection.execute(
+            """
+            INSERT INTO approvals (
+                approval_id, application_id, run_id, stage, artifact_version,
+                binding_sha256, token_sha256, approved_decision, created_at
+            ) VALUES (?, 'app-1', 'run-1', ?, 0, 'binding', ?, 'approve', ?)
+            """,
+            (
+                f'approval-{stage}-1', stage, f'digest-{stage}-1',
+                '2026-08-17T00:00:00+00:00',
+            ),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match='UNIQUE'):
+            connection.execute(
+                """
+                INSERT INTO approvals (
+                    approval_id, application_id, run_id, stage, artifact_version,
+                    binding_sha256, token_sha256, approved_decision, created_at
+                ) VALUES (?, 'app-1', 'run-1', ?, 0, 'binding', ?, 'approve', ?)
+                """,
+                (
+                    f'approval-{stage}-2', stage, f'digest-{stage}-2',
+                    '2026-08-17T00:00:01+00:00',
+                ),
+            )
+
+
+def test_concurrent_repository_open_upgrades_v3_without_locking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_connect = sqlite3.connect
+    for iteration in range(20):
+        database = tmp_path / f"zentrale-{iteration}.sqlite3"
+        setup = open_database(database)
+        initialize_schema(setup)
+        setup.execute('DROP INDEX approvals_one_live_per_binding_decision')
+        setup.execute('ALTER TABLE approvals DROP COLUMN revocation_reason')
+        setup.execute('ALTER TABLE approvals DROP COLUMN revoked_at')
+        setup.execute('ALTER TABLE commands DROP COLUMN last_error_code')
+        setup.execute('ALTER TABLE commands DROP COLUMN result_code')
+        setup.execute('ALTER TABLE commands DROP COLUMN attempt_count')
+        setup.execute('ALTER TABLE commands DROP COLUMN lease_until')
+        setup.execute('ALTER TABLE commands DROP COLUMN claimed_at')
+        setup.execute('ALTER TABLE commands DROP COLUMN claimed_by')
+        setup.execute('DROP TABLE effects')
+        setup.execute('DROP TABLE workflow_checkpoints')
+        setup.execute('DELETE FROM schema_migrations WHERE version IN (4, 5)')
+        setup.commit()
+        setup.close()
+        start = Barrier(2)
+        catalog_read = Barrier(2)
+
+        class CatalogBarrierConnection(sqlite3.Connection):
+            def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+                cursor = super().execute(sql, *args, **kwargs)
+                if sql == 'PRAGMA table_info(commands)':
+                    try:
+                        catalog_read.wait(timeout=0.1)
+                    except BrokenBarrierError:
+                        pass
+                return cursor
+
+        def connect_with_catalog_barrier(
+            *args: object, **kwargs: object,
+        ) -> sqlite3.Connection:
+            return original_connect(
+                *args, factory=CatalogBarrierConnection, **kwargs,
+            )
+
+        def open_from_separate_connection() -> int:
+            start.wait()
+            repository = ZentraleRepository.open(database)
+            try:
+                return repository.connection.execute(
+                    'SELECT COUNT(*) FROM schema_migrations'
+                ).fetchone()[0]
+            finally:
+                repository.connection.close()
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(schema.sqlite3, 'connect', connect_with_catalog_barrier)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                versions = list(
+                    executor.map(lambda _unused: open_from_separate_connection(), range(2))
+                )
+
+        assert versions == [5, 5]
 
 
 @pytest.mark.parametrize(

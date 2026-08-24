@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -87,6 +88,11 @@ def test_equivalent_ensure_reuses_metadata_and_returns_token_only_once(
         repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
         == 1
     )
+    assert [
+        event.event_type
+        for event in repository.list_events("app-1")
+        if event.event_type == "approval.revoked"
+    ] == []
 
 
 def test_racing_real_connections_issue_one_live_approval_and_one_token(
@@ -96,10 +102,12 @@ def test_racing_real_connections_issue_one_live_approval_and_one_token(
     repository = ready_repository(database)
     repository.connection.close()
     binding = documents_binding()
+    start = Barrier(2)
 
     def ensure_from_separate_connection() -> ApprovalEnvelope:
         local_repository = ZentraleRepository.open(database)
         try:
+            start.wait()
             return ensure_current_approval(local_repository, binding)
         finally:
             local_repository.connection.close()

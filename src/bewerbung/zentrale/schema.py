@@ -6,15 +6,17 @@ from pathlib import Path
 SCHEMA_VERSION = 5
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
-_LIVE_APPROVAL_INDEX_COLUMNS = (
-    "application_id",
-    "run_id",
-    "stage",
-    "artifact_version",
-    "binding_sha256",
-    "approved_decision",
+_LIVE_APPROVAL_INDEX_SQL = """
+CREATE UNIQUE INDEX approvals_one_live_per_binding_decision
+ON approvals (
+    application_id, run_id, stage, artifact_version, binding_sha256,
+    approved_decision
 )
-_LIVE_APPROVAL_INDEX_PREDICATE = "WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL"
+WHERE consumed_at IS NULL AND revoked_at IS NULL
+"""
+_LIVE_APPROVAL_INDEX_NORMALIZED_SQL = "".join(
+    _LIVE_APPROVAL_INDEX_SQL.split()
+).upper()
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -217,7 +219,7 @@ def _initialize_v4(connection: sqlite3.Connection) -> None:
         ("last_error_code", "TEXT"),
     )
     try:
-        connection.execute("BEGIN")
+        connection.execute("BEGIN IMMEDIATE")
         command_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(commands)")
         }
@@ -245,7 +247,7 @@ def _initialize_v5(connection: sqlite3.Connection) -> None:
     """Add revocation state and one-live-approval uniqueness atomically."""
 
     try:
-        connection.execute("BEGIN")
+        connection.execute("BEGIN IMMEDIATE")
         approval_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(approvals)")
         }
@@ -262,16 +264,7 @@ def _initialize_v5(connection: sqlite3.Connection) -> None:
         if not _has_exact_live_approval_index(connection):
             if _schema_object_exists(connection, _LIVE_APPROVAL_INDEX):
                 connection.execute(f"DROP INDEX {_LIVE_APPROVAL_INDEX}")
-            connection.execute(
-                """
-                CREATE UNIQUE INDEX approvals_one_live_per_binding_decision
-                ON approvals (
-                    application_id, run_id, stage, artifact_version, binding_sha256,
-                    approved_decision
-                )
-                WHERE consumed_at IS NULL AND revoked_at IS NULL
-                """
-            )
+            connection.execute(_LIVE_APPROVAL_INDEX_SQL)
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
@@ -312,34 +305,14 @@ def _has_live_approval_binding_with_null(connection: sqlite3.Connection) -> bool
 
 
 def _has_exact_live_approval_index(connection: sqlite3.Connection) -> bool:
-    index = next(
-        (
-            row
-            for row in connection.execute("PRAGMA index_list(approvals)")
-            if row["name"] == _LIVE_APPROVAL_INDEX
-        ),
-        None,
-    )
-    if index is None or index["unique"] != 1 or index["partial"] != 1:
-        return False
-    columns = tuple(
-        row["name"]
-        for row in sorted(
-            connection.execute(f"PRAGMA index_info({_LIVE_APPROVAL_INDEX})"),
-            key=lambda row: row["seqno"],
-        )
-    )
-    if columns != _LIVE_APPROVAL_INDEX_COLUMNS:
-        return False
     sql = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
         (_LIVE_APPROVAL_INDEX,),
     ).fetchone()
     return (
         sql is not None
-        and "".join(sql["sql"].split()).upper().endswith(
-            _LIVE_APPROVAL_INDEX_PREDICATE
-        )
+        and "".join(sql["sql"].split()).upper()
+        == _LIVE_APPROVAL_INDEX_NORMALIZED_SQL
     )
 
 
