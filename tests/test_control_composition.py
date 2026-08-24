@@ -63,6 +63,25 @@ class CloseFailingClient(CloseTrackingClient):
         raise self.failure
 
 
+class AwaitableCloseTrackingClient(CloseTrackingClient):
+    def __await__(self) -> object:
+        yield
+        return self
+
+
+class CloseBarrierClient(CloseTrackingClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = asyncio.Event()
+        self.release_close = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.close_started.set()
+        await self.release_close.wait()
+        await super().close()
+
+
 class AwaitableFactoryProduct:
     def __await__(self) -> object:
         yield
@@ -226,6 +245,42 @@ def test_runtime_config_rejects_invalid_model_settings_without_secret_leakage(
     ],
 )
 def test_runtime_config_rejects_unsafe_output_roots_without_secret_leakage(
+    output_root: str,
+) -> None:
+    with pytest.raises(RuntimeConfigurationError) as raised:
+        _config(BEWERBUNG_OUTPUT_ROOT=output_root)
+
+    _assert_closed(raised.value, API_KEY_SECRET)
+
+
+@pytest.mark.parametrize(
+    "output_root",
+    [f"nested/{chr(codepoint)}control" for codepoint in range(1, 32)],
+    ids=[f"control-u{codepoint:04x}" for codepoint in range(1, 32)],
+)
+def test_runtime_config_rejects_every_windows_control_character(
+    output_root: str,
+) -> None:
+    with pytest.raises(RuntimeConfigurationError) as raised:
+        _config(BEWERBUNG_OUTPUT_ROOT=output_root)
+
+    _assert_closed(raised.value, API_KEY_SECRET)
+
+
+@pytest.mark.parametrize(
+    "output_root",
+    [
+        variant
+        for device in ("COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³")
+        for variant in (device, f"{device}.log", f"nested/{device}")
+    ],
+    ids=[
+        variant_id
+        for device_id in ("com1", "com2", "com3", "lpt1", "lpt2", "lpt3")
+        for variant_id in (device_id, f"{device_id}-extension", f"nested-{device_id}")
+    ],
+)
+def test_runtime_config_rejects_windows_superscript_device_components(
     output_root: str,
 ) -> None:
     with pytest.raises(RuntimeConfigurationError) as raised:
@@ -584,11 +639,14 @@ async def test_construction_failure_suppresses_any_cleanup_failure(
 
 
 @pytest.mark.anyio
-async def test_normal_exit_close_cancellation_is_sanitized_without_exception_chain(
+async def test_client_originated_normal_exit_cancellation_is_closed_without_exception_chain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("BEWERBUNG_MODEL_API_KEY", ACTION_TIME_KEY)
     client = CloseFailingClient(asyncio.CancelledError(CLIENT_CLOSE_SECRET))
+    task = asyncio.current_task()
+    assert task is not None
+    assert task.cancelling() == 0
 
     with pytest.raises(RuntimeConfigurationError) as raised:
         async with build_processing_service(
@@ -600,6 +658,37 @@ async def test_normal_exit_close_cancellation_is_sanitized_without_exception_cha
             pass
 
     _assert_closed(raised.value, CLIENT_CLOSE_SECRET)
+    assert client.close_calls == 1
+    assert task.cancelling() == 0
+
+
+@pytest.mark.anyio
+async def test_external_normal_exit_cancellation_propagates_sanitized_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BEWERBUNG_MODEL_API_KEY", ACTION_TIME_KEY)
+    client = CloseBarrierClient()
+
+    async def exit_context() -> None:
+        async with build_processing_service(
+            _config(BEWERBUNG_MODEL_API_KEY=ACTION_TIME_KEY),
+            NeverCloseRepository(),
+            NeverCloseSecondBrain(),
+            RecordingFactory(client),
+        ):
+            pass
+
+    task = asyncio.create_task(exit_context())
+    await client.close_started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await task
+
+    assert raised.value.args == ()
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert task.cancelling() > 0
     assert client.close_calls == 1
 
 
@@ -664,6 +753,29 @@ async def test_composition_rejects_and_closes_coroutine_factory_product(
 
     _assert_closed(raised.value, ACTION_TIME_KEY)
     assert product.cr_frame is None
+
+
+@pytest.mark.anyio
+async def test_composition_rejects_and_closes_awaitable_real_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BEWERBUNG_MODEL_API_KEY", ACTION_TIME_KEY)
+    client = AwaitableCloseTrackingClient()
+
+    def factory(*, provider: str, model: str, api_key: str) -> ChatCompletionClient:
+        return client
+
+    with pytest.raises(RuntimeConfigurationError) as raised:
+        async with build_processing_service(
+            _config(BEWERBUNG_MODEL_API_KEY=ACTION_TIME_KEY),
+            NeverCloseRepository(),
+            NeverCloseSecondBrain(),
+            factory,
+        ):
+            raise AssertionError("context must not be entered")
+
+    _assert_closed(raised.value, ACTION_TIME_KEY)
+    assert client.close_calls == 1
 
 
 @pytest.mark.anyio

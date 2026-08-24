@@ -52,6 +52,8 @@ _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
         "NUL",
         *(f"COM{number}" for number in range(1, 10)),
         *(f"LPT{number}" for number in range(1, 10)),
+        *(f"COM{superscript}" for superscript in "¹²³"),
+        *(f"LPT{superscript}" for superscript in "¹²³"),
     }
 )
 _WINDOWS_FORBIDDEN_COMPONENT_CHARACTERS = frozenset('<>:"|?*')
@@ -147,8 +149,12 @@ async def build_processing_service(
     except Exception:
         _raise_configuration_error()
 
+    if inspect.isawaitable(factory_product):
+        await _discard_invalid_factory_product(factory_product)
+        _raise_configuration_error()
+
     if not isinstance(factory_product, ChatCompletionClient):
-        _discard_invalid_factory_product(factory_product)
+        await _discard_invalid_factory_product(factory_product)
         _raise_configuration_error()
 
     client = factory_product
@@ -177,6 +183,11 @@ async def build_processing_service(
     else:
         try:
             await client.close()
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling() > 0:
+                _raise_sanitized_cancellation()
+            _raise_configuration_error()
         except BaseException:
             _raise_configuration_error()
 
@@ -279,8 +290,10 @@ def _require_no_endpoint_overrides(environ: Mapping[str, str]) -> None:
         _raise_configuration_error()
 
 
-def _discard_invalid_factory_product(factory_product: object) -> None:
-    if inspect.iscoroutine(factory_product):
+async def _discard_invalid_factory_product(factory_product: object) -> None:
+    if isinstance(factory_product, ChatCompletionClient):
+        await _close_after_construction_failure(factory_product)
+    elif inspect.iscoroutine(factory_product):
         try:
             factory_product.close()
         except BaseException:
@@ -316,6 +329,7 @@ def _require_safe_output_root(output_root: object) -> None:
         device_name = normalized_part.split(".", maxsplit=1)[0].rstrip(" ").upper()
         if (
             normalized_part != part
+            or any("\x01" <= character <= "\x1f" for character in part)
             or any(character in _WINDOWS_FORBIDDEN_COMPONENT_CHARACTERS for character in part)
             or device_name in _WINDOWS_RESERVED_DEVICE_NAMES
         ):
