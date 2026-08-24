@@ -567,6 +567,64 @@ def test_null_command_id_is_terminalized_by_row_identity_before_next_valid_comma
     )
 
 
+@pytest.mark.parametrize("prefix", ("-", "_"))
+def test_stored_command_id_with_generator_prefix_is_claimable(
+    tmp_path: Path, prefix: str
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    original_id = _prepare_command(repository)
+    command_id = f"{prefix}opaque-command-id"
+    repository.connection.execute(
+        "UPDATE commands SET command_id = ? WHERE command_id = ?",
+        (command_id, original_id),
+    )
+    repository.connection.commit()
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == command_id
+
+
+@pytest.mark.parametrize("corrupt_command_id", (".opaque-command-id", ":opaque-command-id"))
+def test_stored_command_id_with_disallowed_prefix_is_terminalized_and_not_audited(
+    tmp_path: Path, corrupt_command_id: str
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    original_id = _prepare_command(repository)
+    repository.connection.execute(
+        "UPDATE commands SET command_id = ? WHERE command_id = ?",
+        (corrupt_command_id, original_id),
+    )
+    valid = repository.enqueue_command("app-1", "run-1", "processing.start", {}, "ui")
+    repository.connection.commit()
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == valid.command_id
+    terminalized = repository.connection.execute(
+        "SELECT consumed_at, claimed_by, lease_until, result_code, last_error_code "
+        "FROM commands WHERE rowid = 1"
+    ).fetchone()
+    assert tuple(terminalized) == (
+        "2026-08-17T12:00:00+00:00",
+        None,
+        None,
+        "failed",
+        "invalid_command",
+    )
+    event = repository.connection.execute(
+        "SELECT payload_json FROM events WHERE event_type = 'command.failed' "
+        "ORDER BY event_id DESC LIMIT 1"
+    ).fetchone()[0]
+    assert json.loads(event) == {
+        "command_id": "invalid_command",
+        "error_code": "invalid_command",
+        "retry_safe": False,
+    }
+
+
 @pytest.mark.parametrize(
     ("column", "value", "requires_disabled_foreign_keys"),
     (

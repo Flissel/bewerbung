@@ -36,7 +36,7 @@ _CHECKPOINTS = frozenset(
 )
 _EFFECT_TYPES = frozenset({"portal_prepare", "send"})
 _EFFECT_STATES = frozenset({"reserved", "completed", "effect_uncertain"})
-_OPAQUE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+_OPAQUE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
