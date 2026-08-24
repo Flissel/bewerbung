@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
+import inspect
 import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -30,6 +34,27 @@ _CONFIGURATION_ERROR = "Processing runtime configuration is unavailable."
 _API_KEY_ENVIRONMENT_VARIABLE = "BEWERBUNG_MODEL_API_KEY"
 _MAXIMUM_API_KEY_LENGTH = 4_096
 _MAXIMUM_OUTPUT_ROOT_LENGTH = 240
+_CANONICAL_OPENAI_BASE_URL = "https://api.openai.com/v1"
+_ENDPOINT_OVERRIDE_ENVIRONMENT_VARIABLES = frozenset(
+    {
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_BASE",
+        "AZURE_OPENAI_API_BASE",
+    }
+)
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    }
+)
+_WINDOWS_FORBIDDEN_COMPONENT_CHARACTERS = frozenset('<>:"|?*')
 
 ModelProvider = Literal["openai"]
 ModelName = Literal["gpt-4.1-mini", "gpt-5-mini"]
@@ -74,8 +99,11 @@ class ProcessingRuntimeConfig:
 
         _require_allowed_model(provider, model)
         _require_valid_api_key(api_key)
+        _require_no_endpoint_overrides(environ)
         _require_safe_output_root(output_root)
-        return cls(provider=provider, model=model, output_root=Path(output_root))
+        config = cls(provider=provider, model=model, output_root=Path(output_root))
+        object.__setattr__(config, "_api_key_tag", _api_key_tag(api_key))
+        return config
 
 
 def create_openai_chat_completion_client(
@@ -85,7 +113,11 @@ def create_openai_chat_completion_client(
 
     if provider != "openai":
         assert_never(provider)
-    return OpenAIChatCompletionClient(model=model, api_key=api_key)
+    return OpenAIChatCompletionClient(
+        model=model,
+        api_key=api_key,
+        base_url=_CANONICAL_OPENAI_BASE_URL,
+    )
 
 
 @asynccontextmanager
@@ -99,37 +131,43 @@ async def build_processing_service(
 
     _require_allowed_model(config.provider, config.model)
     _require_safe_output_root(str(config.output_root))
+    _require_no_endpoint_overrides(os.environ)
     api_key = os.environ.get(_API_KEY_ENVIRONMENT_VARIABLE)
     _require_valid_api_key(api_key)
+    _require_api_key_continuity(config, api_key)
 
-    client: ChatCompletionClient | None = None
-    construction_failed = False
     try:
-        try:
-            client = model_client_factory(
-                provider=config.provider,
-                model=config.model,
-                api_key=api_key,
-            )
-        except Exception:
-            construction_failed = True
-        if client is None:
-            construction_failed = True
-        if construction_failed:
-            raise RuntimeError("client construction failed")
+        factory_product = model_client_factory(
+            provider=config.provider,
+            model=config.model,
+            api_key=api_key,
+        )
+    except asyncio.CancelledError:
+        _raise_sanitized_cancellation()
+    except Exception:
+        _raise_configuration_error()
+
+    if not isinstance(factory_product, ChatCompletionClient):
+        _discard_invalid_factory_product(factory_product)
+        _raise_configuration_error()
+
+    client = factory_product
+    try:
         service = ProcessingService(
             repository=repository,
             output_root=config.output_root,
             second_brain=second_brain,
             agents=_build_processing_agents(client),
         )
+    except asyncio.CancelledError:
+        await _close_after_construction_failure(client)
+        _raise_sanitized_cancellation()
     except Exception:
-        construction_failed = True
-
-    if construction_failed:
-        if client is not None:
-            await _close_after_construction_failure(client)
+        await _close_after_construction_failure(client)
         _raise_configuration_error()
+    except BaseException:
+        await _close_after_construction_failure(client)
+        raise
 
     try:
         yield service
@@ -137,12 +175,9 @@ async def build_processing_service(
         await _close_after_body_failure(client)
         raise
     else:
-        close_failed = False
         try:
             await client.close()
-        except Exception:
-            close_failed = True
-        if close_failed:
+        except BaseException:
             _raise_configuration_error()
 
 
@@ -197,14 +232,14 @@ def _system_message(role: str, output_contract: str) -> str:
 async def _close_after_construction_failure(client: ChatCompletionClient) -> None:
     try:
         await client.close()
-    except Exception:
+    except BaseException:
         return
 
 
 async def _close_after_body_failure(client: ChatCompletionClient) -> None:
     try:
         await client.close()
-    except Exception:
+    except BaseException:
         return
 
 
@@ -223,6 +258,33 @@ def _require_valid_api_key(api_key: object) -> None:
         or len(api_key) > _MAXIMUM_API_KEY_LENGTH
     ):
         _raise_configuration_error()
+
+
+def _api_key_tag(api_key: str) -> bytes:
+    return hashlib.blake2b(api_key.encode("utf-8"), digest_size=32).digest()
+
+
+def _require_api_key_continuity(
+    config: ProcessingRuntimeConfig, api_key: str
+) -> None:
+    validation_tag = getattr(config, "_api_key_tag", None)
+    if not isinstance(validation_tag, bytes):
+        _raise_configuration_error()
+    if not hmac.compare_digest(validation_tag, _api_key_tag(api_key)):
+        _raise_configuration_error()
+
+
+def _require_no_endpoint_overrides(environ: Mapping[str, str]) -> None:
+    if any(variable in environ for variable in _ENDPOINT_OVERRIDE_ENVIRONMENT_VARIABLES):
+        _raise_configuration_error()
+
+
+def _discard_invalid_factory_product(factory_product: object) -> None:
+    if inspect.iscoroutine(factory_product):
+        try:
+            factory_product.close()
+        except BaseException:
+            return
 
 
 def _require_safe_output_root(output_root: object) -> None:
@@ -249,6 +311,30 @@ def _require_safe_output_root(output_root: object) -> None:
     ):
         _raise_configuration_error()
 
+    for part in parts:
+        normalized_part = part.rstrip(". ")
+        device_name = normalized_part.split(".", maxsplit=1)[0].rstrip(" ").upper()
+        if (
+            normalized_part != part
+            or any(character in _WINDOWS_FORBIDDEN_COMPONENT_CHARACTERS for character in part)
+            or device_name in _WINDOWS_RESERVED_DEVICE_NAMES
+        ):
+            _raise_configuration_error()
+
 
 def _raise_configuration_error() -> None:
-    raise RuntimeConfigurationError(_CONFIGURATION_ERROR) from None
+    error = RuntimeConfigurationError(_CONFIGURATION_ERROR)
+    try:
+        raise error
+    except RuntimeConfigurationError as raised:
+        raised.__context__ = None
+        raise raised from None
+
+
+def _raise_sanitized_cancellation() -> None:
+    error = asyncio.CancelledError()
+    try:
+        raise error
+    except asyncio.CancelledError as raised:
+        raised.__context__ = None
+        raise raised from None
