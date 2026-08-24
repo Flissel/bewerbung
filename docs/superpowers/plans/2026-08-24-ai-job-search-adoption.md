@@ -1,6 +1,6 @@
 # Gezielte Übernahme aus `MadsLorentzen/ai-job-search`
 
-**Stand:** 2026-08-24  
+**Stand:** 2026-08-24
 **Entscheidung:** Fachliche Muster übernehmen; Repository weder forken noch als Laufzeitbasis verwenden.
 
 ## Ziel
