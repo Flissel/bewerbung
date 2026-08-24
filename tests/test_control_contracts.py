@@ -222,6 +222,46 @@ def test_portal_binding_rejects_unsafe_or_noncanonical_raw_url(portal_url: str) 
 
 
 @pytest.mark.parametrize(
+    "portal_url",
+    [
+        "https://careers.example.com/apply\u00a0next",
+        "https://careers.example.com/apply\u0085next",
+        "https://careers.example.com/apply\u2028next",
+        "https://careers.example.com/apply\u2029next",
+        "https://careers.example.com/apply\u200bnext",
+        "https://careers.example.com/apply\\next",
+    ],
+)
+def test_portal_binding_rejects_unicode_or_backslash_url_bypasses(
+    portal_url: str,
+) -> None:
+    with pytest.raises(ValidationError):
+        _portal_binding(portal_url=portal_url)
+
+
+@pytest.mark.parametrize(
+    "portal_url",
+    [
+        "https://careers.example.com:/apply",
+        "https://Careers.example.com/apply",
+        "https://careers.example.com:0443/apply",
+    ],
+)
+def test_portal_binding_rejects_noncanonical_raw_authority(portal_url: str) -> None:
+    with pytest.raises(ValidationError):
+        _portal_binding(portal_url=portal_url)
+
+
+def test_portal_binding_accepts_exact_lowercase_authority_with_in_range_port() -> None:
+    binding = _portal_binding(
+        portal_url="https://careers.example.com:443/apply",
+        portal_host="careers.example.com",
+    )
+
+    assert binding.portal_url == "https://careers.example.com:443/apply"
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "",

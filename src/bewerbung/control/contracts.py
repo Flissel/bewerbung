@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal, Protocol, runtime_checkable
+from unicodedata import category
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import (
@@ -123,6 +124,8 @@ class PortalBindingV1(_ControlContractV1):
             or parsed.query
             or port is not None and port <= 0
             or hostname != self.portal_host
+            or parsed.netloc
+            != (self.portal_host if port is None else f"{self.portal_host}:{port}")
         ):
             raise ValueError("portal_url must be an exact safe HTTPS host binding")
         if len(set(self.open_required_fields)) != len(self.open_required_fields):
@@ -189,4 +192,7 @@ def _is_normalized_hostname(value: str) -> bool:
 
 
 def _has_unsafe_raw_url_character(value: str) -> bool:
-    return any(character == " " or ord(character) <= 0x1F or ord(character) == 0x7F for character in value)
+    return any(
+        character == "\\" or category(character).startswith(("C", "Z"))
+        for character in value
+    )
