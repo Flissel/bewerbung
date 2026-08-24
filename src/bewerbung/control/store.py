@@ -80,7 +80,7 @@ def claim_next_command(
                 raise RuntimeError("claimable command is unavailable")
             try:
                 _validate_claimable_command(candidate)
-            except (TypeError, ValueError):
+            except (RecursionError, TypeError, ValueError):
                 _terminalize_invalid_command(
                     connection,
                     candidate,
@@ -110,7 +110,7 @@ def claim_next_command(
                 raise RuntimeError("claimed command is unavailable")
             try:
                 command = _claimed_command_from_row(claimed)
-            except (TypeError, ValueError):
+            except (RecursionError, TypeError, ValueError):
                 _terminalize_invalid_command(
                     connection,
                     claimed,
@@ -441,6 +441,12 @@ def _terminalize_invalid_command(
     worker: str,
     failed_at: str,
 ) -> None:
+    raw_command_id = row["command_id"]
+    event_command_id = (
+        raw_command_id
+        if isinstance(raw_command_id, str) and _OPAQUE_ID.fullmatch(raw_command_id)
+        else "invalid_command"
+    )
     connection.execute(
         """
         UPDATE commands
@@ -448,7 +454,7 @@ def _terminalize_invalid_command(
             claimed_by = NULL, claimed_at = NULL, lease_until = NULL
         WHERE command_id = ?
         """,
-        (failed_at, row["command_id"]),
+        (failed_at, raw_command_id),
     )
     connection.execute(
         """
@@ -462,7 +468,7 @@ def _terminalize_invalid_command(
             worker,
             json.dumps(
                 {
-                    "command_id": row["command_id"],
+                    "command_id": event_command_id,
                     "error_code": "invalid_command",
                     "retry_safe": False,
                 },

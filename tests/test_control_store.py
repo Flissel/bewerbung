@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -215,6 +216,14 @@ def test_checkpoint_upsert_and_effect_once_conflict(tmp_path: Path) -> None:
             payload_sha256="sha256:" + "b" * 64,
             now=NOW + timedelta(seconds=3),
         )
+    checkpoint = repository.connection.execute(
+        "SELECT checkpoint, artifact_version, payload_sha256 FROM workflow_checkpoints"
+    ).fetchone()
+    assert tuple(checkpoint) == (
+        "processing_reserved",
+        0,
+        "sha256:" + "a" * 64,
+    )
     save_checkpoint(
         repository,
         reclaimed,
@@ -435,6 +444,62 @@ def test_corrupt_command_is_terminalized_without_lease_or_payload_leak(
     ).fetchone()[0]
     assert json.loads(event) == {
         "command_id": corrupt_id,
+        "error_code": "invalid_command",
+        "retry_safe": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("corrupt_command_id", "payload_json", "expected_event_command_id"),
+    (
+        (sqlite3.Binary(b"\x00corrupt-command"), "{}", "invalid_command"),
+        (None, "[" * 1_000 + "]" * 1_000, "command-unchanged"),
+    ),
+)
+def test_corrupt_command_identity_or_parser_failure_is_terminalized_and_skipped(
+    tmp_path: Path,
+    corrupt_command_id: bytes | None,
+    payload_json: str,
+    expected_event_command_id: str,
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    original_id = _prepare_command(repository)
+    if corrupt_command_id is None:
+        repository.connection.execute(
+            "UPDATE commands SET payload_json = ? WHERE command_id = ?",
+            (payload_json, original_id),
+        )
+        expected_event_command_id = original_id
+    else:
+        repository.connection.execute(
+            "UPDATE commands SET command_id = ? WHERE command_id = ?",
+            (corrupt_command_id, original_id),
+        )
+    valid = repository.enqueue_command("app-1", "run-1", "processing.start", {}, "ui")
+    repository.connection.commit()
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == valid.command_id
+    corrupt = repository.connection.execute(
+        "SELECT consumed_at, claimed_by, claimed_at, lease_until, result_code, "
+        "last_error_code FROM commands WHERE rowid = 1"
+    ).fetchone()
+    assert tuple(corrupt) == (
+        "2026-08-17T12:00:00+00:00",
+        None,
+        None,
+        None,
+        "failed",
+        "invalid_command",
+    )
+    event = repository.connection.execute(
+        "SELECT payload_json FROM events WHERE event_type = 'command.failed' "
+        "ORDER BY event_id DESC LIMIT 1"
+    ).fetchone()[0]
+    assert json.loads(event) == {
+        "command_id": expected_event_command_id,
         "error_code": "invalid_command",
         "retry_safe": False,
     }

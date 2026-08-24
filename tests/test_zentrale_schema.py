@@ -262,7 +262,7 @@ def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
         DROP TABLE workflow_checkpoints;
         DROP TABLE effects;
         DELETE FROM schema_migrations WHERE version = 4;
-        CREATE VIEW workflow_checkpoints AS SELECT 1 AS blocked;
+        CREATE VIEW effects AS SELECT 1 AS blocked;
         """
     )
 
@@ -272,8 +272,22 @@ def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
     columns = {
         row["name"] for row in connection.execute("PRAGMA table_info(commands)")
     }
+    tables = {
+        row["name"]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
     versions = {
         row["version"] for row in connection.execute("SELECT version FROM schema_migrations")
     }
-    assert "claimed_by" not in columns
+    assert {
+        "claimed_by",
+        "claimed_at",
+        "lease_until",
+        "attempt_count",
+        "result_code",
+        "last_error_code",
+    }.isdisjoint(columns)
+    assert "workflow_checkpoints" not in tables
     assert 4 not in versions
