@@ -36,7 +36,7 @@ _CHECKPOINTS = frozenset(
 )
 _EFFECT_TYPES = frozenset({"portal_prepare", "send"})
 _EFFECT_STATES = frozenset({"reserved", "completed", "effect_uncertain"})
-_OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_OPAQUE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
@@ -60,7 +60,7 @@ def claim_next_command(
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT command_id
+                SELECT rowid AS command_rowid, *
                 FROM commands
                 WHERE consumed_at IS NULL
                   AND (claimed_by IS NULL OR lease_until <= ?)
@@ -72,18 +72,12 @@ def claim_next_command(
             if row is None:
                 connection.commit()
                 return None
-            candidate = connection.execute(
-                "SELECT * FROM commands WHERE command_id = ?",
-                (row["command_id"],),
-            ).fetchone()
-            if candidate is None:
-                raise RuntimeError("claimable command is unavailable")
             try:
-                _validate_claimable_command(candidate)
+                _validate_claimable_command(connection, row)
             except (RecursionError, TypeError, ValueError):
                 _terminalize_invalid_command(
                     connection,
-                    candidate,
+                    row,
                     worker=worker,
                     failed_at=claimed_at,
                 )
@@ -94,17 +88,17 @@ def claim_next_command(
                 UPDATE commands
                 SET claimed_by = ?, claimed_at = ?, lease_until = ?,
                     attempt_count = attempt_count + 1
-                WHERE command_id = ? AND consumed_at IS NULL
+                WHERE rowid = ? AND consumed_at IS NULL
                   AND (claimed_by IS NULL OR lease_until <= ?)
                 """,
-                (worker, claimed_at, lease_until, row["command_id"], claimed_at),
+                (worker, claimed_at, lease_until, row["command_rowid"], claimed_at),
             )
             if cursor.rowcount != 1:
                 connection.rollback()
                 continue
             claimed = connection.execute(
-                "SELECT * FROM commands WHERE command_id = ?",
-                (row["command_id"],),
+                "SELECT rowid AS command_rowid, * FROM commands WHERE rowid = ?",
+                (row["command_rowid"],),
             ).fetchone()
             if claimed is None:
                 raise RuntimeError("claimed command is unavailable")
@@ -395,6 +389,8 @@ def _claimed_command_from_row(row: sqlite3.Row) -> ClaimedCommand:
     )
     if any(not isinstance(row[field], str) for field in string_fields):
         raise ValueError("stored command has invalid field types")
+    for field in ("command_id", "application_id", "run_id"):
+        _require_opaque_id(row[field], field)
     attempt_count = row["attempt_count"]
     if isinstance(attempt_count, bool) or not isinstance(attempt_count, int):
         raise ValueError("stored command has invalid field types")
@@ -415,7 +411,7 @@ def _claimed_command_from_row(row: sqlite3.Row) -> ClaimedCommand:
     )
 
 
-def _validate_claimable_command(row: sqlite3.Row) -> None:
+def _validate_claimable_command(connection: sqlite3.Connection, row: sqlite3.Row) -> None:
     string_fields = (
         "command_id",
         "application_id",
@@ -426,6 +422,10 @@ def _validate_claimable_command(row: sqlite3.Row) -> None:
     )
     if any(not isinstance(row[field], str) for field in string_fields):
         raise ValueError("stored command has invalid field types")
+    for field in ("command_id", "application_id", "run_id"):
+        _require_opaque_id(row[field], field)
+    if not _has_usable_event_identity(connection, row):
+        raise ValueError("stored command has unusable application/run identity")
     attempt_count = row["attempt_count"]
     if isinstance(attempt_count, bool) or not isinstance(attempt_count, int):
         raise ValueError("stored command has invalid field types")
@@ -452,10 +452,12 @@ def _terminalize_invalid_command(
         UPDATE commands
         SET consumed_at = ?, result_code = 'failed', last_error_code = 'invalid_command',
             claimed_by = NULL, claimed_at = NULL, lease_until = NULL
-        WHERE command_id = ?
+        WHERE rowid = ?
         """,
-        (failed_at, raw_command_id),
+        (failed_at, row["command_rowid"]),
     )
+    if not _has_usable_event_identity(connection, row):
+        return
     connection.execute(
         """
         INSERT INTO events (
@@ -476,6 +478,27 @@ def _terminalize_invalid_command(
             ),
             failed_at,
         ),
+    )
+
+
+def _has_usable_event_identity(
+    connection: sqlite3.Connection, row: sqlite3.Row
+) -> bool:
+    application_id = row["application_id"]
+    run_id = row["run_id"]
+    if (
+        not isinstance(application_id, str)
+        or _OPAQUE_ID.fullmatch(application_id) is None
+        or not isinstance(run_id, str)
+        or _OPAQUE_ID.fullmatch(run_id) is None
+    ):
+        return False
+    return (
+        connection.execute(
+            "SELECT 1 FROM applications WHERE application_id = ? AND run_id = ?",
+            (application_id, run_id),
+        ).fetchone()
+        is not None
     )
 
 

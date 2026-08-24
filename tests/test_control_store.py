@@ -505,6 +505,111 @@ def test_corrupt_command_identity_or_parser_failure_is_terminalized_and_skipped(
     }
 
 
+def test_stored_string_command_id_that_is_not_opaque_is_terminalized_and_skipped(
+    tmp_path: Path,
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    original_id = _prepare_command(repository)
+    repository.connection.execute(
+        "UPDATE commands SET command_id = ? WHERE command_id = ?",
+        ("not an opaque command id", original_id),
+    )
+    valid = repository.enqueue_command("app-1", "run-1", "processing.start", {}, "ui")
+    repository.connection.commit()
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == valid.command_id
+    terminalized = repository.connection.execute(
+        "SELECT consumed_at, result_code, last_error_code FROM commands WHERE rowid = 1"
+    ).fetchone()
+    assert tuple(terminalized) == (
+        "2026-08-17T12:00:00+00:00",
+        "failed",
+        "invalid_command",
+    )
+    event = repository.connection.execute(
+        "SELECT payload_json FROM events WHERE event_type = 'command.failed' "
+        "ORDER BY event_id DESC LIMIT 1"
+    ).fetchone()[0]
+    assert json.loads(event) == {
+        "command_id": "invalid_command",
+        "error_code": "invalid_command",
+        "retry_safe": False,
+    }
+
+
+def test_null_command_id_is_terminalized_by_row_identity_before_next_valid_command(
+    tmp_path: Path,
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    original_id = _prepare_command(repository)
+    repository.connection.execute(
+        "UPDATE commands SET command_id = NULL WHERE command_id = ?", (original_id,)
+    )
+    valid = repository.enqueue_command("app-1", "run-1", "processing.start", {}, "ui")
+    repository.connection.commit()
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == valid.command_id
+    terminalized = repository.connection.execute(
+        "SELECT consumed_at, claimed_by, result_code, last_error_code "
+        "FROM commands WHERE rowid = 1"
+    ).fetchone()
+    assert tuple(terminalized) == (
+        "2026-08-17T12:00:00+00:00",
+        None,
+        "failed",
+        "invalid_command",
+    )
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "requires_disabled_foreign_keys"),
+    (
+        ("application_id", "not an opaque application id", True),
+        ("run_id", "run-2", False),
+    ),
+)
+def test_unusable_command_event_identity_does_not_rollback_terminalization(
+    tmp_path: Path,
+    column: str,
+    value: str,
+    requires_disabled_foreign_keys: bool,
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    corrupt_id = _prepare_command(repository)
+    if requires_disabled_foreign_keys:
+        repository.connection.execute("PRAGMA foreign_keys = OFF")
+    repository.connection.execute(
+        f"UPDATE commands SET {column} = ? WHERE command_id = ?", (value, corrupt_id)
+    )
+    repository.connection.commit()
+    if requires_disabled_foreign_keys:
+        repository.connection.execute("PRAGMA foreign_keys = ON")
+        assert repository.connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    valid = repository.enqueue_command("app-1", "run-1", "processing.start", {}, "ui")
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == valid.command_id
+    terminalized = repository.connection.execute(
+        "SELECT consumed_at, result_code, last_error_code FROM commands WHERE rowid = 1"
+    ).fetchone()
+    assert tuple(terminalized) == (
+        "2026-08-17T12:00:00+00:00",
+        "failed",
+        "invalid_command",
+    )
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM events WHERE event_type = 'command.failed'"
+    ).fetchone()[0] == 0
+
+
 def _prepare_command(repository: ZentraleRepository) -> str:
     repository.create_application(
         NewApplication(
