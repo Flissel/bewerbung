@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Protocol
+from inspect import signature
+from typing import get_type_hints
 
 import pytest
 from pydantic import ValidationError
@@ -12,6 +13,7 @@ from bewerbung.control.contracts import (
     PortalBindingV1,
     PortalExecutionPort,
     SendExecutionPort,
+    _OPAQUE_ID,
 )
 
 
@@ -130,6 +132,28 @@ def test_exact_control_request_and_checkpoint_examples_are_accepted() -> None:
 
 
 @pytest.mark.parametrize(
+    "command_type",
+    [
+        "processing.start",
+        "documents.approve",
+        "documents.revise",
+        "send.approve",
+        "application.archive",
+    ],
+)
+def test_control_request_accepts_every_exact_task_six_command(command_type: str) -> None:
+    request = _control_request(command_type=command_type)
+
+    assert request.command_type == command_type
+
+
+@pytest.mark.parametrize("command_type", ["processing", "send.now", "unknown", ""])
+def test_control_request_rejects_unknown_commands(command_type: str) -> None:
+    with pytest.raises(ValidationError):
+        _control_request(command_type=command_type)
+
+
+@pytest.mark.parametrize(
     ("portal_url", "portal_host"),
     [
         ("https://careers.example.com/apply", "other.example.com"),
@@ -158,6 +182,43 @@ def test_portal_binding_accepts_exact_https_idna_ascii_hostname() -> None:
 
     assert binding.portal_host == "xn--bcher-kva.example"
     assert binding.portal_url == "https://xn--bcher-kva.example/apply"
+
+
+@pytest.mark.parametrize("portal_host", ["xn--a.example", "ab--cd.example"])
+def test_portal_binding_rejects_malformed_or_reserved_idna_labels(portal_host: str) -> None:
+    with pytest.raises(ValidationError):
+        _portal_binding(
+            portal_url=f"https://{portal_host}/apply",
+            portal_host=portal_host,
+        )
+
+
+def test_portal_binding_accepts_normal_lowercase_ascii_host() -> None:
+    binding = _portal_binding(
+        portal_url="https://careers.example.com/apply",
+        portal_host="careers.example.com",
+    )
+
+    assert binding.portal_host == "careers.example.com"
+
+
+@pytest.mark.parametrize(
+    "portal_url",
+    [
+        "https://careers.example.com/apply?",
+        "https://careers.example.com/apply#",
+        "https://careers.example.com/apply\nnext",
+        "https://careers.example.com/apply\rnext",
+        "https://careers.example.com/apply\tnext",
+        "https://careers.example.com/apply path",
+        "https://careers.example.com/apply\x7fnext",
+        "https://careers.example.com:0/apply",
+        "https://careers.example.com:65536/apply",
+    ],
+)
+def test_portal_binding_rejects_unsafe_or_noncanonical_raw_url(portal_url: str) -> None:
+    with pytest.raises(ValidationError):
+        _portal_binding(portal_url=portal_url)
 
 
 @pytest.mark.parametrize(
@@ -239,7 +300,26 @@ def test_blocked_before_effect_receipt_forbids_a_reference() -> None:
         _receipt(outcome="blocked_before_effect", receipt_ref="receipt-1")
 
 
-def test_execution_ports_are_runtime_checkable_structural_protocols() -> None:
+def test_execution_ports_declare_concrete_sync_signatures_and_opaque_effect_key() -> None:
+    portal_signature = signature(PortalExecutionPort.prepare)
+    send_signature = signature(SendExecutionPort.send_once)
+    portal_hints = get_type_hints(PortalExecutionPort.prepare, include_extras=True)
+    send_hints = get_type_hints(SendExecutionPort.send_once, include_extras=True)
+
+    assert list(portal_signature.parameters) == ["self", "binding"]
+    assert list(send_signature.parameters) == ["self", "binding", "effect_key"]
+    assert portal_hints == {
+        "binding": PortalBindingV1,
+        "return": ExecutionReceiptV1,
+    }
+    assert send_hints == {
+        "binding": PortalBindingV1,
+        "effect_key": _OPAQUE_ID,
+        "return": ExecutionReceiptV1,
+    }
+
+
+def test_execution_ports_accept_correctly_shaped_typed_fakes() -> None:
     class FakePortal:
         def prepare(self, binding: PortalBindingV1) -> ExecutionReceiptV1:
             assert binding.portal_host == "careers.example.com"
@@ -253,11 +333,20 @@ def test_execution_ports_are_runtime_checkable_structural_protocols() -> None:
             assert effect_key == "effect-1"
             return _receipt(outcome="sent")
 
-    portal: Protocol = FakePortal()
-    sender: Protocol = FakeSend()
+    portal: PortalExecutionPort = FakePortal()
+    sender: SendExecutionPort = FakeSend()
     binding = _portal_binding()
 
     assert isinstance(portal, PortalExecutionPort)
     assert isinstance(sender, SendExecutionPort)
-    assert portal.prepare(binding).outcome == "prepared"  # type: ignore[attr-defined]
-    assert sender.send_once(binding, "effect-1").outcome == "sent"  # type: ignore[attr-defined]
+    assert portal.prepare(binding).outcome == "prepared"
+    assert sender.send_once(binding, "effect-1").outcome == "sent"
+
+
+def test_runtime_protocol_check_only_confirms_member_presence_not_call_arity() -> None:
+    class WrongAritySend:
+        def send_once(self) -> ExecutionReceiptV1:
+            return _receipt(outcome="sent")
+
+    # runtime_checkable Protocols deliberately do not enforce the declared signature.
+    assert isinstance(WrongAritySend(), SendExecutionPort)

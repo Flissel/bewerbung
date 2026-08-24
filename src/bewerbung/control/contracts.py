@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal, Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import (
     BaseModel,
@@ -28,6 +28,7 @@ _PORTAL_HOST = Annotated[StrictStr, Field(min_length=1, max_length=253)]
 _REQUIRED_FIELD = Annotated[StrictStr, Field(min_length=1, max_length=200)]
 
 _COMMAND_TYPE = Literal[
+    "processing.start",
     "documents.approve",
     "documents.revise",
     "application.archive",
@@ -105,20 +106,23 @@ class PortalBindingV1(_ControlContractV1):
 
     @model_validator(mode="after")
     def require_exact_safe_portal_binding(self) -> "PortalBindingV1":
-        parsed = urlsplit(self.portal_url)
         try:
+            parsed = urlsplit(self.portal_url)
+            hostname = parsed.hostname
             port = parsed.port
         except ValueError as error:
             raise ValueError("portal_url must contain a valid HTTPS authority") from error
         if (
-            parsed.scheme != "https"
-            or parsed.hostname is None
+            _has_unsafe_raw_url_character(self.portal_url)
+            or urlunsplit(parsed) != self.portal_url
+            or parsed.scheme != "https"
+            or hostname is None
             or parsed.username is not None
             or parsed.password is not None
             or parsed.fragment
             or parsed.query
             or port is not None and port <= 0
-            or parsed.hostname != self.portal_host
+            or hostname != self.portal_host
         ):
             raise ValueError("portal_url must be an exact safe HTTPS host binding")
         if len(set(self.open_required_fields)) != len(self.open_required_fields):
@@ -153,18 +157,36 @@ class PortalExecutionPort(Protocol):
 class SendExecutionPort(Protocol):
     """Injected synchronous boundary for a single send attempt; no implementation."""
 
-    def send_once(self, binding: PortalBindingV1, effect_key: str) -> ExecutionReceiptV1: ...
+    def send_once(
+        self, binding: PortalBindingV1, effect_key: _OPAQUE_ID
+    ) -> ExecutionReceiptV1: ...
 
 
 def _is_normalized_hostname(value: str) -> bool:
     if len(value) > 253 or value.endswith("."):
         return False
     labels = value.split(".")
-    return all(
-        label
-        and len(label) <= 63
-        and label[0].isalnum()
-        and label[-1].isalnum()
-        and all(character.islower() or character.isdigit() or character == "-" for character in label)
-        for label in labels
-    )
+    for label in labels:
+        if (
+            not label
+            or len(label) > 63
+            or not label[0].isalnum()
+            or not label[-1].isalnum()
+            or not all(
+                character.islower() or character.isdigit() or character == "-"
+                for character in label
+            )
+            or label[2:4] == "--" and not label.startswith("xn--")
+        ):
+            return False
+        try:
+            unicode_label = label.encode("ascii").decode("idna")
+            if unicode_label.encode("idna").decode("ascii") != label:
+                return False
+        except UnicodeError:
+            return False
+    return True
+
+
+def _has_unsafe_raw_url_character(value: str) -> bool:
+    return any(character == " " or ord(character) <= 0x1F or ord(character) == 0x7F for character in value)
