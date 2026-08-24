@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 
 import pytest
@@ -189,23 +190,40 @@ def test_checkpoint_upsert_and_effect_once_conflict(tmp_path: Path) -> None:
     repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
     _prepare_command(repository)
 
+    claim = claim_next_command(repository, "worker-a", NOW, 1)
+    assert claim is not None
     save_checkpoint(
         repository,
+        claim,
         application_id="app-1",
         run_id="run-1",
         checkpoint="processing_reserved",
         artifact_version=0,
         payload_sha256="sha256:" + "a" * 64,
-        now=NOW,
+        now=NOW + timedelta(milliseconds=500),
     )
+    reclaimed = claim_next_command(repository, "worker-b", NOW + timedelta(seconds=2), 30)
+    assert reclaimed is not None
+    with pytest.raises(StaleCommandClaimError):
+        save_checkpoint(
+            repository,
+            claim,
+            application_id="app-1",
+            run_id="run-1",
+            checkpoint="processing_published",
+            artifact_version=1,
+            payload_sha256="sha256:" + "b" * 64,
+            now=NOW + timedelta(seconds=3),
+        )
     save_checkpoint(
         repository,
+        reclaimed,
         application_id="app-1",
         run_id="run-1",
         checkpoint="processing_published",
         artifact_version=1,
         payload_sha256="sha256:" + "b" * 64,
-        now=NOW + timedelta(seconds=1),
+        now=NOW + timedelta(seconds=3),
     )
     checkpoint = repository.connection.execute(
         "SELECT checkpoint, artifact_version, payload_sha256 FROM workflow_checkpoints"
@@ -301,6 +319,7 @@ def test_store_rejects_free_text_codes_and_raw_checkpoint_payload(tmp_path: Path
     with pytest.raises(ValueError):
         save_checkpoint(
             repository,
+            claim,
             application_id="app-1",
             run_id="run-1",
             checkpoint="arbitrary",
@@ -308,6 +327,117 @@ def test_store_rejects_free_text_codes_and_raw_checkpoint_payload(tmp_path: Path
             payload_sha256='{"raw": "payload"}',
             now=NOW,
         )
+
+
+def test_checkpoint_rejects_identity_mismatch_and_never_owns_outer_transaction(
+    tmp_path: Path,
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    _prepare_command(repository)
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+    assert claim is not None
+    with pytest.raises(ValueError):
+        save_checkpoint(
+            repository,
+            claim,
+            application_id="app-other",
+            run_id="run-1",
+            checkpoint="processing_reserved",
+            artifact_version=0,
+            payload_sha256="sha256:" + "a" * 64,
+            now=NOW + timedelta(seconds=1),
+        )
+
+    repository.connection.execute(
+        "UPDATE applications SET company = 'Uncommitted GmbH' WHERE application_id = 'app-1'"
+    )
+    with pytest.raises(RuntimeError, match="no active transaction"):
+        save_checkpoint(
+            repository,
+            claim,
+            application_id="app-1",
+            run_id="run-1",
+            checkpoint="processing_reserved",
+            artifact_version=0,
+            payload_sha256="sha256:" + "a" * 64,
+            now=NOW + timedelta(seconds=1),
+        )
+    assert repository.connection.in_transaction
+    assert repository.connection.execute(
+        "SELECT company FROM applications WHERE application_id = 'app-1'"
+    ).fetchone()[0] == "Uncommitted GmbH"
+    repository.connection.rollback()
+
+
+@pytest.mark.parametrize(
+    ("state", "receipt_ref"),
+    (("completed", None), ("reserved", "receipt-1"), ("completed", "receipt-1")),
+)
+def test_effect_once_rejects_changed_state_or_receipt(
+    tmp_path: Path, state: str, receipt_ref: str | None
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    _prepare_command(repository)
+    arguments = {
+        "effect_key": "effect-1",
+        "application_id": "app-1",
+        "run_id": "run-1",
+        "effect_type": "send",
+        "binding_sha256": "sha256:" + "a" * 64,
+    }
+    assert record_effect_once(
+        repository, **arguments, state="reserved", receipt_ref=None, now=NOW
+    )
+    with pytest.raises(EffectBindingConflictError):
+        record_effect_once(
+            repository,
+            **arguments,
+            state=state,
+            receipt_ref=receipt_ref,
+            now=NOW + timedelta(seconds=1),
+        )
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    (("payload_json", "{"), ("payload_json", "[]"), ("attempt_count", "invalid")),
+)
+def test_corrupt_command_is_terminalized_without_lease_or_payload_leak(
+    tmp_path: Path, column: str, value: str
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    corrupt_id = _prepare_command(repository)
+    repository.connection.execute(
+        f"UPDATE commands SET {column} = ? WHERE command_id = ?", (value, corrupt_id)
+    )
+    valid = repository.enqueue_command("app-1", "run-1", "processing.start", {}, "ui")
+    repository.connection.commit()
+
+    claim = claim_next_command(repository, "worker-a", NOW, 30)
+
+    assert claim is not None
+    assert claim.command_id == valid.command_id
+    corrupt = repository.connection.execute(
+        "SELECT consumed_at, claimed_by, lease_until, result_code, last_error_code "
+        "FROM commands WHERE command_id = ?",
+        (corrupt_id,),
+    ).fetchone()
+    assert tuple(corrupt) == (
+        "2026-08-17T12:00:00+00:00",
+        None,
+        None,
+        "failed",
+        "invalid_command",
+    )
+    event = repository.connection.execute(
+        "SELECT payload_json FROM events WHERE event_type = 'command.failed' "
+        "ORDER BY event_id DESC LIMIT 1"
+    ).fetchone()[0]
+    assert json.loads(event) == {
+        "command_id": corrupt_id,
+        "error_code": "invalid_command",
+        "retry_safe": False,
+    }
 
 
 def _prepare_command(repository: ZentraleRepository) -> str:

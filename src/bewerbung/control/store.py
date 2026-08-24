@@ -55,46 +55,75 @@ def claim_next_command(
     lease_until = _timestamp(now + timedelta(seconds=lease_seconds))
     connection = repository.connection
     _require_transaction_boundary(connection)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            """
-            SELECT command_id
-            FROM commands
-            WHERE consumed_at IS NULL
-              AND (claimed_by IS NULL OR lease_until <= ?)
-            ORDER BY created_at, command_id
-            LIMIT 1
-            """,
-            (claimed_at,),
-        ).fetchone()
-        if row is None:
+    while True:
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT command_id
+                FROM commands
+                WHERE consumed_at IS NULL
+                  AND (claimed_by IS NULL OR lease_until <= ?)
+                ORDER BY created_at, rowid
+                LIMIT 1
+                """,
+                (claimed_at,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return None
+            candidate = connection.execute(
+                "SELECT * FROM commands WHERE command_id = ?",
+                (row["command_id"],),
+            ).fetchone()
+            if candidate is None:
+                raise RuntimeError("claimable command is unavailable")
+            try:
+                _validate_claimable_command(candidate)
+            except (TypeError, ValueError):
+                _terminalize_invalid_command(
+                    connection,
+                    candidate,
+                    worker=worker,
+                    failed_at=claimed_at,
+                )
+                connection.commit()
+                continue
+            cursor = connection.execute(
+                """
+                UPDATE commands
+                SET claimed_by = ?, claimed_at = ?, lease_until = ?,
+                    attempt_count = attempt_count + 1
+                WHERE command_id = ? AND consumed_at IS NULL
+                  AND (claimed_by IS NULL OR lease_until <= ?)
+                """,
+                (worker, claimed_at, lease_until, row["command_id"], claimed_at),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                continue
+            claimed = connection.execute(
+                "SELECT * FROM commands WHERE command_id = ?",
+                (row["command_id"],),
+            ).fetchone()
+            if claimed is None:
+                raise RuntimeError("claimed command is unavailable")
+            try:
+                command = _claimed_command_from_row(claimed)
+            except (TypeError, ValueError):
+                _terminalize_invalid_command(
+                    connection,
+                    claimed,
+                    worker=worker,
+                    failed_at=claimed_at,
+                )
+                connection.commit()
+                continue
             connection.commit()
-            return None
-        cursor = connection.execute(
-            """
-            UPDATE commands
-            SET claimed_by = ?, claimed_at = ?, lease_until = ?,
-                attempt_count = attempt_count + 1
-            WHERE command_id = ? AND consumed_at IS NULL
-              AND (claimed_by IS NULL OR lease_until <= ?)
-            """,
-            (worker, claimed_at, lease_until, row["command_id"], claimed_at),
-        )
-        if cursor.rowcount != 1:
+            return command
+        except BaseException:
             connection.rollback()
-            return None
-        claimed = connection.execute(
-            "SELECT * FROM commands WHERE command_id = ?",
-            (row["command_id"],),
-        ).fetchone()
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    if claimed is None:
-        raise RuntimeError("claimed command is unavailable")
-    return _claimed_command_from_row(claimed)
+            raise
 
 
 def complete_command(
@@ -211,6 +240,7 @@ def fail_command(
 
 def save_checkpoint(
     repository: ZentraleRepository,
+    claim: ClaimedCommand,
     *,
     application_id: str,
     run_id: str,
@@ -228,8 +258,35 @@ def save_checkpoint(
         raise ValueError("artifact_version must not be negative")
     payload_hash = _require_sha256(payload_sha256, "payload_sha256")
     updated_at = _timestamp(now)
-    with repository.connection:
-        repository.connection.execute(
+    if application != claim.application_id or run != claim.run_id:
+        raise ValueError("checkpoint identity must match the claimed command")
+    connection = repository.connection
+    _require_transaction_boundary(connection)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        current_claim = connection.execute(
+            """
+            SELECT 1
+            FROM commands
+            WHERE command_id = ? AND application_id = ? AND run_id = ?
+              AND consumed_at IS NULL
+              AND claimed_by = ? AND claimed_at = ? AND lease_until = ?
+              AND attempt_count = ? AND lease_until > ?
+            """,
+            (
+                claim.command_id,
+                application,
+                run,
+                claim.claimed_by,
+                claim.claimed_at,
+                claim.lease_until,
+                claim.attempt_count,
+                updated_at,
+            ),
+        ).fetchone()
+        if current_claim is None:
+            raise StaleCommandClaimError("command claim is no longer current")
+        connection.execute(
             """
             INSERT INTO workflow_checkpoints (
                 application_id, run_id, checkpoint, artifact_version,
@@ -250,6 +307,10 @@ def save_checkpoint(
                 updated_at,
             ),
         )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 def record_effect_once(
@@ -280,15 +341,15 @@ def record_effect_once(
         connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
             """
-            SELECT application_id, run_id, effect_type, binding_sha256
+            SELECT application_id, run_id, effect_type, binding_sha256, state, receipt_ref
             FROM effects WHERE effect_key = ?
             """,
             (key,),
         ).fetchone()
         if existing is not None:
-            identity = (application, run, kind, binding)
-            stored_identity = tuple(existing)
-            if stored_identity != identity:
+            record = (application, run, kind, binding, closed_state, receipt)
+            stored_record = tuple(existing)
+            if stored_record != record:
                 raise EffectBindingConflictError(
                     "effect key is already bound to a different identity"
                 )
@@ -321,6 +382,22 @@ def record_effect_once(
 
 
 def _claimed_command_from_row(row: sqlite3.Row) -> ClaimedCommand:
+    string_fields = (
+        "command_id",
+        "application_id",
+        "run_id",
+        "command_type",
+        "payload_json",
+        "created_at",
+        "claimed_by",
+        "claimed_at",
+        "lease_until",
+    )
+    if any(not isinstance(row[field], str) for field in string_fields):
+        raise ValueError("stored command has invalid field types")
+    attempt_count = row["attempt_count"]
+    if isinstance(attempt_count, bool) or not isinstance(attempt_count, int):
+        raise ValueError("stored command has invalid field types")
     decoded = json.loads(row["payload_json"])
     if not isinstance(decoded, dict):
         raise ValueError("stored command payload must be a JSON object")
@@ -334,7 +411,65 @@ def _claimed_command_from_row(row: sqlite3.Row) -> ClaimedCommand:
         claimed_by=row["claimed_by"],
         claimed_at=row["claimed_at"],
         lease_until=row["lease_until"],
-        attempt_count=row["attempt_count"],
+        attempt_count=attempt_count,
+    )
+
+
+def _validate_claimable_command(row: sqlite3.Row) -> None:
+    string_fields = (
+        "command_id",
+        "application_id",
+        "run_id",
+        "command_type",
+        "payload_json",
+        "created_at",
+    )
+    if any(not isinstance(row[field], str) for field in string_fields):
+        raise ValueError("stored command has invalid field types")
+    attempt_count = row["attempt_count"]
+    if isinstance(attempt_count, bool) or not isinstance(attempt_count, int):
+        raise ValueError("stored command has invalid field types")
+    decoded = json.loads(row["payload_json"])
+    if not isinstance(decoded, dict):
+        raise ValueError("stored command payload must be a JSON object")
+
+
+def _terminalize_invalid_command(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    worker: str,
+    failed_at: str,
+) -> None:
+    connection.execute(
+        """
+        UPDATE commands
+        SET consumed_at = ?, result_code = 'failed', last_error_code = 'invalid_command',
+            claimed_by = NULL, claimed_at = NULL, lease_until = NULL
+        WHERE command_id = ?
+        """,
+        (failed_at, row["command_id"]),
+    )
+    connection.execute(
+        """
+        INSERT INTO events (
+            application_id, run_id, event_type, actor, payload_json, created_at
+        ) VALUES (?, ?, 'command.failed', ?, ?, ?)
+        """,
+        (
+            row["application_id"],
+            row["run_id"],
+            worker,
+            json.dumps(
+                {
+                    "command_id": row["command_id"],
+                    "error_code": "invalid_command",
+                    "retry_safe": False,
+                },
+                sort_keys=True,
+            ),
+            failed_at,
+        ),
     )
 
 

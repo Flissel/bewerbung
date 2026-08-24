@@ -109,8 +109,8 @@ CREATE INDEX IF NOT EXISTS evidence_artifact_scope
 ON evidence(application_id, artifact_kind, artifact_version);
 """
 
-_MIGRATION_4_TABLES = """
-CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+_MIGRATION_4_CHECKPOINTS = """
+CREATE TABLE workflow_checkpoints (
     application_id TEXT NOT NULL REFERENCES applications(application_id),
     run_id TEXT NOT NULL,
     checkpoint TEXT NOT NULL,
@@ -119,7 +119,10 @@ CREATE TABLE IF NOT EXISTS workflow_checkpoints (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (application_id, run_id)
 );
-CREATE TABLE IF NOT EXISTS effects (
+"""
+
+_MIGRATION_4_EFFECTS = """
+CREATE TABLE effects (
     effect_key TEXT PRIMARY KEY,
     application_id TEXT NOT NULL REFERENCES applications(application_id),
     run_id TEXT NOT NULL,
@@ -189,25 +192,48 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             "VALUES (?, CURRENT_TIMESTAMP)",
             (3,),
         )
+    _initialize_v4(connection)
+
+
+def _initialize_v4(connection: sqlite3.Connection) -> None:
+    migration_4_columns = (
+        ("claimed_by", "TEXT"),
+        ("claimed_at", "TEXT"),
+        ("lease_until", "TEXT"),
+        ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("result_code", "TEXT"),
+        ("last_error_code", "TEXT"),
+    )
+    try:
+        connection.execute("BEGIN")
         command_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(commands)")
         }
-        migration_4_columns = (
-            ("claimed_by", "TEXT"),
-            ("claimed_at", "TEXT"),
-            ("lease_until", "TEXT"),
-            ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("result_code", "TEXT"),
-            ("last_error_code", "TEXT"),
-        )
         for name, declaration in migration_4_columns:
             if name not in command_columns:
                 connection.execute(
                     f"ALTER TABLE commands ADD COLUMN {name} {declaration}"
                 )
-        connection.executescript(_MIGRATION_4_TABLES)
+        if not _table_exists(connection, "workflow_checkpoints"):
+            connection.execute(_MIGRATION_4_CHECKPOINTS)
+        if not _table_exists(connection, "effects"):
+            connection.execute(_MIGRATION_4_EFFECTS)
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (4,),
         )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        is not None
+    )

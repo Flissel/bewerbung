@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from bewerbung.zentrale.schema import SCHEMA_VERSION, initialize_schema, open_database
 
 
@@ -237,3 +239,41 @@ def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
     } <= columns
     assert tuple(row) == ("command-1", 0, None, None)
     assert versions == [1, 2, 3, 4]
+
+
+def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
+    tmp_path: Path,
+) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.executescript(
+        """
+        CREATE TABLE commands_v3 (
+            command_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES applications(application_id),
+            run_id TEXT NOT NULL,
+            command_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT
+        );
+        DROP TABLE commands;
+        ALTER TABLE commands_v3 RENAME TO commands;
+        DROP TABLE workflow_checkpoints;
+        DROP TABLE effects;
+        DELETE FROM schema_migrations WHERE version = 4;
+        CREATE VIEW workflow_checkpoints AS SELECT 1 AS blocked;
+        """
+    )
+
+    with pytest.raises(Exception):
+        initialize_schema(connection)
+
+    columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(commands)")
+    }
+    versions = {
+        row["version"] for row in connection.execute("SELECT version FROM schema_migrations")
+    }
+    assert "claimed_by" not in columns
+    assert 4 not in versions
