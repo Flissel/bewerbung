@@ -116,8 +116,10 @@ Die Anzeige liest dabei ausschliesslich Manifeste unter dem beim Start
 konfigurierten Artefakt-Wurzelpfad und prueft Pfad, Bindung und SHA-256
 fail-closed.
 
-Produktionsstart, Modell-/Providerkonfiguration, OpenFang-Anbindung und
-Checkpoint-Steuerung gehören ausdrücklich in Phase 3.
+Die werkzeuglose Modell-/Providerkomposition ist in Phase 3 implementiert. Ihre
+Offline-Abnahme verwendet ausschließlich injizierte Fake-Clients; damit ist kein
+produktiver Provideraufruf behauptet. OpenFang-Anbindung und
+Checkpoint-Steuerung werden im folgenden Abschnitt eingeordnet.
 
 Hier brauche ich dich. Ohne diese Punkte bleibt das System ungetestet, wo es
 darauf ankommt.
@@ -147,22 +149,33 @@ Checkpoint-Steuerung. Erst danach folgt die Formularautomatisierung für die
 zwei Portale, die zusammen 671 der Stellen
 abdecken. Erst sinnvoll, wenn Phase 2 gezeigt hat, wo es in der Praxis hakt.
 
-Empfehlung für Phase 3: Pro aktueller Bindung, Stufe und Entscheidung sollte
-nur eine unverbrauchte Freigabe ausgestellt werden. Phase 1 erzwingt bereits
-die exakte aktuelle Artefaktbindung bei Ausstellung und Verbrauch, führt aber
-bewusst noch keine zusätzliche Duplikat-Policy für gleichwertige aktuelle
-Freigaben ein.
+Der offline abgenommene Phase-3-Stand besitzt jetzt eine lokale Start-Route,
+einen auf genau einen Schritt begrenzten Control-Tick, dauerhafte Leases und
+Checkpoints sowie je aktueller Bindung, Stufe und Entscheidung genau eine
+unverbrauchte Freigabe. Dokument-, Portal- und Absendegrenzen werden unmittelbar
+vor dem jeweiligen Effekt unter dem SQLite-Write-Lock erneut geprüft. Ein vor
+dem Effekt sicher blockierter Versand endet `blockiert`; ausschließlich ein
+möglicherweise ausgeführter Effekt endet terminal in `versand_unklar`.
+
+Die OpenFang-Agentdateien erlauben nur `bewerbung-control tick`. Version,
+Commit-Bezug und ein separat freizugebender Binary-SHA-256 werden gemeinsam in
+der lokalen Vorprüfung versiegelt. Im Repository liegt bewusst kein behaupteter
+Live-Digest. Die Offline-E2E nutzt Fake-Ports und hat weder OpenFang noch einen
+Modellprovider, Browser, ein Portal, ein Postfach, einen Mailtransport oder
+einen Arbeitgeber kontaktiert. Deshalb sind weder reale OpenFang-Kompatibilität
+noch Portal- oder Versandwirkung belegt; Betriebsanleitung und genaue
+Nichtbehauptungen stehen in `README.md`.
 
 **Grenze, die nicht verhandelbar ist:** Die Automatisierung füllt aus, sie
 schickt nicht ab. Der letzte Klick bleibt bei dir — dieselbe Regel wie beim
 `.eml`-Weg. Und wo ein Portal Anmeldung oder eine Bot-Erkennung verlangt, wird
 die nicht umgangen, sondern die Stelle als „von Hand" markiert.
 
-### 3.1 Greenhouse
+### 3.1 Greenhouse (Phase-4-Grenze)
 Einheitliches Formular über alle Firmen. Deckt zehn der vierzehn konfigurierten
 Firmen ab.
 
-### 3.2 Personio
+### 3.2 Personio (Phase-4-Grenze)
 Vier Firmen, eigenes Formular, gleiche Vorgehensweise.
 
 *Fertig, wenn:* Eine Bewerbung entsteht ohne manuelles Hochladen, und du siehst
