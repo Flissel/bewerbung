@@ -10,6 +10,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Callable, Literal, Protocol, cast
 
+from pydantic import ValidationError
+
 from bewerbung.control.approvals import ApprovalEnvelope
 from bewerbung.control.contracts import (
     ExecutionReceiptV1,
@@ -23,8 +25,18 @@ from bewerbung.control.store import (
     complete_command,
     fail_command,
 )
-from bewerbung.processing.contracts import ProcessingRequestV1, ProcessingResultV1
+from bewerbung.processing.contracts import (
+    DraftBundleV1,
+    EvidenceMatrixV1,
+    FactV1,
+    ProcessingRequestV1,
+    ProcessingResultV1,
+    ReviewResultV1,
+)
+from bewerbung.processing.pipeline import ReflectionOutcome
+from bewerbung.processing.publish import _manifest_bytes
 from bewerbung.processing.service import ProcessingService
+from bewerbung.processing.validation import ValidationReport, validate_outcome
 from bewerbung.zentrale.datenbank import (
     ControlEffectConflictError,
     ControlPreconditionError,
@@ -915,24 +927,99 @@ class ControlRuntime:
             path = Path(artifact["path"])
             content = path.read_bytes()
             if sha256(content).hexdigest() != artifact["sha256"]:
-                return None
+                return False
             manifest = json.loads(content)
-        except (OSError, TypeError, ValueError):
-            return None
-        if not isinstance(manifest, dict):
-            return None
-        request = manifest.get("request")
-        validation = manifest.get("validation")
-        if (
-            not isinstance(request, dict)
-            or request.get("application_id") != application.application_id
-            or request.get("run_id") != application.run_id
-            or request.get("artifact_version") != application.artifact_version
-            or not isinstance(validation, dict)
-            or validation.get("status") not in {"pruefbereit", "blockiert"}
-        ):
-            return None
-        return validation["status"] == "pruefbereit"
+            if not isinstance(manifest, dict) or set(manifest) != {
+                "draft",
+                "matrix",
+                "outcome",
+                "request",
+                "review",
+                "schema_version",
+                "validation",
+            }:
+                return False
+            if manifest["schema_version"] != "1.0":
+                return False
+            request = manifest["request"]
+            outcome_data = manifest["outcome"]
+            if (
+                not isinstance(request, dict)
+                or set(request)
+                != {"application_id", "artifact_version", "run_id"}
+                or request["application_id"] != application.application_id
+                or request["run_id"] != application.run_id
+                or type(request["artifact_version"]) is not int
+                or request["artifact_version"] != application.artifact_version
+                or not isinstance(outcome_data, dict)
+                or set(outcome_data) != {"revision_count", "status", "warnings"}
+            ):
+                return False
+            draft = DraftBundleV1.model_validate(manifest["draft"])
+            matrix = EvidenceMatrixV1.model_validate(manifest["matrix"])
+            review = ReviewResultV1.model_validate(manifest["review"])
+            outcome = ReflectionOutcome(
+                draft=draft,
+                matrix=matrix,
+                review=review,
+                revision_count=outcome_data["revision_count"],
+                status=outcome_data["status"],
+                warnings=outcome_data["warnings"],
+            )
+            validation = ValidationReport.model_validate(manifest["validation"])
+            facts = tuple(
+                FactV1(
+                    claim_id=evidence.fact_id,
+                    claim=evidence.claim,
+                    source_ref=evidence.source_ref,
+                    source_version=evidence.source_version,
+                    confirmed=True,
+                )
+                for evidence in validation.evidence
+            )
+            if validate_outcome(outcome, facts) != validation:
+                return False
+            identity_request = ProcessingRequestV1.model_construct(
+                application_id=request["application_id"],
+                artifact_version=request["artifact_version"],
+                run_id=request["run_id"],
+            )
+            if content != _manifest_bytes(identity_request, outcome, validation):
+                return False
+            evidence_rows = self._repository.connection.execute(
+                """
+                SELECT claim, source_ref, source_version, covered
+                FROM evidence
+                WHERE application_id = ? AND artifact_kind = 'processing-result'
+                  AND artifact_version = ?
+                ORDER BY claim, source_ref, source_version, covered
+                """,
+                (application.application_id, application.artifact_version),
+            ).fetchall()
+            expected_evidence = tuple(
+                sorted(
+                    (
+                        evidence.claim,
+                        evidence.source_ref,
+                        evidence.source_version,
+                        evidence.covered,
+                    )
+                    for evidence in validation.evidence
+                )
+            )
+            if tuple(
+                (
+                    row["claim"],
+                    row["source_ref"],
+                    row["source_version"],
+                    bool(row["covered"]),
+                )
+                for row in evidence_rows
+            ) != expected_evidence:
+                return False
+        except (OSError, TypeError, ValueError, ValidationError):
+            return False
+        return validation.status == "pruefbereit"
 
     def _current_binding(self, application: ApplicationRecord) -> str:
         row = self._repository.connection.execute(

@@ -15,11 +15,17 @@ import pytest
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime, TickResult
 from bewerbung.processing.contracts import (
+    DraftBundleV1,
+    EvidenceMatrixV1,
+    EvidenceRowV1,
+    FactV1,
     ProcessingRequestV1,
     ProcessingResultV1,
     ReviewResultV1,
     SourceDocumentV1,
 )
+from bewerbung.processing.pipeline import ReflectionOutcome
+from bewerbung.processing.publish import publish_processing_result
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
@@ -67,29 +73,51 @@ class Processing:
                 revision_count=0,
                 warnings=("validation_blocked",),
             )
-        content = processing_manifest(request.artifact_version)
         database = self.repository.connection.execute("PRAGMA database_list").fetchone()
-        artifact_path = Path(database["file"]).parent / (
-            f"processing-{request.artifact_version}.json"
+        fact = FactV1(
+            claim_id="fact-1",
+            claim="Verified Python experience",
+            source_ref="profile:master#skills/1",
+            source_version="sha256:abc123",
+            confirmed=True,
         )
-        artifact_path.write_bytes(content)
-        digest = sha256(content).hexdigest()
-        self.repository.replace_artifact_evidence(
-            application_id=request.application_id,
-            run_id=request.run_id,
-            expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
-            kind="processing-result",
-            version=request.artifact_version,
-            path=str(artifact_path),
-            sha256=digest,
-            evidence=(),
+        matrix = EvidenceMatrixV1(
+            rows=(
+                EvidenceRowV1(
+                    requirement="Python",
+                    fact_ids=(fact.claim_id,),
+                    coverage="strong",
+                    allowed_wording=fact.claim,
+                ),
+            )
+        )
+        draft = DraftBundleV1(
+            cover_letter="Safe application",
+            cv_adjustments=(),
+            used_fact_ids=(fact.claim_id,),
+        )
+        review = ReviewResultV1(
+            verdict="approved", issues=(), unsupported_claims=(), word_count=2
+        )
+        published = publish_processing_result(
+            self.repository,
+            Path(database["file"]).parent / "applications",
+            request,
+            ReflectionOutcome(
+                matrix=matrix,
+                draft=draft,
+                review=review,
+                revision_count=0,
+                status="pruefbereit",
+            ),
+            (fact,),
         )
         return ProcessingResultV1(
-            status="pruefbereit",
+            status=published.validation.status,
             revision_count=0,
-            review=ReviewResultV1(
-                verdict="approved", issues=(), unsupported_claims=(), word_count=100
-            ),
+            evidence_matrix=matrix,
+            draft=draft,
+            review=review,
         )
 
 
@@ -171,32 +199,6 @@ class BlockingSender(Sender):
             self.first_entered.set()
             assert self.release_first.wait(timeout=5)
         return ExecutionReceiptV1(outcome="sent", receipt_ref="send-receipt")
-
-
-def processing_digest(version: int) -> str:
-    return sha256(processing_manifest(version)).hexdigest()
-
-
-def processing_manifest(version: int) -> bytes:
-    return (
-        json.dumps(
-            {
-                "request": {
-                    "application_id": "app-1",
-                    "artifact_version": version,
-                    "run_id": "run-1",
-                },
-                "validation": {"status": "pruefbereit"},
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode()
-        + b"\n"
-    )
-
-
-def processing_binding(version: int) -> str:
-    return f"sha256:{processing_digest(version)}"
 
 
 def request_for(application_id: str, run_id: str, version: int) -> ProcessingRequestV1:
@@ -353,14 +355,19 @@ def test_start_publishes_exact_binding_and_projects_document_tokens_once(
     checkpoint = repository.connection.execute(
         "SELECT checkpoint, artifact_version, payload_sha256 FROM workflow_checkpoints"
     ).fetchone()
+    processing_digest = repository.connection.execute(
+        "SELECT sha256 FROM artifacts WHERE application_id = 'app-1' "
+        "AND kind = 'processing-result' AND version = 1"
+    ).fetchone()[0]
+    expected_binding = f"sha256:{processing_digest}"
     assert (result.code, result.processed) == ("awaiting_documents_approval", 1)
     assert application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
     assert application.artifact_version == 1
-    assert tuple(binding) == ("processing-result:1", processing_binding(1))
+    assert tuple(binding) == ("processing-result:1", expected_binding)
     assert tuple(checkpoint) == (
         "awaiting_documents_approval",
         1,
-        processing_binding(1),
+        expected_binding,
     )
     assert {item.decision for item in result.approvals} == {
         "approve",
@@ -916,6 +923,107 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
     assert repository.connection.execute(
         "SELECT attempt_count, result_code FROM commands"
     ).fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "missing_canonical_fields",
+        "wrong_schema_version",
+        "noninteger_artifact_version",
+        "wrong_outcome_hash",
+        "outcome_status_mismatch",
+        "review_mismatch",
+        "evidence_mismatch",
+    ),
+)
+def test_reclaim_rejects_digest_matching_noncanonical_processing_manifest(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    """Break caught: digest-matching untrusted bytes authorize document approval."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    publisher = ExpiringProcessing(repository, ("pruefbereit",))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(repository, publisher, clock=clock, lease_seconds=1),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    artifact = repository.connection.execute(
+        "SELECT path FROM artifacts WHERE kind = 'processing-result' AND version = 1"
+    ).fetchone()
+    artifact_path = Path(artifact["path"])
+    manifest = json.loads(artifact_path.read_bytes())
+
+    if mutation == "missing_canonical_fields":
+        manifest = {
+            "request": manifest["request"],
+            "validation": {"status": "pruefbereit"},
+        }
+    elif mutation == "wrong_schema_version":
+        manifest["schema_version"] = "2.0"
+    elif mutation == "noninteger_artifact_version":
+        manifest["request"]["artifact_version"] = 1.0
+    elif mutation == "wrong_outcome_hash":
+        manifest["validation"]["outcome_sha256"] = "sha256:" + "0" * 64
+    elif mutation == "outcome_status_mismatch":
+        manifest["outcome"]["status"] = "blockiert"
+    elif mutation == "review_mismatch":
+        manifest["review"]["verdict"] = "blocked"
+    elif mutation == "evidence_mismatch":
+        manifest["validation"]["evidence"] = [
+            {
+                "schema_version": "1.0",
+                "fact_id": "fact-1",
+                "claim": "Unbound claim",
+                "source_ref": "profile:master#facts/1",
+                "source_version": "sha256:abc123",
+                "covered": False,
+            }
+        ]
+    else:  # pragma: no cover - the parameter set is closed above
+        raise AssertionError("unknown mutation")
+
+    mutated = (
+        json.dumps(
+            manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        + b"\n"
+    )
+    artifact_path.write_bytes(mutated)
+    repository.connection.execute(
+        "UPDATE artifacts SET sha256 = ? WHERE kind = 'processing-result' AND version = 1",
+        (sha256(mutated).hexdigest(),),
+    )
+    repository.connection.commit()
+    reclaimed_processing = Processing(repository, ())
+
+    result = tick(
+        make_runtime(repository, reclaimed_processing, clock=clock),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert reclaimed_processing.calls == []
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
 
 
 def test_approval_projection_is_atomic_with_live_claim(tmp_path: Path) -> None:
