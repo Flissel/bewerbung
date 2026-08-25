@@ -1865,7 +1865,73 @@ def test_reclaim_evidence_rewrite_blocks_without_processing(tmp_path: Path) -> N
     )
 
 
-def test_file_swap_at_status_to_approval_gap_yields_zero_approvals(
+def test_ready_split_finalizer_is_closed(
+    tmp_path: Path,
+) -> None:
+    """Break caught: the public split finalizer can commit Ready without approvals."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+
+    class CrashAfterPublication(Processing):
+        async def process(
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
+        ) -> ProcessingResultV1:
+            await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
+            raise Crash("after-publication")
+
+    processing = CrashAfterPublication(repository, ("pruefbereit",))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    with pytest.raises(Crash, match="after-publication"):
+        tick(make_runtime(repository, processing), "worker-a")
+
+    claim_row = repository.connection.execute(
+        "SELECT * FROM commands WHERE command_type = 'processing.start'"
+    ).fetchone()
+    claim = ClaimedCommand(
+        command_id=claim_row["command_id"],
+        application_id=claim_row["application_id"],
+        run_id=claim_row["run_id"],
+        command_type=claim_row["command_type"],
+        payload=json.loads(claim_row["payload_json"]),
+        created_at=claim_row["created_at"],
+        claimed_by=claim_row["claimed_by"],
+        claimed_at=claim_row["claimed_at"],
+        lease_until=claim_row["lease_until"],
+        attempt_count=claim_row["attempt_count"],
+    )
+    input_event = next(
+        event
+        for event in repository.list_events("app-1")
+        if event.event_type == "control.processing_input_bound"
+    )
+    input_sha256 = input_event.payload["input_sha256"]
+    assert isinstance(input_sha256, str)
+
+    with pytest.raises(ControlPreconditionError, match="atomic"):
+        repository.finish_processing_control(
+            claim,
+            now=NOW,
+            artifact_version=1,
+            ready=True,
+            input_sha256=input_sha256,
+        )
+
+    assert (
+        repository.get_application("app-1").status
+        is ApplicationStatus.VERARBEITUNG_LAEUFT
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+def test_file_swap_in_former_status_approval_gap_rolls_back_everything(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1903,23 +1969,26 @@ def test_file_swap_at_status_to_approval_gap_yields_zero_approvals(
         "SELECT path FROM artifacts WHERE kind = 'processing-result' AND version = 1"
     ).fetchone()
     artifact_path = Path(artifact["path"])
-    complete_with_approvals = repository.complete_control_with_approvals
+    atomic_finalizer = getattr(
+        repository, "complete_processing_with_document_approvals", None
+    )
     tampered = False
 
-    def tamper_before_approval_transaction(
+    def tamper_before_atomic_finalization(
         claim: ClaimedCommand,
         **kwargs: object,
     ) -> tuple[dict[str, object], ...]:
         nonlocal tampered
-        if kwargs.get("stage") == "documents" and not tampered:
-            tampered = True
-            artifact_path.write_bytes(b'{"status":"pruefbereit","tampered":true}')
-        return complete_with_approvals(claim, **kwargs)
+        assert callable(atomic_finalizer)
+        tampered = True
+        artifact_path.write_bytes(b'{"status":"pruefbereit","tampered":true}')
+        return atomic_finalizer(claim, **kwargs)
 
     monkeypatch.setattr(
         repository,
-        "complete_control_with_approvals",
-        tamper_before_approval_transaction,
+        "complete_processing_with_document_approvals",
+        tamper_before_atomic_finalization,
+        raising=False,
     )
     reclaimed_processing = Processing(repository, ())
 
@@ -1937,6 +2006,97 @@ def test_file_swap_at_status_to_approval_gap_yields_zero_approvals(
     assert (
         repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
     )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+def test_lease_loss_during_atomic_document_finalization_strands_no_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: approval projection can outlive the final live-lease check."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+    processing = Processing(repository, ("pruefbereit",))
+    atomic_finalizer = getattr(
+        repository, "complete_processing_with_document_approvals", None
+    )
+
+    def expire_before_atomic_finalization(
+        claim: ClaimedCommand,
+        **kwargs: object,
+    ) -> tuple[dict[str, object], ...]:
+        assert callable(atomic_finalizer)
+        clock.now += timedelta(seconds=31)
+        kwargs["now"] = clock.now
+        return atomic_finalizer(claim, **kwargs)
+
+    monkeypatch.setattr(
+        repository,
+        "complete_processing_with_document_approvals",
+        expire_before_atomic_finalization,
+        raising=False,
+    )
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+
+    result = tick(make_runtime(repository, processing, clock=clock), "worker-a")
+
+    assert result.code == "lease_lost"
+    assert result.approvals == ()
+    assert "token" not in repr(result)
+    assert (
+        repository.get_application("app-1").status
+        is ApplicationStatus.VERARBEITUNG_LAEUFT
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+def test_owner_loss_during_atomic_document_finalization_rolls_back_everything(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: Ready can commit after its processing reservation changes owner."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    processing = Processing(repository, ("pruefbereit",))
+    atomic_finalizer = repository.complete_processing_with_document_approvals
+
+    def replace_owner_before_atomic_finalization(
+        claim: ClaimedCommand,
+        **kwargs: object,
+    ) -> tuple[dict[str, object], ...]:
+        row = repository.connection.execute(
+            """
+            SELECT event_id, payload_json FROM events
+            WHERE event_type = 'control.checkpoint'
+            ORDER BY event_id DESC LIMIT 1
+            """
+        ).fetchone()
+        payload = json.loads(row["payload_json"])
+        payload["command_id"] = "foreign-command"
+        repository.connection.execute(
+            "UPDATE events SET payload_json = ? WHERE event_id = ?",
+            (json.dumps(payload), row["event_id"]),
+        )
+        repository.connection.commit()
+        return atomic_finalizer(claim, **kwargs)
+
+    monkeypatch.setattr(
+        repository,
+        "complete_processing_with_document_approvals",
+        replace_owner_before_atomic_finalization,
+    )
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+
+    result = tick(make_runtime(repository, processing), "worker-a")
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
     assert (
         repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
         == 0

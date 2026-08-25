@@ -271,11 +271,10 @@ class ControlRuntime:
         except ControlPreconditionError:
             return self._block_processing(claim, application.artifact_version)
         except Exception:
-            self._repository.finish_processing_control(
+            self._repository.block_processing_control(
                 claim,
                 now=self._clock(),
                 artifact_version=application.artifact_version,
-                ready=False,
             )
             return self._fail(claim, "invalid_command")
 
@@ -328,21 +327,19 @@ class ControlRuntime:
                 publication_permit=publication_permit,
             )
         except Exception:
-            self._repository.finish_processing_control(
+            self._repository.block_processing_control(
                 claim,
                 now=self._clock(),
                 artifact_version=application.artifact_version,
-                ready=False,
             )
             return self._complete(claim, "blocked")
         finally:
             self._repository.end_processing_call_control(publication_permit)
         if not isinstance(outcome, ProcessingResultV1):
-            self._repository.finish_processing_control(
+            self._repository.block_processing_control(
                 claim,
                 now=self._clock(),
                 artifact_version=application.artifact_version,
-                ready=False,
             )
             return self._fail(claim, "invalid_command")
         ready = outcome.status == "pruefbereit"
@@ -388,11 +385,10 @@ class ControlRuntime:
             except (OSError, TypeError, ValueError, ControlPreconditionError):
                 return self._block_processing(claim, application.artifact_version)
         if not ready:
-            self._repository.finish_processing_control(
+            self._repository.block_processing_control(
                 claim,
                 now=self._clock(),
                 artifact_version=application.artifact_version,
-                ready=False,
             )
             return self._complete(claim, "blocked")
         try:
@@ -407,11 +403,10 @@ class ControlRuntime:
     def _block_processing(
         self, claim: ClaimedCommand, artifact_version: int
     ) -> TickResult:
-        self._repository.finish_processing_control(
+        self._repository.block_processing_control(
             claim,
             now=self._clock(),
             artifact_version=artifact_version,
-            ready=False,
         )
         return self._complete(claim, "blocked")
 
@@ -433,14 +428,23 @@ class ControlRuntime:
             if application.status is not ApplicationStatus.VERARBEITUNG_LAEUFT:
                 raise ControlPreconditionError("processing publication state is stale")
             binding = self._processing_binding(application)
-        approvals = self._complete_with_approvals(
-            claim,
-            stage="documents",
-            decisions=("approve", "revise", "reject"),
-            artifact_version=application.artifact_version,
-            binding_sha256=binding,
-            processing_input_sha256=processing_input_sha256,
-        )
+        if processing_input_sha256 is None:
+            approvals = self._complete_with_approvals(
+                claim,
+                stage="documents",
+                decisions=("approve", "revise", "reject"),
+                artifact_version=application.artifact_version,
+                binding_sha256=binding,
+            )
+        else:
+            rows = self._repository.complete_processing_with_document_approvals(
+                claim,
+                now=self._clock(),
+                artifact_version=application.artifact_version,
+                input_sha256=processing_input_sha256,
+                binding_sha256=binding,
+            )
+            approvals = self._approval_envelopes(rows)
         return self._result(
             claim,
             "awaiting_documents_approval",
@@ -901,7 +905,6 @@ class ControlRuntime:
         decisions: tuple[Literal["approve", "revise", "reject"], ...],
         artifact_version: int,
         binding_sha256: str,
-        processing_input_sha256: str | None = None,
     ) -> tuple[ApprovalEnvelope, ...]:
         rows = self._repository.complete_control_with_approvals(
             claim,
@@ -910,8 +913,13 @@ class ControlRuntime:
             decisions=decisions,
             artifact_version=artifact_version,
             binding_sha256=binding_sha256,
-            processing_input_sha256=processing_input_sha256,
         )
+        return self._approval_envelopes(rows)
+
+    @staticmethod
+    def _approval_envelopes(
+        rows: tuple[dict[str, object], ...],
+    ) -> tuple[ApprovalEnvelope, ...]:
         return tuple(
             ApprovalEnvelope(
                 approval_id=cast(str, row["approval_id"]),

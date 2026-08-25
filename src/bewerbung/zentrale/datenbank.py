@@ -77,9 +77,13 @@ class ZentraleRepository:
     ) -> _RegisteredProcessingPermit:
         registered = self._processing_permits.get(permit.permit_id)
         if registered is None or registered.permit is not permit:
-            raise ControlPreconditionError("processing publication permit is unavailable")
+            raise ControlPreconditionError(
+                "processing publication permit is unavailable"
+            )
         if registered.task is not _current_asyncio_task():
-            raise ControlPreconditionError("processing publication permit belongs to another task")
+            raise ControlPreconditionError(
+                "processing publication permit belongs to another task"
+            )
         return registered
 
     @classmethod
@@ -494,7 +498,11 @@ class ZentraleRepository:
                     for claim, source_ref, source_version, covered in evidence
                 ),
             )
-            if expected_receipt is not None and not receipt_exists and actor is not None:
+            if (
+                expected_receipt is not None
+                and not receipt_exists
+                and actor is not None
+            ):
                 self._insert_reserved_event(
                     application_id,
                     run_id,
@@ -1023,10 +1031,34 @@ class ZentraleRepository:
         ready: bool,
         input_sha256: str | None = None,
     ) -> str | None:
-        """Publish processing state, exact binding and checkpoints atomically."""
+        """Retain the legacy blocked finalizer while closing its Ready branch."""
 
         if not isinstance(ready, bool):
             raise ValueError("ready must be a boolean")
+        if ready:
+            raise ControlPreconditionError(
+                "ready processing must finalize atomically with document approvals"
+            )
+        if input_sha256 is not None:
+            raise ControlPreconditionError(
+                "blocked processing does not accept an input binding"
+            )
+        self.block_processing_control(
+            claim,
+            now=now,
+            artifact_version=artifact_version,
+        )
+        return None
+
+    def block_processing_control(
+        self,
+        claim: ClaimedCommand,
+        *,
+        now: datetime,
+        artifact_version: int,
+    ) -> None:
+        """Terminalize processing as blocked under one current live claim."""
+
         timestamp = _control_timestamp(now)
         self._require_control_boundary()
         try:
@@ -1039,96 +1071,28 @@ class ZentraleRepository:
                 status=ApplicationStatus.VERARBEITUNG_LAEUFT,
                 artifact_version=artifact_version,
             )
-            if not ready:
-                self._set_control_status(
-                    claim,
-                    ApplicationStatus.VERARBEITUNG_LAEUFT,
-                    ApplicationStatus.BLOCKIERT,
-                    artifact_version,
-                    timestamp,
-                )
-                self._save_control_checkpoint(
-                    claim,
-                    "completed",
-                    artifact_version,
-                    _control_empty_sha256(),
-                    timestamp,
-                )
-                self._insert_control_status_event(
-                    claim,
-                    ApplicationStatus.VERARBEITUNG_LAEUFT,
-                    ApplicationStatus.BLOCKIERT,
-                    "processing_blocked",
-                    timestamp,
-                )
-                self.connection.commit()
-                return None
-
-            if input_sha256 is None:
-                raise ControlPreconditionError("processing input binding is missing")
-            publication = self._require_processing_publication(
-                claim,
-                artifact_version,
-                _control_sha256(input_sha256),
-            )
-            raw_digest = publication["sha256"]
-            binding_sha256 = f"sha256:{raw_digest}"
-            self._save_control_checkpoint(
-                claim,
-                "processing_published",
-                artifact_version,
-                binding_sha256,
-                timestamp,
-            )
-            self.connection.execute(
-                """
-                INSERT INTO artifacts (application_id, kind, version, path, sha256, created_at)
-                VALUES (?, 'approval-binding', ?, ?, ?, ?)
-                ON CONFLICT(application_id, kind, version) DO NOTHING
-                """,
-                (
-                    claim.application_id,
-                    artifact_version,
-                    f"processing-result:{artifact_version}",
-                    binding_sha256,
-                    timestamp,
-                ),
-            )
-            stored_binding = self.connection.execute(
-                """
-                SELECT path, sha256 FROM artifacts
-                WHERE application_id = ? AND kind = 'approval-binding' AND version = ?
-                """,
-                (claim.application_id, artifact_version),
-            ).fetchone()
-            if stored_binding is None or tuple(stored_binding) != (
-                f"processing-result:{artifact_version}",
-                binding_sha256,
-            ):
-                raise ControlPreconditionError("approval binding conflicts")
             self._set_control_status(
                 claim,
                 ApplicationStatus.VERARBEITUNG_LAEUFT,
-                ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+                ApplicationStatus.BLOCKIERT,
                 artifact_version,
                 timestamp,
             )
             self._save_control_checkpoint(
                 claim,
-                "awaiting_documents_approval",
+                "completed",
                 artifact_version,
-                binding_sha256,
+                _control_empty_sha256(),
                 timestamp,
             )
             self._insert_control_status_event(
                 claim,
                 ApplicationStatus.VERARBEITUNG_LAEUFT,
-                ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
-                "awaiting_documents_approval",
+                ApplicationStatus.BLOCKIERT,
+                "processing_blocked",
                 timestamp,
             )
             self.connection.commit()
-            return binding_sha256
         except BaseException:
             self.connection.rollback()
             raise
@@ -1475,7 +1439,55 @@ class ZentraleRepository:
             self.connection.rollback()
             raise
 
+    def complete_processing_with_document_approvals(
+        self,
+        claim: ClaimedCommand,
+        *,
+        now: datetime,
+        artifact_version: int,
+        input_sha256: str,
+        binding_sha256: str,
+    ) -> tuple[dict[str, object], ...]:
+        """Commit Ready state, document approvals and command completion together."""
+
+        return self._complete_control_with_approvals(
+            claim,
+            now=now,
+            stage="documents",
+            decisions=("approve", "revise", "reject"),
+            artifact_version=artifact_version,
+            binding_sha256=binding_sha256,
+            processing_input_sha256=input_sha256,
+        )
+
     def complete_control_with_approvals(
+        self,
+        claim: ClaimedCommand,
+        *,
+        now: datetime,
+        stage: str,
+        decisions: tuple[str, ...],
+        artifact_version: int,
+        binding_sha256: str,
+        processing_input_sha256: str | None = None,
+    ) -> tuple[dict[str, object], ...]:
+        """Issue approvals only for an already-finalized waiting state."""
+
+        if processing_input_sha256 is not None:
+            raise ControlPreconditionError(
+                "processing Ready finalization requires the atomic document operation"
+            )
+        return self._complete_control_with_approvals(
+            claim,
+            now=now,
+            stage=stage,
+            decisions=decisions,
+            artifact_version=artifact_version,
+            binding_sha256=binding_sha256,
+            processing_input_sha256=None,
+        )
+
+    def _complete_control_with_approvals(
         self,
         claim: ClaimedCommand,
         *,
@@ -1516,6 +1528,8 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            if input_sha256 is not None:
+                self._require_processing_checkpoint_owner(claim, artifact_version)
             if claim.command_type != "processing.start":
                 self._require_exact_consumed_approval_command(claim)
             self._require_control_application(
