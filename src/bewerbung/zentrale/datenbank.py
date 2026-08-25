@@ -5,6 +5,7 @@ import re
 import secrets
 import sqlite3
 from datetime import date, datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
@@ -593,6 +594,8 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            if expected_status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
+                self._require_exact_consumed_approval_command(claim)
             self._require_control_application(
                 claim,
                 status=expected_status,
@@ -661,6 +664,8 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            if claim.command_type == "documents.revise":
+                self._require_exact_consumed_approval_command(claim)
             self._require_control_application(
                 claim,
                 status=ApplicationStatus.VERARBEITUNG_LAEUFT,
@@ -784,30 +789,27 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            self._require_exact_consumed_approval_command(claim)
             application = self._require_control_application_one_of(
                 claim,
-                statuses={
-                    ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
-                    ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
-                },
+                statuses={ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE},
                 artifact_version=artifact_version,
                 binding_sha256=processing_binding,
             )
-            if application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
-                self._set_control_status(
-                    claim,
-                    application.status,
-                    ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
-                    artifact_version,
-                    timestamp,
-                )
-                self._insert_control_status_event(
-                    claim,
-                    application.status,
-                    ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
-                    "portal_reserved",
-                    timestamp,
-                )
+            self._set_control_status(
+                claim,
+                application.status,
+                ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
+                artifact_version,
+                timestamp,
+            )
+            self._insert_control_status_event(
+                claim,
+                application.status,
+                ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
+                "portal_reserved",
+                timestamp,
+            )
             state, receipt, inserted = self._reserve_control_effect(
                 claim,
                 effect_key=key,
@@ -845,6 +847,7 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            self._require_exact_consumed_approval_command(claim)
             self._require_control_application(
                 claim,
                 status=ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
@@ -950,33 +953,30 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            self._require_exact_consumed_approval_command(claim)
             application = self._require_control_application_one_of(
                 claim,
-                statuses={
-                    ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE,
-                    ApplicationStatus.ABSENDEN_LAEUFT,
-                },
+                statuses={ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE},
                 artifact_version=artifact_version,
                 binding_sha256=binding,
             )
-            if application.status is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
-                self._set_control_status(
-                    claim,
-                    application.status,
-                    ApplicationStatus.ABSENDEN_LAEUFT,
-                    artifact_version,
-                    timestamp,
-                )
-                self._save_control_checkpoint(
-                    claim, "send_reserved", artifact_version, binding, timestamp
-                )
-                self._insert_control_status_event(
-                    claim,
-                    application.status,
-                    ApplicationStatus.ABSENDEN_LAEUFT,
-                    "send_reserved",
-                    timestamp,
-                )
+            self._set_control_status(
+                claim,
+                application.status,
+                ApplicationStatus.ABSENDEN_LAEUFT,
+                artifact_version,
+                timestamp,
+            )
+            self._save_control_checkpoint(
+                claim, "send_reserved", artifact_version, binding, timestamp
+            )
+            self._insert_control_status_event(
+                claim,
+                application.status,
+                ApplicationStatus.ABSENDEN_LAEUFT,
+                "send_reserved",
+                timestamp,
+            )
             state, receipt, inserted = self._reserve_control_effect(
                 claim,
                 effect_key=key,
@@ -1012,6 +1012,7 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            self._require_exact_consumed_approval_command(claim)
             self._require_control_application(
                 claim,
                 status=ApplicationStatus.ABSENDEN_LAEUFT,
@@ -1077,6 +1078,7 @@ class ZentraleRepository:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_live_control_claim(claim, timestamp)
+            self._require_exact_consumed_approval_command(claim)
             self._require_control_application(
                 claim,
                 status=expected_status,
@@ -1105,6 +1107,213 @@ class ZentraleRepository:
             self.connection.rollback()
             raise
 
+    def complete_control_with_approvals(
+        self,
+        claim: ClaimedCommand,
+        *,
+        now: datetime,
+        stage: str,
+        decisions: tuple[str, ...],
+        artifact_version: int,
+        binding_sha256: str,
+    ) -> tuple[dict[str, object], ...]:
+        """Issue a complete approval set and consume its claim atomically."""
+
+        allowed = {
+            "documents": ("approve", "revise", "reject"),
+            "send": ("approve", "reject"),
+        }
+        if allowed.get(stage) != decisions:
+            raise ValueError("approval decisions do not match the offered stage")
+        expected_status = (
+            ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+            if stage == "documents"
+            else ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+        )
+        timestamp = _control_timestamp(now)
+        binding = _control_sha256(binding_sha256)
+        self._require_control_boundary()
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._require_live_control_claim(claim, timestamp)
+            if claim.command_type != "processing.start":
+                self._require_exact_consumed_approval_command(claim)
+            self._require_control_application(
+                claim,
+                status=expected_status,
+                artifact_version=artifact_version,
+                binding_sha256=binding,
+            )
+            stale_approvals = self.connection.execute(
+                """
+                SELECT approval_id, stage, artifact_version
+                FROM approvals
+                WHERE application_id = ?
+                  AND consumed_at IS NULL AND revoked_at IS NULL
+                  AND (
+                        run_id IS NOT ?
+                     OR artifact_version IS NOT ?
+                     OR binding_sha256 IS NOT ?
+                  )
+                """,
+                (
+                    claim.application_id,
+                    claim.run_id,
+                    artifact_version,
+                    binding,
+                ),
+            ).fetchall()
+            self.connection.execute(
+                """
+                UPDATE approvals
+                SET revoked_at = ?, revocation_reason = 'binding_changed'
+                WHERE application_id = ?
+                  AND consumed_at IS NULL AND revoked_at IS NULL
+                  AND (
+                        run_id IS NOT ?
+                     OR artifact_version IS NOT ?
+                     OR binding_sha256 IS NOT ?
+                  )
+                """,
+                (
+                    timestamp,
+                    claim.application_id,
+                    claim.run_id,
+                    artifact_version,
+                    binding,
+                ),
+            )
+            for approval in stale_approvals:
+                self._insert_event(
+                    claim.application_id,
+                    claim.run_id,
+                    "approval.revoked",
+                    "control-plane",
+                    {
+                        "approval_id": approval["approval_id"],
+                        "stage": approval["stage"],
+                        "artifact_version": approval["artifact_version"],
+                        "reason": "binding_changed",
+                    },
+                    timestamp,
+                )
+
+            envelopes: list[dict[str, object]] = []
+            for decision in decisions:
+                existing = self.connection.execute(
+                    """
+                    SELECT approval_id, application_id, run_id, stage,
+                           artifact_version, binding_sha256, approved_decision,
+                           created_at
+                    FROM approvals
+                    WHERE application_id = ? AND run_id = ? AND stage = ?
+                      AND artifact_version = ? AND binding_sha256 = ?
+                      AND approved_decision = ?
+                      AND consumed_at IS NULL AND revoked_at IS NULL
+                    """,
+                    (
+                        claim.application_id,
+                        claim.run_id,
+                        stage,
+                        artifact_version,
+                        binding,
+                        decision,
+                    ),
+                ).fetchone()
+                token: str | None = None
+                if existing is None:
+                    approval_id = secrets.token_urlsafe(32)
+                    token = secrets.token_urlsafe(32)
+                    self.connection.execute(
+                        """
+                        INSERT INTO approvals (
+                            approval_id, application_id, run_id, stage,
+                            artifact_version, binding_sha256, token_sha256,
+                            created_at, approved_decision
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            approval_id,
+                            claim.application_id,
+                            claim.run_id,
+                            stage,
+                            artifact_version,
+                            binding,
+                            sha256(token.encode()).hexdigest(),
+                            timestamp,
+                            decision,
+                        ),
+                    )
+                    self._insert_event(
+                        claim.application_id,
+                        claim.run_id,
+                        "approval.issued",
+                        "control-plane",
+                        {
+                            "approval_id": approval_id,
+                            "stage": stage,
+                            "artifact_version": artifact_version,
+                            "binding_sha256": binding,
+                            "decision": decision,
+                        },
+                        timestamp,
+                    )
+                    created_at = timestamp
+                else:
+                    approval_id = existing["approval_id"]
+                    created_at = existing["created_at"]
+                envelopes.append(
+                    {
+                        "approval_id": approval_id,
+                        "application_id": claim.application_id,
+                        "run_id": claim.run_id,
+                        "stage": stage,
+                        "artifact_version": artifact_version,
+                        "binding_sha256": binding,
+                        "decision": decision,
+                        "created_at": created_at,
+                        "token": token,
+                    }
+                )
+
+            cursor = self.connection.execute(
+                """
+                UPDATE commands
+                SET consumed_at = ?, result_code = 'ok', last_error_code = NULL
+                WHERE command_id = ? AND application_id = ? AND run_id = ?
+                  AND consumed_at IS NULL AND claimed_by = ? AND claimed_at = ?
+                  AND lease_until = ? AND attempt_count = ? AND lease_until > ?
+                """,
+                (
+                    timestamp,
+                    claim.command_id,
+                    claim.application_id,
+                    claim.run_id,
+                    claim.claimed_by,
+                    claim.claimed_at,
+                    claim.lease_until,
+                    claim.attempt_count,
+                    timestamp,
+                ),
+            )
+            if cursor.rowcount != 1:
+                from bewerbung.control.store import StaleCommandClaimError
+
+                raise StaleCommandClaimError("command claim is no longer current")
+            self._insert_event(
+                claim.application_id,
+                claim.run_id,
+                "command.completed",
+                claim.claimed_by,
+                {"command_id": claim.command_id, "result_code": "ok"},
+                timestamp,
+            )
+            self.connection.commit()
+            return tuple(envelopes)
+        except BaseException:
+            self.connection.rollback()
+            raise
+
     def require_live_control_claim(self, claim: ClaimedCommand, *, now: datetime) -> None:
         """Recheck one complete live claim without changing state."""
 
@@ -1117,6 +1326,78 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
+
+    def _require_exact_consumed_approval_command(
+        self, claim: ClaimedCommand
+    ) -> None:
+        required_keys = {
+            "approval_id",
+            "decision",
+            "artifact_version",
+            "binding_sha256",
+        }
+        if set(claim.payload) != required_keys:
+            raise ControlPreconditionError("approval command payload is malformed")
+        approval_id = claim.payload["approval_id"]
+        decision = claim.payload["decision"]
+        artifact_version = claim.payload["artifact_version"]
+        binding_sha256 = claim.payload["binding_sha256"]
+        row = self.connection.execute(
+            """
+            SELECT application_id, run_id, stage, artifact_version, binding_sha256,
+                   approved_decision, decision, consumed_at, revoked_at
+            FROM approvals WHERE approval_id = ?
+            """,
+            (approval_id,),
+        ).fetchone()
+        command_types = {
+            ("documents", "approve"): "documents.approve",
+            ("documents", "revise"): "documents.revise",
+            ("documents", "reject"): "application.archive",
+            ("send", "approve"): "send.approve",
+            ("send", "reject"): "application.archive",
+        }
+        if (
+            row is None
+            or row["application_id"] != claim.application_id
+            or row["run_id"] != claim.run_id
+            or row["artifact_version"] != artifact_version
+            or row["binding_sha256"] != binding_sha256
+            or row["approved_decision"] != decision
+            or row["decision"] != decision
+            or row["consumed_at"] is None
+            or row["revoked_at"] is not None
+            or command_types.get((row["stage"], decision)) != claim.command_type
+        ):
+            raise ControlPreconditionError(
+                "approval command is not the consumed authority"
+            )
+        matching_events = 0
+        events = self.connection.execute(
+            """
+            SELECT payload_json FROM events
+            WHERE application_id = ? AND run_id = ?
+              AND event_type = 'approval.consumed'
+            """,
+            (claim.application_id, claim.run_id),
+        ).fetchall()
+        for event in events:
+            try:
+                payload = json.loads(event["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if (
+                isinstance(payload, dict)
+                and payload.get("approval_id") == approval_id
+                and payload.get("command_id") == claim.command_id
+                and payload.get("command_type") == claim.command_type
+                and payload.get("decision") == decision
+            ):
+                matching_events += 1
+        if matching_events != 1:
+            raise ControlPreconditionError(
+                "approval command does not match its consumption event"
+            )
 
     def _require_control_boundary(self) -> None:
         if self.connection.in_transaction:

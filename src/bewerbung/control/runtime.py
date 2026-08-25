@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Callable, Literal, Protocol, cast
 
-from bewerbung.control.approvals import ApprovalEnvelope, ensure_current_approval
+from bewerbung.control.approvals import ApprovalEnvelope
 from bewerbung.control.contracts import (
     ExecutionReceiptV1,
     PortalBindingV1,
@@ -30,7 +30,6 @@ from bewerbung.zentrale.datenbank import (
     ControlPreconditionError,
     ZentraleRepository,
 )
-from bewerbung.zentrale.freigaben import ApprovalBinding
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, ClaimedCommand
 
 
@@ -186,12 +185,16 @@ class ControlRuntime:
         )
         initial_version = approval.artifact_version if approval is not None else 0
         reserved_version = initial_version + 1
+        checkpoint_owned = (
+            checkpoint is not None and self._checkpoint_owned_by(claim, checkpoint)
+        )
 
         if (
             application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
             and checkpoint is not None
             and checkpoint["checkpoint"] == "awaiting_documents_approval"
             and application.artifact_version == reserved_version
+            and checkpoint_owned
         ):
             return self._finish_documents_wait(claim, application)
         if (
@@ -199,6 +202,7 @@ class ControlRuntime:
             and checkpoint is not None
             and checkpoint["checkpoint"] == "completed"
             and application.artifact_version == reserved_version
+            and checkpoint_owned
         ):
             return self._complete(claim, "blocked")
         if application.status is initial_status:
@@ -211,14 +215,29 @@ class ControlRuntime:
                 expected_version=initial_version,
                 payload_sha256=self._payload_sha256(claim.payload),
             )
+            checkpoint = self._checkpoint(claim)
         elif not (
             application.status is ApplicationStatus.VERARBEITUNG_LAEUFT
             and application.artifact_version == reserved_version
             and checkpoint is not None
             and checkpoint["checkpoint"] == "processing_reserved"
             and checkpoint["artifact_version"] == reserved_version
+            and checkpoint["payload_sha256"] == self._payload_sha256(claim.payload)
+            and checkpoint_owned
         ):
             raise ControlPreconditionError("processing state is stale")
+
+        reconciled = self._reconciled_processing_publication(application)
+        if reconciled is not None:
+            self._repository.finish_processing_control(
+                claim,
+                now=self._clock(),
+                artifact_version=application.artifact_version,
+                ready=reconciled,
+            )
+            if not reconciled:
+                return self._complete(claim, "blocked")
+            return self._finish_documents_wait(claim, self._application(claim))
 
         try:
             supplied = self._processing_input_provider(
@@ -286,14 +305,14 @@ class ControlRuntime:
         if application.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
             raise ControlPreconditionError("document approval state is stale")
         binding = self._current_binding(application)
-        approvals = self._issue_approvals(
+        approvals = self._complete_with_approvals(
             claim,
             stage="documents",
             decisions=("approve", "revise", "reject"),
             artifact_version=application.artifact_version,
             binding_sha256=binding,
         )
-        return self._complete(
+        return self._result(
             claim,
             "awaiting_documents_approval",
             approvals=approvals,
@@ -324,6 +343,15 @@ class ControlRuntime:
         processing_binding = self._processing_binding(application)
         if processing_binding != approval.binding_sha256:
             raise ControlPreconditionError("document binding is stale")
+        owned_effect = self._owned_effect(claim, "portal_prepare")
+        if application.status is ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT:
+            if owned_effect is None:
+                raise ControlPreconditionError("portal reservation identity is missing")
+            return self._resume_portal_effect(
+                claim, application, processing_binding, owned_effect
+            )
+        if owned_effect is not None:
+            raise ControlPreconditionError("portal effect exists before reservation")
         try:
             binding = self._portal_binding_provider(
                 claim.application_id,
@@ -429,6 +457,33 @@ class ControlRuntime:
             return self._complete(claim, "blocked")
         return self._finish_send_wait(claim, self._application(claim))
 
+    def _resume_portal_effect(
+        self,
+        claim: ClaimedCommand,
+        application: ApplicationRecord,
+        processing_binding: str,
+        effect: dict[str, str | None],
+    ) -> TickResult:
+        row = effect
+        state = row["state"]
+        receipt = row["receipt_ref"]
+        effect_state = "completed" if state == "completed" else "effect_uncertain"
+        if state == "reserved":
+            receipt = "portal-ambiguous"
+        self._repository.finish_portal_effect(
+            claim,
+            now=self._clock(),
+            artifact_version=application.artifact_version,
+            processing_binding_sha256=processing_binding,
+            portal_binding_sha256=row["binding_sha256"],
+            effect_key=row["effect_key"],
+            effect_state=effect_state,
+            receipt_ref=receipt,
+        )
+        if effect_state == "completed" and receipt is not None:
+            return self._finish_send_wait(claim, self._application(claim))
+        return self._complete(claim, "blocked")
+
     def _finalize_invalid_portal(
         self,
         claim: ClaimedCommand,
@@ -455,14 +510,14 @@ class ControlRuntime:
         if application.status is not ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
             raise ControlPreconditionError("send approval state is stale")
         binding = self._current_binding(application)
-        approvals = self._issue_approvals(
+        approvals = self._complete_with_approvals(
             claim,
             stage="send",
             decisions=("approve", "reject"),
             artifact_version=application.artifact_version,
             binding_sha256=binding,
         )
-        return self._complete(
+        return self._result(
             claim,
             "awaiting_send_approval",
             approvals=approvals,
@@ -666,6 +721,32 @@ class ControlRuntime:
             or expected_stage is not None and row["stage"] != expected_stage
         ):
             raise ValueError("approval command is not bound to a consumed approval")
+        matching_events = 0
+        events = self._repository.connection.execute(
+            """
+            SELECT payload_json FROM events
+            WHERE application_id = ? AND run_id = ?
+              AND event_type = 'approval.consumed'
+            """,
+            (claim.application_id, claim.run_id),
+        ).fetchall()
+        for event in events:
+            try:
+                event_payload = json.loads(event["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if (
+                isinstance(event_payload, dict)
+                and event_payload.get("approval_id") == approval_id
+                and event_payload.get("decision") == decision
+                and event_payload.get("command_id") == claim.command_id
+                and event_payload.get("command_type") == claim.command_type
+            ):
+                matching_events += 1
+        if matching_events != 1:
+            raise ValueError(
+                "approval command is not the command created by consumption"
+            )
         return _ApprovalCommand(
             approval_id=approval_id,
             stage=row["stage"],
@@ -674,7 +755,7 @@ class ControlRuntime:
             binding_sha256=binding_sha256,
         )
 
-    def _issue_approvals(
+    def _complete_with_approvals(
         self,
         claim: ClaimedCommand,
         *,
@@ -683,23 +764,30 @@ class ControlRuntime:
         artifact_version: int,
         binding_sha256: str,
     ) -> tuple[ApprovalEnvelope, ...]:
-        approvals: list[ApprovalEnvelope] = []
-        for decision in decisions:
-            self._repository.require_live_control_claim(claim, now=self._clock())
-            approvals.append(
-                ensure_current_approval(
-                    self._repository,
-                    ApprovalBinding(
-                        claim.application_id,
-                        claim.run_id,
-                        stage,
-                        artifact_version,
-                        binding_sha256,
-                        decision,
-                    ),
-                )
+        rows = self._repository.complete_control_with_approvals(
+            claim,
+            now=self._clock(),
+            stage=stage,
+            decisions=decisions,
+            artifact_version=artifact_version,
+            binding_sha256=binding_sha256,
+        )
+        return tuple(
+            ApprovalEnvelope(
+                approval_id=cast(str, row["approval_id"]),
+                application_id=cast(str, row["application_id"]),
+                run_id=cast(str, row["run_id"]),
+                stage=cast(str, row["stage"]),
+                artifact_version=cast(int, row["artifact_version"]),
+                binding_sha256=cast(str, row["binding_sha256"]),
+                decision=cast(
+                    Literal["approve", "revise", "reject"], row["decision"]
+                ),
+                created_at=cast(str, row["created_at"]),
+                token=cast(str | None, row["token"]),
             )
-        return tuple(approvals)
+            for row in rows
+        )
 
     def _complete(
         self,
@@ -758,6 +846,93 @@ class ControlRuntime:
             """,
             (claim.application_id, claim.run_id),
         ).fetchone()
+
+    def _checkpoint_owned_by(self, claim: ClaimedCommand, checkpoint: object) -> bool:
+        current = checkpoint
+        events = self._repository.connection.execute(
+            """
+            SELECT payload_json FROM events
+            WHERE application_id = ? AND run_id = ?
+              AND event_type = 'control.checkpoint'
+            ORDER BY event_id DESC
+            """,
+            (claim.application_id, claim.run_id),
+        ).fetchall()
+        for event in events:
+            try:
+                payload = json.loads(event["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if (
+                isinstance(payload, dict)
+                and payload.get("checkpoint") == current["checkpoint"]
+                and payload.get("artifact_version") == current["artifact_version"]
+            ):
+                return payload.get("command_id") == claim.command_id
+        return False
+
+    def _owned_effect(
+        self, claim: ClaimedCommand, effect_type: Literal["portal_prepare", "send"]
+    ) -> dict[str, str | None] | None:
+        rows = self._repository.connection.execute(
+            """
+            SELECT effect_key, binding_sha256, state, receipt_ref
+            FROM effects
+            WHERE application_id = ? AND run_id = ? AND effect_type = ?
+            """,
+            (claim.application_id, claim.run_id, effect_type),
+        ).fetchall()
+        owned = [
+            row
+            for row in rows
+            if row["effect_key"]
+            == self._effect_key(claim.command_id, row["binding_sha256"])
+        ]
+        if len(owned) > 1:
+            raise ControlEffectConflictError("command owns multiple effects")
+        if not owned:
+            return None
+        return {
+            "effect_key": owned[0]["effect_key"],
+            "binding_sha256": owned[0]["binding_sha256"],
+            "state": owned[0]["state"],
+            "receipt_ref": owned[0]["receipt_ref"],
+        }
+
+    def _reconciled_processing_publication(
+        self, application: ApplicationRecord
+    ) -> bool | None:
+        artifact = self._repository.connection.execute(
+            """
+            SELECT path, sha256 FROM artifacts
+            WHERE application_id = ? AND kind = 'processing-result' AND version = ?
+            """,
+            (application.application_id, application.artifact_version),
+        ).fetchone()
+        if artifact is None:
+            return None
+        try:
+            path = Path(artifact["path"])
+            content = path.read_bytes()
+            if sha256(content).hexdigest() != artifact["sha256"]:
+                return None
+            manifest = json.loads(content)
+        except (OSError, TypeError, ValueError):
+            return None
+        if not isinstance(manifest, dict):
+            return None
+        request = manifest.get("request")
+        validation = manifest.get("validation")
+        if (
+            not isinstance(request, dict)
+            or request.get("application_id") != application.application_id
+            or request.get("run_id") != application.run_id
+            or request.get("artifact_version") != application.artifact_version
+            or not isinstance(validation, dict)
+            or validation.get("status") not in {"pruefbereit", "blockiert"}
+        ):
+            return None
+        return validation["status"] == "pruefbereit"
 
     def _current_binding(self, application: ApplicationRecord) -> str:
         row = self._repository.connection.execute(

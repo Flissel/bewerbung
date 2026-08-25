@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Lock
 from typing import Literal
 
 import pytest
@@ -67,14 +67,20 @@ class Processing:
                 revision_count=0,
                 warnings=("validation_blocked",),
             )
-        digest = processing_digest(request.artifact_version)
+        content = processing_manifest(request.artifact_version)
+        database = self.repository.connection.execute("PRAGMA database_list").fetchone()
+        artifact_path = Path(database["file"]).parent / (
+            f"processing-{request.artifact_version}.json"
+        )
+        artifact_path.write_bytes(content)
+        digest = sha256(content).hexdigest()
         self.repository.replace_artifact_evidence(
             application_id=request.application_id,
             run_id=request.run_id,
             expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
             kind="processing-result",
             version=request.artifact_version,
-            path=f"applications/{request.application_id}/processing-{request.artifact_version}.json",
+            path=str(artifact_path),
             sha256=digest,
             evidence=(),
         )
@@ -131,8 +137,62 @@ class Sender:
         )
 
 
+class BlockingPortal(Portal):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_entered = Event()
+        self.release_first = Event()
+        self._lock = Lock()
+
+    def prepare(self, binding: PortalBindingV1) -> ExecutionReceiptV1:
+        with self._lock:
+            first = not self.calls
+            self.calls.append(binding)
+        if first:
+            self.first_entered.set()
+            assert self.release_first.wait(timeout=5)
+        return ExecutionReceiptV1(outcome="prepared", receipt_ref="portal-receipt")
+
+
+class BlockingSender(Sender):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_entered = Event()
+        self.release_first = Event()
+        self._lock = Lock()
+
+    def send_once(
+        self, binding: PortalBindingV1, effect_key: str
+    ) -> ExecutionReceiptV1:
+        with self._lock:
+            first = not self.calls
+            self.calls.append((binding, effect_key))
+        if first:
+            self.first_entered.set()
+            assert self.release_first.wait(timeout=5)
+        return ExecutionReceiptV1(outcome="sent", receipt_ref="send-receipt")
+
+
 def processing_digest(version: int) -> str:
-    return sha256(f"processing-result:{version}".encode()).hexdigest()
+    return sha256(processing_manifest(version)).hexdigest()
+
+
+def processing_manifest(version: int) -> bytes:
+    return (
+        json.dumps(
+            {
+                "request": {
+                    "application_id": "app-1",
+                    "artifact_version": version,
+                    "run_id": "run-1",
+                },
+                "validation": {"status": "pruefbereit"},
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode()
+        + b"\n"
+    )
 
 
 def processing_binding(version: int) -> str:
@@ -361,6 +421,103 @@ def test_document_approval_prepares_exact_portal_once_and_pauses_for_send(
     assert len(portal.calls) == 1
 
 
+def test_duplicate_command_cannot_reuse_one_document_approval_concurrently(
+    tmp_path: Path,
+) -> None:
+    """Break caught: one consumed document approval authorizes two portal effects."""
+    database = tmp_path / "zentrale.sqlite3"
+    repository = make_repository(database)
+    processing = Processing(repository, ("pruefbereit",))
+    documents = start_ready(repository, processing)
+    consume(repository, documents, "documents", "approve")
+    original = repository.list_pending_commands()[0]
+    repository.enqueue_command(
+        original.application_id,
+        original.run_id,
+        original.command_type,
+        original.payload,
+        "attacker",
+    )
+    repository.connection.close()
+    portal = BlockingPortal()
+
+    def run(worker: str) -> TickResult:
+        local = ZentraleRepository.open(database)
+        try:
+            return tick(
+                make_runtime(local, Processing(local, ()), portal=portal), worker
+            )
+        finally:
+            local.connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(run, "worker-a")
+        assert portal.first_entered.wait(timeout=5)
+        second = executor.submit(run, "worker-b")
+        second_result = second.result(timeout=5)
+        portal.release_first.set()
+        first_result = first.result(timeout=5)
+
+    assert {first_result.code, second_result.code} == {
+        "awaiting_send_approval",
+        "invalid_command",
+    }
+    assert len(portal.calls) == 1
+    check = ZentraleRepository.open(database)
+    try:
+        assert check.connection.execute(
+            "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
+        ).fetchone()[0] == 1
+    finally:
+        check.connection.close()
+
+
+def test_portal_restart_uses_reserved_identity_despite_provider_drift(
+    tmp_path: Path,
+) -> None:
+    """Break caught: provider drift after reservation creates a second portal effect."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    processing = Processing(repository, ("pruefbereit",))
+    clock = Clock()
+    portal = Portal(raises=Crash)
+    screenshot_version = [7]
+    provider_calls = 0
+
+    def drifting_provider(
+        application_id: str, run_id: str, version: int, binding: str
+    ) -> PortalBindingV1:
+        nonlocal provider_calls
+        provider_calls += 1
+        return portal_binding_for(
+            application_id, run_id, version, binding
+        ).model_copy(update={"screenshot_version": screenshot_version[0]})
+
+    documents = start_ready(repository, processing)
+    consume(repository, documents, "documents", "approve")
+    runtime = make_runtime(
+        repository,
+        processing,
+        portal=portal,
+        portal_provider=drifting_provider,
+        clock=clock,
+        lease_seconds=1,
+    )
+
+    with pytest.raises(Crash):
+        tick(runtime, "dead-worker")
+    screenshot_version[0] = 8
+    clock.now += timedelta(seconds=2)
+
+    resumed = tick(runtime, "live-worker")
+
+    assert resumed.code == "blocked"
+    assert provider_calls == 1
+    assert len(portal.calls) == 1
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
+    ).fetchone()[0] == 1
+
+
 @pytest.mark.parametrize(
     ("outcome", "raises"),
     [
@@ -415,6 +572,57 @@ def test_send_approval_calls_send_once_and_completes(tmp_path: Path) -> None:
     assert sender.calls[0][1] == exact_effect_key
     assert tick(make_runtime(repository, processing, portal=portal, sender=sender)).code == "idle"
     assert len(sender.calls) == 1
+
+
+def test_duplicate_command_cannot_reuse_one_send_approval_concurrently(
+    tmp_path: Path,
+) -> None:
+    """Break caught: one consumed send approval authorizes two employer sends."""
+    database = tmp_path / "zentrale.sqlite3"
+    repository = make_repository(database)
+    processing = Processing(repository, ("pruefbereit",))
+    send_approvals, _binding = ready_for_send(repository, processing, Portal())
+    consume(repository, send_approvals, "send", "approve")
+    original = repository.list_pending_commands()[0]
+    repository.enqueue_command(
+        original.application_id,
+        original.run_id,
+        original.command_type,
+        original.payload,
+        "attacker",
+    )
+    repository.connection.close()
+    sender = BlockingSender()
+
+    def run(worker: str) -> TickResult:
+        local = ZentraleRepository.open(database)
+        try:
+            return tick(
+                make_runtime(local, Processing(local, ()), sender=sender), worker
+            )
+        finally:
+            local.connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(run, "worker-a")
+        assert sender.first_entered.wait(timeout=5)
+        second = executor.submit(run, "worker-b")
+        second_result = second.result(timeout=5)
+        sender.release_first.set()
+        first_result = first.result(timeout=5)
+
+    assert {first_result.code, second_result.code} == {
+        "completed",
+        "invalid_command",
+    }
+    assert len(sender.calls) == 1
+    check = ZentraleRepository.open(database)
+    try:
+        assert check.connection.execute(
+            "SELECT COUNT(*) FROM effects WHERE effect_type = 'send'"
+        ).fetchone()[0] == 1
+    finally:
+        check.connection.close()
 
 
 @pytest.mark.parametrize("raises", [None, RuntimeError])
@@ -548,6 +756,29 @@ def test_restart_after_processing_reservation_resumes_without_version_reincremen
     assert len(processing.calls) == 2
 
 
+def test_second_processing_command_cannot_piggyback_foreign_reservation(
+    tmp_path: Path,
+) -> None:
+    """Break caught: a queued start command executes another command's checkpoint."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    first_processing = Processing(repository, ("pruefbereit",), crash=True)
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+
+    with pytest.raises(Crash):
+        tick(make_runtime(repository, first_processing), "worker-a")
+    second_processing = Processing(repository, ("pruefbereit",))
+
+    second = tick(make_runtime(repository, second_processing), "worker-b")
+
+    assert second.code == "stale_command"
+    assert second_processing.calls == []
+    assert repository.get_application("app-1").status is ApplicationStatus.VERARBEITUNG_LAEUFT
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM artifacts WHERE kind = 'processing-result'"
+    ).fetchone()[0] == 0
+
+
 def test_two_real_connections_duplicate_tick_processes_one_claim(tmp_path: Path) -> None:
     """Break caught: two runtimes execute the same live command concurrently."""
     database = tmp_path / "zentrale.sqlite3"
@@ -580,10 +811,10 @@ def test_two_real_connections_duplicate_tick_processes_one_claim(tmp_path: Path)
         check.connection.close()
 
 
-def test_restart_after_approval_projection_returns_metadata_without_tokens(
+def test_approval_projection_rolls_back_when_atomic_command_completion_fails(
     tmp_path: Path,
 ) -> None:
-    """Break caught: replay after command-completion crash remints approval tokens."""
+    """Break caught: failed command completion strands live approvals without tokens."""
     repository = make_repository(tmp_path / "zentrale.sqlite3")
     processing = Processing(repository, ("pruefbereit",))
     clock = Clock()
@@ -599,7 +830,7 @@ def test_restart_after_approval_projection_returns_metadata_without_tokens(
 
     with pytest.raises(Exception, match="crash after approvals"):
         tick(runtime, "dead-worker")
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 3
+    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
     repository.connection.execute("DROP TRIGGER reject_runtime_completion")
     repository.connection.commit()
     clock.now += timedelta(seconds=2)
@@ -608,7 +839,7 @@ def test_restart_after_approval_projection_returns_metadata_without_tokens(
 
     assert resumed.code == "awaiting_documents_approval"
     assert len(resumed.approvals) == 3
-    assert all(item.token is None for item in resumed.approvals)
+    assert all(item.token is not None for item in resumed.approvals)
     assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 3
 
 
@@ -668,7 +899,7 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
                 clock.now += timedelta(seconds=2)
             return result
 
-    processing = ExpiringProcessing(repository, ("pruefbereit", "pruefbereit"))
+    processing = ExpiringProcessing(repository, ("pruefbereit",))
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     runtime = make_runtime(repository, processing, clock=clock, lease_seconds=1)
 
@@ -681,9 +912,43 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
     resumed = tick(runtime, "live-worker")
 
     assert resumed.code == "awaiting_documents_approval"
+    assert len(processing.calls) == 1
     assert repository.connection.execute(
         "SELECT attempt_count, result_code FROM commands"
     ).fetchone()[0] == 2
+
+
+def test_approval_projection_is_atomic_with_live_claim(tmp_path: Path) -> None:
+    """Break caught: lease expiry between decisions leaves a live approval without token."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    processing = Processing(repository, ("pruefbereit",))
+
+    class ApprovalAwareClock:
+        def __call__(self) -> datetime:
+            count = repository.connection.execute(
+                "SELECT COUNT(*) FROM approvals"
+            ).fetchone()[0]
+            return NOW + timedelta(seconds=2 if count else 0)
+
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    runtime = make_runtime(
+        repository,
+        processing,
+        clock=ApprovalAwareClock(),
+        lease_seconds=1,
+    )
+
+    result = tick(runtime, "worker-a")
+
+    assert result.code == "awaiting_documents_approval"
+    assert len(result.approvals) == 3
+    assert all(item.token is not None for item in result.approvals)
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM approvals WHERE consumed_at IS NULL AND revoked_at IS NULL"
+    ).fetchone()[0] == 3
+    assert repository.connection.execute(
+        "SELECT consumed_at, result_code FROM commands"
+    ).fetchone()[1] == "ok"
 
 
 @pytest.mark.parametrize(
