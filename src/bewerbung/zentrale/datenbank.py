@@ -42,13 +42,23 @@ class ControlEffectConflictError(RuntimeError):
 
 
 _PROCESSING_INPUT_EVENT = "control.processing_input_bound"
+_PROCESSING_CALL_STARTED_EVENT = "control.processing_call_started"
 _PROCESSING_PUBLICATION_EVENT = "control.processing_publication"
 _PROCESSING_ARTIFACT_KIND = "processing-result"
+_RESERVED_CONTROL_EVENT_TYPES = frozenset(
+    {
+        "control.checkpoint",
+        _PROCESSING_INPUT_EVENT,
+        _PROCESSING_CALL_STARTED_EVENT,
+        _PROCESSING_PUBLICATION_EVENT,
+    }
+)
 
 
 class ZentraleRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
+        self._active_processing_call: tuple[str, str, str, int, str] | None = None
 
     @classmethod
     def open(cls, path: Path) -> ZentraleRepository:
@@ -363,43 +373,57 @@ class ZentraleRepository:
             expected_receipt: dict[str, object] | None = None
             receipt_exists = False
             if publication_context is not None:
-                actor, command_id, input_sha256 = publication_context
-                if (
-                    not isinstance(sha256, str)
-                    or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
+                _input_actor, command_id, input_sha256 = publication_context
+                if self._active_processing_call == (
+                    command_id,
+                    application_id,
+                    run_id,
+                    version,
+                    input_sha256,
                 ):
-                    raise ArtifactPublicationConflictError(
-                        "processing publication digest is invalid"
-                    )
-                expected_receipt = {
-                    "command_id": command_id,
-                    "artifact_version": version,
-                    "input_sha256": input_sha256,
-                    "artifact_kind": kind,
-                    "artifact_path_sha256": _control_text_sha256(path),
-                    "artifact_sha256": f"sha256:{sha256}",
-                    "evidence_sha256": _control_evidence_sha256(evidence),
-                }
-                try:
-                    receipts = self._processing_publication_events(
+                    actor = self._require_processing_call_started_event(
                         application_id,
                         run_id,
                         version,
+                        command_id,
+                        input_sha256,
                     )
-                except ControlPreconditionError as error:
-                    raise ArtifactPublicationConflictError(
-                        "processing publication receipt is invalid"
-                    ) from error
-                if receipts:
-                    if len(receipts) != 1 or receipts[0] != expected_receipt:
+                    if (
+                        not isinstance(sha256, str)
+                        or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
+                    ):
                         raise ArtifactPublicationConflictError(
-                            "processing publication conflicts with its durable receipt"
+                            "processing publication digest is invalid"
                         )
-                    receipt_exists = True
-                elif existing is not None or Path(path).exists():
-                    raise ArtifactPublicationConflictError(
-                        "processing publication cannot be anchored after the candidate"
-                    )
+                    expected_receipt = {
+                        "command_id": command_id,
+                        "artifact_version": version,
+                        "input_sha256": input_sha256,
+                        "artifact_kind": kind,
+                        "artifact_path_sha256": _control_text_sha256(path),
+                        "artifact_sha256": f"sha256:{sha256}",
+                        "evidence_sha256": _control_evidence_sha256(evidence),
+                    }
+                    try:
+                        receipts = self._processing_publication_events(
+                            application_id,
+                            run_id,
+                            version,
+                        )
+                    except ControlPreconditionError as error:
+                        raise ArtifactPublicationConflictError(
+                            "processing publication receipt is invalid"
+                        ) from error
+                    if receipts:
+                        if len(receipts) != 1 or receipts[0] != expected_receipt:
+                            raise ArtifactPublicationConflictError(
+                                "processing publication conflicts with its durable receipt"
+                            )
+                        receipt_exists = True
+                    elif existing is not None or Path(path).exists():
+                        raise ArtifactPublicationConflictError(
+                            "processing publication cannot be anchored after the candidate"
+                        )
             if existing is None:
                 self.connection.execute(
                     """
@@ -443,7 +467,7 @@ class ZentraleRepository:
                 ),
             )
             if expected_receipt is not None and not receipt_exists:
-                self._insert_event(
+                self._insert_reserved_event(
                     application_id,
                     run_id,
                     _PROCESSING_PUBLICATION_EVENT,
@@ -790,7 +814,7 @@ class ZentraleRepository:
                 artifact_version,
             )
             if not existing:
-                self._insert_event(
+                self._insert_reserved_event(
                     claim.application_id,
                     claim.run_id,
                     _PROCESSING_INPUT_EVENT,
@@ -807,6 +831,104 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
+
+    def start_processing_call_control(
+        self,
+        claim: ClaimedCommand,
+        *,
+        now: datetime,
+        artifact_version: int,
+        input_sha256: str,
+    ) -> bool:
+        """Durably start one exact processing call and grant its local capability."""
+
+        timestamp = _control_timestamp(now)
+        input_hash = _control_sha256(input_sha256)
+        capability = (
+            claim.command_id,
+            claim.application_id,
+            claim.run_id,
+            artifact_version,
+            input_hash,
+        )
+        if self._active_processing_call is not None:
+            raise ControlPreconditionError("another processing call is already active")
+        expected_event = {
+            "command_id": claim.command_id,
+            "artifact_version": artifact_version,
+            "input_sha256": input_hash,
+        }
+        started = False
+        self._require_control_boundary()
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._require_live_control_claim(claim, timestamp)
+            if claim.command_type == "documents.revise":
+                self._require_exact_consumed_approval_command(claim)
+            self._require_control_application(
+                claim,
+                status=ApplicationStatus.VERARBEITUNG_LAEUFT,
+                artifact_version=artifact_version,
+            )
+            self._require_processing_checkpoint_owner(claim, artifact_version)
+            _actor, input_event = self._require_processing_input_event(
+                claim.application_id,
+                claim.run_id,
+                artifact_version,
+                claim.command_id,
+            )
+            if input_event["input_sha256"] != input_hash:
+                raise ControlPreconditionError("processing input binding is stale")
+            events = self._processing_call_started_events(
+                claim.application_id,
+                claim.run_id,
+                artifact_version,
+            )
+            if not events:
+                self._insert_reserved_event(
+                    claim.application_id,
+                    claim.run_id,
+                    _PROCESSING_CALL_STARTED_EVENT,
+                    claim.claimed_by,
+                    expected_event,
+                    timestamp,
+                )
+                started = True
+            elif (
+                len(events) != 1
+                or type(events[0][1].get("artifact_version")) is not int
+                or events[0][1] != expected_event
+            ):
+                raise ControlPreconditionError(
+                    "processing call start conflicts with its durable identity"
+                )
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+        if started:
+            self._active_processing_call = capability
+        return started
+
+    def end_processing_call_control(
+        self,
+        claim: ClaimedCommand,
+        *,
+        artifact_version: int,
+        input_sha256: str,
+    ) -> None:
+        """Revoke the in-process publication capability after one call returns."""
+
+        capability = (
+            claim.command_id,
+            claim.application_id,
+            claim.run_id,
+            artifact_version,
+            _control_sha256(input_sha256),
+        )
+        if self._active_processing_call != capability:
+            raise ControlPreconditionError("processing call capability is unavailable")
+        self._active_processing_call = None
 
     def processing_publication_receipt(
         self,
@@ -1322,6 +1444,7 @@ class ZentraleRepository:
         decisions: tuple[str, ...],
         artifact_version: int,
         binding_sha256: str,
+        processing_input_sha256: str | None = None,
     ) -> tuple[dict[str, object], ...]:
         """Issue a complete approval set and consume its claim atomically."""
 
@@ -1331,10 +1454,21 @@ class ZentraleRepository:
         }
         if allowed.get(stage) != decisions:
             raise ValueError("approval decisions do not match the offered stage")
+        if processing_input_sha256 is not None and stage != "documents":
+            raise ValueError("only document approvals may finalize processing")
+        input_sha256 = (
+            _control_sha256(processing_input_sha256)
+            if processing_input_sha256 is not None
+            else None
+        )
         expected_status = (
-            ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
-            if stage == "documents"
-            else ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+            ApplicationStatus.VERARBEITUNG_LAEUFT
+            if input_sha256 is not None
+            else (
+                ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+                if stage == "documents"
+                else ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+            )
         )
         timestamp = _control_timestamp(now)
         binding = _control_sha256(binding_sha256)
@@ -1348,8 +1482,73 @@ class ZentraleRepository:
                 claim,
                 status=expected_status,
                 artifact_version=artifact_version,
-                binding_sha256=binding,
+                binding_sha256=None if input_sha256 is not None else binding,
             )
+            if input_sha256 is not None:
+                publication = self._require_processing_publication(
+                    claim,
+                    artifact_version,
+                    input_sha256,
+                )
+                processing_binding = f"sha256:{publication['sha256']}"
+                if binding != processing_binding:
+                    raise ControlPreconditionError(
+                        "processing binding differs from its publication"
+                    )
+                self._save_control_checkpoint(
+                    claim,
+                    "processing_published",
+                    artifact_version,
+                    binding,
+                    timestamp,
+                )
+                self.connection.execute(
+                    """
+                    INSERT INTO artifacts (application_id, kind, version, path, sha256, created_at)
+                    VALUES (?, 'approval-binding', ?, ?, ?, ?)
+                    ON CONFLICT(application_id, kind, version) DO NOTHING
+                    """,
+                    (
+                        claim.application_id,
+                        artifact_version,
+                        f"processing-result:{artifact_version}",
+                        binding,
+                        timestamp,
+                    ),
+                )
+                stored_binding = self.connection.execute(
+                    """
+                    SELECT path, sha256 FROM artifacts
+                    WHERE application_id = ? AND kind = 'approval-binding' AND version = ?
+                    """,
+                    (claim.application_id, artifact_version),
+                ).fetchone()
+                if stored_binding is None or tuple(stored_binding) != (
+                    f"processing-result:{artifact_version}",
+                    binding,
+                ):
+                    raise ControlPreconditionError("approval binding conflicts")
+                self._set_control_status(
+                    claim,
+                    ApplicationStatus.VERARBEITUNG_LAEUFT,
+                    ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+                    artifact_version,
+                    timestamp,
+                )
+                self._save_control_checkpoint(
+                    claim,
+                    "awaiting_documents_approval",
+                    artifact_version,
+                    binding,
+                    timestamp,
+                )
+                self._insert_control_status_event(
+                    claim,
+                    ApplicationStatus.VERARBEITUNG_LAEUFT,
+                    ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+                    "awaiting_documents_approval",
+                    timestamp,
+                )
             stale_approvals = self.connection.execute(
                 """
                 SELECT approval_id, stage, artifact_version
@@ -1615,6 +1814,58 @@ class ZentraleRepository:
             if payload.get("artifact_version") == artifact_version:
                 matches.append((row["actor"], payload))
         return matches
+
+    def _processing_call_started_events(
+        self, application_id: str, run_id: str, artifact_version: int
+    ) -> list[tuple[str, dict[str, object]]]:
+        rows = self.connection.execute(
+            """
+            SELECT actor, payload_json FROM events
+            WHERE application_id = ? AND run_id = ? AND event_type = ?
+            ORDER BY event_id
+            """,
+            (application_id, run_id, _PROCESSING_CALL_STARTED_EVENT),
+        ).fetchall()
+        matches: list[tuple[str, dict[str, object]]] = []
+        for row in rows:
+            try:
+                payload = _decode_payload(row["payload_json"])
+            except (TypeError, ValueError) as error:
+                raise ControlPreconditionError(
+                    "processing call start is corrupt"
+                ) from error
+            if payload.get("artifact_version") == artifact_version:
+                matches.append((row["actor"], payload))
+        return matches
+
+    def _require_processing_call_started_event(
+        self,
+        application_id: str,
+        run_id: str,
+        artifact_version: int,
+        command_id: str,
+        input_sha256: str,
+    ) -> str:
+        events = self._processing_call_started_events(
+            application_id,
+            run_id,
+            artifact_version,
+        )
+        expected = {
+            "command_id": command_id,
+            "artifact_version": artifact_version,
+            "input_sha256": _control_sha256(input_sha256),
+        }
+        if (
+            len(events) != 1
+            or not isinstance(events[0][0], str)
+            or type(events[0][1].get("artifact_version")) is not int
+            or events[0][1] != expected
+        ):
+            raise ControlPreconditionError(
+                "processing call start conflicts with its durable identity"
+            )
+        return events[0][0]
 
     def _require_processing_input_event(
         self,
@@ -1992,7 +2243,7 @@ class ZentraleRepository:
                 timestamp,
             ),
         )
-        self._insert_event(
+        self._insert_reserved_event(
             claim.application_id,
             claim.run_id,
             "control.checkpoint",
@@ -2187,8 +2438,8 @@ class ZentraleRepository:
         actor: str,
         payload: dict[str, object],
     ) -> EventRecord:
-        if event_type in {_PROCESSING_INPUT_EVENT, _PROCESSING_PUBLICATION_EVENT}:
-            raise ValueError("processing provenance event types are reserved")
+        if event_type in _RESERVED_CONTROL_EVENT_TYPES:
+            raise ValueError("control event type is reserved")
         created_at = _utc_now()
         with self.connection:
             self._insert_event(
@@ -2229,6 +2480,46 @@ class ZentraleRepository:
         return [_command_from_row(row) for row in rows]
 
     def _insert_event(
+        self,
+        application_id: str,
+        run_id: str,
+        event_type: str,
+        actor: str,
+        payload: dict[str, object],
+        created_at: str,
+    ) -> None:
+        if event_type in _RESERVED_CONTROL_EVENT_TYPES:
+            raise ValueError("control event type is reserved")
+        self._insert_event_row(
+            application_id,
+            run_id,
+            event_type,
+            actor,
+            payload,
+            created_at,
+        )
+
+    def _insert_reserved_event(
+        self,
+        application_id: str,
+        run_id: str,
+        event_type: str,
+        actor: str,
+        payload: dict[str, object],
+        created_at: str,
+    ) -> None:
+        if event_type not in _RESERVED_CONTROL_EVENT_TYPES:
+            raise ValueError("event type is not reserved")
+        self._insert_event_row(
+            application_id,
+            run_id,
+            event_type,
+            actor,
+            payload,
+            created_at,
+        )
+
+    def _insert_event_row(
         self,
         application_id: str,
         run_id: str,

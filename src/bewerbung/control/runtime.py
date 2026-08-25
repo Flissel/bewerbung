@@ -290,18 +290,29 @@ class ControlRuntime:
                 return self._block_processing(claim, application.artifact_version)
             if publication_status == "pruefbereit":
                 try:
-                    self._repository.finish_processing_control(
+                    return self._finish_documents_wait(
                         claim,
-                        now=self._clock(),
-                        artifact_version=application.artifact_version,
-                        ready=True,
-                        input_sha256=input_sha256,
+                        application,
+                        processing_input_sha256=input_sha256,
                     )
                 except ControlPreconditionError:
                     return self._block_processing(claim, application.artifact_version)
-                return self._finish_documents_wait(claim, self._application(claim))
             if publication_status == "blockiert":
                 return self._block_processing(claim, application.artifact_version)
+
+        try:
+            call_started = self._repository.start_processing_call_control(
+                claim,
+                now=self._clock(),
+                artifact_version=application.artifact_version,
+                input_sha256=input_sha256,
+            )
+        except StaleCommandClaimError:
+            raise
+        except ControlPreconditionError:
+            return self._block_processing(claim, application.artifact_version)
+        if not call_started:
+            return self._block_processing(claim, application.artifact_version)
 
         try:
             outcome = await self._processing_service.process(request, profile_path)
@@ -313,6 +324,12 @@ class ControlRuntime:
                 ready=False,
             )
             return self._complete(claim, "blocked")
+        finally:
+            self._repository.end_processing_call_control(
+                claim,
+                artifact_version=application.artifact_version,
+                input_sha256=input_sha256,
+            )
         if not isinstance(outcome, ProcessingResultV1):
             self._repository.finish_processing_control(
                 claim,
@@ -372,16 +389,13 @@ class ControlRuntime:
             )
             return self._complete(claim, "blocked")
         try:
-            self._repository.finish_processing_control(
+            return self._finish_documents_wait(
                 claim,
-                now=self._clock(),
-                artifact_version=application.artifact_version,
-                ready=True,
-                input_sha256=input_sha256,
+                application,
+                processing_input_sha256=input_sha256,
             )
         except ControlPreconditionError:
             return self._block_processing(claim, application.artifact_version)
-        return self._finish_documents_wait(claim, self._application(claim))
 
     def _block_processing(
         self, claim: ClaimedCommand, artifact_version: int
@@ -395,17 +409,30 @@ class ControlRuntime:
         return self._complete(claim, "blocked")
 
     def _finish_documents_wait(
-        self, claim: ClaimedCommand, application: ApplicationRecord
+        self,
+        claim: ClaimedCommand,
+        application: ApplicationRecord,
+        *,
+        processing_input_sha256: str | None = None,
     ) -> TickResult:
-        if application.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
-            raise ControlPreconditionError("document approval state is stale")
-        binding = self._current_binding(application)
+        if processing_input_sha256 is None:
+            if (
+                application.status
+                is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+            ):
+                raise ControlPreconditionError("document approval state is stale")
+            binding = self._current_binding(application)
+        else:
+            if application.status is not ApplicationStatus.VERARBEITUNG_LAEUFT:
+                raise ControlPreconditionError("processing publication state is stale")
+            binding = self._processing_binding(application)
         approvals = self._complete_with_approvals(
             claim,
             stage="documents",
             decisions=("approve", "revise", "reject"),
             artifact_version=application.artifact_version,
             binding_sha256=binding,
+            processing_input_sha256=processing_input_sha256,
         )
         return self._result(
             claim,
@@ -867,6 +894,7 @@ class ControlRuntime:
         decisions: tuple[Literal["approve", "revise", "reject"], ...],
         artifact_version: int,
         binding_sha256: str,
+        processing_input_sha256: str | None = None,
     ) -> tuple[ApprovalEnvelope, ...]:
         rows = self._repository.complete_control_with_approvals(
             claim,
@@ -875,6 +903,7 @@ class ControlRuntime:
             decisions=decisions,
             artifact_version=artifact_version,
             binding_sha256=binding_sha256,
+            processing_input_sha256=processing_input_sha256,
         )
         return tuple(
             ApprovalEnvelope(
