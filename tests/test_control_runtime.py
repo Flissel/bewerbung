@@ -862,6 +862,208 @@ def test_hard_crash_after_processing_started_blocks_without_second_call(
     )
 
 
+@pytest.mark.anyio
+async def test_mid_call_lease_expiry_creates_no_receipt_or_approval(
+    tmp_path: Path,
+) -> None:
+    """Break caught: a stale processing task publishes before reclaim blocks it."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class LeaseExpiringProcessing(Processing):
+        async def process(
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
+        ) -> ProcessingResultV1:
+            clock.now += timedelta(seconds=2)
+            return await super().process(
+                request,
+                profile_path,
+                publication_permit=publication_permit,
+            )
+
+    processing = LeaseExpiringProcessing(repository, ("pruefbereit",))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    runtime = make_runtime(repository, processing, clock=clock, lease_seconds=1)
+
+    stale = await runtime.tick("worker-a")
+    reclaimed = await runtime.tick("worker-b")
+
+    assert stale.code == "lease_lost"
+    assert reclaimed.code == "blocked"
+    assert len(processing.calls) == 1
+    assert (
+        sum(
+            event.event_type == "control.processing_publication"
+            for event in repository.list_events("app-1")
+        )
+        == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.anyio
+async def test_two_applications_process_concurrently_on_one_repository(
+    tmp_path: Path,
+) -> None:
+    """Break caught: one application's active permit blocks another application."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    repository.create_application(
+        NewApplication("app-2", "job-2", "Beta", "Developer", "portal", "run-2")
+    )
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class ConcurrentProcessing(Processing):
+        entered: set[str] = set()
+
+        async def process(
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
+        ) -> ProcessingResultV1:
+            self.entered.add(request.application_id)
+            if len(self.entered) == 2:
+                both_entered.set()
+            await both_entered.wait()
+            await release.wait()
+            return await super().process(
+                request,
+                profile_path,
+                publication_permit=publication_permit,
+            )
+
+    processing = ConcurrentProcessing(repository, ("pruefbereit", "pruefbereit"))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    repository.enqueue_command("app-2", "run-2", "processing.start", {}, "user")
+    runtime = make_runtime(repository, processing)
+
+    first = asyncio.create_task(runtime.tick("worker-a"))
+    second = asyncio.create_task(runtime.tick("worker-b"))
+    await both_entered.wait()
+    release.set()
+    results = await asyncio.gather(first, second)
+
+    calls_by_application = {
+        application_id: sum(
+            request.application_id == application_id
+            for request, _path, _permit in processing.calls
+        )
+        for application_id in ("app-1", "app-2")
+    }
+    assert calls_by_application == {"app-1": 1, "app-2": 1}
+    assert sorted(result.code for result in results) == [
+        "awaiting_documents_approval",
+        "awaiting_documents_approval",
+    ]
+    assert repository.get_application("app-1").status is not ApplicationStatus.BLOCKIERT
+    assert repository.get_application("app-2").status is not ApplicationStatus.BLOCKIERT
+
+
+@pytest.mark.anyio
+async def test_started_without_receipt_blocks_without_retry(tmp_path: Path) -> None:
+    """Break caught: reclaim repeats an ambiguous durable processing call."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    processing = Processing(repository, ("pruefbereit",), crash=True)
+    clock = Clock()
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    runtime = make_runtime(repository, processing, clock=clock, lease_seconds=1)
+
+    with pytest.raises(Crash):
+        await runtime.tick("worker-a")
+    clock.now += timedelta(seconds=2)
+    result = await runtime.tick("worker-b")
+
+    assert result.code == "blocked"
+    assert len(processing.calls) == 1
+    assert (
+        sum(
+            event.event_type == "control.processing_publication"
+            for event in repository.list_events("app-1")
+        )
+        == 0
+    )
+
+
+@pytest.mark.anyio
+async def test_unrelated_task_cannot_publish_with_another_calls_permit(
+    tmp_path: Path,
+) -> None:
+    """Break caught: a permit authorizes publication from a foreign asyncio task."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausingProcessing(Processing):
+        request: ProcessingRequestV1 | None = None
+        permit: ProcessingPublicationPermit | None = None
+
+        async def process(
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
+        ) -> ProcessingResultV1:
+            self.request = request
+            self.permit = publication_permit
+            entered.set()
+            await release.wait()
+            return await super().process(
+                request,
+                profile_path,
+                publication_permit=publication_permit,
+            )
+
+    processing = PausingProcessing(repository, ("pruefbereit",))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    running_tick = asyncio.create_task(
+        make_runtime(repository, processing).tick("worker-a")
+    )
+    await entered.wait()
+    assert processing.request is not None
+    assert processing.permit is not None
+    fact, _matrix, reflection = ready_publication("Foreign task output")
+
+    with pytest.raises(ControlPreconditionError):
+        publish_processing_result(
+            repository,
+            tmp_path / "foreign-output",
+            processing.request,
+            reflection,
+            (fact,),
+            publication_permit=processing.permit,
+        )
+    assert (
+        sum(
+            event.event_type == "control.processing_publication"
+            for event in repository.list_events("app-1")
+        )
+        == 0
+    )
+
+    release.set()
+    result = await running_tick
+
+    assert result.code == "awaiting_documents_approval"
+    assert len(processing.calls) == 1
+    assert (
+        sum(
+            event.event_type == "control.processing_publication"
+            for event in repository.list_events("app-1")
+        )
+        == 1
+    )
+
+
 def test_second_processing_command_cannot_piggyback_foreign_reservation(
     tmp_path: Path,
 ) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import re
@@ -63,6 +64,7 @@ class _RegisteredProcessingPermit:
     permit: ProcessingPublicationPermit
     task: asyncio.Task[object]
     claim: ClaimedCommand
+    lease_clock: Callable[[], datetime]
 
 
 class ZentraleRepository:
@@ -369,7 +371,16 @@ class ZentraleRepository:
             raise RuntimeError("artifact publication requires no active transaction")
         try:
             self.connection.execute("BEGIN IMMEDIATE")
-            created_at = _utc_now()
+            registered = (
+                self._require_current_processing_permit(publication_permit)
+                if publication_permit is not None
+                else None
+            )
+            created_at = (
+                _control_timestamp(registered.lease_clock())
+                if registered is not None
+                else _utc_now()
+            )
             self._require_artifact_publication_precondition(
                 application_id=application_id,
                 run_id=run_id,
@@ -386,8 +397,7 @@ class ZentraleRepository:
             expected_receipt: dict[str, object] | None = None
             receipt_exists = False
             actor: str | None = None
-            if publication_permit is not None:
-                registered = self._require_current_processing_permit(publication_permit)
+            if publication_permit is not None and registered is not None:
                 if (
                     kind != _PROCESSING_ARTIFACT_KIND
                     or expected_status is not ApplicationStatus.VERARBEITUNG_LAEUFT
@@ -818,6 +828,7 @@ class ZentraleRepository:
         now: datetime,
         artifact_version: int,
         input_sha256: str,
+        lease_clock: Callable[[], datetime] | None = None,
     ) -> ProcessingPublicationPermit | None:
         """Durably start one exact processing call and grant its local capability."""
 
@@ -891,6 +902,7 @@ class ZentraleRepository:
             permit=permit,
             task=task,
             claim=claim,
+            lease_clock=lease_clock or _database_clock,
         )
         return permit
 
@@ -922,6 +934,41 @@ class ZentraleRepository:
         if len(matches) != 1:
             raise ControlPreconditionError("processing call capability is unavailable")
         self._processing_permits.pop(matches[0].permit.permit_id)
+
+    def processing_call_started_control(
+        self,
+        claim: ClaimedCommand,
+        *,
+        artifact_version: int,
+        input_sha256: str,
+    ) -> bool:
+        """Return whether this exact durable processing call already started."""
+
+        input_hash = _control_sha256(input_sha256)
+        self._require_processing_checkpoint_owner(claim, artifact_version)
+        _actor, input_payload = self._require_processing_input_event(
+            claim.application_id,
+            claim.run_id,
+            artifact_version,
+            claim.command_id,
+        )
+        if input_payload["input_sha256"] != input_hash:
+            raise ControlPreconditionError("processing input binding is stale")
+        events = self._processing_call_started_events(
+            claim.application_id,
+            claim.run_id,
+            artifact_version,
+        )
+        if not events:
+            return False
+        self._require_processing_call_started_event(
+            claim.application_id,
+            claim.run_id,
+            artifact_version,
+            claim.command_id,
+            input_hash,
+        )
+        return True
 
     def processing_publication_receipt(
         self,
@@ -2597,6 +2644,10 @@ def _current_asyncio_task() -> asyncio.Task[object]:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _database_clock() -> datetime:
+    return datetime.fromisoformat(_utc_now())
 
 
 def _control_timestamp(value: datetime) -> str:

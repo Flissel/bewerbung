@@ -301,11 +301,18 @@ class ControlRuntime:
                 return self._block_processing(claim, application.artifact_version)
 
         try:
+            if self._repository.processing_call_started_control(
+                claim,
+                artifact_version=application.artifact_version,
+                input_sha256=input_sha256,
+            ):
+                return self._block_processing(claim, application.artifact_version)
             publication_permit = self._repository.start_processing_call_control(
                 claim,
                 now=self._clock(),
                 artifact_version=application.artifact_version,
                 input_sha256=input_sha256,
+                lease_clock=self._clock,
             )
         except StaleCommandClaimError:
             raise
