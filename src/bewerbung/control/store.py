@@ -35,7 +35,9 @@ _CHECKPOINTS = frozenset(
     }
 )
 _EFFECT_TYPES = frozenset({"portal_prepare", "send"})
-_EFFECT_STATES = frozenset({"reserved", "completed", "effect_uncertain"})
+_EFFECT_STATES = frozenset(
+    {"reserved", "completed", "blocked_before_effect", "effect_uncertain"}
+)
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
@@ -326,7 +328,9 @@ def record_effect_once(
     binding = _require_sha256(binding_sha256, "binding_sha256")
     closed_state = _require_member(state, _EFFECT_STATES, "state")
     receipt = (
-        _require_opaque_id(receipt_ref, "receipt_ref") if receipt_ref is not None else None
+        _require_opaque_id(receipt_ref, "receipt_ref")
+        if receipt_ref is not None
+        else None
     )
     created_at = _timestamp(now)
     connection = repository.connection
@@ -411,7 +415,9 @@ def _claimed_command_from_row(row: sqlite3.Row) -> ClaimedCommand:
     )
 
 
-def _validate_claimable_command(connection: sqlite3.Connection, row: sqlite3.Row) -> None:
+def _validate_claimable_command(
+    connection: sqlite3.Connection, row: sqlite3.Row
+) -> None:
     string_fields = (
         "command_id",
         "application_id",

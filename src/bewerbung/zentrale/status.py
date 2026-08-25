@@ -22,6 +22,7 @@ _ALLOWED: dict[ApplicationStatus, frozenset[ApplicationStatus]] = {
         {
             ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
             ApplicationStatus.VERARBEITUNG_LAEUFT,
+            ApplicationStatus.BLOCKIERT,
             ApplicationStatus.ARCHIVIERT,
         }
     ),

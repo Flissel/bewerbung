@@ -1124,6 +1124,37 @@ class ZentraleRepository:
                 artifact_version=artifact_version,
                 binding_sha256=processing_binding,
             )
+            try:
+                self._require_current_processing_publication_binding(
+                    application_id=claim.application_id,
+                    run_id=claim.run_id,
+                    artifact_version=artifact_version,
+                    binding_sha256=processing_binding,
+                )
+            except ControlPreconditionError:
+                self._set_control_status(
+                    claim,
+                    application.status,
+                    ApplicationStatus.BLOCKIERT,
+                    artifact_version,
+                    timestamp,
+                )
+                self._save_control_checkpoint(
+                    claim,
+                    "completed",
+                    artifact_version,
+                    processing_binding,
+                    timestamp,
+                )
+                self._insert_control_status_event(
+                    claim,
+                    application.status,
+                    ApplicationStatus.BLOCKIERT,
+                    "processing_publication_invalid",
+                    timestamp,
+                )
+                self.connection.commit()
+                return "blocked_before_effect", None, False
             self._set_control_status(
                 claim,
                 application.status,
@@ -1329,12 +1360,18 @@ class ZentraleRepository:
         binding_sha256: str,
         effect_key: str,
         effect_state: str,
-        receipt_ref: str,
+        receipt_ref: str | None,
     ) -> None:
         """CAS-finalize the send effect, status and terminal checkpoint."""
 
-        if effect_state not in {"completed", "effect_uncertain"}:
+        if effect_state not in {
+            "completed",
+            "blocked_before_effect",
+            "effect_uncertain",
+        }:
             raise ValueError("send effect state is not closed")
+        if (effect_state == "blocked_before_effect") != (receipt_ref is None):
+            raise ValueError("send effect receipt does not match its state")
         timestamp = _control_timestamp(now)
         binding = _control_sha256(binding_sha256)
         key = _control_sha256(effect_key)
@@ -1358,14 +1395,15 @@ class ZentraleRepository:
                 receipt_ref=receipt_ref,
                 timestamp=timestamp,
             )
-            target = (
-                ApplicationStatus.VERSENDET
-                if effect_state == "completed"
-                else ApplicationStatus.VERSAND_UNKLAR
-            )
-            checkpoint = (
-                "completed" if effect_state == "completed" else "effect_uncertain"
-            )
+            if effect_state == "completed":
+                target = ApplicationStatus.VERSENDET
+                checkpoint = "completed"
+            elif effect_state == "blocked_before_effect":
+                target = ApplicationStatus.BLOCKIERT
+                checkpoint = "completed"
+            else:
+                target = ApplicationStatus.VERSAND_UNKLAR
+                checkpoint = "effect_uncertain"
             self._set_control_status(
                 claim,
                 ApplicationStatus.ABSENDEN_LAEUFT,
@@ -2021,17 +2059,101 @@ class ZentraleRepository:
         artifact_version: int,
         input_sha256: str,
     ) -> sqlite3.Row:
-        _actor, input_payload = self._require_processing_input_event(
-            claim.application_id,
-            claim.run_id,
+        return self._require_processing_publication_for_owner(
+            application_id=claim.application_id,
+            run_id=claim.run_id,
+            artifact_version=artifact_version,
+            command_id=claim.command_id,
+            input_sha256=input_sha256,
+        )
+
+    def _require_current_processing_publication_binding(
+        self,
+        *,
+        application_id: str,
+        run_id: str,
+        artifact_version: int,
+        binding_sha256: str,
+    ) -> None:
+        receipts = self._processing_publication_events(
+            application_id,
+            run_id,
             artifact_version,
-            claim.command_id,
+        )
+        if len(receipts) != 1:
+            raise ControlPreconditionError(
+                "processing publication receipt is unavailable"
+            )
+        receipt = receipts[0]
+        command_id = receipt.get("command_id")
+        input_sha256 = receipt.get("input_sha256")
+        if not isinstance(command_id, str) or not isinstance(input_sha256, str):
+            raise ControlPreconditionError(
+                "processing publication owner is unavailable"
+            )
+        try:
+            input_hash = _control_sha256(input_sha256)
+        except ValueError as error:
+            raise ControlPreconditionError(
+                "processing publication input is invalid"
+            ) from error
+        command = self.connection.execute(
+            """
+            SELECT command_type, claimed_by, consumed_at, result_code
+            FROM commands
+            WHERE command_id = ? AND application_id = ? AND run_id = ?
+            """,
+            (command_id, application_id, run_id),
+        ).fetchone()
+        if (
+            command is None
+            or command["command_type"] not in {"processing.start", "documents.revise"}
+            or not isinstance(command["claimed_by"], str)
+            or command["consumed_at"] is None
+            or command["result_code"] != "ok"
+        ):
+            raise ControlPreconditionError(
+                "processing publication owner is unavailable"
+            )
+        artifact = self._require_processing_publication_for_owner(
+            application_id=application_id,
+            run_id=run_id,
+            artifact_version=artifact_version,
+            command_id=command_id,
+            input_sha256=input_hash,
+        )
+        if binding_sha256 != f"sha256:{artifact['sha256']}":
+            raise ControlPreconditionError("processing publication binding is stale")
+
+    def _require_processing_publication_for_owner(
+        self,
+        *,
+        application_id: str,
+        run_id: str,
+        artifact_version: int,
+        command_id: str,
+        input_sha256: str,
+    ) -> sqlite3.Row:
+        input_actor, input_payload = self._require_processing_input_event(
+            application_id,
+            run_id,
+            artifact_version,
+            command_id,
         )
         if input_payload["input_sha256"] != input_sha256:
             raise ControlPreconditionError("processing input binding is stale")
+        started_actor = self._require_processing_call_started_event(
+            application_id,
+            run_id,
+            artifact_version,
+            command_id,
+            input_sha256,
+        )
+        if started_actor != input_actor:
+            raise ControlPreconditionError("processing publication owner is stale")
         receipts = self._processing_publication_events(
-            claim.application_id,
-            claim.run_id,
+            application_id,
+            run_id,
             artifact_version,
         )
         if len(receipts) != 1:
@@ -2053,7 +2175,7 @@ class ZentraleRepository:
             SELECT path, sha256 FROM artifacts
             WHERE application_id = ? AND kind = ? AND version = ?
             """,
-            (claim.application_id, _PROCESSING_ARTIFACT_KIND, artifact_version),
+            (application_id, _PROCESSING_ARTIFACT_KIND, artifact_version),
         ).fetchone()
         if artifact is None:
             raise ControlPreconditionError("processing publication is missing")
@@ -2061,13 +2183,13 @@ class ZentraleRepository:
         digest = artifact["sha256"]
         evidence_sha256 = _control_evidence_sha256(
             self._processing_evidence(
-                application_id=claim.application_id,
+                application_id=application_id,
                 version=artifact_version,
             )
         )
         if (
             set(receipt) != required_receipt
-            or receipt.get("command_id") != claim.command_id
+            or receipt.get("command_id") != command_id
             or receipt.get("artifact_version") != artifact_version
             or receipt.get("input_sha256") != input_sha256
             or receipt.get("artifact_kind") != _PROCESSING_ARTIFACT_KIND

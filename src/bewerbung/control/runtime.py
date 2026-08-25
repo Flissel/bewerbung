@@ -513,6 +513,8 @@ class ControlRuntime:
             effect_key=effect_key,
         )
         if not inserted:
+            if state == "blocked_before_effect":
+                return self._complete(claim, "blocked")
             if state == "reserved":
                 self._repository.finish_portal_effect(
                     claim,
@@ -674,6 +676,12 @@ class ControlRuntime:
             and checkpoint["checkpoint"] == "effect_uncertain"
         ):
             return self._complete(claim, "effect_uncertain")
+        if (
+            application.status is ApplicationStatus.BLOCKIERT
+            and checkpoint is not None
+            and checkpoint["checkpoint"] == "completed"
+        ):
+            return self._complete(claim, "blocked")
         if application.status not in {
             ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE,
             ApplicationStatus.ABSENDEN_LAEUFT,
@@ -747,6 +755,13 @@ class ControlRuntime:
             effect_state = "completed"
             code: TickCode = "completed"
             receipt_ref = execution.receipt_ref or "send-completed"
+        elif (
+            isinstance(execution, ExecutionReceiptV1)
+            and execution.outcome == "blocked_before_effect"
+        ):
+            effect_state = "blocked_before_effect"
+            code = "blocked"
+            receipt_ref = None
         else:
             effect_state = "effect_uncertain"
             code = "effect_uncertain"
@@ -779,6 +794,10 @@ class ControlRuntime:
             closed_state = "completed"
             code: TickCode = "completed"
             receipt = receipt_ref
+        elif state == "blocked_before_effect" and receipt_ref is None:
+            closed_state = "blocked_before_effect"
+            code = "blocked"
+            receipt = None
         else:
             closed_state = "effect_uncertain"
             code = "effect_uncertain"

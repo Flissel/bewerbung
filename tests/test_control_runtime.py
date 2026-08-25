@@ -181,7 +181,7 @@ class Portal:
 class Sender:
     def __init__(
         self,
-        outcome: Literal["sent", "effect_uncertain"] = "sent",
+        outcome: Literal["sent", "blocked_before_effect", "effect_uncertain"] = "sent",
         *,
         raises: type[BaseException] | None = None,
     ) -> None:
@@ -197,7 +197,9 @@ class Sender:
             raise self.raises("send-provider-secret")
         return ExecutionReceiptV1(
             outcome=self.outcome,
-            receipt_ref="send-receipt",
+            receipt_ref=(
+                None if self.outcome == "blocked_before_effect" else "send-receipt"
+            ),
         )
 
 
@@ -488,6 +490,49 @@ def test_document_approval_prepares_exact_portal_once_and_pauses_for_send(
     assert len(portal.calls) == 1
 
 
+@pytest.mark.parametrize("change", ("mutate", "delete"))
+def test_document_approval_revalidates_publication_before_portal_reservation(
+    tmp_path: Path,
+    change: str,
+) -> None:
+    """Break caught: changed publication bytes reach the approved portal boundary."""
+    repository = make_repository(tmp_path / f"publication-{change}.sqlite3")
+    processing = Processing(repository, ("pruefbereit",))
+    portal = Portal()
+    documents = start_ready(repository, processing)
+    consume(repository, documents, "documents", "approve")
+    artifact = repository.connection.execute(
+        """
+        SELECT path FROM artifacts
+        WHERE application_id = 'app-1' AND kind = 'processing-result' AND version = 1
+        """
+    ).fetchone()
+    publication = Path(artifact["path"])
+    if change == "mutate":
+        publication.write_bytes(b'{"schema_version":"1.0","tampered":true}\n')
+    else:
+        publication.unlink()
+
+    result = tick(make_runtime(repository, processing, portal=portal))
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert portal.calls == []
+    assert (
+        repository.connection.execute(
+            "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        repository.connection.execute(
+            "SELECT COUNT(*) FROM approvals WHERE stage = 'send'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
 def test_duplicate_command_cannot_reuse_one_document_approval_concurrently(
     tmp_path: Path,
 ) -> None:
@@ -731,6 +776,33 @@ def test_send_uncertainty_is_terminal_and_never_retried(
         repository.get_application("app-1").status is ApplicationStatus.VERSAND_UNKLAR
     )
     assert len(sender.calls) == 1
+    assert (
+        tick(make_runtime(repository, processing, portal=portal, sender=sender)).code
+        == "idle"
+    )
+    assert len(sender.calls) == 1
+
+
+def test_send_blocked_before_effect_finishes_blocked_without_uncertain_receipt(
+    tmp_path: Path,
+) -> None:
+    """Break caught: a safely blocked send is mislabeled as possibly executed."""
+    repository = make_repository(tmp_path / "blocked-before-send.sqlite3")
+    processing = Processing(repository, ("pruefbereit",))
+    portal = Portal()
+    sender = Sender("blocked_before_effect")
+    send_approvals, _binding = ready_for_send(repository, processing, portal)
+    consume(repository, send_approvals, "send", "approve")
+
+    result = tick(make_runtime(repository, processing, portal=portal, sender=sender))
+
+    effect = repository.connection.execute(
+        "SELECT state, receipt_ref FROM effects WHERE effect_type = 'send'"
+    ).fetchone()
+    assert result.code == "blocked"
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert len(sender.calls) == 1
+    assert tuple(effect) == ("blocked_before_effect", None)
     assert (
         tick(make_runtime(repository, processing, portal=portal, sender=sender)).code
         == "idle"
