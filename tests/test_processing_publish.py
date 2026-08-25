@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -22,9 +24,51 @@ from bewerbung.processing.publish import (
     PublishRejected,
     publish_processing_result,
 )
+from bewerbung.control.contracts import ProcessingPublicationPermit
+from bewerbung.control.store import StaleCommandClaimError, claim_next_command
 from bewerbung.processing.validation import ValidatedEvidenceV1, validate_outcome
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ControlPreconditionError, ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
+
+
+async def _prepared_live_processing_permit(
+    tmp_path: Path,
+) -> tuple[ZentraleRepository, ProcessingPublicationPermit, datetime]:
+    """Create one real claimed processing call with a still-live permit."""
+
+    repository = ZentraleRepository.open(tmp_path / "controlled.sqlite3")
+    repository.create_application(
+        NewApplication(
+            "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
+        )
+    )
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    now = datetime.now(timezone.utc)
+    claim = claim_next_command(repository, "worker-1", now, lease_seconds=30)
+    assert claim is not None
+    reserved = repository.reserve_processing_control(
+        claim,
+        now=now,
+        expected_status=ApplicationStatus.NEU,
+        expected_version=0,
+        payload_sha256="sha256:" + "a" * 64,
+    )
+    input_sha256 = repository.bind_processing_input_control(
+        claim,
+        now=now,
+        artifact_version=reserved.artifact_version,
+        request_sha256="sha256:" + "b" * 64,
+        profile_path_sha256="sha256:" + "c" * 64,
+        profile_content_sha256="sha256:" + "d" * 64,
+    )
+    permit = repository.start_processing_call_control(
+        claim,
+        now=now,
+        artifact_version=reserved.artifact_version,
+        input_sha256=input_sha256,
+    )
+    assert permit is not None
+    return repository, permit, now
 
 
 def _repository(tmp_path: Path) -> ZentraleRepository:
@@ -145,6 +189,88 @@ def _hidden_staging(final_path: Path) -> list[Path]:
     if not final_path.parent.exists():
         return []
     return sorted(path for path in final_path.parent.iterdir() if path.name.startswith("."))
+
+
+@pytest.mark.anyio
+async def test_plain_phase2_publish_never_creates_control_receipt(
+    tmp_path: Path,
+) -> None:
+    """Break caught: an ambient active call grants a plain publisher a receipt."""
+
+    repository, _permit, _issued_at = await _prepared_live_processing_permit(tmp_path)
+    request, outcome, facts = _publish_inputs()
+    publish_processing_result(repository, tmp_path / "output", request, outcome, facts)
+
+    assert [
+        event
+        for event in repository.list_events("app-1")
+        if event.event_type == "control.processing_publication"
+    ] == []
+
+
+@pytest.mark.anyio
+async def test_expired_lease_cannot_commit_control_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Break caught: a permit commits after its command lease has expired."""
+
+    repository, permit, issued_at = await _prepared_live_processing_permit(tmp_path)
+    request, outcome, facts = _publish_inputs()
+    import bewerbung.zentrale.datenbank as database_module
+
+    monkeypatch.setattr(
+        database_module,
+        "_utc_now",
+        lambda: (issued_at + timedelta(seconds=31)).isoformat(),
+    )
+    with pytest.raises(StaleCommandClaimError):
+        publish_processing_result(
+            repository,
+            tmp_path / "output",
+            request,
+            outcome,
+            facts,
+            publication_permit=permit,
+        )
+
+    assert [
+        event
+        for event in repository.list_events("app-1")
+        if event.event_type == "control.processing_publication"
+    ] == []
+    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
+
+
+@pytest.mark.anyio
+async def test_permit_cannot_cross_async_task(tmp_path: Path) -> None:
+    """Break caught: another task reuses a permit issued to its caller."""
+
+    repository, permit, _issued_at = await _prepared_live_processing_permit(tmp_path)
+    request, outcome, facts = _publish_inputs()
+
+    async def publish_in_other_task() -> str:
+        try:
+            publish_processing_result(
+                repository,
+                tmp_path / "output",
+                request,
+                outcome,
+                facts,
+                publication_permit=permit,
+            )
+        except ControlPreconditionError:
+            return "permit_rejected"
+        return "permit_accepted"
+
+    result = await asyncio.create_task(publish_in_other_task())
+
+    assert result == "permit_rejected"
+    assert [
+        event
+        for event in repository.list_events("app-1")
+        if event.event_type == "control.processing_publication"
+    ] == []
+    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
 
 
 def test_publish_is_versioned_idempotent_canonical_and_side_effect_bounded(

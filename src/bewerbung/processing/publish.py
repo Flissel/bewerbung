@@ -10,6 +10,7 @@ import re
 import secrets
 from typing import Literal, Sequence
 
+from bewerbung.control.contracts import ProcessingPublicationPermit
 from bewerbung.processing.contracts import FactV1, ProcessingRequestV1
 from bewerbung.processing.pipeline import ReflectionOutcome
 from bewerbung.processing.validation import (
@@ -219,6 +220,8 @@ def publish_processing_result(
     facts: Sequence[FactV1],
     validation: ValidationReport | None = None,
     max_cover_letter_words: int = 450,
+    *,
+    publication_permit: ProcessingPublicationPermit | None = None,
 ) -> PublishedBundle:
     """Publish one recomputed, review-ready result."""
 
@@ -231,6 +234,7 @@ def publish_processing_result(
         required_status="pruefbereit",
         validation=validation,
         max_cover_letter_words=max_cover_letter_words,
+        publication_permit=publication_permit,
     )
 
 
@@ -242,6 +246,8 @@ def publish_blocked_processing_result(
     facts: Sequence[FactV1],
     validation: ValidationReport | None = None,
     max_cover_letter_words: int = 450,
+    *,
+    publication_permit: ProcessingPublicationPermit | None = None,
 ) -> PublishedBundle:
     """Publish one deterministically blocked outcome for local audit and UI."""
 
@@ -254,6 +260,7 @@ def publish_blocked_processing_result(
         required_status="blockiert",
         validation=validation,
         max_cover_letter_words=max_cover_letter_words,
+        publication_permit=publication_permit,
     )
 
 
@@ -267,6 +274,7 @@ def _publish_validated_processing_result(
     required_status: Literal["pruefbereit", "blockiert"],
     validation: ValidationReport | None,
     max_cover_letter_words: int,
+    publication_permit: ProcessingPublicationPermit | None,
 ) -> PublishedBundle:
     """Publish once, with deterministic reconciliation on later invocations.
 
@@ -341,6 +349,7 @@ def _publish_validated_processing_result(
                     path=str(final_path),
                     sha256=digest,
                     evidence=expected_evidence,
+                    publication_permit=publication_permit,
                 )
             except ArtifactPublicationConflictError:
                 raise PublishConflict(
@@ -384,6 +393,7 @@ def _publish_validated_processing_result(
                 path=str(final_path),
                 sha256=digest,
                 evidence=expected_evidence,
+                publication_permit=publication_permit,
             )
         except ArtifactPublicationConflictError:
             raise PublishConflict(

@@ -301,7 +301,7 @@ class ControlRuntime:
                 return self._block_processing(claim, application.artifact_version)
 
         try:
-            call_started = self._repository.start_processing_call_control(
+            publication_permit = self._repository.start_processing_call_control(
                 claim,
                 now=self._clock(),
                 artifact_version=application.artifact_version,
@@ -311,11 +311,15 @@ class ControlRuntime:
             raise
         except ControlPreconditionError:
             return self._block_processing(claim, application.artifact_version)
-        if not call_started:
+        if publication_permit is None:
             return self._block_processing(claim, application.artifact_version)
 
         try:
-            outcome = await self._processing_service.process(request, profile_path)
+            outcome = await self._processing_service.process(
+                request,
+                profile_path,
+                publication_permit=publication_permit,
+            )
         except Exception:
             self._repository.finish_processing_control(
                 claim,
@@ -325,11 +329,7 @@ class ControlRuntime:
             )
             return self._complete(claim, "blocked")
         finally:
-            self._repository.end_processing_call_control(
-                claim,
-                artifact_version=application.artifact_version,
-                input_sha256=input_sha256,
-            )
+            self._repository.end_processing_call_control(publication_permit)
         if not isinstance(outcome, ProcessingResultV1):
             self._repository.finish_processing_control(
                 claim,

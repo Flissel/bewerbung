@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from inspect import signature
 from typing import get_type_hints
 
@@ -12,12 +13,44 @@ from bewerbung.control.contracts import (
     ExecutionReceiptV1,
     PortalBindingV1,
     PortalExecutionPort,
+    ProcessingPublicationPermit,
     SendExecutionPort,
     _OPAQUE_ID,
 )
 
 
 SHA256 = "sha256:" + "a" * 64
+
+
+def test_processing_publication_permit_is_frozen_and_repr_safe() -> None:
+    """Break caught: a permit leaks its secret ID or can be mutated after issue."""
+
+    permit = ProcessingPublicationPermit(
+        permit_id="permit-1",
+        command_id="cmd-1",
+        application_id="app-1",
+        run_id="run-1",
+        artifact_version=1,
+        input_sha256=SHA256,
+    )
+
+    assert "permit-1" not in repr(permit)
+    with pytest.raises(FrozenInstanceError):
+        permit.command_id = "cmd-2"
+
+
+def test_processing_publication_permit_rejects_nonopaque_identity() -> None:
+    """Break caught: a permit accepts a path-like identifier."""
+
+    with pytest.raises(ValueError):
+        ProcessingPublicationPermit(
+            permit_id="../permit",
+            command_id="cmd-1",
+            application_id="app-1",
+            run_id="run-1",
+            artifact_version=1,
+            input_sha256=SHA256,
+        )
 
 
 def _control_request(**changes: object) -> ControlRequestV1:

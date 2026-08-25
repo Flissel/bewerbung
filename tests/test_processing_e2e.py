@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -13,6 +14,8 @@ import yaml
 from pydantic import BaseModel
 from fastapi.testclient import TestClient
 
+from bewerbung.control.contracts import ProcessingPublicationPermit
+from bewerbung.control.store import claim_next_command
 from bewerbung.processing.agents import AgentOutputError
 from bewerbung.processing import service as service_module
 from bewerbung.processing.context import SecondBrainNote
@@ -122,6 +125,46 @@ def _repository(tmp_path: Path) -> ZentraleRepository:
     return repository
 
 
+async def _prepared_live_processing_permit(
+    tmp_path: Path,
+) -> tuple[ZentraleRepository, ProcessingPublicationPermit]:
+    """Create a real processing command permit owned by this async test task."""
+
+    repository = ZentraleRepository.open(tmp_path / "controlled.sqlite3")
+    repository.create_application(
+        NewApplication(
+            "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
+        )
+    )
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    now = datetime.now(timezone.utc)
+    claim = claim_next_command(repository, "worker-1", now, lease_seconds=30)
+    assert claim is not None
+    reserved = repository.reserve_processing_control(
+        claim,
+        now=now,
+        expected_status=ApplicationStatus.NEU,
+        expected_version=0,
+        payload_sha256="sha256:" + "a" * 64,
+    )
+    input_sha256 = repository.bind_processing_input_control(
+        claim,
+        now=now,
+        artifact_version=reserved.artifact_version,
+        request_sha256="sha256:" + "b" * 64,
+        profile_path_sha256="sha256:" + "c" * 64,
+        profile_content_sha256="sha256:" + "d" * 64,
+    )
+    permit = repository.start_processing_call_control(
+        claim,
+        now=now,
+        artifact_version=reserved.artifact_version,
+        input_sha256=input_sha256,
+    )
+    assert permit is not None
+    return repository, permit
+
+
 def _request() -> ProcessingRequestV1:
     return ProcessingRequestV1(
         application_id="app-1",
@@ -213,6 +256,32 @@ def _agents() -> ProcessingAgents:
             )
         ),
     )
+
+
+@pytest.mark.anyio
+async def test_service_forwards_exact_permit_to_real_publisher(tmp_path: Path) -> None:
+    """Break caught: service processing drops a live publication permit."""
+
+    repository, permit = await _prepared_live_processing_permit(tmp_path)
+    service = ProcessingService(
+        repository=repository,
+        output_root=tmp_path / "applications",
+        second_brain=EvergreenReader(),
+        agents=_agents(),
+    )
+
+    result = await service.process(
+        _request(),
+        _profile_path(tmp_path),
+        publication_permit=permit,
+    )
+
+    assert result.status == "pruefbereit"
+    assert [
+        event
+        for event in repository.list_events("app-1")
+        if event.event_type == "control.processing_publication"
+    ]
 
 
 @pytest.mark.anyio

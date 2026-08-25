@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 import json
 import re
 import secrets
@@ -9,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
+from bewerbung.control.contracts import ProcessingPublicationPermit
 from bewerbung.zentrale.modelle import (
     ApplicationRecord,
     ApplicationStatus,
@@ -55,10 +58,27 @@ _RESERVED_CONTROL_EVENT_TYPES = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _RegisteredProcessingPermit:
+    permit: ProcessingPublicationPermit
+    task: asyncio.Task[object]
+    claim: ClaimedCommand
+
+
 class ZentraleRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
-        self._active_processing_call: tuple[str, str, str, int, str] | None = None
+        self._processing_permits: dict[str, _RegisteredProcessingPermit] = {}
+
+    def _require_current_processing_permit(
+        self, permit: ProcessingPublicationPermit
+    ) -> _RegisteredProcessingPermit:
+        registered = self._processing_permits.get(permit.permit_id)
+        if registered is None or registered.permit is not permit:
+            raise ControlPreconditionError("processing publication permit is unavailable")
+        if registered.task is not _current_asyncio_task():
+            raise ControlPreconditionError("processing publication permit belongs to another task")
+        return registered
 
     @classmethod
     def open(cls, path: Path) -> ZentraleRepository:
@@ -335,6 +355,7 @@ class ZentraleRepository:
         path: str,
         sha256: str,
         evidence: tuple[tuple[str, str, str, bool], ...],
+        publication_permit: ProcessingPublicationPermit | None = None,
     ) -> None:
         """Replace one artifact reference and only its versioned evidence.
 
@@ -355,14 +376,6 @@ class ZentraleRepository:
                 expected_status=expected_status,
                 version=version,
             )
-            publication_context = self._processing_publication_context(
-                application_id=application_id,
-                run_id=run_id,
-                expected_status=expected_status,
-                kind=kind,
-                version=version,
-            )
-
             existing = self.connection.execute(
                 """
                 SELECT path, sha256 FROM artifacts
@@ -372,58 +385,63 @@ class ZentraleRepository:
             ).fetchone()
             expected_receipt: dict[str, object] | None = None
             receipt_exists = False
-            if publication_context is not None:
-                _input_actor, command_id, input_sha256 = publication_context
-                if self._active_processing_call == (
-                    command_id,
-                    application_id,
-                    run_id,
-                    version,
-                    input_sha256,
+            actor: str | None = None
+            if publication_permit is not None:
+                registered = self._require_current_processing_permit(publication_permit)
+                if (
+                    kind != _PROCESSING_ARTIFACT_KIND
+                    or expected_status is not ApplicationStatus.VERARBEITUNG_LAEUFT
+                    or publication_permit.application_id != application_id
+                    or publication_permit.run_id != run_id
+                    or publication_permit.artifact_version != version
                 ):
-                    actor = self._require_processing_call_started_event(
+                    raise ControlPreconditionError(
+                        "processing publication permit does not match artifact"
+                    )
+                self._require_live_control_claim(registered.claim, created_at)
+                actor = self._require_processing_call_started_event(
+                    registered.claim.application_id,
+                    registered.claim.run_id,
+                    publication_permit.artifact_version,
+                    registered.claim.command_id,
+                    publication_permit.input_sha256,
+                )
+                if (
+                    not isinstance(sha256, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
+                ):
+                    raise ArtifactPublicationConflictError(
+                        "processing publication digest is invalid"
+                    )
+                expected_receipt = {
+                    "command_id": registered.claim.command_id,
+                    "artifact_version": version,
+                    "input_sha256": publication_permit.input_sha256,
+                    "artifact_kind": kind,
+                    "artifact_path_sha256": _control_text_sha256(path),
+                    "artifact_sha256": f"sha256:{sha256}",
+                    "evidence_sha256": _control_evidence_sha256(evidence),
+                }
+                try:
+                    receipts = self._processing_publication_events(
                         application_id,
                         run_id,
                         version,
-                        command_id,
-                        input_sha256,
                     )
-                    if (
-                        not isinstance(sha256, str)
-                        or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
-                    ):
+                except ControlPreconditionError as error:
+                    raise ArtifactPublicationConflictError(
+                        "processing publication receipt is invalid"
+                    ) from error
+                if receipts:
+                    if len(receipts) != 1 or receipts[0] != expected_receipt:
                         raise ArtifactPublicationConflictError(
-                            "processing publication digest is invalid"
+                            "processing publication conflicts with its durable receipt"
                         )
-                    expected_receipt = {
-                        "command_id": command_id,
-                        "artifact_version": version,
-                        "input_sha256": input_sha256,
-                        "artifact_kind": kind,
-                        "artifact_path_sha256": _control_text_sha256(path),
-                        "artifact_sha256": f"sha256:{sha256}",
-                        "evidence_sha256": _control_evidence_sha256(evidence),
-                    }
-                    try:
-                        receipts = self._processing_publication_events(
-                            application_id,
-                            run_id,
-                            version,
-                        )
-                    except ControlPreconditionError as error:
-                        raise ArtifactPublicationConflictError(
-                            "processing publication receipt is invalid"
-                        ) from error
-                    if receipts:
-                        if len(receipts) != 1 or receipts[0] != expected_receipt:
-                            raise ArtifactPublicationConflictError(
-                                "processing publication conflicts with its durable receipt"
-                            )
-                        receipt_exists = True
-                    elif existing is not None or Path(path).exists():
-                        raise ArtifactPublicationConflictError(
-                            "processing publication cannot be anchored after the candidate"
-                        )
+                    receipt_exists = True
+                elif existing is not None or Path(path).exists():
+                    raise ArtifactPublicationConflictError(
+                        "processing publication cannot be anchored after the candidate"
+                    )
             if existing is None:
                 self.connection.execute(
                     """
@@ -466,7 +484,7 @@ class ZentraleRepository:
                     for claim, source_ref, source_version, covered in evidence
                 ),
             )
-            if expected_receipt is not None and not receipt_exists:
+            if expected_receipt is not None and not receipt_exists and actor is not None:
                 self._insert_reserved_event(
                     application_id,
                     run_id,
@@ -530,45 +548,6 @@ class ZentraleRepository:
             raise ArtifactPublicationPreconditionError(
                 "artifact publication precondition failed"
             )
-
-    def _processing_publication_context(
-        self,
-        *,
-        application_id: str,
-        run_id: str,
-        expected_status: ApplicationStatus,
-        kind: str,
-        version: int,
-    ) -> tuple[str, str, str] | None:
-        if (
-            kind != _PROCESSING_ARTIFACT_KIND
-            or expected_status is not ApplicationStatus.VERARBEITUNG_LAEUFT
-        ):
-            return None
-        try:
-            command_id = self._processing_checkpoint_command(
-                application_id,
-                run_id,
-                version,
-            )
-            if command_id is None:
-                return None
-            actor, input_payload = self._require_processing_input_event(
-                application_id,
-                run_id,
-                version,
-                command_id,
-            )
-        except ControlPreconditionError as error:
-            raise ArtifactPublicationConflictError(
-                "processing publication provenance is unavailable"
-            ) from error
-        input_sha256 = input_payload["input_sha256"]
-        if not isinstance(actor, str) or not isinstance(input_sha256, str):
-            raise ArtifactPublicationConflictError(
-                "processing publication input binding is invalid"
-            )
-        return actor, command_id, input_sha256
 
     def remove_artifact_evidence(
         self,
@@ -839,20 +818,12 @@ class ZentraleRepository:
         now: datetime,
         artifact_version: int,
         input_sha256: str,
-    ) -> bool:
+    ) -> ProcessingPublicationPermit | None:
         """Durably start one exact processing call and grant its local capability."""
 
         timestamp = _control_timestamp(now)
         input_hash = _control_sha256(input_sha256)
-        capability = (
-            claim.command_id,
-            claim.application_id,
-            claim.run_id,
-            artifact_version,
-            input_hash,
-        )
-        if self._active_processing_call is not None:
-            raise ControlPreconditionError("another processing call is already active")
+        task = _current_asyncio_task()
         expected_event = {
             "command_id": claim.command_id,
             "artifact_version": artifact_version,
@@ -906,29 +877,51 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
-        if started:
-            self._active_processing_call = capability
-        return started
+        if not started:
+            return None
+        permit = ProcessingPublicationPermit(
+            permit_id=secrets.token_urlsafe(32),
+            command_id=claim.command_id,
+            application_id=claim.application_id,
+            run_id=claim.run_id,
+            artifact_version=artifact_version,
+            input_sha256=input_hash,
+        )
+        self._processing_permits[permit.permit_id] = _RegisteredProcessingPermit(
+            permit=permit,
+            task=task,
+            claim=claim,
+        )
+        return permit
 
     def end_processing_call_control(
         self,
-        claim: ClaimedCommand,
+        permit: ProcessingPublicationPermit | ClaimedCommand,
         *,
-        artifact_version: int,
-        input_sha256: str,
+        artifact_version: int | None = None,
+        input_sha256: str | None = None,
     ) -> None:
         """Revoke the in-process publication capability after one call returns."""
 
-        capability = (
-            claim.command_id,
-            claim.application_id,
-            claim.run_id,
-            artifact_version,
-            _control_sha256(input_sha256),
-        )
-        if self._active_processing_call != capability:
+        if isinstance(permit, ProcessingPublicationPermit):
+            registered = self._require_current_processing_permit(permit)
+            self._processing_permits.pop(registered.permit.permit_id)
+            return
+        if artifact_version is None or input_sha256 is None:
+            raise TypeError("legacy processing call cleanup requires full capability")
+        input_hash = _control_sha256(input_sha256)
+        task = _current_asyncio_task()
+        matches = [
+            registered
+            for registered in self._processing_permits.values()
+            if registered.task is task
+            and registered.claim == permit
+            and registered.permit.artifact_version == artifact_version
+            and registered.permit.input_sha256 == input_hash
+        ]
+        if len(matches) != 1:
             raise ControlPreconditionError("processing call capability is unavailable")
-        self._active_processing_call = None
+        self._processing_permits.pop(matches[0].permit.permit_id)
 
     def processing_publication_receipt(
         self,
@@ -2586,6 +2579,20 @@ class ZentraleRepository:
             created_at=created_at,
         )
         return command
+
+
+def _current_asyncio_task() -> asyncio.Task[object]:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError as error:
+        raise ControlPreconditionError(
+            "processing publication permit requires an asyncio task"
+        ) from error
+    if task is None:
+        raise ControlPreconditionError(
+            "processing publication permit requires an asyncio task"
+        )
+    return cast(asyncio.Task[object], task)
 
 
 def _utc_now() -> str:

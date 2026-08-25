@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from bewerbung.control.contracts import ProcessingPublicationPermit
 from bewerbung.processing.agents import AgentOutputError, StructuredAgent
 from bewerbung.processing.context import (
     ContextUnavailable,
@@ -79,7 +80,11 @@ class ProcessingService:
         self._processing_lock_users: dict[tuple[str, str, int], int] = {}
 
     async def process(
-        self, request: ProcessingRequestV1, profile_path: Path
+        self,
+        request: ProcessingRequestV1,
+        profile_path: Path,
+        *,
+        publication_permit: ProcessingPublicationPermit | None = None,
     ) -> ProcessingResultV1:
         identity = (
             request.application_id,
@@ -92,7 +97,11 @@ class ProcessingService:
         )
         try:
             async with lock:
-                return await self._process_once(request, profile_path)
+                return await self._process_once(
+                    request,
+                    profile_path,
+                    publication_permit=publication_permit,
+                )
         finally:
             remaining = self._processing_lock_users[identity] - 1
             if remaining:
@@ -103,7 +112,11 @@ class ProcessingService:
                     self._processing_locks.pop(identity, None)
 
     async def _process_once(
-        self, request: ProcessingRequestV1, profile_path: Path
+        self,
+        request: ProcessingRequestV1,
+        profile_path: Path,
+        *,
+        publication_permit: ProcessingPublicationPermit | None,
     ) -> ProcessingResultV1:
         application = self._repository.get_application(request.application_id)
         if (
@@ -153,6 +166,7 @@ class ProcessingService:
                     outcome,
                     facts,
                     validation=validation,
+                    publication_permit=publication_permit,
                 )
                 warnings = published.validation.warnings
             else:
@@ -163,6 +177,7 @@ class ProcessingService:
                     outcome,
                     facts,
                     validation=validation,
+                    publication_permit=publication_permit,
                 )
                 warnings = tuple(
                     dict.fromkeys(

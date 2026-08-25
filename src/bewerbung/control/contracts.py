@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+import re
 from typing import Annotated, Literal, Protocol, runtime_checkable
 from unicodedata import category
 from urllib.parse import urlsplit, urlunsplit
@@ -27,6 +29,8 @@ _SCREENSHOT_VERSION = Annotated[StrictInt, Field(ge=0, le=1_000_000)]
 _PORTAL_URL = Annotated[StrictStr, Field(min_length=9, max_length=500)]
 _PORTAL_HOST = Annotated[StrictStr, Field(min_length=1, max_length=253)]
 _REQUIRED_FIELD = Annotated[StrictStr, Field(min_length=1, max_length=200)]
+_OPAQUE_PATTERN = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}$")
+_SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 _COMMAND_TYPE = Literal[
     "processing.start",
@@ -59,6 +63,36 @@ class _ControlContractV1(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal["1.0"] = "1.0"
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessingPublicationPermit:
+    """One local, task-bound authority to commit a processing publication."""
+
+    permit_id: str = field(repr=False)
+    command_id: str
+    application_id: str
+    run_id: str
+    artifact_version: int
+    input_sha256: str
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.permit_id,
+            self.command_id,
+            self.application_id,
+            self.run_id,
+        ):
+            if not isinstance(value, str) or _OPAQUE_PATTERN.fullmatch(value) is None:
+                raise ValueError("permit identifiers must be opaque")
+        if isinstance(self.artifact_version, bool) or not isinstance(
+            self.artifact_version, int
+        ) or not 0 <= self.artifact_version <= 1_000_000:
+            raise ValueError("artifact_version must be a strict bounded integer")
+        if not isinstance(self.input_sha256, str) or _SHA256_PATTERN.fullmatch(
+            self.input_sha256
+        ) is None:
+            raise ValueError("input_sha256 must be a SHA-256 reference")
 
 
 class ControlRequestV1(_ControlContractV1):

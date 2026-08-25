@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -12,7 +12,11 @@ from typing import Literal
 
 import pytest
 
-from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
+from bewerbung.control.contracts import (
+    ExecutionReceiptV1,
+    PortalBindingV1,
+    ProcessingPublicationPermit,
+)
 from bewerbung.control.runtime import ControlRuntime, TickResult
 from bewerbung.processing.contracts import (
     DraftBundleV1,
@@ -27,7 +31,7 @@ from bewerbung.processing.contracts import (
 from bewerbung.processing.pipeline import ReflectionOutcome
 from bewerbung.processing.publish import _manifest_bytes, publish_processing_result
 from bewerbung.processing.validation import validate_outcome
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ControlPreconditionError, ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
 from bewerbung.zentrale.modelle import (
     ApplicationStatus,
@@ -36,12 +40,12 @@ from bewerbung.zentrale.modelle import (
 )
 
 
-NOW = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
+NOW = datetime.now(timezone.utc)
 
 
 @dataclass
 class Clock:
-    now: datetime = NOW
+    now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def __call__(self) -> datetime:
         return self.now
@@ -108,12 +112,18 @@ class Processing:
         self.outcomes = list(outcomes)
         self.crash = crash
         self.cover_letter = cover_letter
-        self.calls: list[tuple[ProcessingRequestV1, Path]] = []
+        self.calls: list[
+            tuple[ProcessingRequestV1, Path, ProcessingPublicationPermit | None]
+        ] = []
 
     async def process(
-        self, request: ProcessingRequestV1, profile_path: Path
+        self,
+        request: ProcessingRequestV1,
+        profile_path: Path,
+        *,
+        publication_permit: ProcessingPublicationPermit | None = None,
     ) -> ProcessingResultV1:
-        self.calls.append((request, profile_path))
+        self.calls.append((request, profile_path, publication_permit))
         if self.crash:
             self.crash = False
             raise Crash("process-secret")
@@ -132,6 +142,7 @@ class Processing:
             request,
             reflection,
             (fact,),
+            publication_permit=publication_permit,
         )
         return ProcessingResultV1(
             status=published.validation.status,
@@ -332,6 +343,22 @@ def consume(
 def start_ready(repository: ZentraleRepository, processing: Processing) -> TickResult:
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     return tick(make_runtime(repository, processing))
+
+
+def test_runtime_forwards_and_revokes_processing_publication_permit(
+    tmp_path: Path,
+) -> None:
+    """Break caught: runtime drops its issued permit before service publication."""
+
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    processing = Processing(repository, ("pruefbereit",))
+
+    result = start_ready(repository, processing)
+
+    assert result.code == "awaiting_documents_approval"
+    assert processing.calls[0][2] is not None
+    with pytest.raises(ControlPreconditionError):
+        repository.end_processing_call_control(processing.calls[0][2])
 
 
 def ready_for_send(
@@ -990,9 +1017,15 @@ def test_reclaimed_connection_resumes_original_publication_without_processing(
         expired = False
 
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             if not self.expired:
                 self.expired = True
                 clock.now += timedelta(seconds=2)
@@ -1166,9 +1199,15 @@ def test_reclaim_profile_content_change_blocks_without_processing(
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1224,9 +1263,15 @@ def test_reclaim_incomplete_publication_blocks_without_processing(
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1292,9 +1337,15 @@ def test_reclaim_rejects_digest_matching_noncanonical_processing_manifest(
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1385,9 +1436,15 @@ def test_reclaim_changed_request_and_matching_canonical_publication_fail_closed(
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1489,9 +1546,15 @@ def test_reclaim_semantic_artifact_rewrite_blocks_without_processing(
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1549,9 +1612,15 @@ def test_reclaim_evidence_rewrite_blocks_without_processing(tmp_path: Path) -> N
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1604,9 +1673,15 @@ def test_file_swap_at_status_to_approval_gap_yields_zero_approvals(
 
     class ExpiringProcessing(Processing):
         async def process(
-            self, request: ProcessingRequestV1, profile_path: Path
+            self,
+            request: ProcessingRequestV1,
+            profile_path: Path,
+            *,
+            publication_permit: ProcessingPublicationPermit | None = None,
         ) -> ProcessingResultV1:
-            result = await super().process(request, profile_path)
+            result = await super().process(
+                request, profile_path, publication_permit=publication_permit
+            )
             clock.now += timedelta(seconds=2)
             return result
 
@@ -1762,13 +1837,14 @@ def test_approval_projection_is_atomic_with_live_claim(tmp_path: Path) -> None:
     """Break caught: lease expiry between decisions leaves a live approval without token."""
     repository = make_repository(tmp_path / "zentrale.sqlite3")
     processing = Processing(repository, ("pruefbereit",))
+    started_at = datetime.now(timezone.utc)
 
     class ApprovalAwareClock:
         def __call__(self) -> datetime:
             count = repository.connection.execute(
                 "SELECT COUNT(*) FROM approvals"
             ).fetchone()[0]
-            return NOW + timedelta(seconds=2 if count else 0)
+            return started_at + timedelta(seconds=2 if count else 0)
 
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     runtime = make_runtime(
