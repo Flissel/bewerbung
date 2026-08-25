@@ -30,7 +30,11 @@ from bewerbung.zentrale.datenbank import (
     ControlPreconditionError,
     ZentraleRepository,
 )
-from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, ClaimedCommand
+from bewerbung.zentrale.modelle import (
+    ApplicationRecord,
+    ApplicationStatus,
+    ClaimedCommand,
+)
 
 
 TickCode = Literal[
@@ -66,9 +70,7 @@ class _ProcessingPort(Protocol):
     ) -> ProcessingResultV1: ...
 
 
-ProcessingInputProvider = Callable[
-    [str, str, int], tuple[ProcessingRequestV1, Path]
-]
+ProcessingInputProvider = Callable[[str, str, int], tuple[ProcessingRequestV1, Path]]
 PortalBindingProvider = Callable[[str, str, int, str], PortalBindingV1]
 
 
@@ -165,9 +167,7 @@ class ControlRuntime:
         except (ControlEffectConflictError, TypeError, ValueError):
             return self._fail(claim, "invalid_command")
 
-    async def _processing(
-        self, claim: ClaimedCommand, *, revision: bool
-    ) -> TickResult:
+    async def _processing(self, claim: ClaimedCommand, *, revision: bool) -> TickResult:
         approval: _ApprovalCommand | None = None
         if revision:
             approval = self._approval_command(
@@ -185,8 +185,8 @@ class ControlRuntime:
         )
         initial_version = approval.artifact_version if approval is not None else 0
         reserved_version = initial_version + 1
-        checkpoint_owned = (
-            checkpoint is not None and self._checkpoint_owned_by(claim, checkpoint)
+        checkpoint_owned = checkpoint is not None and self._checkpoint_owned_by(
+            claim, checkpoint
         )
 
         if (
@@ -247,6 +247,29 @@ class ControlRuntime:
                 or request.artifact_version != application.artifact_version
             ):
                 raise ValueError("processing input provider returned stale data")
+            (
+                profile_path,
+                request_sha256,
+                profile_path_sha256,
+                profile_content_sha256,
+            ) = self._processing_input_identity(request, profile_path)
+            input_sha256 = self._repository.bind_processing_input_control(
+                claim,
+                now=self._clock(),
+                artifact_version=application.artifact_version,
+                request_sha256=request_sha256,
+                profile_path_sha256=profile_path_sha256,
+                profile_content_sha256=profile_content_sha256,
+            )
+            publication = self._repository.processing_publication_receipt(
+                claim,
+                artifact_version=application.artifact_version,
+                input_sha256=input_sha256,
+            )
+        except StaleCommandClaimError:
+            raise
+        except ControlPreconditionError:
+            return self._block_processing(claim, application.artifact_version)
         except Exception:
             self._repository.finish_processing_control(
                 claim,
@@ -255,6 +278,30 @@ class ControlRuntime:
                 ready=False,
             )
             return self._fail(claim, "invalid_command")
+
+        if publication is not None:
+            try:
+                publication_status = self._processing_publication_status(
+                    publication,
+                    claim,
+                    application.artifact_version,
+                )
+            except (OSError, TypeError, ValueError, ControlPreconditionError):
+                return self._block_processing(claim, application.artifact_version)
+            if publication_status == "pruefbereit":
+                try:
+                    self._repository.finish_processing_control(
+                        claim,
+                        now=self._clock(),
+                        artifact_version=application.artifact_version,
+                        ready=True,
+                        input_sha256=input_sha256,
+                    )
+                except ControlPreconditionError:
+                    return self._block_processing(claim, application.artifact_version)
+                return self._finish_documents_wait(claim, self._application(claim))
+            if publication_status == "blockiert":
+                return self._block_processing(claim, application.artifact_version)
 
         try:
             outcome = await self._processing_service.process(request, profile_path)
@@ -275,17 +322,77 @@ class ControlRuntime:
             )
             return self._fail(claim, "invalid_command")
         ready = outcome.status == "pruefbereit"
+        if ready:
+            try:
+                (
+                    current_profile_path,
+                    current_request_sha256,
+                    current_profile_path_sha256,
+                    current_profile_content_sha256,
+                ) = self._processing_input_identity(request, profile_path)
+                if current_profile_path != profile_path:
+                    raise ControlPreconditionError("processing profile path changed")
+                current_input_sha256 = self._repository.bind_processing_input_control(
+                    claim,
+                    now=self._clock(),
+                    artifact_version=application.artifact_version,
+                    request_sha256=current_request_sha256,
+                    profile_path_sha256=current_profile_path_sha256,
+                    profile_content_sha256=current_profile_content_sha256,
+                )
+                if current_input_sha256 != input_sha256:
+                    raise ControlPreconditionError("processing input binding changed")
+                publication = self._repository.processing_publication_receipt(
+                    claim,
+                    artifact_version=application.artifact_version,
+                    input_sha256=input_sha256,
+                )
+                if (
+                    publication is None
+                    or self._processing_publication_status(
+                        publication,
+                        claim,
+                        application.artifact_version,
+                    )
+                    != "pruefbereit"
+                ):
+                    raise ControlPreconditionError(
+                        "ready processing publication is unavailable"
+                    )
+            except StaleCommandClaimError:
+                raise
+            except (OSError, TypeError, ValueError, ControlPreconditionError):
+                return self._block_processing(claim, application.artifact_version)
+        if not ready:
+            self._repository.finish_processing_control(
+                claim,
+                now=self._clock(),
+                artifact_version=application.artifact_version,
+                ready=False,
+            )
+            return self._complete(claim, "blocked")
+        try:
+            self._repository.finish_processing_control(
+                claim,
+                now=self._clock(),
+                artifact_version=application.artifact_version,
+                ready=True,
+                input_sha256=input_sha256,
+            )
+        except ControlPreconditionError:
+            return self._block_processing(claim, application.artifact_version)
+        return self._finish_documents_wait(claim, self._application(claim))
+
+    def _block_processing(
+        self, claim: ClaimedCommand, artifact_version: int
+    ) -> TickResult:
         self._repository.finish_processing_control(
             claim,
             now=self._clock(),
-            artifact_version=application.artifact_version,
-            ready=ready,
+            artifact_version=artifact_version,
+            ready=False,
         )
-        if not ready:
-            return self._complete(claim, "blocked")
-        return self._finish_documents_wait(
-            claim, self._application(claim)
-        )
+        return self._complete(claim, "blocked")
 
     def _finish_documents_wait(
         self, claim: ClaimedCommand, application: ApplicationRecord
@@ -547,9 +654,17 @@ class ControlRuntime:
             """,
             (effect_key, claim.application_id, claim.run_id, approval.binding_sha256),
         ).fetchone()
-        if existing is not None and application.status is ApplicationStatus.ABSENDEN_LAEUFT:
+        if (
+            existing is not None
+            and application.status is ApplicationStatus.ABSENDEN_LAEUFT
+        ):
             return self._resume_send_effect(
-                claim, application, approval, effect_key, existing["state"], existing["receipt_ref"]
+                claim,
+                application,
+                approval,
+                effect_key,
+                existing["state"],
+                existing["receipt_ref"],
             )
 
         processing_binding = self._processing_binding(application)
@@ -706,7 +821,8 @@ class ControlRuntime:
             or row["consumed_at"] is None
             or row["revoked_at"] is not None
             or row["stage"] not in {"documents", "send"}
-            or expected_stage is not None and row["stage"] != expected_stage
+            or expected_stage is not None
+            and row["stage"] != expected_stage
         ):
             raise ValueError("approval command is not bound to a consumed approval")
         matching_events = 0
@@ -768,9 +884,7 @@ class ControlRuntime:
                 stage=cast(str, row["stage"]),
                 artifact_version=cast(int, row["artifact_version"]),
                 binding_sha256=cast(str, row["binding_sha256"]),
-                decision=cast(
-                    Literal["approve", "revise", "reject"], row["decision"]
-                ),
+                decision=cast(Literal["approve", "revise", "reject"], row["decision"]),
                 created_at=cast(str, row["created_at"]),
                 token=cast(str | None, row["token"]),
             )
@@ -792,7 +906,9 @@ class ControlRuntime:
         )
         return self._result(claim, code, approvals=approvals)
 
-    def _fail(self, claim: ClaimedCommand, code: Literal["invalid_command", "stale_command"]) -> TickResult:
+    def _fail(
+        self, claim: ClaimedCommand, code: Literal["invalid_command", "stale_command"]
+    ) -> TickResult:
         try:
             fail_command(
                 self._repository,
@@ -918,6 +1034,72 @@ class ControlRuntime:
         ):
             raise ControlPreconditionError("processing binding is unavailable")
         return f"sha256:{row['sha256']}"
+
+    @staticmethod
+    def _processing_input_identity(
+        request: ProcessingRequestV1,
+        profile_path: Path,
+    ) -> tuple[Path, str, str, str]:
+        resolved_profile = profile_path.resolve(strict=True)
+        if not resolved_profile.is_file():
+            raise ValueError("processing profile path must identify a file")
+        request_bytes = json.dumps(
+            request.model_dump(mode="json"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            allow_nan=False,
+        ).encode("utf-8")
+        profile_bytes = resolved_profile.read_bytes()
+        return (
+            resolved_profile,
+            f"sha256:{sha256(request_bytes).hexdigest()}",
+            f"sha256:{sha256(resolved_profile.as_posix().encode('utf-8')).hexdigest()}",
+            f"sha256:{sha256(profile_bytes).hexdigest()}",
+        )
+
+    @staticmethod
+    def _processing_publication_status(
+        publication: tuple[str, str],
+        claim: ClaimedCommand,
+        artifact_version: int,
+    ) -> Literal["pruefbereit", "blockiert"]:
+        path_value, digest = publication
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ControlPreconditionError("processing publication digest is invalid")
+        path = Path(path_value)
+        if not path.exists():
+            raise ControlPreconditionError("processing publication file is missing")
+        if not path.is_file():
+            raise ControlPreconditionError("processing publication path is invalid")
+        content = path.read_bytes()
+        if sha256(content).hexdigest() != digest:
+            raise ControlPreconditionError(
+                "processing publication bytes differ from their receipt"
+            )
+        payload = json.loads(content)
+        if not isinstance(payload, dict) or payload.get("schema_version") != "1.0":
+            raise ControlPreconditionError("processing publication is invalid")
+        request = payload.get("request")
+        outcome = payload.get("outcome")
+        validation = payload.get("validation")
+        if (
+            not isinstance(request, dict)
+            or request.get("application_id") != claim.application_id
+            or request.get("run_id") != claim.run_id
+            or request.get("artifact_version") != artifact_version
+            or not isinstance(outcome, dict)
+            or not isinstance(validation, dict)
+        ):
+            raise ControlPreconditionError("processing publication identity is invalid")
+        outcome_status = outcome.get("status")
+        validation_status = validation.get("status")
+        if (
+            outcome_status not in {"pruefbereit", "blockiert"}
+            or validation_status != outcome_status
+        ):
+            raise ControlPreconditionError("processing publication status is invalid")
+        return cast(Literal["pruefbereit", "blockiert"], outcome_status)
 
     @staticmethod
     def portal_binding_sha256(binding: PortalBindingV1) -> str:

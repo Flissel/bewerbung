@@ -29,7 +29,11 @@ from bewerbung.processing.publish import _manifest_bytes, publish_processing_res
 from bewerbung.processing.validation import validate_outcome
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
-from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
+from bewerbung.zentrale.modelle import (
+    ApplicationStatus,
+    ClaimedCommand,
+    NewApplication,
+)
 
 
 NOW = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
@@ -47,6 +51,50 @@ class Crash(BaseException):
     pass
 
 
+def ready_publication(
+    cover_letter: str = "Safe application",
+) -> tuple[FactV1, EvidenceMatrixV1, ReflectionOutcome]:
+    fact = FactV1(
+        claim_id="fact-1",
+        claim="Verified Python experience",
+        source_ref="profile:master#skills/1",
+        source_version="sha256:abc123",
+        confirmed=True,
+    )
+    matrix = EvidenceMatrixV1(
+        rows=(
+            EvidenceRowV1(
+                requirement="Python",
+                fact_ids=(fact.claim_id,),
+                coverage="strong",
+                allowed_wording=fact.claim,
+            ),
+        )
+    )
+    draft = DraftBundleV1(
+        cover_letter=cover_letter,
+        cv_adjustments=(),
+        used_fact_ids=(fact.claim_id,),
+    )
+    review = ReviewResultV1(
+        verdict="approved",
+        issues=(),
+        unsupported_claims=(),
+        word_count=len(cover_letter.split()),
+    )
+    return (
+        fact,
+        matrix,
+        ReflectionOutcome(
+            matrix=matrix,
+            draft=draft,
+            review=review,
+            revision_count=0,
+            status="pruefbereit",
+        ),
+    )
+
+
 class Processing:
     def __init__(
         self,
@@ -54,10 +102,12 @@ class Processing:
         outcomes: tuple[Literal["pruefbereit", "blockiert"], ...],
         *,
         crash: bool = False,
+        cover_letter: str = "Safe application",
     ) -> None:
         self.repository = repository
         self.outcomes = list(outcomes)
         self.crash = crash
+        self.cover_letter = cover_letter
         self.calls: list[tuple[ProcessingRequestV1, Path]] = []
 
     async def process(
@@ -75,57 +125,29 @@ class Processing:
                 warnings=("validation_blocked",),
             )
         database = self.repository.connection.execute("PRAGMA database_list").fetchone()
-        fact = FactV1(
-            claim_id="fact-1",
-            claim="Verified Python experience",
-            source_ref="profile:master#skills/1",
-            source_version="sha256:abc123",
-            confirmed=True,
-        )
-        matrix = EvidenceMatrixV1(
-            rows=(
-                EvidenceRowV1(
-                    requirement="Python",
-                    fact_ids=(fact.claim_id,),
-                    coverage="strong",
-                    allowed_wording=fact.claim,
-                ),
-            )
-        )
-        draft = DraftBundleV1(
-            cover_letter="Safe application",
-            cv_adjustments=(),
-            used_fact_ids=(fact.claim_id,),
-        )
-        review = ReviewResultV1(
-            verdict="approved", issues=(), unsupported_claims=(), word_count=2
-        )
+        fact, matrix, reflection = ready_publication(self.cover_letter)
         published = publish_processing_result(
             self.repository,
             Path(database["file"]).parent / "applications",
             request,
-            ReflectionOutcome(
-                matrix=matrix,
-                draft=draft,
-                review=review,
-                revision_count=0,
-                status="pruefbereit",
-            ),
+            reflection,
             (fact,),
         )
         return ProcessingResultV1(
             status=published.validation.status,
             revision_count=0,
             evidence_matrix=matrix,
-            draft=draft,
-            review=review,
+            draft=reflection.draft,
+            review=reflection.review,
         )
 
 
 class Portal:
     def __init__(
         self,
-        outcome: Literal["prepared", "blocked_before_effect", "effect_uncertain"] = "prepared",
+        outcome: Literal[
+            "prepared", "blocked_before_effect", "effect_uncertain"
+        ] = "prepared",
         *,
         raises: type[BaseException] | None = None,
     ) -> None:
@@ -139,7 +161,9 @@ class Portal:
             raise self.raises("portal-provider-secret")
         return ExecutionReceiptV1(
             outcome=self.outcome,
-            receipt_ref=None if self.outcome == "blocked_before_effect" else "portal-receipt",
+            receipt_ref=None
+            if self.outcome == "blocked_before_effect"
+            else "portal-receipt",
         )
 
 
@@ -265,7 +289,7 @@ def make_runtime(
         or (
             lambda application_id, run_id, version: (
                 request_for(application_id, run_id, version),
-                Path("profile.md"),
+                Path(__file__).resolve(),
             )
         ),
         portal_binding_provider=portal_provider or portal_binding_for,
@@ -284,7 +308,9 @@ def envelope(result: TickResult, stage: str, decision: str):
     )
 
 
-def consume(repository: ZentraleRepository, result: TickResult, stage: str, decision: str) -> None:
+def consume(
+    repository: ZentraleRepository, result: TickResult, stage: str, decision: str
+) -> None:
     item = envelope(result, stage, decision)
     assert item.token is not None
     consume_approval(
@@ -388,7 +414,10 @@ def test_blocked_processing_has_no_approval_and_revision_increments_once(
     blocked_processing = Processing(repository, ("blockiert",))
     blocked = start_ready(repository, blocked_processing)
     assert blocked.approvals == ()
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
 
     revision_repository = make_repository(tmp_path / "revision.sqlite3")
     processing = Processing(revision_repository, ("pruefbereit", "pruefbereit"))
@@ -401,9 +430,12 @@ def test_blocked_processing_has_no_approval_and_revision_increments_once(
     assert revised.code == "awaiting_documents_approval"
     assert application.artifact_version == 2
     assert [call[0].artifact_version for call in processing.calls] == [1, 2]
-    assert revision_repository.connection.execute(
-        "SELECT COUNT(*) FROM artifacts WHERE kind = 'processing-result'"
-    ).fetchone()[0] == 2
+    assert (
+        revision_repository.connection.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE kind = 'processing-result'"
+        ).fetchone()[0]
+        == 2
+    )
 
 
 def test_document_approval_prepares_exact_portal_once_and_pauses_for_send(
@@ -473,9 +505,12 @@ def test_duplicate_command_cannot_reuse_one_document_approval_concurrently(
     assert len(portal.calls) == 1
     check = ZentraleRepository.open(database)
     try:
-        assert check.connection.execute(
-            "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
-        ).fetchone()[0] == 1
+        assert (
+            check.connection.execute(
+                "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         check.connection.close()
 
@@ -496,9 +531,9 @@ def test_portal_restart_uses_reserved_identity_despite_provider_drift(
     ) -> PortalBindingV1:
         nonlocal provider_calls
         provider_calls += 1
-        return portal_binding_for(
-            application_id, run_id, version, binding
-        ).model_copy(update={"screenshot_version": screenshot_version[0]})
+        return portal_binding_for(application_id, run_id, version, binding).model_copy(
+            update={"screenshot_version": screenshot_version[0]}
+        )
 
     documents = start_ready(repository, processing)
     consume(repository, documents, "documents", "approve")
@@ -521,9 +556,12 @@ def test_portal_restart_uses_reserved_identity_despite_provider_drift(
     assert resumed.code == "blocked"
     assert provider_calls == 1
     assert len(portal.calls) == 1
-    assert repository.connection.execute(
-        "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
-    ).fetchone()[0] == 1
+    assert (
+        repository.connection.execute(
+            "SELECT COUNT(*) FROM effects WHERE effect_type = 'portal_prepare'"
+        ).fetchone()[0]
+        == 1
+    )
 
 
 @pytest.mark.parametrize(
@@ -567,9 +605,15 @@ def test_send_approval_calls_send_once_and_completes(tmp_path: Path) -> None:
     send_approvals, binding = ready_for_send(repository, processing, portal)
     consume(repository, send_approvals, "send", "approve")
     command = repository.list_pending_commands()[0]
-    exact_effect_key = "sha256:" + sha256(
-        (command.command_id + envelope(send_approvals, "send", "approve").binding_sha256).encode()
-    ).hexdigest()
+    exact_effect_key = (
+        "sha256:"
+        + sha256(
+            (
+                command.command_id
+                + envelope(send_approvals, "send", "approve").binding_sha256
+            ).encode()
+        ).hexdigest()
+    )
 
     result = tick(make_runtime(repository, processing, portal=portal, sender=sender))
 
@@ -578,7 +622,10 @@ def test_send_approval_calls_send_once_and_completes(tmp_path: Path) -> None:
     assert len(sender.calls) == 1
     assert sender.calls[0][0] == binding
     assert sender.calls[0][1] == exact_effect_key
-    assert tick(make_runtime(repository, processing, portal=portal, sender=sender)).code == "idle"
+    assert (
+        tick(make_runtime(repository, processing, portal=portal, sender=sender)).code
+        == "idle"
+    )
     assert len(sender.calls) == 1
 
 
@@ -626,9 +673,12 @@ def test_duplicate_command_cannot_reuse_one_send_approval_concurrently(
     assert len(sender.calls) == 1
     check = ZentraleRepository.open(database)
     try:
-        assert check.connection.execute(
-            "SELECT COUNT(*) FROM effects WHERE effect_type = 'send'"
-        ).fetchone()[0] == 1
+        assert (
+            check.connection.execute(
+                "SELECT COUNT(*) FROM effects WHERE effect_type = 'send'"
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         check.connection.close()
 
@@ -638,7 +688,9 @@ def test_send_uncertainty_is_terminal_and_never_retried(
     tmp_path: Path, raises: type[BaseException] | None
 ) -> None:
     """Break caught: an uncertain send result or exception is retried as safe."""
-    repository = make_repository(tmp_path / ("raised.sqlite3" if raises else "returned.sqlite3"))
+    repository = make_repository(
+        tmp_path / ("raised.sqlite3" if raises else "returned.sqlite3")
+    )
     processing = Processing(repository, ("pruefbereit",))
     portal = Portal()
     sender = Sender("effect_uncertain", raises=raises)
@@ -648,9 +700,14 @@ def test_send_uncertainty_is_terminal_and_never_retried(
     result = tick(make_runtime(repository, processing, portal=portal, sender=sender))
 
     assert result.code == "effect_uncertain"
-    assert repository.get_application("app-1").status is ApplicationStatus.VERSAND_UNKLAR
+    assert (
+        repository.get_application("app-1").status is ApplicationStatus.VERSAND_UNKLAR
+    )
     assert len(sender.calls) == 1
-    assert tick(make_runtime(repository, processing, portal=portal, sender=sender)).code == "idle"
+    assert (
+        tick(make_runtime(repository, processing, portal=portal, sender=sender)).code
+        == "idle"
+    )
     assert len(sender.calls) == 1
 
 
@@ -677,9 +734,12 @@ def test_restart_from_reserved_portal_effect_blocks_without_second_call(
     assert resumed.code == "blocked"
     assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
     assert len(portal.calls) == 1
-    assert repository.connection.execute(
-        "SELECT state FROM effects WHERE effect_type = 'portal_prepare'"
-    ).fetchone()[0] == "effect_uncertain"
+    assert (
+        repository.connection.execute(
+            "SELECT state FROM effects WHERE effect_type = 'portal_prepare'"
+        ).fetchone()[0]
+        == "effect_uncertain"
+    )
 
 
 def test_restart_from_reserved_send_effect_marks_uncertain_without_second_call(
@@ -709,7 +769,9 @@ def test_restart_from_reserved_send_effect_marks_uncertain_without_second_call(
     resumed = tick(runtime, "live-worker")
 
     assert resumed.code == "effect_uncertain"
-    assert repository.get_application("app-1").status is ApplicationStatus.VERSAND_UNKLAR
+    assert (
+        repository.get_application("app-1").status is ApplicationStatus.VERSAND_UNKLAR
+    )
     assert len(sender.calls) == 1
 
 
@@ -781,13 +843,21 @@ def test_second_processing_command_cannot_piggyback_foreign_reservation(
 
     assert second.code == "stale_command"
     assert second_processing.calls == []
-    assert repository.get_application("app-1").status is ApplicationStatus.VERARBEITUNG_LAEUFT
-    assert repository.connection.execute(
-        "SELECT COUNT(*) FROM artifacts WHERE kind = 'processing-result'"
-    ).fetchone()[0] == 0
+    assert (
+        repository.get_application("app-1").status
+        is ApplicationStatus.VERARBEITUNG_LAEUFT
+    )
+    assert (
+        repository.connection.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE kind = 'processing-result'"
+        ).fetchone()[0]
+        == 0
+    )
 
 
-def test_two_real_connections_duplicate_tick_processes_one_claim(tmp_path: Path) -> None:
+def test_two_real_connections_duplicate_tick_processes_one_claim(
+    tmp_path: Path,
+) -> None:
     """Break caught: two runtimes execute the same live command concurrently."""
     database = tmp_path / "zentrale.sqlite3"
     repository = make_repository(database)
@@ -811,9 +881,12 @@ def test_two_real_connections_duplicate_tick_processes_one_claim(tmp_path: Path)
     assert sorted(result.code for result in results) == ["blocked", "idle"]
     check = ZentraleRepository.open(database)
     try:
-        assert check.connection.execute(
-            "SELECT attempt_count, result_code FROM commands"
-        ).fetchone()[0] == 1
+        assert (
+            check.connection.execute(
+                "SELECT attempt_count, result_code FROM commands"
+            ).fetchone()[0]
+            == 1
+        )
         assert check.get_application("app-1").status is ApplicationStatus.BLOCKIERT
     finally:
         check.connection.close()
@@ -838,7 +911,10 @@ def test_approval_projection_rolls_back_when_atomic_command_completion_fails(
 
     with pytest.raises(Exception, match="crash after approvals"):
         tick(runtime, "dead-worker")
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
     repository.connection.execute("DROP TRIGGER reject_runtime_completion")
     repository.connection.commit()
     clock.now += timedelta(seconds=2)
@@ -848,7 +924,10 @@ def test_approval_projection_rolls_back_when_atomic_command_completion_fails(
     assert resumed.code == "awaiting_documents_approval"
     assert len(resumed.approvals) == 3
     assert all(item.token is not None for item in resumed.approvals)
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 3
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 3
+    )
 
 
 def test_restart_after_send_finalization_does_not_repeat_port(tmp_path: Path) -> None:
@@ -890,9 +969,12 @@ def test_restart_after_send_finalization_does_not_repeat_port(tmp_path: Path) ->
     assert len(sender.calls) == 1
 
 
-def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Path) -> None:
-    """Break caught: an expired worker publishes later state or completes the command."""
-    repository = make_repository(tmp_path / "zentrale.sqlite3")
+def test_reclaimed_connection_resumes_original_publication_without_processing(
+    tmp_path: Path,
+) -> None:
+    """Break caught: reclaiming an already-published command repeats processing."""
+    database = tmp_path / "zentrale.sqlite3"
+    repository = make_repository(database)
     clock = Clock()
 
     class ExpiringProcessing(Processing):
@@ -907,7 +989,7 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
                 clock.now += timedelta(seconds=2)
             return result
 
-    processing = ExpiringProcessing(repository, ("pruefbereit", "pruefbereit"))
+    processing = ExpiringProcessing(repository, ("pruefbereit",))
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     runtime = make_runtime(repository, processing, clock=clock, lease_seconds=1)
 
@@ -917,13 +999,152 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
     ).fetchone()
     assert (stale.code, command[0], command[1]) == ("lease_lost", None, 1)
 
-    resumed = tick(runtime, "live-worker")
+    reclaimed_repository = ZentraleRepository.open(database)
+    reclaimed_processing = Processing(reclaimed_repository, ())
+    try:
+        resumed = tick(
+            make_runtime(
+                reclaimed_repository,
+                reclaimed_processing,
+                clock=clock,
+                lease_seconds=1,
+            ),
+            "live-worker",
+        )
 
-    assert resumed.code == "awaiting_documents_approval"
-    assert len(processing.calls) == 2
-    assert repository.connection.execute(
-        "SELECT attempt_count, result_code FROM commands"
-    ).fetchone()[0] == 2
+        assert resumed.code == "awaiting_documents_approval"
+        assert len(processing.calls) == 1
+        assert reclaimed_processing.calls == []
+        assert (
+            reclaimed_repository.connection.execute(
+                "SELECT attempt_count, result_code FROM commands"
+            ).fetchone()[0]
+            == 2
+        )
+        event_types = {
+            event.event_type for event in reclaimed_repository.list_events("app-1")
+        }
+        assert {
+            "control.processing_input_bound",
+            "control.processing_publication",
+        } <= event_types
+    finally:
+        reclaimed_repository.connection.close()
+
+
+def test_reclaim_profile_content_change_blocks_without_processing(
+    tmp_path: Path,
+) -> None:
+    """Break caught: changed profile bytes can reuse an earlier publication."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    profile_path = tmp_path / "profile.md"
+    profile_path.write_text("original verified profile", encoding="utf-8")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    def provider(application_id: str, run_id: str, version: int):
+        return request_for(application_id, run_id, version), profile_path
+
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(
+            repository,
+            ExpiringProcessing(repository, ("pruefbereit",)),
+            clock=clock,
+            lease_seconds=1,
+            processing_provider=provider,
+        ),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    profile_path.write_text("changed verified profile", encoding="utf-8")
+    reclaimed_processing = Processing(repository, ())
+
+    result = tick(
+        make_runtime(
+            repository,
+            reclaimed_processing,
+            clock=clock,
+            processing_provider=provider,
+        ),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert reclaimed_processing.calls == []
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.parametrize("missing", ("file", "rows"))
+def test_reclaim_incomplete_publication_blocks_without_processing(
+    tmp_path: Path,
+    missing: str,
+) -> None:
+    """Break caught: partial publication recovery repeats provider processing."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(
+            repository,
+            ExpiringProcessing(repository, ("pruefbereit",)),
+            clock=clock,
+            lease_seconds=1,
+        ),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    artifact = repository.connection.execute(
+        """
+        SELECT path, sha256 FROM artifacts
+        WHERE application_id = 'app-1' AND kind = 'processing-result' AND version = 1
+        """
+    ).fetchone()
+    artifact_path = Path(artifact["path"])
+    artifact_path.unlink()
+    if missing == "rows":
+        repository.remove_artifact_evidence(
+            application_id="app-1",
+            kind="processing-result",
+            version=1,
+            path=artifact["path"],
+            sha256=artifact["sha256"],
+        )
+    reclaimed_processing = Processing(repository, ())
+
+    result = tick(
+        make_runtime(repository, reclaimed_processing, clock=clock),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert reclaimed_processing.calls == []
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
 
 
 @pytest.mark.parametrize(
@@ -942,7 +1163,7 @@ def test_reclaim_rejects_digest_matching_noncanonical_processing_manifest(
     tmp_path: Path,
     mutation: str,
 ) -> None:
-    """Break caught: digest-matching untrusted bytes authorize document approval."""
+    """Break caught: digest-matching untrusted bytes force provider work on reclaim."""
     repository = make_repository(tmp_path / "zentrale.sqlite3")
     clock = Clock()
 
@@ -1021,16 +1242,21 @@ def test_reclaim_rejects_digest_matching_noncanonical_processing_manifest(
 
     assert result.code == "blocked"
     assert result.approvals == ()
-    assert len(reclaimed_processing.calls) == 1
+    assert reclaimed_processing.calls == []
     assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
-    assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
 
 
-def test_reclaim_rejects_fully_recanonicalized_semantic_publication(
+def test_reclaim_changed_request_and_matching_canonical_publication_fail_closed(
     tmp_path: Path,
 ) -> None:
-    """Break caught: self-hashed canonical altered draft becomes approval authority."""
+    """Break caught: changed full input plus matching altered bytes gains approval."""
     repository = make_repository(tmp_path / "zentrale.sqlite3")
     clock = Clock()
 
@@ -1057,42 +1283,39 @@ def test_reclaim_rejects_fully_recanonicalized_semantic_publication(
         "SELECT checkpoint FROM workflow_checkpoints"
     ).fetchone()
     assert checkpoint["checkpoint"] == "processing_reserved"
-    assert {
-        event.event_type for event in repository.list_events("app-1")
-    }.isdisjoint({"processing.published", "artifact.published"})
     artifact = repository.connection.execute(
         "SELECT path FROM artifacts WHERE kind = 'processing-result' AND version = 1"
     ).fetchone()
     artifact_path = Path(artifact["path"])
-    original = json.loads(artifact_path.read_bytes())
-    fact = FactV1(
-        claim_id="fact-1",
-        claim="Verified Python experience",
-        source_ref="profile:master#skills/1",
-        source_version="sha256:abc123",
-        confirmed=True,
+    changed_request = ProcessingRequestV1(
+        application_id="app-1",
+        run_id="run-1",
+        artifact_version=1,
+        language="en",
+        job=SourceDocumentV1(
+            source_ref="job-2",
+            source_version="sha256:def456",
+            title="Changed Engineer",
+            content="Changed source content",
+            trust="verified",
+        ),
+        company_materials=(
+            SourceDocumentV1(
+                source_ref="company-2",
+                source_version="sha256:fed654",
+                title="Changed company source",
+                content="Changed company material",
+                trust="verified",
+            ),
+        ),
+        profile_query="changed verified profile facts",
     )
-    altered_draft = DraftBundleV1(
-        cover_letter="Semantically altered application",
-        cv_adjustments=(),
-        used_fact_ids=(fact.claim_id,),
-    )
-    altered_review = ReviewResultV1(
-        verdict="approved",
-        issues=(),
-        unsupported_claims=(),
-        word_count=3,
-    )
-    altered_outcome = ReflectionOutcome(
-        matrix=EvidenceMatrixV1.model_validate(original["matrix"]),
-        draft=altered_draft,
-        review=altered_review,
-        revision_count=0,
-        status="pruefbereit",
+    fact, _matrix, altered_outcome = ready_publication(
+        "Semantically altered application"
     )
     altered_validation = validate_outcome(altered_outcome, (fact,))
     altered = _manifest_bytes(
-        request_for("app-1", "run-1", 1),
+        changed_request,
         altered_outcome,
         altered_validation,
     )
@@ -1102,7 +1325,81 @@ def test_reclaim_rejects_fully_recanonicalized_semantic_publication(
         (sha256(altered).hexdigest(),),
     )
     repository.connection.commit()
-    reclaimed_processing = Processing(repository, ("pruefbereit",))
+    reclaimed_processing = Processing(
+        repository,
+        ("pruefbereit",),
+        cover_letter="Semantically altered application",
+    )
+
+    def changed_provider(_application_id: str, _run_id: str, _version: int):
+        return changed_request, Path(__file__).resolve()
+
+    result = tick(
+        make_runtime(
+            repository,
+            reclaimed_processing,
+            clock=clock,
+            processing_provider=changed_provider,
+        ),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert reclaimed_processing.calls == []
+    assert result.approvals == ()
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+def test_reclaim_semantic_artifact_rewrite_blocks_without_processing(
+    tmp_path: Path,
+) -> None:
+    """Break caught: a digest-updated artifact rewrite forces provider work."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(
+            repository,
+            ExpiringProcessing(repository, ("pruefbereit",)),
+            clock=clock,
+            lease_seconds=1,
+        ),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    artifact = repository.connection.execute(
+        "SELECT path FROM artifacts WHERE kind = 'processing-result' AND version = 1"
+    ).fetchone()
+    artifact_path = Path(artifact["path"])
+    fact, _matrix, altered_outcome = ready_publication("Semantic rewrite")
+    altered = _manifest_bytes(
+        request_for("app-1", "run-1", 1),
+        altered_outcome,
+        validate_outcome(altered_outcome, (fact,)),
+    )
+    artifact_path.write_bytes(altered)
+    repository.connection.execute(
+        "UPDATE artifacts SET sha256 = ? WHERE kind = 'processing-result' AND version = 1",
+        (sha256(altered).hexdigest(),),
+    )
+    repository.connection.commit()
+    reclaimed_processing = Processing(repository, ())
 
     result = tick(
         make_runtime(repository, reclaimed_processing, clock=clock),
@@ -1110,11 +1407,164 @@ def test_reclaim_rejects_fully_recanonicalized_semantic_publication(
     )
 
     assert result.code == "blocked"
-    assert len(reclaimed_processing.calls) == 1
     assert result.approvals == ()
+    assert reclaimed_processing.calls == []
     assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
-    assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+def test_reclaim_evidence_rewrite_blocks_without_processing(tmp_path: Path) -> None:
+    """Break caught: mutable evidence can detach from its receipted publication."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(
+            repository,
+            ExpiringProcessing(repository, ("pruefbereit",)),
+            clock=clock,
+            lease_seconds=1,
+        ),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    repository.connection.execute(
+        """
+        UPDATE evidence SET claim = 'Semantically rewritten evidence'
+        WHERE application_id = 'app-1'
+          AND artifact_kind = 'processing-result' AND artifact_version = 1
+        """
+    )
+    repository.connection.commit()
+    reclaimed_processing = Processing(repository, ())
+
+    result = tick(
+        make_runtime(repository, reclaimed_processing, clock=clock),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert reclaimed_processing.calls == []
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+def test_publication_bytes_are_rechecked_at_approval_finalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: a post-read byte swap can otherwise gain document approvals."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    initial_processing = ExpiringProcessing(repository, ("pruefbereit",))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(
+            repository,
+            initial_processing,
+            clock=clock,
+            lease_seconds=1,
+        ),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    artifact = repository.connection.execute(
+        "SELECT path FROM artifacts WHERE kind = 'processing-result' AND version = 1"
+    ).fetchone()
+    artifact_path = Path(artifact["path"])
+    finish_processing = repository.finish_processing_control
+    tampered = False
+
+    def tamper_before_finish(
+        claim: ClaimedCommand,
+        *,
+        now: datetime,
+        artifact_version: int,
+        ready: bool,
+        input_sha256: str | None = None,
+    ) -> str | None:
+        nonlocal tampered
+        if ready and not tampered:
+            tampered = True
+            artifact_path.write_bytes(b'{"status":"pruefbereit","tampered":true}')
+        return finish_processing(
+            claim,
+            now=now,
+            artifact_version=artifact_version,
+            ready=ready,
+            input_sha256=input_sha256,
+        )
+
+    monkeypatch.setattr(repository, "finish_processing_control", tamper_before_finish)
+    reclaimed_processing = Processing(repository, ())
+
+    result = tick(
+        make_runtime(repository, reclaimed_processing, clock=clock),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert result.approvals == ()
+    assert len(initial_processing.calls) == 1
+    assert reclaimed_processing.calls == []
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ("control.processing_input_bound", "control.processing_publication"),
+)
+def test_public_event_api_cannot_manufacture_processing_provenance(
+    tmp_path: Path,
+    event_type: str,
+) -> None:
+    """Break caught: generic event append can forge a post-candidate provenance anchor."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+
+    with pytest.raises(ValueError, match="reserved"):
+        repository.append_event("app-1", "run-1", event_type, "forger", {})
+
+    assert event_type not in {
+        event.event_type for event in repository.list_events("app-1")
+    }
 
 
 def test_approval_projection_is_atomic_with_live_claim(tmp_path: Path) -> None:
@@ -1142,12 +1592,18 @@ def test_approval_projection_is_atomic_with_live_claim(tmp_path: Path) -> None:
     assert result.code == "awaiting_documents_approval"
     assert len(result.approvals) == 3
     assert all(item.token is not None for item in result.approvals)
-    assert repository.connection.execute(
-        "SELECT COUNT(*) FROM approvals WHERE consumed_at IS NULL AND revoked_at IS NULL"
-    ).fetchone()[0] == 3
-    assert repository.connection.execute(
-        "SELECT consumed_at, result_code FROM commands"
-    ).fetchone()[1] == "ok"
+    assert (
+        repository.connection.execute(
+            "SELECT COUNT(*) FROM approvals WHERE consumed_at IS NULL AND revoked_at IS NULL"
+        ).fetchone()[0]
+        == 3
+    )
+    assert (
+        repository.connection.execute(
+            "SELECT consumed_at, result_code FROM commands"
+        ).fetchone()[1]
+        == "ok"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1171,14 +1627,14 @@ def test_unknown_or_malformed_commands_fail_closed_without_effect(
     sender = Sender()
     repository.enqueue_command("app-1", "run-1", command_type, payload, "user")
 
-    result = tick(
-        make_runtime(repository, processing, portal=portal, sender=sender)
-    )
+    result = tick(make_runtime(repository, processing, portal=portal, sender=sender))
 
     assert result.code == expected
     assert processing.calls == [] and portal.calls == [] and sender.calls == []
     assert repository.get_application("app-1").status is ApplicationStatus.NEU
-    assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
 
 
 def test_stale_status_and_malformed_provider_fail_closed_without_effect(
@@ -1232,7 +1688,9 @@ def test_stale_consumed_approval_binding_never_reaches_portal(tmp_path: Path) ->
 
     assert result.code == "invalid_command"
     assert portal.calls == []
-    assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    )
     assert (
         repository.get_application("app-1").status
         is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
@@ -1280,9 +1738,7 @@ def test_summaries_events_and_failures_do_not_leak_sensitive_values(
     def bad_provider(*_args: object) -> PortalBindingV1:
         raise RuntimeError("provider-secret")
 
-    failed = tick(
-        make_runtime(repository, processing, portal_provider=bad_provider)
-    )
+    failed = tick(make_runtime(repository, processing, portal_provider=bad_provider))
     rendered_failure = repr(failed) + str(repository.list_events("app-1"))
     assert failed.code == "invalid_command"
     assert "provider-secret" not in rendered_failure
