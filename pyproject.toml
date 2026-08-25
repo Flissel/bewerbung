@@ -26,6 +26,7 @@ processing = [
 
 [project.scripts]
 bewerbung = "bewerbung.cli:main"
+bewerbung-control = "bewerbung.control.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]

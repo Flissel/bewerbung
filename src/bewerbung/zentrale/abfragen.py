@@ -116,6 +116,7 @@ class ApplicationDetail:
 
 
 _ACTIONS: dict[ApplicationStatus, tuple[str, ...]] = {
+    ApplicationStatus.NEU: ("processing.start",),
     ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE: (
         "documents.approve",
         "documents.revise",

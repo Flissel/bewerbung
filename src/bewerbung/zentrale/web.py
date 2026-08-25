@@ -12,7 +12,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from .abfragen import ApplicationDetail, get_detail, list_queue
-from .datenbank import ZentraleRepository
+from .datenbank import ControlPreconditionError, ZentraleRepository
 from .freigaben import (
     ApprovalBinding,
     ApprovalError,
@@ -36,6 +36,7 @@ class CommandResponse(BaseModel):
 
 
 _ACTION_PRESENTATION = {
+    "processing.start": (None, None, "Verarbeitung starten"),
     "documents.approve": ("documents", "approve", "Unterlagen freigeben"),
     "documents.revise": ("documents", "revise", "Unterlagen überarbeiten"),
     "send.approve": ("send", "approve", "Jetzt absenden"),
@@ -63,11 +64,7 @@ def create_app(
         error: RequestValidationError,
     ) -> JSONResponse:
         safe_errors = [
-            {
-                key: item[key]
-                for key in ("type", "loc", "msg")
-                if key in item
-            }
+            {key: item[key] for key in ("type", "loc", "msg") if key in item}
             for item in error.errors()
         ]
         return JSONResponse(
@@ -131,9 +128,7 @@ def create_app(
         finally:
             if connection is not None:
                 connection.close()
-        return JSONResponse(
-            content={"status": "ok", "schema_version": SCHEMA_VERSION}
-        )
+        return JSONResponse(content={"status": "ok", "schema_version": SCHEMA_VERSION})
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard(
@@ -149,9 +144,7 @@ def create_app(
         request: Request,
         repository: Repository,
     ) -> HTMLResponse:
-        if get_detail(
-            repository, application_id, artifact_root=artifact_root
-        ) is None:
+        if get_detail(repository, application_id, artifact_root=artifact_root) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         return render_dashboard(request, repository, application_id)
 
@@ -170,6 +163,32 @@ def create_app(
         return asdict(detail)
 
     @app.post(
+        "/api/applications/{application_id}/commands/start",
+        response_model=CommandResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    def start_processing(
+        application_id: str,
+        repository: Repository,
+    ) -> CommandResponse:
+        try:
+            command = repository.enqueue_processing_start(
+                application_id,
+                actor="local-ui",
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from error
+        except ControlPreconditionError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Processing start cannot be queued",
+            ) from error
+        return CommandResponse(
+            command_id=command.command_id,
+            command_type=command.command_type,
+        )
+
+    @app.post(
         "/api/applications/{application_id}/approvals/{approval_id}/decision",
         response_model=CommandResponse,
         status_code=status.HTTP_202_ACCEPTED,
@@ -180,9 +199,7 @@ def create_app(
         body: ConsumeApprovalRequest,
         repository: Repository,
     ) -> CommandResponse:
-        detail = get_detail(
-            repository, application_id, artifact_root=artifact_root
-        )
+        detail = get_detail(repository, application_id, artifact_root=artifact_root)
         if detail is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
         binding = ApprovalBinding(
@@ -228,12 +245,14 @@ def _current_approval_ids(
           AND approval.run_id = ?
           AND approval.artifact_version = ?
           AND approval.consumed_at IS NULL
-          AND {current_binding_exists_sql(
-              'approval.application_id',
-              'approval.run_id',
-              'approval.artifact_version',
-              'approval.binding_sha256',
-          )}
+          AND {
+            current_binding_exists_sql(
+                "approval.application_id",
+                "approval.run_id",
+                "approval.artifact_version",
+                "approval.binding_sha256",
+            )
+        }
         """,
         (detail.application_id, detail.run_id, detail.artifact_version),
     ).fetchall()
@@ -249,6 +268,15 @@ def _action_controls(
     controls: list[dict[str, object]] = []
     for action in detail.allowed_actions:
         stage, decision, label = _ACTION_PRESENTATION[action]
+        if action == "processing.start":
+            controls.append(
+                {
+                    "action": action,
+                    "label": label,
+                    "direct": True,
+                }
+            )
+            continue
         if action == "application.archive":
             if "send.approve" in detail.allowed_actions:
                 stage = "send"
@@ -271,6 +299,7 @@ def _action_controls(
                 "approval": approval,
                 "stage": stage or (approval.stage if approval is not None else None),
                 "decision": decision,
+                "direct": False,
             }
         )
     return controls

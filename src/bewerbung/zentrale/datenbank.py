@@ -2644,6 +2644,61 @@ class ZentraleRepository:
                 application_id, run_id, command_type, payload, actor
             )
 
+    def enqueue_processing_start(
+        self,
+        application_id: str,
+        *,
+        actor: str,
+    ) -> CommandRecord:
+        """Queue one start command using only current authoritative state."""
+
+        if self.connection.in_transaction:
+            raise RuntimeError("processing start requires no active transaction")
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            application = self.connection.execute(
+                """
+                SELECT run_id, status
+                FROM applications
+                WHERE application_id = ?
+                """,
+                (application_id,),
+            ).fetchone()
+            if application is None:
+                raise KeyError(application_id)
+            if application["status"] != ApplicationStatus.NEU.value:
+                raise ControlPreconditionError(
+                    "processing start application is not new"
+                )
+            pending = self.connection.execute(
+                """
+                SELECT 1
+                FROM commands
+                WHERE application_id = ?
+                  AND run_id = ?
+                  AND command_type = 'processing.start'
+                  AND consumed_at IS NULL
+                LIMIT 1
+                """,
+                (application_id, application["run_id"]),
+            ).fetchone()
+            if pending is not None:
+                raise ControlPreconditionError(
+                    "processing start command is already pending"
+                )
+            command = self._enqueue_command(
+                application_id,
+                application["run_id"],
+                "processing.start",
+                {},
+                actor,
+            )
+            self.connection.commit()
+            return command
+        except BaseException:
+            self.connection.rollback()
+            raise
+
     def list_pending_commands(self) -> list[CommandRecord]:
         rows = self.connection.execute(
             """

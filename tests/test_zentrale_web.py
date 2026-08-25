@@ -95,6 +95,25 @@ def prepared_client(
     )
 
 
+def new_application_client(tmp_path: Path) -> tuple[TestClient, Path]:
+    database = tmp_path / "zentrale.sqlite3"
+    repository = ZentraleRepository.open(database)
+    try:
+        repository.create_application(
+            NewApplication(
+                "app-new",
+                "job-new",
+                "Lokale GmbH",
+                "Platform Engineer",
+                "portal",
+                "run-current",
+            )
+        )
+    finally:
+        repository.connection.close()
+    return TestClient(create_app(database, artifact_root=tmp_path)), database
+
+
 def approval_payload(token: str, *, decision: str = "approve") -> dict[str, object]:
     return {
         "token": token,
@@ -183,6 +202,45 @@ def test_dashboard_renders_queue_and_detail_with_only_allowed_actions(
     assert "Forward Deployed Engineer" in response.text
     assert "Unterlagen freigeben" in response.text
     assert "Jetzt absenden" not in response.text
+
+
+def test_start_action_queues_exact_current_command_without_browser_authority(
+    tmp_path: Path,
+) -> None:
+    client, database = new_application_client(tmp_path)
+
+    dashboard = client.get("/?selected=app-new")
+    response = client.post(
+        "/api/applications/app-new/commands/start",
+        json={
+            "run_id": "run-forged",
+            "status": "wartet_auf_absendefreigabe",
+            "artifact_version": 999,
+        },
+    )
+    replay = client.post("/api/applications/app-new/commands/start")
+
+    assert dashboard.status_code == 200
+    assert "Verarbeitung starten" in dashboard.text
+    assert 'data-start-command="processing.start"' in dashboard.text
+    assert response.status_code == 202
+    assert response.json()["command_type"] == "processing.start"
+    assert replay.status_code == 409
+    repository = ZentraleRepository.open(database)
+    try:
+        application = repository.get_application("app-new")
+        assert application is not None
+        assert application.status is ApplicationStatus.NEU
+        assert application.run_id == "run-current"
+        assert application.artifact_version == 0
+        commands = repository.list_pending_commands()
+        assert len(commands) == 1
+        assert commands[0].application_id == "app-new"
+        assert commands[0].run_id == "run-current"
+        assert commands[0].command_type == "processing.start"
+        assert commands[0].payload == {}
+    finally:
+        repository.connection.close()
 
 
 def test_dashboard_and_json_show_processing_summary_read_only(
@@ -445,13 +503,14 @@ def test_unknown_application_routes_return_not_found(tmp_path: Path) -> None:
     responses = (
         client.get("/applications/missing"),
         client.get("/api/applications/missing"),
+        client.post("/api/applications/missing/commands/start"),
         client.post(
             f"/api/applications/missing/approvals/{approval_id}/decision",
             json=approval_payload(token),
         ),
     )
 
-    assert [response.status_code for response in responses] == [404, 404, 404]
+    assert [response.status_code for response in responses] == [404, 404, 404, 404]
 
 
 def test_json_routes_expose_only_read_model_fields_without_token_material(
@@ -521,6 +580,7 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         "/applications/{application_id}",
         "/api/applications",
         "/api/applications/{application_id}",
+        "/api/applications/{application_id}/commands/start",
         "/api/applications/{application_id}/approvals/{approval_id}/decision",
         "/healthz",
     }
@@ -528,6 +588,10 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         "/api/applications/{application_id}/approvals/{approval_id}/decision"
     ]
     assert set(decision_path) == {"post"}
+    start_path = schema["paths"]["/api/applications/{application_id}/commands/start"][
+        "post"
+    ]
+    assert "requestBody" not in start_path
     serialized = str(schema).casefold()
     for forbidden in ("issue_approval", "smtp", "playwright", "sendmail"):
         assert forbidden not in serialized

@@ -142,8 +142,10 @@ def test_wheel_base_install_imports_central_repository_without_extras(
             "-c",
             (
                 "import importlib.util; "
+                "from bewerbung.control.cli import main as control_main; "
                 "from bewerbung.zentrale.datenbank import ZentraleRepository; "
                 "from bewerbung.control.contracts import ProcessingPublicationPermit; "
+                "assert callable(control_main); "
                 "assert importlib.util.find_spec('fastapi') is None; "
                 "assert importlib.util.find_spec('autogen_agentchat') is None; "
                 "print('base-install-ok')"

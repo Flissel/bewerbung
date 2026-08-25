@@ -58,6 +58,13 @@
               <h3 id="actions-heading">Nächste Entscheidung</h3>
               <div class="action-row">
                 {% for control in action_controls %}
+                  {% if control.direct %}
+                    <button
+                      type="button"
+                      class="action-button primary"
+                      data-start-command="processing.start"
+                    >{{ control.label }}</button>
+                  {% else %}
                   <button
                     type="button"
                     class="action-button{% if control.action == 'send.approve' %} primary{% endif %}"
@@ -73,6 +80,7 @@
                       title="Für diese Entscheidung liegt noch keine Freigabe vor."
                     {% endif %}
                   >{{ control.label }}</button>
+                  {% endif %}
                 {% endfor %}
               </div>
             </section>
@@ -173,6 +181,20 @@
           const statusMessage = document.getElementById("approval-status");
           const cancelButton = document.getElementById("approval-cancel");
           let selectedAction = null;
+
+          document.querySelectorAll("[data-start-command]").forEach((button) => {
+            button.addEventListener("click", async () => {
+              button.disabled = true;
+              const endpoint = `/api/applications/{{ detail.application_id | urlencode }}/commands/start`;
+              const response = await fetch(endpoint, {method: "POST"});
+              if (response.ok) {
+                window.location.reload();
+              } else {
+                button.disabled = false;
+                button.title = "Verarbeitung konnte nicht eingereiht werden.";
+              }
+            });
+          });
 
           document.querySelectorAll("[data-approval-id]").forEach((button) => {
             button.addEventListener("click", () => {
