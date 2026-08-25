@@ -367,9 +367,9 @@ class ZentraleRepository:
 
         if self.connection.in_transaction:
             raise RuntimeError("artifact publication requires no active transaction")
-        created_at = _utc_now()
         try:
             self.connection.execute("BEGIN IMMEDIATE")
+            created_at = _utc_now()
             self._require_artifact_publication_precondition(
                 application_id=application_id,
                 run_id=run_id,

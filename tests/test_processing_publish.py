@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+from threading import Event, Thread
 
 import pytest
 
@@ -33,6 +34,8 @@ from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
 
 async def _prepared_live_processing_permit(
     tmp_path: Path,
+    *,
+    lease_seconds: int = 30,
 ) -> tuple[ZentraleRepository, ProcessingPublicationPermit, datetime]:
     """Create one real claimed processing call with a still-live permit."""
 
@@ -44,7 +47,9 @@ async def _prepared_live_processing_permit(
     )
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     now = datetime.now(timezone.utc)
-    claim = claim_next_command(repository, "worker-1", now, lease_seconds=30)
+    claim = claim_next_command(
+        repository, "worker-1", now, lease_seconds=lease_seconds
+    )
     assert claim is not None
     reserved = repository.reserve_processing_control(
         claim,
@@ -233,6 +238,83 @@ async def test_expired_lease_cannot_commit_control_publication(
             publication_permit=permit,
         )
 
+    assert [
+        event
+        for event in repository.list_events("app-1")
+        if event.event_type == "control.processing_publication"
+    ] == []
+    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
+
+
+@pytest.mark.anyio
+async def test_write_lock_wait_rechecks_live_lease_before_control_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Break caught: a pre-lock timestamp lets an expired lease commit a receipt."""
+
+    repository, permit, issued_at = await _prepared_live_processing_permit(
+        tmp_path, lease_seconds=1
+    )
+    request, outcome, facts = _publish_inputs()
+    database_path = tmp_path / "controlled.sqlite3"
+    lock_connection = sqlite3.connect(
+        database_path, isolation_level=None, check_same_thread=False
+    )
+    lock_acquired = Event()
+    replace_begin_seen = Event()
+    lease_expired = Event()
+    original_precheck = repository.require_artifact_publication_precondition
+
+    def lock_after_publisher_precheck(**kwargs: object) -> None:
+        original_precheck(**kwargs)
+        lock_connection.execute("BEGIN IMMEDIATE")
+        lock_acquired.set()
+
+    def release_after_replace_begin() -> None:
+        assert replace_begin_seen.wait(timeout=2)
+        lease_expired.set()
+        lock_connection.commit()
+
+    def trace(statement: str) -> None:
+        if lock_acquired.is_set() and statement == "BEGIN IMMEDIATE":
+            replace_begin_seen.set()
+
+    import bewerbung.zentrale.datenbank as database_module
+
+    monkeypatch.setattr(
+        database_module,
+        "_utc_now",
+        lambda: (
+            issued_at + timedelta(seconds=2 if lease_expired.is_set() else 0.5)
+        ).isoformat(),
+    )
+    monkeypatch.setattr(
+        repository,
+        "require_artifact_publication_precondition",
+        lock_after_publisher_precheck,
+    )
+    repository.connection.set_trace_callback(trace)
+    releaser = Thread(target=release_after_replace_begin)
+    releaser.start()
+    try:
+        with pytest.raises(StaleCommandClaimError):
+            publish_processing_result(
+                repository,
+                tmp_path / "output",
+                request,
+                outcome,
+                facts,
+                publication_permit=permit,
+            )
+    finally:
+        releaser.join(timeout=2)
+        repository.connection.set_trace_callback(None)
+        if lock_connection.in_transaction:
+            lock_connection.rollback()
+        lock_connection.close()
+
+    assert not releaser.is_alive()
+    assert lease_expired.is_set()
     assert [
         event
         for event in repository.list_events("app-1")
