@@ -25,7 +25,8 @@ from bewerbung.processing.contracts import (
     SourceDocumentV1,
 )
 from bewerbung.processing.pipeline import ReflectionOutcome
-from bewerbung.processing.publish import publish_processing_result
+from bewerbung.processing.publish import _manifest_bytes, publish_processing_result
+from bewerbung.processing.validation import validate_outcome
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
@@ -906,7 +907,7 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
                 clock.now += timedelta(seconds=2)
             return result
 
-    processing = ExpiringProcessing(repository, ("pruefbereit",))
+    processing = ExpiringProcessing(repository, ("pruefbereit", "pruefbereit"))
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     runtime = make_runtime(repository, processing, clock=clock, lease_seconds=1)
 
@@ -919,7 +920,7 @@ def test_lost_lease_cannot_finalize_and_reclaimed_worker_can_resume(tmp_path: Pa
     resumed = tick(runtime, "live-worker")
 
     assert resumed.code == "awaiting_documents_approval"
-    assert len(processing.calls) == 1
+    assert len(processing.calls) == 2
     assert repository.connection.execute(
         "SELECT attempt_count, result_code FROM commands"
     ).fetchone()[0] == 2
@@ -1020,7 +1021,97 @@ def test_reclaim_rejects_digest_matching_noncanonical_processing_manifest(
 
     assert result.code == "blocked"
     assert result.approvals == ()
-    assert reclaimed_processing.calls == []
+    assert len(reclaimed_processing.calls) == 1
+    assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
+    assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
+    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+
+
+def test_reclaim_rejects_fully_recanonicalized_semantic_publication(
+    tmp_path: Path,
+) -> None:
+    """Break caught: self-hashed canonical altered draft becomes approval authority."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    clock = Clock()
+
+    class ExpiringProcessing(Processing):
+        async def process(
+            self, request: ProcessingRequestV1, profile_path: Path
+        ) -> ProcessingResultV1:
+            result = await super().process(request, profile_path)
+            clock.now += timedelta(seconds=2)
+            return result
+
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    stale = tick(
+        make_runtime(
+            repository,
+            ExpiringProcessing(repository, ("pruefbereit",)),
+            clock=clock,
+            lease_seconds=1,
+        ),
+        "stale-worker",
+    )
+    assert stale.code == "lease_lost"
+    checkpoint = repository.connection.execute(
+        "SELECT checkpoint FROM workflow_checkpoints"
+    ).fetchone()
+    assert checkpoint["checkpoint"] == "processing_reserved"
+    assert {
+        event.event_type for event in repository.list_events("app-1")
+    }.isdisjoint({"processing.published", "artifact.published"})
+    artifact = repository.connection.execute(
+        "SELECT path FROM artifacts WHERE kind = 'processing-result' AND version = 1"
+    ).fetchone()
+    artifact_path = Path(artifact["path"])
+    original = json.loads(artifact_path.read_bytes())
+    fact = FactV1(
+        claim_id="fact-1",
+        claim="Verified Python experience",
+        source_ref="profile:master#skills/1",
+        source_version="sha256:abc123",
+        confirmed=True,
+    )
+    altered_draft = DraftBundleV1(
+        cover_letter="Semantically altered application",
+        cv_adjustments=(),
+        used_fact_ids=(fact.claim_id,),
+    )
+    altered_review = ReviewResultV1(
+        verdict="approved",
+        issues=(),
+        unsupported_claims=(),
+        word_count=3,
+    )
+    altered_outcome = ReflectionOutcome(
+        matrix=EvidenceMatrixV1.model_validate(original["matrix"]),
+        draft=altered_draft,
+        review=altered_review,
+        revision_count=0,
+        status="pruefbereit",
+    )
+    altered_validation = validate_outcome(altered_outcome, (fact,))
+    altered = _manifest_bytes(
+        request_for("app-1", "run-1", 1),
+        altered_outcome,
+        altered_validation,
+    )
+    artifact_path.write_bytes(altered)
+    repository.connection.execute(
+        "UPDATE artifacts SET sha256 = ? WHERE kind = 'processing-result' AND version = 1",
+        (sha256(altered).hexdigest(),),
+    )
+    repository.connection.commit()
+    reclaimed_processing = Processing(repository, ("pruefbereit",))
+
+    result = tick(
+        make_runtime(repository, reclaimed_processing, clock=clock),
+        "live-worker",
+    )
+
+    assert result.code == "blocked"
+    assert len(reclaimed_processing.calls) == 1
+    assert result.approvals == ()
     assert repository.get_application("app-1").status is ApplicationStatus.BLOCKIERT
     assert repository.connection.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 0
     assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
