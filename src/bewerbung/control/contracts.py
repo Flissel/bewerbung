@@ -85,13 +85,16 @@ class ProcessingPublicationPermit:
         ):
             if not isinstance(value, str) or _OPAQUE_PATTERN.fullmatch(value) is None:
                 raise ValueError("permit identifiers must be opaque")
-        if isinstance(self.artifact_version, bool) or not isinstance(
-            self.artifact_version, int
-        ) or not 0 <= self.artifact_version <= 1_000_000:
+        if (
+            isinstance(self.artifact_version, bool)
+            or not isinstance(self.artifact_version, int)
+            or not 0 <= self.artifact_version <= 1_000_000
+        ):
             raise ValueError("artifact_version must be a strict bounded integer")
-        if not isinstance(self.input_sha256, str) or _SHA256_PATTERN.fullmatch(
-            self.input_sha256
-        ) is None:
+        if (
+            not isinstance(self.input_sha256, str)
+            or _SHA256_PATTERN.fullmatch(self.input_sha256) is None
+        ):
             raise ValueError("input_sha256 must be a SHA-256 reference")
 
 
@@ -146,7 +149,9 @@ class PortalBindingV1(_ControlContractV1):
             hostname = parsed.hostname
             port = parsed.port
         except ValueError as error:
-            raise ValueError("portal_url must contain a valid HTTPS authority") from error
+            raise ValueError(
+                "portal_url must contain a valid HTTPS authority"
+            ) from error
         if (
             _has_unsafe_raw_url_character(self.portal_url)
             or urlunsplit(parsed) != self.portal_url
@@ -156,7 +161,8 @@ class PortalBindingV1(_ControlContractV1):
             or parsed.password is not None
             or parsed.fragment
             or parsed.query
-            or port is not None and port <= 0
+            or port is not None
+            and port <= 0
             or hostname != self.portal_host
             or parsed.netloc
             != (self.portal_host if port is None else f"{self.portal_host}:{port}")
@@ -213,7 +219,8 @@ def _is_normalized_hostname(value: str) -> bool:
                 character.islower() or character.isdigit() or character == "-"
                 for character in label
             )
-            or label[2:4] == "--" and not label.startswith("xn--")
+            or label[2:4] == "--"
+            and not label.startswith("xn--")
         ):
             return False
         try:

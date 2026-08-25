@@ -174,7 +174,9 @@ def test_exact_control_request_and_checkpoint_examples_are_accepted() -> None:
         "application.archive",
     ],
 )
-def test_control_request_accepts_every_exact_task_six_command(command_type: str) -> None:
+def test_control_request_accepts_every_exact_task_six_command(
+    command_type: str,
+) -> None:
     request = _control_request(command_type=command_type)
 
     assert request.command_type == command_type
@@ -218,7 +220,9 @@ def test_portal_binding_accepts_exact_https_idna_ascii_hostname() -> None:
 
 
 @pytest.mark.parametrize("portal_host", ["xn--a.example", "ab--cd.example"])
-def test_portal_binding_rejects_malformed_or_reserved_idna_labels(portal_host: str) -> None:
+def test_portal_binding_rejects_malformed_or_reserved_idna_labels(
+    portal_host: str,
+) -> None:
     with pytest.raises(ValidationError):
         _portal_binding(
             portal_url=f"https://{portal_host}/apply",
@@ -304,7 +308,9 @@ def test_portal_binding_accepts_exact_lowercase_authority_with_in_range_port() -
         "with space",
     ],
 )
-def test_opaque_identifiers_and_receipt_refs_enforce_the_exact_boundaries(value: str) -> None:
+def test_opaque_identifiers_and_receipt_refs_enforce_the_exact_boundaries(
+    value: str,
+) -> None:
     with pytest.raises(ValidationError):
         _control_request(application_id=value)
     with pytest.raises(ValidationError):
@@ -344,7 +350,7 @@ def test_hash_references_require_exact_lowercase_sha256(value: str) -> None:
     ],
 )
 def test_open_required_fields_are_bounded_nonempty_and_exactly_unique(
-    fields: tuple[str, ...]
+    fields: tuple[str, ...],
 ) -> None:
     with pytest.raises(ValidationError):
         _portal_binding(open_required_fields=fields)
@@ -373,7 +379,9 @@ def test_blocked_before_effect_receipt_forbids_a_reference() -> None:
         _receipt(outcome="blocked_before_effect", receipt_ref="receipt-1")
 
 
-def test_execution_ports_declare_concrete_sync_signatures_and_opaque_effect_key() -> None:
+def test_execution_ports_declare_concrete_sync_signatures_and_opaque_effect_key() -> (
+    None
+):
     portal_signature = signature(PortalExecutionPort.prepare)
     send_signature = signature(SendExecutionPort.send_once)
     portal_hints = get_type_hints(PortalExecutionPort.prepare, include_extras=True)

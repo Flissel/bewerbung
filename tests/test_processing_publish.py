@@ -41,15 +41,11 @@ async def _prepared_live_processing_permit(
 
     repository = ZentraleRepository.open(tmp_path / "controlled.sqlite3")
     repository.create_application(
-        NewApplication(
-            "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
-        )
+        NewApplication("app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1")
     )
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     now = datetime.now(timezone.utc)
-    claim = claim_next_command(
-        repository, "worker-1", now, lease_seconds=lease_seconds
-    )
+    claim = claim_next_command(repository, "worker-1", now, lease_seconds=lease_seconds)
     assert claim is not None
     reserved = repository.reserve_processing_control(
         claim,
@@ -79,9 +75,7 @@ async def _prepared_live_processing_permit(
 def _repository(tmp_path: Path) -> ZentraleRepository:
     repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
     repository.create_application(
-        NewApplication(
-            "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
-        )
+        NewApplication("app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1")
     )
     _set_processing_identity(repository, "app-1")
     return repository
@@ -141,7 +135,9 @@ def _facts() -> tuple[FactV1, ...]:
     )
 
 
-def _outcome(cover_letter: str = "Ich bringe belegte Python-Erfahrung mit.") -> ReflectionOutcome:
+def _outcome(
+    cover_letter: str = "Ich bringe belegte Python-Erfahrung mit.",
+) -> ReflectionOutcome:
     return ReflectionOutcome(
         matrix=EvidenceMatrixV1(
             rows=(
@@ -193,7 +189,9 @@ def _row_counts(repository: ZentraleRepository) -> tuple[int, int]:
 def _hidden_staging(final_path: Path) -> list[Path]:
     if not final_path.parent.exists():
         return []
-    return sorted(path for path in final_path.parent.iterdir() if path.name.startswith("."))
+    return sorted(
+        path for path in final_path.parent.iterdir() if path.name.startswith(".")
+    )
 
 
 @pytest.mark.anyio
@@ -243,7 +241,10 @@ async def test_expired_lease_cannot_commit_control_publication(
         for event in repository.list_events("app-1")
         if event.event_type == "control.processing_publication"
     ] == []
-    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -320,7 +321,10 @@ async def test_write_lock_wait_rechecks_live_lease_before_control_publication(
         for event in repository.list_events("app-1")
         if event.event_type == "control.processing_publication"
     ] == []
-    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -352,7 +356,10 @@ async def test_permit_cannot_cross_async_task(tmp_path: Path) -> None:
         for event in repository.list_events("app-1")
         if event.event_type == "control.processing_publication"
     ] == []
-    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 def test_publish_is_versioned_idempotent_canonical_and_side_effect_bounded(
@@ -364,13 +371,9 @@ def test_publish_is_versioned_idempotent_canonical_and_side_effect_bounded(
     before = repository.get_application("app-1")
     event_count = len(repository.list_events("app-1"))
 
-    first = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    first = publish_processing_result(repository, output_root, request, outcome, facts)
     first_bytes = first.manifest_path.read_bytes()
-    second = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    second = publish_processing_result(repository, output_root, request, outcome, facts)
 
     assert first == second
     assert first.manifest_path == _final_path(output_root).resolve()
@@ -416,8 +419,14 @@ def test_publish_is_versioned_idempotent_canonical_and_side_effect_bounded(
     ]
     assert repository.get_application("app-1") == before
     assert len(repository.list_events("app-1")) == event_count
-    assert repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM commands").fetchone()[0]
+        == 0
+    )
     assert _hidden_staging(first.manifest_path) == []
 
 
@@ -441,9 +450,7 @@ def test_publish_rejects_unsafe_path_components_before_writing(
     )
 
     with pytest.raises(ValueError, match="safe path component"):
-        publish_processing_result(
-            repository, output_root, request, outcome, facts
-        )
+        publish_processing_result(repository, output_root, request, outcome, facts)
 
     assert not output_root.exists()
     assert _row_counts(repository) == (0, 0)
@@ -453,9 +460,7 @@ def test_publish_rejects_recomputed_blocked_validation(tmp_path: Path) -> None:
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
     request, outcome, facts = _publish_inputs()
-    blocked_outcome = outcome.model_copy(
-        update={"status": "blockiert"}
-    )
+    blocked_outcome = outcome.model_copy(update={"status": "blockiert"})
     with pytest.raises(PublishRejected, match="validation"):
         publish_processing_result(
             repository, output_root, request, blocked_outcome, facts
@@ -471,15 +476,11 @@ def test_publish_conflict_never_overwrites_existing_identity_version(
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
     request, outcome, facts = _publish_inputs()
-    first = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    first = publish_processing_result(repository, output_root, request, outcome, facts)
     original_bytes = first.manifest_path.read_bytes()
     changed = _outcome("Ich bringe zusätzlich belegte Automatisierung mit.")
     with pytest.raises(PublishConflict, match="different bytes"):
-        publish_processing_result(
-            repository, output_root, request, changed, facts
-        )
+        publish_processing_result(repository, output_root, request, changed, facts)
 
     assert first.manifest_path.read_bytes() == original_bytes
     assert _row_counts(repository) == (1, 2)
@@ -502,9 +503,7 @@ def test_artifact_insert_failure_leaves_no_partial_state(tmp_path: Path) -> None
     request, outcome, facts = _publish_inputs()
 
     with pytest.raises(sqlite3.IntegrityError, match="artifact rejected"):
-        publish_processing_result(
-            repository, output_root, request, outcome, facts
-        )
+        publish_processing_result(repository, output_root, request, outcome, facts)
 
     final_path = _final_path(output_root)
     assert not final_path.exists()
@@ -529,9 +528,7 @@ def test_evidence_insert_failure_rolls_back_artifact_and_file(tmp_path: Path) ->
     request, outcome, facts = _publish_inputs()
 
     with pytest.raises(sqlite3.IntegrityError, match="evidence rejected"):
-        publish_processing_result(
-            repository, output_root, request, outcome, facts
-        )
+        publish_processing_result(repository, output_root, request, outcome, facts)
 
     final_path = _final_path(output_root)
     assert not final_path.exists()
@@ -562,9 +559,7 @@ def test_commit_failure_rolls_back_rows_before_file_promotion(tmp_path: Path) ->
     request, outcome, facts = _publish_inputs()
 
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
-        publish_processing_result(
-            repository, output_root, request, outcome, facts
-        )
+        publish_processing_result(repository, output_root, request, outcome, facts)
 
     final_path = _final_path(output_root)
     assert not final_path.exists()
@@ -585,9 +580,7 @@ def test_rename_failure_compensates_committed_rows(
     monkeypatch.setattr(Path, "replace", fail_rename)
 
     with pytest.raises(OSError, match="forced rename failure"):
-        publish_processing_result(
-            repository, output_root, request, outcome, facts
-        )
+        publish_processing_result(repository, output_root, request, outcome, facts)
 
     final_path = _final_path(output_root)
     assert not final_path.exists()
@@ -601,9 +594,7 @@ def test_retry_failure_does_not_delete_preexisting_identical_final(
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
     request, outcome, facts = _publish_inputs()
-    first = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    first = publish_processing_result(repository, output_root, request, outcome, facts)
     original_bytes = first.manifest_path.read_bytes()
     with repository.connection:
         repository.connection.execute(
@@ -624,9 +615,7 @@ def test_retry_failure_does_not_delete_preexisting_identical_final(
     repository.connection.commit()
 
     with pytest.raises(sqlite3.IntegrityError, match="retry rejected"):
-        publish_processing_result(
-            repository, output_root, request, outcome, facts
-        )
+        publish_processing_result(repository, output_root, request, outcome, facts)
 
     assert first.manifest_path.read_bytes() == original_bytes
     assert _row_counts(repository) == (0, 0)
@@ -638,9 +627,7 @@ def test_next_invocation_recovers_committed_rows_without_final_and_cleans_stagin
     repository = _repository(tmp_path)
     output_root = tmp_path / "output"
     request, outcome, facts = _publish_inputs()
-    first = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    first = publish_processing_result(repository, output_root, request, outcome, facts)
     expected_bytes = first.manifest_path.read_bytes()
     first.manifest_path.unlink()
     matching_orphan = first.manifest_path.parent / ".processing-matching.tmp"
@@ -674,16 +661,10 @@ def test_evidence_replacement_is_scoped_to_application_kind_and_version(
     outcome = _outcome()
     facts = _facts()
 
-    publish_processing_result(
-        repository, output_root, _request(1), outcome, facts
-    )
+    publish_processing_result(repository, output_root, _request(1), outcome, facts)
     _set_processing_identity(repository, "app-1", version=2)
-    publish_processing_result(
-        repository, output_root, _request(2), outcome, facts
-    )
-    publish_processing_result(
-        repository, output_root, _request(2), outcome, facts
-    )
+    publish_processing_result(repository, output_root, _request(2), outcome, facts)
+    publish_processing_result(repository, output_root, _request(2), outcome, facts)
 
     rows = repository.connection.execute(
         """
@@ -698,7 +679,10 @@ def test_evidence_replacement_is_scoped_to_application_kind_and_version(
         ("processing-result", 1, 2),
         ("processing-result", 2, 2),
     ]
-    assert repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 2
+    assert (
+        repository.connection.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        == 2
+    )
     assert (
         repository.get_application("app-1").status
         is ApplicationStatus.VERARBEITUNG_LAEUFT
@@ -787,9 +771,7 @@ def test_identical_retry_performs_zero_artifact_or_evidence_writes(
     request = _request()
     outcome = _outcome()
     facts = _facts()
-    first = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    first = publish_processing_result(repository, output_root, request, outcome, facts)
     before_changes = repository.connection.total_changes
     before_artifacts = repository.connection.execute(
         "SELECT rowid, * FROM artifacts ORDER BY rowid"
@@ -815,19 +797,23 @@ def test_identical_retry_performs_zero_artifact_or_evidence_writes(
     )
     before_retry_changes = repository.connection.total_changes
 
-    second = publish_processing_result(
-        repository, output_root, request, outcome, facts
-    )
+    second = publish_processing_result(repository, output_root, request, outcome, facts)
 
     assert second == first
     assert before_retry_changes == before_changes
     assert repository.connection.total_changes == before_retry_changes
-    assert repository.connection.execute(
-        "SELECT rowid, * FROM artifacts ORDER BY rowid"
-    ).fetchall() == before_artifacts
-    assert repository.connection.execute(
-        "SELECT rowid, * FROM evidence ORDER BY rowid"
-    ).fetchall() == before_evidence
+    assert (
+        repository.connection.execute(
+            "SELECT rowid, * FROM artifacts ORDER BY rowid"
+        ).fetchall()
+        == before_artifacts
+    )
+    assert (
+        repository.connection.execute(
+            "SELECT rowid, * FROM evidence ORDER BY rowid"
+        ).fetchall()
+        == before_evidence
+    )
 
 
 def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope(
@@ -835,9 +821,7 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
 ) -> None:
     repository = _repository(tmp_path)
     repository.create_application(
-        NewApplication(
-            "app-2", "job-2", "Andere GmbH", "Engineer", "email", "run-2"
-        )
+        NewApplication("app-2", "job-2", "Andere GmbH", "Engineer", "email", "run-2")
     )
     _set_processing_identity(repository, "app-2")
     output_root = tmp_path / "output"
@@ -848,15 +832,11 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
     )
     expected_bytes = first.manifest_path.read_bytes()
     _set_processing_identity(repository, "app-1", version=2)
-    publish_processing_result(
-        repository, output_root, _request(2), outcome, facts
-    )
+    publish_processing_result(repository, output_root, _request(2), outcome, facts)
     other_request = _request(1).model_copy(
         update={"application_id": "app-2", "run_id": "run-2"}
     )
-    publish_processing_result(
-        repository, output_root, other_request, outcome, facts
-    )
+    publish_processing_result(repository, output_root, other_request, outcome, facts)
     unrelated_artifacts = repository.connection.execute(
         """
         SELECT rowid, * FROM artifacts
@@ -909,15 +889,19 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
         )
     ] == ["delete-stale-artifact", "insert-fresh-artifact"]
     assert not corrupt_staging.exists()
-    assert repository.connection.execute(
-        """
+    assert (
+        repository.connection.execute(
+            """
         SELECT rowid, * FROM artifacts
         WHERE NOT (application_id = 'app-1' AND version = 1)
         ORDER BY application_id, version
         """
-    ).fetchall() == unrelated_artifacts
-    assert repository.connection.execute(
-        """
+        ).fetchall()
+        == unrelated_artifacts
+    )
+    assert (
+        repository.connection.execute(
+            """
         SELECT rowid, * FROM evidence
         WHERE NOT (
             application_id = 'app-1'
@@ -926,4 +910,6 @@ def test_retry_without_final_or_valid_staging_republishes_only_exact_stale_scope
         )
         ORDER BY application_id, artifact_version, evidence_id
         """
-    ).fetchall() == unrelated_evidence
+        ).fetchall()
+        == unrelated_evidence
+    )

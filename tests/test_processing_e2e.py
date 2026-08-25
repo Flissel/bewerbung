@@ -80,9 +80,7 @@ def _profile_path(tmp_path: Path) -> Path:
             "geburtsdatum": "1990-01-01",
         },
         "ausbildung": [{"titel": "Testabschluss"}],
-        "stationen": [
-            {"rolle": "Testrolle", "firma": "Testfirma", "von": "2020"}
-        ],
+        "stationen": [{"rolle": "Testrolle", "firma": "Testfirma", "von": "2020"}],
         "projekte": [
             {
                 "name": "Aurora",
@@ -106,9 +104,7 @@ def _profile_path(tmp_path: Path) -> Path:
 def _repository(tmp_path: Path) -> ZentraleRepository:
     repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
     repository.create_application(
-        NewApplication(
-            "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
-        )
+        NewApplication("app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1")
     )
     repository.transition_status(
         "app-1",
@@ -132,9 +128,7 @@ async def _prepared_live_processing_permit(
 
     repository = ZentraleRepository.open(tmp_path / "controlled.sqlite3")
     repository.create_application(
-        NewApplication(
-            "app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1"
-        )
+        NewApplication("app-1", "job-1", "Beispiel GmbH", "Engineer", "portal", "run-1")
     )
     repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
     now = datetime.now(timezone.utc)
@@ -205,9 +199,7 @@ def _agents() -> ProcessingAgents:
         fact_id = fact["claim_id"]
         assert isinstance(fact_id, str)
         selected_fact_id.append(fact_id)
-        return ProfileAnalysisV1(
-            matching_fact_ids=(fact_id,), gaps=(), language="de"
-        )
+        return ProfileAnalysisV1(matching_fact_ids=(fact_id,), gaps=(), language="de")
 
     def match(_task: str) -> EvidenceMatrixV1:
         return EvidenceMatrixV1(
@@ -384,7 +376,10 @@ async def test_processing_service_blocks_identity_precondition_before_reading_co
     assert result.revision_count == 0
     assert result.job_analysis is None
     assert result.warnings == ("processing_precondition_failed",)
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -412,7 +407,10 @@ async def test_processing_service_blocks_wrong_status_without_side_effects(
 
     assert result.status == "blockiert"
     assert result.warnings == ("processing_precondition_failed",)
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -438,8 +436,14 @@ async def test_processing_service_sanitizes_unavailable_brain_without_persisting
     assert result.status == "blockiert"
     assert result.warnings == ("context_unavailable",)
     assert secret not in result.model_dump_json()
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT count(*) FROM evidence").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
+    assert (
+        repository.connection.execute("SELECT count(*) FROM evidence").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -466,7 +470,10 @@ async def test_processing_service_sanitizes_agent_schema_failure(
     assert result.status == "blockiert"
     assert result.warnings == ("research_unavailable",)
     assert secret not in result.model_dump_json()
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -474,8 +481,16 @@ async def test_processing_service_sanitizes_agent_schema_failure(
     ("stage", "failure", "expected_warning"),
     [
         ("research", ResearchError("private research detail"), "research_unavailable"),
-        ("reflection", ReflectionError("private reflection detail"), "agent_output_invalid"),
-        ("reflection", AgentOutputError("private agent output"), "agent_output_invalid"),
+        (
+            "reflection",
+            ReflectionError("private reflection detail"),
+            "agent_output_invalid",
+        ),
+        (
+            "reflection",
+            AgentOutputError("private agent output"),
+            "agent_output_invalid",
+        ),
     ],
     ids=["research-error", "reflection-error", "reflection-agent-output"],
 )
@@ -521,9 +536,10 @@ async def test_processing_service_failure_paths_have_no_authority_side_effects(
     assert application.artifact_version == 1
     assert repository.list_events("app-1") == events_before
     for table in ("artifacts", "evidence", "approvals", "commands"):
-        assert repository.connection.execute(
-            f"SELECT count(*) FROM {table}"
-        ).fetchone()[0] == 0
+        assert (
+            repository.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            == 0
+        )
     assert not [path for path in output_root.rglob("*") if path.is_file()]
 
 
@@ -563,7 +579,10 @@ async def test_processing_service_publishes_validation_block_for_audit(
     assert manifest["validation"]["status"] == "blockiert"
     assert manifest["validation"]["unsupported_fact_ids"] == ["unsupported-fact"]
     assert repository.list_pending_commands() == []
-    assert repository.connection.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM approvals").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -588,7 +607,10 @@ async def test_processing_service_propagates_control_flow_base_exception(
         await service.process(_request(), _profile_path(tmp_path))
 
     assert raised.value is marker
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.anyio
@@ -612,7 +634,10 @@ async def test_concurrent_identical_processing_is_one_idempotent_publication(
 
     assert first == second
     assert first.status == "pruefbereit"
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 1
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 1
+    )
     artifact = repository.connection.execute(
         "SELECT path, sha256 FROM artifacts WHERE kind = 'processing-result'"
     ).fetchone()
@@ -672,7 +697,10 @@ async def test_cross_instance_conflicting_processing_blocks_without_overwrite(
     assert sorted(result.status for result in results) == ["blockiert", "pruefbereit"]
     blocked = next(result for result in results if result.status == "blockiert")
     assert blocked.warnings == ("publication_conflict",)
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 1
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 1
+    )
     artifact = repository.connection.execute(
         "SELECT path, sha256 FROM artifacts WHERE kind = 'processing-result'"
     ).fetchone()
@@ -755,8 +783,20 @@ async def test_processing_race_rechecks_application_inside_publish_transaction(
         assert application.artifact_version == 2
     assert repository.list_events("app-1") == events_before
     assert repository.list_pending_commands() == []
-    assert repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT count(*) FROM evidence").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
-    assert repository.connection.execute("SELECT count(*) FROM commands").fetchone()[0] == 0
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
+    assert (
+        repository.connection.execute("SELECT count(*) FROM evidence").fetchone()[0]
+        == 0
+    )
+    assert (
+        repository.connection.execute("SELECT count(*) FROM approvals").fetchone()[0]
+        == 0
+    )
+    assert (
+        repository.connection.execute("SELECT count(*) FROM commands").fetchone()[0]
+        == 0
+    )
     assert not [path for path in output_root.rglob("*") if path.is_file()]
