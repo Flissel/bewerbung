@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,21 @@ def _binary(tmp_path: Path) -> Path:
     return binary
 
 
+def _binary_digest(binary: Path) -> str:
+    return f"sha256:{sha256(binary.read_bytes()).hexdigest()}"
+
+
+def _config(binary: Path, *, digest: str | None = None) -> OpenFangConfig:
+    return OpenFangConfig(
+        binary=binary,
+        expected_binary_sha256=digest or _binary_digest(binary),
+    )
+
+
+def _verify(binary: Path, runner: object) -> OpenFangRuntime:
+    return verify_openfang(_config(binary), runner)  # type: ignore[arg-type]
+
+
 def _verified_runtime(tmp_path: Path, spawn_stdout: str = "agent-1") -> OpenFangRuntime:
     runner = FakeRunner(
         [
@@ -68,13 +84,15 @@ def _verified_runtime(tmp_path: Path, spawn_stdout: str = "agent-1") -> OpenFang
             CommandResult(stdout=spawn_stdout, stderr="", exit_code=0),
         ]
     )
-    return verify_openfang(_binary(tmp_path), runner)
+    return _verify(_binary(tmp_path), runner)
 
 
 def test_config_is_frozen_exactly_pinned_and_loopback_only(tmp_path: Path) -> None:
-    config = OpenFangConfig(binary=_binary(tmp_path))
+    binary = _binary(tmp_path)
+    config = _config(binary)
     assert config.expected_version == "0.6.9"
     assert config.expected_commit == "acf2587"
+    assert config.expected_binary_sha256 == _binary_digest(binary)
     assert config.api_base == "http://127.0.0.1:4200"
 
     with pytest.raises(FrozenInstanceError):
@@ -83,6 +101,7 @@ def test_config_is_frozen_exactly_pinned_and_loopback_only(tmp_path: Path) -> No
     for change in (
         {"expected_version": "0.6.8"},
         {"expected_commit": "deadbeef"},
+        {"expected_binary_sha256": "sha256:" + ("g" * 64)},
         {"api_base": "http://0.0.0.0:4200"},
         {"api_base": "http://localhost:4200"},
         {"api_base": "https://127.0.0.1:4200"},
@@ -90,7 +109,13 @@ def test_config_is_frozen_exactly_pinned_and_loopback_only(tmp_path: Path) -> No
         {"api_base": "http://127.0.0.1:4200?token=secret"},
     ):
         with pytest.raises(ValueError, match="OpenFang configuration is invalid"):
-            OpenFangConfig(binary=_binary(tmp_path), **change)  # type: ignore[arg-type]
+            OpenFangConfig(
+                binary=binary,
+                **{
+                    "expected_binary_sha256": _binary_digest(binary),
+                    **change,
+                },
+            )  # type: ignore[arg-type]
 
 
 def test_command_result_is_immutable() -> None:
@@ -99,16 +124,21 @@ def test_command_result_is_immutable() -> None:
         result.stdout = "changed"  # type: ignore[misc]
 
 
-def test_verify_accepts_only_exact_argv_version_and_resolves_binary(tmp_path: Path) -> None:
+def test_verify_accepts_only_exact_argv_version_and_resolves_binary(
+    tmp_path: Path,
+) -> None:
     binary = _binary(tmp_path)
     runner = FakeRunner(
         [CommandResult(stdout="openfang 0.6.9\n", stderr="", exit_code=0)]
     )
 
-    runtime = verify_openfang(binary, runner)
+    runtime = _verify(binary, runner)
 
     assert runtime.binary == binary.resolve(strict=True)
     assert runtime.runner is runner
+    assert runtime.verified_version == "0.6.9"
+    assert runtime.verified_commit == "acf2587"
+    assert runtime.verified_binary_sha256 == _binary_digest(binary)
     assert runner.calls == [(str(binary), "--version")]
 
 
@@ -120,7 +150,7 @@ def test_verify_executes_only_resolved_binary_path(tmp_path: Path) -> None:
         [CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)]
     )
 
-    runtime = verify_openfang(lexical, runner)
+    runtime = _verify(lexical, runner)
 
     assert runtime.binary == resolved
     assert runner.calls == [(str(resolved), "--version")]
@@ -141,10 +171,26 @@ def test_verify_rejects_binary_changed_during_version_call(tmp_path: Path) -> No
     runner = MutatingRunner()
 
     with pytest.raises(OpenFangUnavailable) as caught:
-        verify_openfang(binary, runner)
+        _verify(binary, runner)
 
     assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
     assert runner.calls == [(str(binary), "--version")]
+
+
+def test_verify_rejects_wrong_approved_binary_digest_before_execution(
+    tmp_path: Path,
+) -> None:
+    binary = _binary(tmp_path)
+    runner = FakeRunner(
+        [CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)]
+    )
+    config = _config(binary, digest="sha256:" + ("b" * 64))
+
+    with pytest.raises(OpenFangUnavailable) as caught:
+        verify_openfang(config, runner)
+
+    assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
+    assert runner.calls == []
 
 
 @pytest.mark.parametrize(
@@ -164,7 +210,7 @@ def test_verify_rejects_every_nonexact_result_without_leaking_output(
 ) -> None:
     runner = FakeRunner([result])
     with pytest.raises(OpenFangUnavailable) as caught:
-        verify_openfang(_binary(tmp_path), runner)
+        _verify(_binary(tmp_path), runner)
 
     message = str(caught.value)
     assert message == "Pinned OpenFang runtime is unavailable."
@@ -179,7 +225,7 @@ def test_verify_sanitizes_runner_timeout(tmp_path: Path) -> None:
     runner.error = TimeoutError("token=very-secret")
 
     with pytest.raises(OpenFangUnavailable) as caught:
-        verify_openfang(_binary(tmp_path), runner)
+        _verify(_binary(tmp_path), runner)
 
     assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
     assert caught.value.__cause__ is None
@@ -203,7 +249,7 @@ def test_verify_sanitizes_malformed_runner_results(
     runner = ArbitraryRunner(result)
 
     with pytest.raises(OpenFangUnavailable) as caught:
-        verify_openfang(_binary(tmp_path), runner)
+        _verify(_binary(tmp_path), runner)
 
     assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
     assert caught.value.__cause__ is None
@@ -211,7 +257,7 @@ def test_verify_sanitizes_malformed_runner_results(
 
 def test_verify_sanitizes_missing_runner(tmp_path: Path) -> None:
     with pytest.raises(OpenFangUnavailable) as caught:
-        verify_openfang(_binary(tmp_path), None)  # type: ignore[arg-type]
+        _verify(_binary(tmp_path), None)
 
     assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
     assert caught.value.__cause__ is None
@@ -228,18 +274,24 @@ def test_verify_rejects_unsafe_binary_paths_before_execution(
 
     for path in (relative, missing, directory, Path(r"\\server\share\openfang.exe")):
         with pytest.raises(OpenFangUnavailable) as caught:
-            verify_openfang(path, runner)
+            verify_openfang(
+                OpenFangConfig(
+                    binary=path,
+                    expected_binary_sha256="sha256:" + ("a" * 64),
+                ),
+                runner,
+            )
         assert str(caught.value) == "Pinned OpenFang runtime is unavailable."
 
     binary = _binary(tmp_path)
     monkeypatch.setattr(openfang_module, "_is_reparse_path", lambda _path: True)
     with pytest.raises(OpenFangUnavailable):
-        verify_openfang(binary, runner)
+        _verify(binary, runner)
 
     monkeypatch.setattr(openfang_module, "_is_reparse_path", lambda _path: False)
     monkeypatch.setattr(openfang_module, "_is_remote_windows_drive", lambda _path: True)
     with pytest.raises(OpenFangUnavailable):
-        verify_openfang(binary, runner)
+        _verify(binary, runner)
 
     assert runner.calls == []
 
@@ -254,12 +306,20 @@ def test_verify_rejects_real_symlink_before_execution(tmp_path: Path) -> None:
     runner = FakeRunner()
 
     with pytest.raises(OpenFangUnavailable):
-        verify_openfang(link, runner)
+        verify_openfang(
+            OpenFangConfig(
+                binary=link,
+                expected_binary_sha256=_binary_digest(target),
+            ),
+            runner,
+        )
 
     assert runner.calls == []
 
 
-def test_bootstrap_uses_only_expected_argv_and_returns_opaque_id(tmp_path: Path) -> None:
+def test_bootstrap_uses_only_expected_argv_and_returns_opaque_id(
+    tmp_path: Path,
+) -> None:
     runtime = _verified_runtime(tmp_path)
     manifest = tmp_path / "agent.toml"
     manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
@@ -333,7 +393,9 @@ def test_bootstrap_rejects_manifest_identity_change_before_spawn(
     assert runtime.runner.calls == calls_before
 
 
-def test_directly_constructed_runtime_cannot_authorize_bootstrap(tmp_path: Path) -> None:
+def test_directly_constructed_runtime_cannot_authorize_bootstrap(
+    tmp_path: Path,
+) -> None:
     binary = _binary(tmp_path).resolve(strict=True)
     runner = FakeRunner([CommandResult(stdout="agent-1", stderr="", exit_code=0)])
     runtime = OpenFangRuntime(binary=binary, runner=runner)
@@ -347,7 +409,17 @@ def test_directly_constructed_runtime_cannot_authorize_bootstrap(tmp_path: Path)
     assert runner.calls == []
 
 
-@pytest.mark.parametrize("field", ["_seal", "binary", "runner"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "_seal",
+        "binary",
+        "runner",
+        "verified_version",
+        "verified_commit",
+        "verified_binary_sha256",
+    ],
+)
 def test_manipulated_verified_runtime_is_rejected_before_runner_call(
     tmp_path: Path, field: str
 ) -> None:
@@ -399,7 +471,7 @@ def test_bootstrap_sanitizes_malformed_runner_results(
     runner = ArbitraryRunner(
         CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)
     )
-    runtime = verify_openfang(binary, runner)
+    runtime = _verify(binary, runner)
     runner.result = result
     manifest = tmp_path / "agent.toml"
     manifest.write_text('name = "bewerbung"\n', encoding="utf-8")
@@ -475,7 +547,7 @@ def test_bootstrap_sanitizes_nonzero_stderr_and_runner_errors(tmp_path: Path) ->
         runner = FakeRunner(
             [CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0), result]
         )
-        runtime = verify_openfang(binary, runner)
+        runtime = _verify(binary, runner)
         with pytest.raises(OpenFangUnavailable) as caught:
             bootstrap_manifest(runtime, manifest)
         assert str(caught.value) == "OpenFang agent bootstrap failed."
@@ -484,7 +556,7 @@ def test_bootstrap_sanitizes_nonzero_stderr_and_runner_errors(tmp_path: Path) ->
     runner = FakeRunner(
         [CommandResult(stdout="openfang 0.6.9", stderr="", exit_code=0)]
     )
-    runtime = verify_openfang(binary, runner)
+    runtime = _verify(binary, runner)
     runner.error = RuntimeError("secret token and manifest path")
     with pytest.raises(OpenFangUnavailable) as caught:
         bootstrap_manifest(runtime, manifest)

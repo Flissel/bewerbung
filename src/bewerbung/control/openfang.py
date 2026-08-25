@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import re
 import stat
@@ -43,6 +44,7 @@ class CommandRunner(Protocol):
 @dataclass(frozen=True)
 class OpenFangConfig:
     binary: Path
+    expected_binary_sha256: str
     expected_version: Literal["0.6.9"] = _VERSION
     expected_commit: Literal["acf2587"] = _COMMIT
     api_base: str = _API_BASE
@@ -63,6 +65,7 @@ class OpenFangConfig:
         if (
             self.expected_version != _VERSION
             or self.expected_commit != _COMMIT
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", self.expected_binary_sha256) is None
             or not valid_api
         ):
             raise ValueError("OpenFang configuration is invalid.")
@@ -72,6 +75,9 @@ class OpenFangConfig:
 class OpenFangRuntime:
     binary: Path
     runner: CommandRunner
+    verified_version: str | None = field(default=None, init=False)
+    verified_commit: str | None = field(default=None, init=False)
+    verified_binary_sha256: str | None = field(default=None, init=False)
     _seal: _RuntimeSeal | None = field(
         default=None,
         init=False,
@@ -86,18 +92,29 @@ class _RuntimeSeal:
     binary: Path
     runner: CommandRunner
     binary_fingerprint: tuple[int, int, int, int, int, int]
+    version: str
+    commit: str
+    binary_sha256: str
 
 
-def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
+def verify_openfang(config: OpenFangConfig, runner: CommandRunner) -> OpenFangRuntime:
     try:
-        resolved = _validated_local_file(binary)
+        if type(config) is not OpenFangConfig:
+            raise ValueError("invalid configuration")
+        resolved = _validated_local_file(config.binary)
         binary_fingerprint = _file_fingerprint(resolved)
+        binary_sha256 = _file_sha256(resolved)
+        if binary_sha256 != config.expected_binary_sha256:
+            raise ValueError("binary digest mismatch")
     except (OSError, RuntimeError, ValueError):
         raise OpenFangUnavailable(_VERSION_ERROR) from None
 
     try:
         raw_result = runner.run((str(resolved), "--version"))
-        if _file_fingerprint(resolved) != binary_fingerprint:
+        if (
+            _file_fingerprint(resolved) != binary_fingerprint
+            or _file_sha256(resolved) != binary_sha256
+        ):
             raise RuntimeError("binary identity changed")
         result = _validated_command_result(raw_result)
     except Exception:
@@ -112,6 +129,9 @@ def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
     ):
         raise OpenFangUnavailable(_VERSION_ERROR) from None
     runtime = OpenFangRuntime(binary=resolved, runner=runner)
+    object.__setattr__(runtime, "verified_version", config.expected_version)
+    object.__setattr__(runtime, "verified_commit", config.expected_commit)
+    object.__setattr__(runtime, "verified_binary_sha256", config.expected_binary_sha256)
     object.__setattr__(
         runtime,
         "_seal",
@@ -120,6 +140,9 @@ def verify_openfang(binary: Path, runner: CommandRunner) -> OpenFangRuntime:
             binary=resolved,
             runner=runner,
             binary_fingerprint=binary_fingerprint,
+            version=config.expected_version,
+            commit=config.expected_commit,
+            binary_sha256=config.expected_binary_sha256,
         ),
     )
     return runtime
@@ -195,7 +218,11 @@ def _validated_runtime(runtime: OpenFangRuntime) -> tuple[Path, CommandRunner]:
         or seal.marker is not _RUNTIME_MARKER
         or runtime.binary != seal.binary
         or runtime.runner is not seal.runner
+        or runtime.verified_version != seal.version
+        or runtime.verified_commit != seal.commit
+        or runtime.verified_binary_sha256 != seal.binary_sha256
         or _file_fingerprint(runtime.binary) != seal.binary_fingerprint
+        or _file_sha256(runtime.binary) != seal.binary_sha256
     ):
         raise ValueError("unverified runtime")
     return runtime.binary, runtime.runner
@@ -205,11 +232,7 @@ def _validated_command_result(value: object) -> CommandResult:
     stdout = value.stdout  # type: ignore[attr-defined]
     stderr = value.stderr  # type: ignore[attr-defined]
     exit_code = value.exit_code  # type: ignore[attr-defined]
-    if (
-        type(stdout) is not str
-        or type(stderr) is not str
-        or type(exit_code) is not int
-    ):
+    if type(stdout) is not str or type(stderr) is not str or type(exit_code) is not int:
         raise ValueError("invalid command result")
     return CommandResult(stdout=stdout, stderr=stderr, exit_code=exit_code)
 
@@ -224,6 +247,14 @@ def _file_fingerprint(path: Path) -> tuple[int, int, int, int, int, int]:
         value.st_mtime_ns,
         value.st_ctime_ns,
     )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return f"sha256:{digest.hexdigest()}"
 
 
 def _is_network_path(path: Path) -> bool:
