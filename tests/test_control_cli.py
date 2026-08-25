@@ -189,20 +189,32 @@ def test_openfang_agent_manifest_has_one_closed_dispatch_capability() -> None:
     with manifest_path.open("rb") as handle:
         manifest = tomllib.load(handle)
 
-    assert manifest["compatibility"] == {"openfang_version": "0.6.9"}
-    assert manifest["runtime"] == {
+    assert manifest["module"] == "builtin:chat"
+    assert manifest["schedule"] == "reactive"
+    assert manifest["workspace"] == "local-loopback"
+    assert manifest["generate_identity_files"] is False
+    assert manifest["exec_policy"] == "allowlist"
+    assert manifest["tool_allowlist"] == ["shell_exec"]
+    assert manifest["skills"] == ["bewerbungszentrale-dispatcher"]
+    assert manifest["metadata"] == {
+        "openfang_compatibility": "0.6.9",
         "api_base": "http://127.0.0.1:4200",
-        "workspace": "local-loopback",
+        "skill_file": "SKILL.md",
     }
-    assert manifest["permissions"] == {
-        "memory": False,
-        "network": False,
-        "filesystem": False,
+    assert manifest["capabilities"] == {
+        "tools": ["shell_exec"],
+        "network": [],
+        "memory_read": [],
+        "memory_write": [],
         "agent_spawn": False,
-        "shell": True,
-        "shell_allowlist": ["bewerbung-control tick"],
+        "agent_message": [],
+        "shell": ["bewerbung-control tick"],
+        "ofp_discover": False,
+        "ofp_connect": [],
     }
+    assert manifest["model"]["system_prompt"].count("bewerbung-control tick") == 1
     skill = skill_path.read_text(encoding="utf-8")
+    assert skill.startswith("---\nname: bewerbungszentrale-dispatcher\n")
     assert "genau einen `bewerbung-control tick`" in skill
     assert "keine Freigabe" in skill
     assert "Argumente niemals" in skill

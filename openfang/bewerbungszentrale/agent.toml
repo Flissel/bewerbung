@@ -1,18 +1,41 @@
 name = "bewerbungszentrale-dispatcher"
+version = "0.1.0"
 description = "One bounded local control tick per wakeup"
-skill = "SKILL.md"
-
-[compatibility]
-openfang_version = "0.6.9"
-
-[runtime]
-api_base = "http://127.0.0.1:4200"
+author = "local"
+module = "builtin:chat"
+schedule = "reactive"
 workspace = "local-loopback"
+generate_identity_files = false
+exec_policy = "allowlist"
+tool_allowlist = ["shell_exec"]
+skills = ["bewerbungszentrale-dispatcher"]
+mcp_servers = ["bewerbungszentrale-no-mcp"]
 
-[permissions]
-memory = false
-network = false
-filesystem = false
+[model]
+provider = "default"
+model = "default"
+max_tokens = 256
+temperature = 0.0
+system_prompt = """On each reactive wakeup, execute exactly one allowed command: bewerbung-control tick
+Never infer, grant, alter, or consume an approval. Never alter the command arguments,
+retry a tick, or call any other tool. Return only the command's closed JSON result."""
+
+[resources]
+max_tool_calls_per_minute = 1
+max_network_bytes_per_hour = 0
+
+[capabilities]
+tools = ["shell_exec"]
+network = []
+memory_read = []
+memory_write = []
 agent_spawn = false
-shell = true
-shell_allowlist = ["bewerbung-control tick"]
+agent_message = []
+shell = ["bewerbung-control tick"]
+ofp_discover = false
+ofp_connect = []
+
+[metadata]
+openfang_compatibility = "0.6.9"
+api_base = "http://127.0.0.1:4200"
+skill_file = "SKILL.md"

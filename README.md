@@ -49,11 +49,13 @@ Ein falscher oder fehlender Digest beendet die Vorprüfung, bevor das Binary
 ausgeführt wird. `bewerbung-control bootstrap` bietet denselben geprüften
 lokalen Spawn-Pfad über die in den Variablen gesetzte Manifestdatei.
 
-Das Agentenmanifest bindet ausschließlich an `http://127.0.0.1:4200`, erlaubt
-kein Netzwerk-, Memory-, Dateisystem- oder Agent-Spawn-Werkzeug und besitzt nur
-den Shell-Allowlist-Eintrag `bewerbung-control tick`. Jeder Wakeup führt genau
-einen Tick aus. Weder Zeit noch Text oder Modellantworten erzeugen eine
-Freigabe.
+Das Agentenmanifest deklariert `http://127.0.0.1:4200` als erwartete
+Loopback-Metadaten und ein lokales Workspace. Seine Capabilities erlauben kein
+Netzwerk-, Memory-, Dateisystem- oder Agent-Spawn-Werkzeug und besitzen nur den
+exakten Shell-Eintrag `bewerbung-control tick`. Jeder Wakeup führt genau einen
+Tick aus. Weder Zeit noch Text oder Modellantworten erzeugen eine Freigabe. Die
+tatsächliche Bindung einer realen OpenFang-Laufzeit ist damit nicht live
+nachgewiesen.
 
 Die lokale UI startet separat auf Loopback:
 

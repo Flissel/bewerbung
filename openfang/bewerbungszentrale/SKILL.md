@@ -1,3 +1,8 @@
+---
+name: bewerbungszentrale-dispatcher
+description: Führt genau einen lokalen, authority-gebundenen Control-Tick aus
+---
+
 # Bewerbungszentrale-Dispatcher
 
 Führe pro Wakeup genau einen `bewerbung-control tick` mit unveränderten
