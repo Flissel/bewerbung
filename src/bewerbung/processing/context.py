@@ -25,6 +25,29 @@ _SENSITIVE_PATTERNS = (
     ),
     re.compile(r"-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----"),
     re.compile(r"(?<!\w)\+\d[\d ()/-]{7,}\d(?!\w)"),
+    re.compile(
+        r"\b(?:postanschrift|anschrift|wohnadresse|adresse|postal address|"
+        r"street address)\s*[:=]\s*\S.{2,200}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b[\wÄÖÜäöüß.'-]{2,}(?:straße|strasse|str\.?|weg|allee|platz|"
+        r"gasse|ring)\s+\d{1,5}[a-z]?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:geburtsdatum|geburtstag|date of birth|dob|geboren am|born on)"
+        r"\s*[:=]?\s*(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|"
+        r"\d{4}-\d{2}-\d{2})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:steuer[- ]?(?:identifikationsnummer|id)|identifikationsnummer|"
+        r"sozialversicherungsnummer|rentenversicherungsnummer|"
+        r"personalausweis(?:nummer)?|reisepass(?:nummer)?|passport(?: number)?|"
+        r"national id)\s*[:=#]?\s*[A-Z0-9][A-Z0-9 /-]{4,40}\b",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -157,9 +180,9 @@ def _note_facts(note: SecondBrainNote) -> list[FactV1]:
         for start in range(0, len(content), chunk_size)
     ]
     source_ref = f"second-brain:{_hash_text(title)[:20]}"
-    note_fingerprint = _hash_text(
-        f"{source_ref}\0{note.source_version}\0{content}"
-    )[:20]
+    note_fingerprint = _hash_text(f"{source_ref}\0{note.source_version}\0{content}")[
+        :20
+    ]
     return [
         FactV1(
             claim_id=f"second-brain-{note_fingerprint}-{index:02d}",
@@ -208,18 +231,15 @@ def build_verified_context(
         if len(evergreen_notes) > _MAX_EVERGREEN_NOTES:
             raise ValueError("too many evergreen notes")
         total_note_chars = sum(
-            len(note.content[:_NOTE_CONTENT_LIMIT].strip())
-            for note in evergreen_notes
+            len(note.content[:_NOTE_CONTENT_LIMIT].strip()) for note in evergreen_notes
         )
         if total_note_chars > _MAX_EVERGREEN_TOTAL_CHARS:
             raise ValueError("evergreen context is too large")
-        note_facts = [
-            fact
-            for note in evergreen_notes
-            for fact in _note_facts(note)
-        ]
+        note_facts = [fact for note in evergreen_notes for fact in _note_facts(note)]
     except Exception as exc:
-        raise ContextUnavailable("Second Brain lieferte keinen gültigen Kontext.") from exc
+        raise ContextUnavailable(
+            "Second Brain lieferte keinen gültigen Kontext."
+        ) from exc
 
     facts = _deduplicate([*profile_facts, *note_facts])
     if len(facts) > _MAX_CONTEXT_FACTS:

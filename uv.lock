@@ -101,6 +101,7 @@ source = { editable = "." }
 dependencies = [
     { name = "defusedxml" },
     { name = "httpx" },
+    { name = "pydantic" },
     { name = "pypdf" },
     { name = "python-docx" },
     { name = "pyyaml" },
@@ -113,7 +114,6 @@ portal = [
 processing = [
     { name = "autogen-agentchat" },
     { name = "autogen-ext", extra = ["openai"] },
-    { name = "pydantic" },
 ]
 ui = [
     { name = "fastapi" },
@@ -137,7 +137,7 @@ requires-dist = [
     { name = "httpx2", marker = "extra == 'ui'", specifier = "==2.10.0" },
     { name = "jinja2", marker = "extra == 'ui'", specifier = "==3.1.6" },
     { name = "playwright", marker = "extra == 'portal'", specifier = ">=1.47" },
-    { name = "pydantic", marker = "extra == 'processing'", specifier = "==2.13.4" },
+    { name = "pydantic", specifier = "==2.13.4" },
     { name = "pypdf", specifier = ">=5.0" },
     { name = "python-docx", specifier = ">=1.1" },
     { name = "pyyaml", specifier = ">=6.0" },

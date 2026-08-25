@@ -45,7 +45,7 @@ nicht geoeffnet und in der UI nur als nicht verfuegbar angezeigt.
 `zentrale-init` übernimmt den bisherigen JSONL-Zustand idempotent in die lokale
 SQLite-Datenbank. `zentrale-start` bindet die Oberfläche standardmäßig
 ausschließlich an `127.0.0.1:8765`; `/healthz` meldet den aktuellen
-Datenbank-Schemastand 3 nur dann als gesund, wenn die konfigurierte Datenbank
+Datenbank-Schemastand 5 nur dann als gesund, wenn die konfigurierte Datenbank
 existiert, kompatibel ist und gelesen werden kann. Nach dem Cutover ist SQLite
 für Bewerbungen, Wiedervorlagen und die Wiederbewerbungssperre autoritativ;
 JSONL bleibt ausschließlich ein expliziter Import-/Export-Kompatibilitätsweg.

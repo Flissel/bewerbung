@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Lock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, issue_approval
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
+from bewerbung.zentrale import web as web_module
 from bewerbung.zentrale.web import create_app
 
 
@@ -246,9 +249,9 @@ def test_ui_action_only_queues_exact_command_without_changing_status(
         application = repository.get_application("app-1")
         assert application is not None
         assert application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
-        assert [command.command_type for command in repository.list_pending_commands()] == [
-            "documents.approve"
-        ]
+        assert [
+            command.command_type for command in repository.list_pending_commands()
+        ] == ["documents.approve"]
     finally:
         repository.connection.close()
 
@@ -406,7 +409,9 @@ def test_action_selection_skips_stale_bindings_and_consumes_current_approval(
         ).fetchall()
         consumed_by_id = {row["approval_id"]: row["consumed_at"] for row in rows}
         assert consumed_by_id[current_approval_id] is not None
-        assert all(consumed_by_id[approval_id] is None for approval_id in stale_approval_ids)
+        assert all(
+            consumed_by_id[approval_id] is None for approval_id in stale_approval_ids
+        )
     finally:
         repository.connection.close()
 
@@ -577,7 +582,9 @@ def test_health_rejects_incompatible_schema_without_upgrading_it(
             "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)"
         )
         connection.execute("INSERT INTO schema_migrations VALUES (1, '2026-08-17')")
-        connection.execute("CREATE TABLE applications (application_id TEXT PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE applications (application_id TEXT PRIMARY KEY)"
+        )
     client = TestClient(create_app(database))
 
     response = client.get("/healthz")
@@ -585,7 +592,12 @@ def test_health_rejects_incompatible_schema_without_upgrading_it(
     assert response.status_code == 503
     assert response.json() == {"status": "unavailable"}
     with sqlite3.connect(database) as connection:
-        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 1
+        assert (
+            connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[
+                0
+            ]
+            == 1
+        )
 
 
 def test_health_rejects_current_version_without_minimal_read_model(
@@ -612,3 +624,38 @@ def test_repository_connection_is_closed_after_request(tmp_path: Path) -> None:
 
     database.unlink()
     assert not database.exists()
+
+
+def test_parallel_api_requests_use_distinct_cross_thread_safe_connections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: a request-local SQLite handle rejects FastAPI thread hops."""
+    client, _, _, _ = prepared_client(tmp_path)
+    original_list_queue = web_module.list_queue
+    entered = Barrier(2)
+    seen_connections: set[int] = set()
+    seen_lock = Lock()
+
+    def cross_thread_list_queue(repository: ZentraleRepository):
+        with seen_lock:
+            seen_connections.add(id(repository.connection))
+        entered.wait(timeout=5)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            count = executor.submit(
+                lambda: repository.connection.execute(
+                    "SELECT COUNT(*) FROM applications"
+                ).fetchone()[0]
+            ).result(timeout=5)
+        assert count == 1
+        return original_list_queue(repository)
+
+    monkeypatch.setattr(web_module, "list_queue", cross_thread_list_queue)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(
+            executor.map(lambda _index: client.get("/api/applications"), range(2))
+        )
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert len(seen_connections) == 2

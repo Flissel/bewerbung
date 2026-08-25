@@ -14,9 +14,7 @@ ON approvals (
 )
 WHERE consumed_at IS NULL AND revoked_at IS NULL
 """
-_LIVE_APPROVAL_INDEX_NORMALIZED_SQL = "".join(
-    _LIVE_APPROVAL_INDEX_SQL.split()
-).upper()
+_LIVE_APPROVAL_INDEX_NORMALIZED_SQL = "".join(_LIVE_APPROVAL_INDEX_SQL.split()).upper()
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -151,7 +149,7 @@ CREATE TABLE effects (
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, check_same_thread=False)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA journal_mode = WAL")
@@ -287,8 +285,9 @@ def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
 
 
 def _has_live_approval_binding_with_null(connection: sqlite3.Connection) -> bool:
-    return connection.execute(
-        """
+    return (
+        connection.execute(
+            """
         SELECT 1 FROM approvals
         WHERE consumed_at IS NULL AND revoked_at IS NULL
           AND (
@@ -301,7 +300,9 @@ def _has_live_approval_binding_with_null(connection: sqlite3.Connection) -> bool
           )
         LIMIT 1
         """
-    ).fetchone() is not None
+        ).fetchone()
+        is not None
+    )
 
 
 def _has_exact_live_approval_index(connection: sqlite3.Connection) -> bool:
@@ -311,12 +312,14 @@ def _has_exact_live_approval_index(connection: sqlite3.Connection) -> bool:
     ).fetchone()
     return (
         sql is not None
-        and "".join(sql["sql"].split()).upper()
-        == _LIVE_APPROVAL_INDEX_NORMALIZED_SQL
+        and "".join(sql["sql"].split()).upper() == _LIVE_APPROVAL_INDEX_NORMALIZED_SQL
     )
 
 
 def _schema_object_exists(connection: sqlite3.Connection, name: str) -> bool:
-    return connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE name = ?", (name,)
-    ).fetchone() is not None
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = ?", (name,)
+        ).fetchone()
+        is not None
+    )

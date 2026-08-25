@@ -447,6 +447,70 @@ async def test_processing_service_sanitizes_unavailable_brain_without_persisting
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "personal_data",
+    (
+        "Postanschrift: Musterstraße 12, 80331 München",
+        "Geburtsdatum: 14.02.1990",
+        "Steuer-Identifikationsnummer: 12 345 678 901",
+    ),
+    ids=("postal-address", "date-of-birth", "identification-number"),
+)
+async def test_sensitive_evergreen_data_never_reaches_agent_payloads(
+    tmp_path: Path,
+    personal_data: str,
+) -> None:
+    """Break caught: personal free text is serialized into a provider task."""
+
+    class SensitiveReader:
+        def search_evergreen(self, query: str) -> tuple[SecondBrainNote, ...]:
+            return (
+                SecondBrainNote(
+                    title="Private Stammdaten",
+                    status="evergreen",
+                    content=personal_data,
+                    source_version="sha256:abc123",
+                ),
+            )
+
+    class RecordingAgent:
+        def __init__(self) -> None:
+            self.tasks: list[str] = []
+
+        async def run_structured(self, task: str) -> BaseModel:
+            self.tasks.append(task)
+            raise AssertionError("provider boundary was reached")
+
+    agent = RecordingAgent()
+    agents = ProcessingAgents(
+        job=agent,  # type: ignore[arg-type]
+        company=agent,  # type: ignore[arg-type]
+        profile=agent,  # type: ignore[arg-type]
+        match=agent,  # type: ignore[arg-type]
+        writer=agent,  # type: ignore[arg-type]
+        reviewer=agent,  # type: ignore[arg-type]
+    )
+    repository = _repository(tmp_path)
+    service = ProcessingService(
+        repository=repository,
+        output_root=tmp_path / "applications",
+        second_brain=SensitiveReader(),
+        agents=agents,
+    )
+
+    result = await service.process(_request(), _profile_path(tmp_path))
+
+    assert result.status == "blockiert"
+    assert result.warnings == ("context_unavailable",)
+    assert agent.tasks == []
+    assert personal_data not in result.model_dump_json()
+    assert (
+        repository.connection.execute("SELECT count(*) FROM artifacts").fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.anyio
 async def test_processing_service_sanitizes_agent_schema_failure(
     tmp_path: Path,
 ) -> None:
