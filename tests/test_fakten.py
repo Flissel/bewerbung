@@ -1,8 +1,10 @@
 from pathlib import Path
 
+import pytest
 import yaml
 
 from bewerbung import fakten, profil
+from bewerbung.portfolio import PortfolioError
 
 MASTER = {
     "kontakt": {"name": "Felix Baumann", "email": "beispiel@example.invalid", "telefon": "0000",
@@ -39,7 +41,7 @@ Relevanzprüfung.
 
 ## Quellen der Messwerte
 
-- `git ls-tree`
+- Quellenmarker
 """
 
 
@@ -75,7 +77,7 @@ def test_projekt_ohne_freigabe_fuers_anschreiben_belegt_nichts(tmp_path: Path):
 
 
 def test_quellen_abschnitt_fliesst_nicht_ein(tmp_path: Path):
-    assert "ls-tree" not in fakten.korpus(_profil(tmp_path, PROJEKT))
+    assert "quellenmarker" not in fakten.korpus(_profil(tmp_path, PROJEKT))
 
 
 def test_verbotene_formulierungen_aus_datei_und_projekten(tmp_path: Path):
@@ -97,3 +99,24 @@ def test_leerzeichen_in_formulierungen_bleiben_erhalten(tmp_path: Path):
 
 def test_verbotene_formulierungen_ohne_datei(tmp_path: Path):
     assert fakten.verbotene_formulierungen(_profil(tmp_path, PROJEKT)) == ("in Produktion",)
+
+
+def test_bom_verdirbt_die_erste_formulierung_nicht(tmp_path: Path):
+    ordner = _profil(tmp_path, PROJEKT)
+    (ordner / "stil").mkdir()
+    (ordner / "stil" / "verbotene_formulierungen.txt").write_text("\ufeffBachelor\nMaster\n", encoding="utf-8")
+    assert fakten.verbotene_formulierungen(ordner) == ("Bachelor", "Master", "in Produktion")
+
+
+def test_leere_projekt_formulierungen_werden_verworfen(tmp_path: Path):
+    # Eine leere Formulierung träfe jeden Text; nur die Leerzeichen-Variante mit Inhalt bleibt.
+    text = PROJEKT.replace('verbotene_formulierungen: ["in Produktion"]', 'verbotene_formulierungen: ["", " ", " CTO"]')
+    assert fakten.verbotene_formulierungen(_profil(tmp_path, text)) == (" CTO",)
+
+
+def test_nicht_utf8_datei_nennt_den_namen(tmp_path: Path):
+    ordner = _profil(tmp_path, PROJEKT)
+    (ordner / "stil").mkdir()
+    (ordner / "stil" / "verbotene_formulierungen.txt").write_bytes("Gr\xfc\xdfe\n".encode("cp1252"))
+    with pytest.raises(PortfolioError, match="verbotene_formulierungen.txt"):
+        fakten.verbotene_formulierungen(ordner)

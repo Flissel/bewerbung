@@ -33,13 +33,21 @@ def verbotene_formulierungen(profil_dir: Path) -> tuple[str, ...]:
     plus verbotene_formulierungen aller Projekte, auch unbestätigter.
 
     Leerzeichen am Rand gehören zur Formulierung und bleiben erhalten:
-    " CTO" soll "Vector" nicht treffen, "BSc " nicht "BScience"."""
+    " CTO" soll "Vector" nicht treffen, "BSc " nicht "BScience".
+    Eine leere Formulierung (oder nur Leerzeichen) würde jeden Text treffen
+    und wird verworfen. Ein BOM am Dateianfang wird entfernt."""
     alle: list[str] = []
     datei = profil_dir / "stil" / "verbotene_formulierungen.txt"
     if datei.exists():
-        for zeile in datei.read_text(encoding="utf-8").splitlines():
+        try:
+            text = datei.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise portfolio.PortfolioError(
+                f"{datei.name}: keine UTF-8-Datei — bitte als UTF-8 speichern"
+            ) from exc
+        for zeile in text.splitlines():
             if zeile.strip() and not zeile.lstrip().startswith("#"):
                 alle.append(zeile)
     for p in portfolio.lade_portfolio(profil_dir / "portfolio"):
-        alle += p.verbotene_formulierungen
+        alle += [phrase for phrase in p.verbotene_formulierungen if phrase.strip()]
     return tuple(dict.fromkeys(alle))
