@@ -1800,8 +1800,10 @@ Expected: `geschrieben: …`, dann `cv.md ist aktuell`, dann `All checks passed.
 
 - [ ] **Step 6: Faktencheck gegen den neuen Korpus**
 
-Run: `uv run python -c "from pathlib import Path; from bewerbung import fakten, verify; t = Path('C:/Users/User/career-ops/cv.md').read_text(encoding='utf-8'); print([c.text for c in verify.uncovered(t, fakten.korpus(Path('profil')), set()) if c.kind in ('zahl', 'jahr')])"`
-Expected: `[]` — jede Zahl und jedes Jahr in `cv.md` ist in `profil/` belegt.
+Geprüft wird ab `## Projekte`: Der Kopf enthält Telefon und E-Mail, die absichtlich nicht im Korpus stehen (sonst deckt eine Hausnummer eine erfundene Zahl) — und ihre Ziffern sollen nicht im Protokoll landen.
+
+Run: `uv run python -c "from pathlib import Path; from bewerbung import fakten, verify; t = Path('C:/Users/User/career-ops/cv.md').read_text(encoding='utf-8'); t = t[t.index('## Projekte'):]; print([c.text for c in verify.uncovered(t, fakten.korpus(Path('profil')), set()) if c.kind in ('zahl', 'jahr')])"`
+Expected: `[]` — jede Zahl und jedes Jahr ab `## Projekte` ist in `profil/` belegt.
 
 - [ ] **Step 7: Seitenzahl des heutigen Lebenslaufs messen**
 

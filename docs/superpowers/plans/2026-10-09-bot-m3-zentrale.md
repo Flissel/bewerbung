@@ -1302,6 +1302,11 @@ git commit -m "feat: Anschreiben im Lebenslauf-Design als Modul" -m "Co-Authored
 
 ### Task 4: Pflichtprüfung eines Entwurfs
 
+> **Hinweis aus dem Gesamt-Review von Meilenstein 1 (2026-10-09), vor dem Start dieser Task beachten:**
+> - `fakten.korpus` enthält seit M1 zusätzlich alle Zahlen, die `verify.extract_claims` aus jedem belegten Wert zieht — bestätigte Kennzahlen decken sich damit selbst.
+> - Dadurch stehen viele nackte Zahlen im Korpus (bei vollständiger Bestätigung des Dossiers rund 60 ein- und zweistellige). „20" aus „20 — Spaces" deckt dann auch ein erfundenes „20 Jahre". Vor dem Implementieren entscheiden und im Ledger festhalten, ob die Pflichtprüfung eine Zahl nur zusammen mit dem folgenden Wort als belegt zählt (Zahl + Einheit/Substantiv).
+> - `fakten.*` wirft `profil.ProfileError` (dazu gehört seit M1 auch `portfolio.PortfolioError`) oder `OSError`.
+
 **Files:**
 - Modify: `src/bewerbung/verify.py` (neue Funktion nach `_STOPWORDS`, vor `class Claim`)
 - Create: `src/bewerbung/pruefung.py`
