@@ -13,6 +13,7 @@ from bewerbung.processing.context import (
     SecondBrainNote,
     build_verified_context,
 )
+from bewerbung.profil import ProfileError
 
 
 def _write_profile(tmp_path: Path, **changes: object) -> Path:
@@ -378,7 +379,8 @@ def test_missing_profile_blocks_with_chained_error(tmp_path: Path) -> None:
     with pytest.raises(ContextUnavailable, match="Master-Profil") as exc_info:
         build_verified_context(tmp_path / "missing.yaml", "AI", Reader())
 
-    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+    assert isinstance(exc_info.value.__cause__, ProfileError)
+    assert isinstance(exc_info.value.__cause__.__cause__, FileNotFoundError)
 
 
 def test_empty_verified_context_blocks_with_chained_error(tmp_path: Path) -> None:
