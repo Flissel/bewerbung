@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from pathlib import Path
 
 from bewerbung import portfolio_import
+from bewerbung.portfolio import PortfolioError
 
 
 def registriere(subparsers: argparse._SubParsersAction, *, profil_dir: Path) -> None:
@@ -18,9 +21,13 @@ def registriere(subparsers: argparse._SubParsersAction, *, profil_dir: Path) -> 
 
 def ausfuehren(args: argparse.Namespace) -> int | None:
     if args.command == "portfolio-import":
-        geschrieben, uebersprungen = portfolio_import.importiere(
-            Path(args.dossier), Path(args.ziel), stand=args.stand
-        )
+        try:
+            geschrieben, uebersprungen = portfolio_import.importiere(
+                Path(args.dossier), Path(args.ziel), stand=args.stand
+            )
+        except (PortfolioError, OSError, json.JSONDecodeError, KeyError) as exc:
+            print(f"FEHLER portfolio-import: {exc}", file=sys.stderr)
+            return 1
         print(f"geschrieben: {len(geschrieben)}")
         for pfad in uebersprungen:
             print(f"übersprungen (existiert schon): {pfad.name}")
