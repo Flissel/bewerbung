@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import zipfile
 from pathlib import Path
 
-from bewerbung import cv_export, portfolio, portfolio_import, profil
+from bewerbung import cv_export, docx_text, portfolio, portfolio_import, profil, render
 from bewerbung.portfolio import PortfolioError
 
 
@@ -21,6 +22,13 @@ def registriere(subparsers: argparse._SubParsersAction, *, profil_dir: Path) -> 
     exp.add_argument("--profil", default=profil_dir)
     exp.add_argument("--ziel", required=True)
     exp.add_argument("--pruefen", action="store_true", help="Nur vergleichen; Exit 1 bei Abweichung")
+    absatz = subparsers.add_parser(
+        "lebenslauf-absatz", help="Genau einen Absatz in einer Lebenslauf-docx ersetzen"
+    )
+    absatz.add_argument("docx")
+    absatz.add_argument("--ersetze", action="append", required=True, metavar="ERKENNUNG=NEUER_TEXT")
+    absatz.add_argument("--sicherung", required=True, help="Sicherungskopie, ausserhalb des Repos")
+    absatz.add_argument("--pdf", help="danach als PDF rendern (Word)")
 
 
 def ausfuehren(args: argparse.Namespace) -> int | None:
@@ -66,5 +74,37 @@ def ausfuehren(args: argparse.Namespace) -> int | None:
             print(f"cv-export: {exc}", file=sys.stderr)
             return 1
         print(f"geschrieben: {ziel}")
+        return 0
+    if args.command == "lebenslauf-absatz":
+        paare = []
+        for eintrag in args.ersetze:
+            if "=" not in eintrag:
+                print(f"lebenslauf-absatz: '{eintrag}' hat kein '='", file=sys.stderr)
+                return 1
+            erkennung, neu = eintrag.split("=", 1)
+            paare.append((erkennung, neu))
+        docx = Path(args.docx)
+        try:
+            docx_text.ersetze_in_docx(docx, paare, sicherung=Path(args.sicherung))
+        except docx_text.DocxTextError as exc:
+            print(f"lebenslauf-absatz: {exc}", file=sys.stderr)
+            return 1
+        except zipfile.BadZipFile:
+            print(f"lebenslauf-absatz: keine gültige .docx: {docx}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"lebenslauf-absatz: {exc}", file=sys.stderr)
+            return 1
+        print(f"ersetzt: {len(paare)} Absatz/Absätze, Sicherung: {args.sicherung}")
+        if args.pdf:
+            try:
+                render.docx_to_pdf(docx, Path(args.pdf))
+            except render.RenderError as exc:
+                print(
+                    f"lebenslauf-absatz: PDF: {exc} (die docx ist bereits geändert, Sicherung: {args.sicherung})",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PDF: {args.pdf}")
         return 0
     return None
