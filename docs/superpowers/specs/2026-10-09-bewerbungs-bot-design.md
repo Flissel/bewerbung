@@ -167,6 +167,20 @@ Neu dazu:
 - **Freigabe-Zustellung.** Die Zentrale (nicht der Agent) schickt die
   Freigabe-Nachricht mit Link auf ihre Web-UI. Freigegeben wird in der Web-UI,
   erreichbar nur im Tailnet. Der Agent sieht weder Token noch Freigabe-Seite.
+  Bis VibeMind angebunden ist, ist die Nachricht eine **E-Mail an den Nutzer
+  selbst** (Gmail-Push aufs iPhone), versendet vom Benachrichtiger der Zentrale:
+  - eigenes Gmail-App-Passwort nur für Benachrichtigungen, getrennt vom
+    Versand-Passwort in `bewerbung-dispatch`, einzeln widerrufbar;
+  - Empfänger im Code fest auf die eigene Adresse (`kontakt.email` aus
+    `profil/master.yaml`) — der Benachrichtiger kann niemand anderen
+    anschreiben;
+  - der Klartext-Token lebt nur im Speicher zwischen Tick und E-Mail, wird nie
+    gespeichert; die Web-UI schreibt kein Zugriffsprotokoll (Token steht in der
+    URL).
+- **Netztrennung.** Web-UI mit den Freigabe-Routen und die Agenten-API für
+  `bewerbung-mcp` sind getrennte Prozesse auf getrennten Docker-Netzen. Der
+  Bot-Container hängt nur am Netz der Agenten-API; die Freigabe-Routen sind aus
+  ihm nicht erreichbar.
 - **Tagesgrenzen** (Startwerte, einstellbar): höchstens 5 ausführliche
   Bewertungen und 3 neue Bewerbungen pro Tag.
 - **Liegezeit:** ohne Antwort nach 7 Tagen → `archiviert`.
@@ -305,7 +319,7 @@ neu; laufende Freigaben bleiben an ihre Fassung gebunden.
 |---|---|---|
 | 1 | `profil/` mit Portfolio, Stationen, Stil; `cv.md` wird erzeugt | Portfolio-Material, Interview |
 | 2 | `job-scraper` als Container, zeitgesteuert | – |
-| 3 | Zentrale: Stelle → Bewerbung, Werkstatt unter Linux, Freigabe-Zustellung, Web-UI im Tailnet | – |
+| 3 | Zentrale: Stelle → Bewerbung, Werkstatt unter Linux, Freigabe-Zustellung, Web-UI im Tailnet | ein Gmail-App-Passwort nur für Benachrichtigungen selbst eintragen |
 | 4 | `bewerbung-claw` mit `bewerbung-mcp`: Bewertung, Entwurf | `claude setup-token` ausführen und einfügen |
 | 5 | `bewerbung-dispatch`: erst E-Mail (Trockenlauf, dann echt), dann Greenhouse und Personio | Gmail-App-Passwort selbst eintragen; Portal-Anmeldungen per noVNC |
 | 6 | 2–3 Wochen Probebetrieb mit Tagesgrenzen, dann VibeMind | Rückmeldung |
@@ -327,7 +341,9 @@ auskommen.
   Die Proxmox-Sicherung der VM ist seit 14.08.2026 ausgefallen und trägt hier
   nicht.
 - **Geheimnisse:** Abo-Token nur im Auth-Store von `bewerbung-claw`,
-  Gmail-App-Passwort nur in `bewerbung-dispatch`. Nie im Repo, in Logs, in
+  Versand-App-Passwort nur in `bewerbung-dispatch`, Benachrichtigungs-App-
+  Passwort nur im Benachrichtiger der Zentrale (zwei getrennte Gmail-App-
+  Passwörter). Nie im Repo, in Logs, in
   Argumenten oder in Chats. Der Nutzer trägt beide selbst ein.
 - **Kontingent:** Das Abo-Token zehrt vom selben Kontingent wie die
   Claude-Code-Sessions des Nutzers (sales-claw-Runbook). Die Tagesgrenzen
