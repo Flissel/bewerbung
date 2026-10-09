@@ -1305,6 +1305,7 @@ git commit -m "feat: Anschreiben im Lebenslauf-Design als Modul" -m "Co-Authored
 > **Hinweis aus dem Gesamt-Review von Meilenstein 1 (2026-10-09), vor dem Start dieser Task beachten:**
 > - `fakten.korpus` enthält seit M1 zusätzlich alle Zahlen, die `verify.extract_claims` aus jedem belegten Wert zieht — bestätigte Kennzahlen decken sich damit selbst.
 > - Dadurch stehen viele nackte Zahlen im Korpus (bei vollständiger Bestätigung des Dossiers rund 60 ein- und zweistellige). „20" aus „20 — Spaces" deckt dann auch ein erfundenes „20 Jahre". Vor dem Implementieren entscheiden und im Ledger festhalten, ob die Pflichtprüfung eine Zahl nur zusammen mit dem folgenden Wort als belegt zählt (Zahl + Einheit/Substantiv).
+> - **Pflicht in dieser Task (Ruling aus M1):** `verify.extract_claims` muss Zahlen innerhalb von ISO-Daten (`\d{4}-\d{2}(-\d{2})?`) und Uhrzeiten (`\d{1,2}:\d{2}`) genauso unterdrücken wie heute schon innerhalb deutscher Daten (`DD.MM.YYYY`); die Jahreszahl bleibt eine Behauptung. Grund: Seit M1 landen alle Behauptungen eines Profilwerts im Korpus, also auch Monate und Tage aus „2024-06" oder „2025-12" — „12 Jahre Erfahrung" gilt sonst als belegt. Weil Korpus und Prüfung dieselbe Funktion nutzen, verschwinden die Bruchstücke damit auf beiden Seiten. Test: Profil mit „2025-12", Anschreiben „Ich habe 12 Jahre Erfahrung." → `12` ist unbelegt.
 > - `fakten.*` wirft `profil.ProfileError` (dazu gehört seit M1 auch `portfolio.PortfolioError`) oder `OSError`.
 
 **Files:**
