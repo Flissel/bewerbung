@@ -3,8 +3,8 @@
 Quellen: profil/master.yaml (Kontakt, Position, Kurzprofil, Stationen,
 weitere Tätigkeiten, Ausbildung, Kenntnisse, Sprachen) und die bestätigten
 Projekte aus profil/portfolio/ mit darf_ins_anschreiben: true. Adresse,
-Geburtsdatum und andere Kontaktfelder ausser Ort, E-Mail, Telefon und GitHub
-stehen nicht im Ergebnis.
+Geburtsdatum und andere Kontaktfelder ausser Ort, E-Mail, Telefon, GitHub und
+LinkedIn stehen nicht im Ergebnis.
 """
 from __future__ import annotations
 
@@ -22,8 +22,17 @@ class CvExportError(Exception):
     """Aus dem Profil lässt sich kein vollständiges cv.md erzeugen."""
 
 
+def _pflicht(eintrag: dict, key: str, pfad: str) -> str:
+    wert = eintrag.get(key)
+    if not wert:
+        raise CvExportError(f"{pfad}.{key} fehlt")
+    return str(wert)
+
+
 def _ort(adresse: str) -> str:
-    treffer = re.search(r"\b\d{5}\s+(.+?)\s*$", adresse or "")
+    # Nur der Ort bis zum Komma/Zeilenende: "Musterstr. 5, 80331 München" und
+    # "80331 München, Musterstr. 5" ergeben beide "München", nie die Strasse.
+    treffer = re.search(r"\b\d{5}\s+([^,\n]+?)\s*(?:,|\n|$)", adresse or "")
     return treffer.group(1) if treffer else ""
 
 
@@ -36,12 +45,12 @@ def _zeitraum(von, bis) -> str:
 
 
 def _kopf(master: dict) -> list[str]:
-    kontakt = master["kontakt"]
-    zeilen = [f"# Lebenslauf — {kontakt['name']}", "", KOPF_HINWEIS, ""]
-    if ort := _ort(kontakt.get("adresse", "")):
+    kontakt = master.get("kontakt") or {}
+    zeilen = [f"# Lebenslauf — {_pflicht(kontakt, 'name', 'kontakt')}", "", KOPF_HINWEIS, ""]
+    if ort := _ort(kontakt.get("adresse") or ""):
         zeilen.append(f"**Ort:** {ort}")
-    zeilen.append(f"**E-Mail:** {kontakt['email']}")
-    zeilen.append(f"**Telefon:** {kontakt['telefon']}")
+    zeilen.append(f"**E-Mail:** {_pflicht(kontakt, 'email', 'kontakt')}")
+    zeilen.append(f"**Telefon:** {_pflicht(kontakt, 'telefon', 'kontakt')}")
     if kontakt.get("github"):
         zeilen.append(f"**GitHub:** {kontakt['github']}")
     if kontakt.get("linkedin"):
@@ -73,17 +82,18 @@ def _projekte(projekte: list[Projekt]) -> list[str]:
 
 def _berufserfahrung(master: dict) -> list[str]:
     zeilen = ["## Berufserfahrung", ""]
-    for s in master.get("stationen", []):
+    for i, s in enumerate(master.get("stationen", [])):
+        pfad = f"stationen[{i}]"
         ort = f" — {s['ort']}" if s.get("ort") else ""
-        zeilen.append(f"### {s['firma']}{ort}")
-        zeilen.append(f"**{s['rolle']}** · {_zeitraum(s['von'], s.get('bis'))}")
+        zeilen.append(f"### {_pflicht(s, 'firma', pfad)}{ort}")
+        zeilen.append(f"**{_pflicht(s, 'rolle', pfad)}** · {_zeitraum(_pflicht(s, 'von', pfad), s.get('bis'))}")
         zeilen.append("")
         zeilen += [f"- {a}" for a in s.get("aufgaben") or []]
         zeilen.append("")
-    for t in master.get("weitere_taetigkeiten") or []:
+    for i, t in enumerate(master.get("weitere_taetigkeiten") or []):
         if t.get("im_lebenslauf") is False:
             continue
-        zeilen.append(f"### {t['rolle']}")
+        zeilen.append(f"### {_pflicht(t, 'rolle', f'weitere_taetigkeiten[{i}]')}")
         details = "; ".join(str(t[k]) for k in ("art", "orte", "dauer_je_einsatz") if t.get(k))
         if details:
             zeilen.append(f"*{details}*")
@@ -93,14 +103,24 @@ def _berufserfahrung(master: dict) -> list[str]:
 
 def _ausbildung(master: dict) -> list[str]:
     zeilen = ["## Ausbildung", ""]
-    for a in master.get("ausbildung", []):
-        teile = [f"**{a['titel']}** — {a['institution']}", _zeitraum(a.get("von"), a.get("bis")),
+    for i, a in enumerate(master.get("ausbildung", [])):
+        pfad = f"ausbildung[{i}]"
+        teile = [f"**{_pflicht(a, 'titel', pfad)}** — {_pflicht(a, 'institution', pfad)}",
+                 _zeitraum(a.get("von"), a.get("bis")),
                  a.get("abschluss") or "ohne Abschluss"]
         zeile = "- " + " · ".join(t for t in teile if t)
         if a.get("hinweis"):
             zeile += f" ({a['hinweis']})"
         zeilen.append(zeile)
     zeilen.append("")
+    return zeilen
+
+
+def _sprachen(master: dict) -> list[str]:
+    zeilen = []
+    for i, s in enumerate(master.get("sprachen", [])):
+        pfad = f"sprachen[{i}]"
+        zeilen.append(f"- {_pflicht(s, 'sprache', pfad)}: {_pflicht(s, 'niveau', pfad)}")
     return zeilen
 
 
@@ -112,5 +132,5 @@ def cv_markdown(master: dict, projekte: list[Projekt]) -> str:
         )
     zeilen = _kopf(master) + _projekte(sichtbar) + _berufserfahrung(master) + _ausbildung(master)
     zeilen += ["## Kenntnisse", "", ", ".join(str(s) for s in master.get("skills", [])), "", "## Sprachen", ""]
-    zeilen += [f"- {s['sprache']}: {s['niveau']}" for s in master.get("sprachen", [])]
+    zeilen += _sprachen(master)
     return "\n".join(zeilen) + "\n"

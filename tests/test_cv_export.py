@@ -1,3 +1,4 @@
+import copy
 from pathlib import Path
 
 import pytest
@@ -120,3 +121,80 @@ def test_cli_schreibt_und_prueft(tmp_path: Path):
     assert cli.main([*args, "--pruefen"]) == 0          # jetzt aktuell
     ziel.write_text("von Hand geändert", encoding="utf-8")
     assert cli.main([*args, "--pruefen"]) == 1
+
+
+# --- Fix-Runde 1 (cv-export ohne Tracebacks, Ort ohne Strasse) -----------
+
+
+def test_fehlendes_pflichtfeld_nennt_den_pfad():
+    master = copy.deepcopy(MASTER)
+    del master["ausbildung"][0]["institution"]
+    with pytest.raises(CvExportError, match=r"ausbildung\[0\]\.institution"):
+        cv_markdown(master, [PROJEKT])
+
+
+def test_weitere_taetigkeit_ohne_rolle_nennt_den_pfad():
+    master = copy.deepcopy(MASTER)
+    master["weitere_taetigkeiten"][1] = {"art": "Projekt", "im_lebenslauf": True}
+    with pytest.raises(CvExportError, match=r"weitere_taetigkeiten\[1\]\.rolle"):
+        cv_markdown(master, [PROJEKT])
+
+
+def test_sprache_ohne_niveau_nennt_den_pfad():
+    master = copy.deepcopy(MASTER)
+    master["sprachen"] = [{"sprache": "Deutsch"}]
+    with pytest.raises(CvExportError, match=r"sprachen\[0\]\.niveau"):
+        cv_markdown(master, [PROJEKT])
+
+
+def test_station_ohne_ort_bleibt_gueltig():
+    master = copy.deepcopy(MASTER)
+    del master["stationen"][0]["ort"]
+    assert "### IAV GmbH" in cv_markdown(master, [PROJEKT])
+
+
+@pytest.mark.parametrize("adresse", ["Musterstr. 5, 80331 München", "80331 München, Musterstr. 5"])
+def test_ort_ist_nur_der_ort_ohne_strasse(adresse: str):
+    master = copy.deepcopy(MASTER)
+    master["kontakt"]["adresse"] = adresse
+    text = cv_markdown(master, [PROJEKT])
+    assert "**Ort:** München\n" in text
+    assert "Musterstr" not in text
+
+
+def _profil_ordner(tmp_path: Path) -> Path:
+    profil_dir = tmp_path / "profil"
+    (profil_dir / "portfolio").mkdir(parents=True)
+    (profil_dir / "master.yaml").write_text(yaml.safe_dump(MASTER, allow_unicode=True), encoding="utf-8")
+    (profil_dir / "portfolio" / "la_fungus_search.md").write_text(zu_text(PROJEKT), encoding="utf-8")
+    return profil_dir
+
+
+def test_cli_fehlender_profil_ordner_endet_mit_exit_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    args = ["cv-export", "--profil", str(tmp_path / "fehlt"), "--ziel", str(tmp_path / "cv.md")]
+    assert cli.main(args) == 1
+    assert "cv-export:" in capsys.readouterr().err
+
+
+def test_cli_ziel_in_fehlendem_ordner_endet_mit_exit_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    profil_dir = _profil_ordner(tmp_path)
+    args = ["cv-export", "--profil", str(profil_dir), "--ziel", str(tmp_path / "fehlt" / "cv.md")]
+    assert cli.main(args) == 1
+    assert "cv-export:" in capsys.readouterr().err
+
+
+def test_cli_ziel_ist_ein_ordner_endet_mit_exit_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    profil_dir = _profil_ordner(tmp_path)
+    ziel = tmp_path / "ordner"
+    ziel.mkdir()
+    assert cli.main(["cv-export", "--profil", str(profil_dir), "--ziel", str(ziel)]) == 1
+    assert "cv-export:" in capsys.readouterr().err
+
+
+def test_cli_pruefen_nicht_lesbare_cv_weicht_ab(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    profil_dir = _profil_ordner(tmp_path)
+    ziel = tmp_path / "cv.md"
+    ziel.write_bytes(b"\xff\xfe\x00")
+    args = ["cv-export", "--profil", str(profil_dir), "--ziel", str(ziel), "--pruefen"]
+    assert cli.main(args) == 1
+    assert "weicht" in capsys.readouterr().out

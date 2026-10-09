@@ -94,10 +94,16 @@ def fact_corpus(data: dict) -> set[str]:
 def load_snapshot(path: Path) -> tuple[dict, bytes]:
     try:
         snapshot = path.read_bytes()
-        data = yaml.safe_load(snapshot.decode("utf-8")) or {}
+        data = yaml.safe_load(snapshot.decode("utf-8-sig")) or {}
         validate(data)
     except ProfileError as exc:
         raise ProfileError(f"{path.name}: {exc}") from exc
+    except OSError as exc:
+        raise ProfileError(f"{path.name}: nicht lesbar ({exc.strerror or exc})") from exc
+    except UnicodeDecodeError as exc:
+        raise ProfileError(f"{path.name}: keine UTF-8-Datei — bitte als UTF-8 speichern") from exc
+    except yaml.YAMLError as exc:
+        raise ProfileError(f"{path.name}: YAML nicht lesbar: {getattr(exc, 'problem', None) or exc}") from exc
     return data, snapshot
 
 

@@ -165,3 +165,31 @@ def test_load_snapshot_preserves_profile_error_path_context(tmp_path: Path) -> N
 
     with pytest.raises(schema.ProfileError, match="master.yaml"):
         schema.load_snapshot(path)
+
+
+# --- Fix-Runde 1 (cv-export ohne Tracebacks) -----------------------------
+
+
+def test_load_reports_a_missing_file_as_profile_error(tmp_path: Path) -> None:
+    with pytest.raises(schema.ProfileError, match="master.yaml"):
+        schema.load(tmp_path / "master.yaml")
+
+
+def test_load_reports_broken_yaml_as_profile_error(tmp_path: Path) -> None:
+    path = tmp_path / "master.yaml"
+    path.write_text("kontakt: [\n", encoding="utf-8")
+    with pytest.raises(schema.ProfileError, match="master.yaml"):
+        schema.load(path)
+
+
+def test_load_reports_non_utf8_bytes_as_profile_error(tmp_path: Path) -> None:
+    path = tmp_path / "master.yaml"
+    path.write_bytes(yaml.safe_dump(MINIMAL, allow_unicode=True).encode("cp1252"))
+    with pytest.raises(schema.ProfileError, match="master.yaml"):
+        schema.load(path)
+
+
+def test_load_accepts_a_utf8_bom(tmp_path: Path) -> None:
+    path = tmp_path / "master.yaml"
+    path.write_bytes(b"\xef\xbb\xbf" + yaml.safe_dump(MINIMAL, allow_unicode=True).encode("utf-8"))
+    assert schema.load(path)["kontakt"]["name"] == "Felix Baumann"

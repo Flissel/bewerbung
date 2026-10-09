@@ -6,8 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from bewerbung import portfolio_import
-from bewerbung import cv_export, portfolio, profil
+from bewerbung import cv_export, portfolio, portfolio_import, profil
 from bewerbung.portfolio import PortfolioError
 
 
@@ -44,18 +43,28 @@ def ausfuehren(args: argparse.Namespace) -> int | None:
                 profil.load(profil_dir / "master.yaml"),
                 portfolio.lade_portfolio(profil_dir / "portfolio"),
             )
-        except (cv_export.CvExportError, profil.ProfileError, portfolio.PortfolioError) as exc:
+        except (cv_export.CvExportError, profil.ProfileError, portfolio.PortfolioError, OSError) as exc:
             print(f"cv-export: {exc}", file=sys.stderr)
             return 1
         ziel = Path(args.ziel)
         if args.pruefen:
-            alt = ziel.read_text(encoding="utf-8") if ziel.exists() else None
+            try:
+                alt = ziel.read_text(encoding="utf-8") if ziel.exists() else None
+            except UnicodeDecodeError:
+                alt = None  # nicht lesbar gilt als abweichend
+            except OSError as exc:
+                print(f"cv-export: {exc}", file=sys.stderr)
+                return 1
             if alt == text:
                 print("cv.md ist aktuell")
                 return 0
             print("cv.md weicht von profil/ ab — `bewerbung cv-export --ziel ...` ausführen")
             return 1
-        ziel.write_text(text, encoding="utf-8", newline="\n")
+        try:
+            ziel.write_text(text, encoding="utf-8", newline="\n")
+        except OSError as exc:
+            print(f"cv-export: {exc}", file=sys.stderr)
+            return 1
         print(f"geschrieben: {ziel}")
         return 0
     return None
