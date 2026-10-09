@@ -128,3 +128,41 @@ def test_cli_renderfehler_endet_mit_exit_1_und_docx_ist_schon_geaendert(
     err = capsys.readouterr().err
     assert "lebenslauf-absatz: PDF:" in err
     assert "bereits geändert" in err
+
+
+def test_zweiter_lauf_mit_gleicher_sicherung_ueberschreibt_sie_nicht(tmp_path: Path):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"], ["Python, Docker"]])
+    sicherung = tmp_path / "s.docx"
+    ersetze_in_docx(datei, [("Agenten-Definitionen", "42 Agenten")], sicherung=sicherung)
+    nach_erstem_lauf = datei.read_bytes()
+    with pytest.raises(DocxTextError, match="Sicherung existiert schon"):
+        ersetze_in_docx(datei, [("Python", "Python, Rust")], sicherung=sicherung)
+    assert datei.read_bytes() == nach_erstem_lauf
+    assert _texte(sicherung) == ["136 Agenten-Definitionen", "Python, Docker"]
+
+
+def test_fehlschlag_beim_ersetzen_hinterlaesst_keine_teil_datei(tmp_path: Path, monkeypatch):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    vorher = datei.read_bytes()
+
+    def gesperrt(self, ziel):
+        raise PermissionError("von Word gesperrt")
+
+    monkeypatch.setattr(Path, "replace", gesperrt)
+    with pytest.raises(PermissionError):
+        ersetze_in_docx(datei, [("Agenten-Definitionen", "42 Agenten")], sicherung=tmp_path / "s.docx")
+    assert not (tmp_path / "cv.docx.teil").exists()
+    assert datei.read_bytes() == vorher
+
+
+@pytest.mark.parametrize("eintrag", ["=x", " =x"])
+def test_cli_leerer_erkennungstext_endet_mit_exit_1_und_docx_bleibt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], eintrag: str
+):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    vorher = datei.read_bytes()
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", eintrag, "--sicherung", str(tmp_path / "s.docx")]
+    assert cli.main(args) == 1
+    assert "Erkennungstext ist leer" in capsys.readouterr().err
+    assert datei.read_bytes() == vorher
+    assert not (tmp_path / "s.docx").exists()

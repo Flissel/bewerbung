@@ -15,6 +15,7 @@ __pycache__/
 # keine Adresse/Telefon/Geburtsdatum.
 templates/lebenslauf_de.docx
 templates/lebenslauf_en.docx
+templates/*.teil
 
 # Secrets fuer den Portal-Container (Telegram-Token, Modell-Schluessel).
 container/.env

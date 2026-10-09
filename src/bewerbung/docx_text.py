@@ -29,6 +29,8 @@ def absatztext(xml_absatz: str) -> str:
 
 
 def ersetze_absatz(xml: str, erkennung: str, neuer_text: str) -> str:
+    if not erkennung.strip():
+        raise DocxTextError("Erkennungstext ist leer")
     treffer = [m for m in _ABSATZ.finditer(xml) if erkennung in absatztext(m.group(0))]
     if len(treffer) != 1:
         raise DocxTextError(f"'{erkennung}': {len(treffer)} Absätze statt genau 1 — nichts geändert")
@@ -48,6 +50,10 @@ def ersetze_absatz(xml: str, erkennung: str, neuer_text: str) -> str:
 
 
 def ersetze_in_docx(pfad: Path, ersetzungen: list[tuple[str, str]], *, sicherung: Path) -> None:
+    if sicherung.exists():
+        raise DocxTextError(
+            f"Sicherung existiert schon: {sicherung} — neuen Pfad wählen, die alte Sicherung bleibt unberührt"
+        )
     with zipfile.ZipFile(pfad) as quelle:
         infos = quelle.infolist()
         inhalte = {info.filename: quelle.read(info.filename) for info in infos}
@@ -59,8 +65,12 @@ def ersetze_in_docx(pfad: Path, ersetzungen: list[tuple[str, str]], *, sicherung
     sicherung.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(pfad, sicherung)
     teil = pfad.with_suffix(".docx.teil")
-    with zipfile.ZipFile(teil, "w") as ziel:
-        for info in infos:
-            daten = xml.encode("utf-8") if info.filename == "word/document.xml" else inhalte[info.filename]
-            ziel.writestr(info, daten)
-    teil.replace(pfad)
+    try:
+        with zipfile.ZipFile(teil, "w") as ziel:
+            for info in infos:
+                daten = xml.encode("utf-8") if info.filename == "word/document.xml" else inhalte[info.filename]
+                ziel.writestr(info, daten)
+        teil.replace(pfad)
+    except BaseException:
+        teil.unlink(missing_ok=True)
+        raise
