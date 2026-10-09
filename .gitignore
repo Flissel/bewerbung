@@ -1,5 +1,8 @@
 state/
-profil/master.yaml
+# Alles in profil/ ist personenbezogen (Lebenslauf, Portfolio, Stationen, Stil,
+# Standardwerte). Nur die Beschreibung des Aufbaus ist versioniert.
+profil/*
+!profil/README.md
 inbox.md
 __pycache__/
 .venv/

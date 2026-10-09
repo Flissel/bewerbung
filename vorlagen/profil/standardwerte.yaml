@@ -1,0 +1,7 @@
+# Formular-Standardwerte. Nur Felix trägt hier Werte ein (Spec §6.3).
+# Leer = der Bot fragt nach, wenn ein Formular das Feld verlangt.
+# Geschlecht, Herkunft, Behinderung, Veteranenstatus stehen absichtlich NICHT
+# hier: diese Felder werden nie befüllt.
+gehaltswunsch_brutto_jahr: null   # z. B. 72000
+fruehester_eintritt: null         # z. B. "2026-11-01"
+arbeitserlaubnis: null            # Freitext, wie er im Formular stehen soll
