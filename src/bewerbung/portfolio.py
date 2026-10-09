@@ -14,6 +14,8 @@ from pathlib import Path
 
 import yaml
 
+from bewerbung.profil import ProfileError
+
 ROLLEN = ("allein", "team", "angeleitet")
 STATUS = ("produktiv", "prototyp", "abgebrochen")
 OFFEN = "offen"
@@ -26,8 +28,12 @@ _KOPF = re.compile(r"\A---\n(.*?)\n---\n?(.*)\Z", re.S)
 _ABSCHNITT = re.compile(r"^## (.+?)[ \t]*$", re.M)
 
 
-class PortfolioError(Exception):
-    """Eine Projektdatei ist unvollständig oder falsch aufgebaut."""
+class PortfolioError(ProfileError):
+    """Eine Projektdatei ist unvollständig oder falsch aufgebaut.
+
+    Gehört zur Fehlerfamilie von profil.ProfileError, damit Aufrufer von
+    fakten.korpus() und fakten.verbotene_formulierungen() nur eine
+    Ausnahme fangen müssen."""
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,17 @@ def _wahrheitswert(kopf: dict, key: str) -> bool:
     return wert
 
 
+def _auswahl(kopf: dict, key: str, erlaubt: tuple[str, ...]) -> str:
+    # Gross-/Kleinschreibung ist egal ("Prototyp"), gespeichert wird die
+    # kanonische Kleinschreibung.
+    roh = str(kopf[key])
+    wert = roh.strip().casefold()
+    moegliche = (*erlaubt, OFFEN)
+    if wert not in moegliche:
+        raise PortfolioError(f"{key} unbekannt: {roh} — erlaubt: {', '.join(moegliche)}")
+    return wert
+
+
 def _abschnitte(text: str) -> dict[str, str]:
     teile = _ABSCHNITT.split(text)
     # teile = [vorspann, titel1, inhalt1, titel2, inhalt2, ...]
@@ -82,7 +99,7 @@ def _abschnitte(text: str) -> dict[str, str]:
 
 
 def aus_text(text: str) -> Projekt:
-    text = text.replace("\r\n", "\n").removeprefix("﻿")
+    text = text.replace("\r\n", "\n").removeprefix("\ufeff")
     treffer = _KOPF.match(text)
     if not treffer:
         raise PortfolioError("YAML-Kopf zwischen zwei '---'-Zeilen fehlt")
@@ -95,11 +112,8 @@ def aus_text(text: str) -> Projekt:
     for key in _PFLICHT_KOPF:
         if key not in kopf:
             raise PortfolioError(f"Feld fehlt: {key}")
-    rolle, status = str(kopf["rolle"]), str(kopf["status"])
-    if rolle not in (*ROLLEN, OFFEN):
-        raise PortfolioError(f"rolle unbekannt: {rolle}")
-    if status not in (*STATUS, OFFEN):
-        raise PortfolioError(f"status unbekannt: {status}")
+    rolle = _auswahl(kopf, "rolle", ROLLEN)
+    status = _auswahl(kopf, "status", STATUS)
     abschnitte = _abschnitte(treffer.group(2))
     projekt = Projekt(
         slug=_text(kopf, "slug"),

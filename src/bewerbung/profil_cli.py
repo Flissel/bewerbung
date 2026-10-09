@@ -11,6 +11,17 @@ from bewerbung import cv_export, docx_text, portfolio, portfolio_import, profil,
 from bewerbung.portfolio import PortfolioError
 
 
+def _repo_wurzel() -> Path:
+    # Erst zur Laufzeit importieren: cli importiert dieses Modul.
+    from bewerbung import cli
+
+    return Path(cli.ROOT).resolve()
+
+
+def _im_repo(pfad: str) -> bool:
+    return Path(pfad).resolve().is_relative_to(_repo_wurzel())
+
+
 def registriere(subparsers: argparse._SubParsersAction, *, profil_dir: Path) -> None:
     imp = subparsers.add_parser(
         "portfolio-import", help="Entwürfe für profil/portfolio/ aus dem Portfolio-Dossier anlegen"
@@ -83,6 +94,15 @@ def ausfuehren(args: argparse.Namespace) -> int | None:
                 return 1
             erkennung, neu = eintrag.split("=", 1)
             paare.append((erkennung, neu))
+        for option, pfad in (("--sicherung", args.sicherung), ("--pdf", args.pdf)):
+            # Vor jedem Schreiben: Sicherung und PDF enthalten persönliche Daten.
+            if pfad and _im_repo(pfad):
+                print(
+                    f"lebenslauf-absatz: {option} {pfad} liegt im Repo — "
+                    "Sicherungen und PDFs mit persönlichen Daten gehören außerhalb",
+                    file=sys.stderr,
+                )
+                return 1
         docx = Path(args.docx)
         try:
             docx_text.ersetze_in_docx(docx, paare, sicherung=Path(args.sicherung))
@@ -99,9 +119,10 @@ def ausfuehren(args: argparse.Namespace) -> int | None:
         if args.pdf:
             try:
                 render.docx_to_pdf(docx, Path(args.pdf))
-            except render.RenderError as exc:
+            except Exception as exc:  # RenderError, Timeout, OSError, pypdf: die docx ist schon geändert
                 print(
-                    f"lebenslauf-absatz: PDF: {exc} (die docx ist bereits geändert, Sicherung: {args.sicherung})",
+                    f"lebenslauf-absatz: PDF: {str(exc) or type(exc).__name__}"
+                    f" (die docx ist bereits geändert, Sicherung: {args.sicherung})",
                     file=sys.stderr,
                 )
                 return 1

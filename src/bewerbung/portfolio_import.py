@@ -119,7 +119,7 @@ def _primaer(p: dict, quelle: str) -> Projekt:
     belege: list[str] = []
     nicht_oeffentlich: list[str] = []
     for link in _objekte(p.get("links"), "links"):
-        if link.get("public"):
+        if link.get("public") is True:
             label = _text(link.get("label"), "links.label")
             belege.append(_url(link.get("url"), f"öffentlicher Link '{label}'"))
         elif _gueltige_url(link.get("url")):
@@ -145,7 +145,7 @@ def _primaer(p: dict, quelle: str) -> Projekt:
 def _sekundaer(s: dict, quelle: str) -> Projekt:
     name = _text(s.get("name"), "name")
     metriken = _metriken(s.get("metrics"))
-    belege = [_url(s.get("url"), "öffentliches Projekt")] if s.get("public") else []
+    belege = [_url(s.get("url"), "öffentliches Projekt")] if s.get("public") is True else []
     return _entwurf(
         slug=_slug(name), name=name, quelle=quelle,
         ergebnis=_messwerte(metriken), belege=belege,

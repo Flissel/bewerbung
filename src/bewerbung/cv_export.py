@@ -22,8 +22,16 @@ class CvExportError(Exception):
     """Aus dem Profil lässt sich kein vollständiges cv.md erzeugen."""
 
 
+def _eintrag(wert: object, pfad: str) -> dict:
+    # Ein Listeneintrag wie "sprachen: [Deutsch]" ist Text statt Felder und
+    # würde sonst mit einem AttributeError (Traceback) abbrechen.
+    if not isinstance(wert, dict):
+        raise CvExportError(f"{pfad} muss ein Eintrag mit Feldern sein")
+    return wert
+
+
 def _pflicht(eintrag: dict, key: str, pfad: str) -> str:
-    wert = eintrag.get(key)
+    wert = _eintrag(eintrag, pfad).get(key)
     if not wert:
         raise CvExportError(f"{pfad}.{key} fehlt")
     return str(wert)
@@ -82,18 +90,21 @@ def _projekte(projekte: list[Projekt]) -> list[str]:
 
 def _berufserfahrung(master: dict) -> list[str]:
     zeilen = ["## Berufserfahrung", ""]
-    for i, s in enumerate(master.get("stationen", [])):
+    for i, eintrag in enumerate(master.get("stationen", [])):
         pfad = f"stationen[{i}]"
+        s = _eintrag(eintrag, pfad)
         ort = f" — {s['ort']}" if s.get("ort") else ""
         zeilen.append(f"### {_pflicht(s, 'firma', pfad)}{ort}")
         zeilen.append(f"**{_pflicht(s, 'rolle', pfad)}** · {_zeitraum(_pflicht(s, 'von', pfad), s.get('bis'))}")
         zeilen.append("")
         zeilen += [f"- {a}" for a in s.get("aufgaben") or []]
         zeilen.append("")
-    for i, t in enumerate(master.get("weitere_taetigkeiten") or []):
+    for i, eintrag in enumerate(master.get("weitere_taetigkeiten") or []):
+        pfad = f"weitere_taetigkeiten[{i}]"
+        t = _eintrag(eintrag, pfad)
         if t.get("im_lebenslauf") is False:
             continue
-        zeilen.append(f"### {_pflicht(t, 'rolle', f'weitere_taetigkeiten[{i}]')}")
+        zeilen.append(f"### {_pflicht(t, 'rolle', pfad)}")
         details = "; ".join(str(t[k]) for k in ("art", "orte", "dauer_je_einsatz") if t.get(k))
         if details:
             zeilen.append(f"*{details}*")
@@ -103,8 +114,9 @@ def _berufserfahrung(master: dict) -> list[str]:
 
 def _ausbildung(master: dict) -> list[str]:
     zeilen = ["## Ausbildung", ""]
-    for i, a in enumerate(master.get("ausbildung", [])):
+    for i, eintrag in enumerate(master.get("ausbildung", [])):
         pfad = f"ausbildung[{i}]"
+        a = _eintrag(eintrag, pfad)
         teile = [f"**{_pflicht(a, 'titel', pfad)}** — {_pflicht(a, 'institution', pfad)}",
                  _zeitraum(a.get("von"), a.get("bis")),
                  a.get("abschluss") or "ohne Abschluss"]
@@ -118,8 +130,9 @@ def _ausbildung(master: dict) -> list[str]:
 
 def _sprachen(master: dict) -> list[str]:
     zeilen = []
-    for i, s in enumerate(master.get("sprachen", [])):
+    for i, eintrag in enumerate(master.get("sprachen", [])):
         pfad = f"sprachen[{i}]"
+        s = _eintrag(eintrag, pfad)
         zeilen.append(f"- {_pflicht(s, 'sprache', pfad)}: {_pflicht(s, 'niveau', pfad)}")
     return zeilen
 

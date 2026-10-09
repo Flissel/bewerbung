@@ -130,12 +130,12 @@ def test_steuerzeichen_im_kopf_ergibt_portfolio_error():
 
 
 def test_bom_wird_im_text_ignoriert():
-    assert aus_text("﻿" + BESTAETIGT).slug == "la_fungus_search"
+    assert aus_text("\ufeff" + BESTAETIGT).slug == "la_fungus_search"
 
 
 def test_bom_in_der_datei_wird_gelesen(tmp_path: Path):
     datei = tmp_path / "x.md"
-    datei.write_text("﻿" + BESTAETIGT, encoding="utf-8")
+    datei.write_text("\ufeff" + BESTAETIGT, encoding="utf-8")
     assert lies_projekt(datei).name == "la_fungus_search"
 
 
@@ -172,3 +172,37 @@ def test_leerer_slug_wird_abgelehnt():
 def test_leerer_name_wird_abgelehnt():
     with pytest.raises(PortfolioError, match="name"):
         aus_text(BESTAETIGT.replace("name: la_fungus_search", "name: "))
+
+
+# --- Gesamt-Review M1 ------------------------------------------------------
+
+
+@pytest.mark.parametrize("schreibweise", ["Prototyp", "PROTOTYP", " prototyp "])
+def test_status_wird_ohne_beachtung_der_gross_kleinschreibung_gelesen(schreibweise: str):
+    p = aus_text(BESTAETIGT.replace("status: prototyp", f'status: "{schreibweise}"'))
+    assert p.status == "prototyp"
+
+
+@pytest.mark.parametrize("schreibweise", ["Allein", "TEAM"])
+def test_rolle_wird_ohne_beachtung_der_gross_kleinschreibung_gelesen(schreibweise: str):
+    p = aus_text(BESTAETIGT.replace("rolle: allein", f"rolle: {schreibweise}"))
+    assert p.rolle == schreibweise.casefold()
+
+
+def test_offen_in_anderer_schreibweise_gilt_als_offen():
+    text = BESTAETIGT.replace("bestaetigt: true", "bestaetigt: false").replace("rolle: allein", "rolle: Offen")
+    assert aus_text(text).rolle == "offen"
+    with pytest.raises(PortfolioError, match="offen"):
+        aus_text(BESTAETIGT.replace("rolle: allein", "rolle: Offen"))
+
+
+def test_unbekannter_status_nennt_die_erlaubten_werte():
+    with pytest.raises(PortfolioError) as info:
+        aus_text(BESTAETIGT.replace("status: prototyp", "status: live"))
+    assert str(info.value) == "status unbekannt: live — erlaubt: produktiv, prototyp, abgebrochen, offen"
+
+
+def test_unbekannte_rolle_nennt_die_erlaubten_werte():
+    with pytest.raises(PortfolioError) as info:
+        aus_text(BESTAETIGT.replace("rolle: allein", "rolle: chef"))
+    assert str(info.value) == "rolle unbekannt: chef — erlaubt: allein, team, angeleitet, offen"

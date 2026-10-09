@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from bewerbung import profil as schema
-from bewerbung.verify import uncovered
+from bewerbung.verify import extract_claims, uncovered
 
 MINIMAL = {
     "kontakt": {
@@ -193,3 +193,33 @@ def test_load_accepts_a_utf8_bom(tmp_path: Path) -> None:
     path = tmp_path / "master.yaml"
     path.write_bytes(b"\xef\xbb\xbf" + yaml.safe_dump(MINIMAL, allow_unicode=True).encode("utf-8"))
     assert schema.load(path)["kontakt"]["name"] == "Felix Baumann"
+
+
+# --- Gesamt-Review M1: Korpus deckt Zahlen so, wie die Pruefung sie extrahiert ----
+
+
+def test_korpus_enthaelt_jede_behauptung_die_die_pruefung_aus_demselben_text_zieht():
+    text = "1,234 Nutzer, geprüft 2026-08-05, 12:34"
+    korpus = schema.korpus_aus_werten([text])
+    behauptungen = {claim.text.casefold() for claim in extract_claims(text)}
+    assert {"1,234", "2026", "08", "05", "12", "34"} <= behauptungen
+    assert behauptungen <= korpus
+
+
+def test_korpus_deckt_dezimalzahl_und_datum_gegen_die_pruefung():
+    text = "Latenz 3,5 ms seit 05.08.2026, Version 2.1"
+    korpus = schema.korpus_aus_werten([text])
+    assert uncovered(text, korpus, set()) == []
+
+
+def test_korpus_behaelt_alle_bisherigen_token():
+    korpus = schema.korpus_aus_werten(["FAISS, BM25 (2025)"])
+    assert korpus >= {"faiss, bm25 (2025)", "faiss", "bm25", "2025"}
+
+
+def test_zusaetzliche_behauptungen_oeffnen_kein_loch_fuer_kontaktzahlen():
+    """Kontaktfelder werden vor dem Zerlegen entfernt - also kommen auch ihre
+    Zahlen nicht ueber die Claim-Extraktion in den Korpus."""
+    korpus = schema.fact_corpus(MINIMAL)
+    assert "1" not in korpus and "80331" not in korpus and "0000" not in korpus
+    assert [f.text for f in uncovered("Ich habe 1 Jahr Erfahrung mit Python.", korpus, set())] == ["1"]

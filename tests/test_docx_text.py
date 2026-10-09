@@ -1,10 +1,12 @@
+import subprocess
 import zipfile
 from pathlib import Path
 
 import pytest
 from docx import Document
+from pypdf.errors import PdfReadError
 
-from bewerbung import cli, render
+from bewerbung import cli, docx_text, render
 from bewerbung.docx_text import DocxTextError, ersetze_absatz, ersetze_in_docx
 
 
@@ -166,3 +168,122 @@ def test_cli_leerer_erkennungstext_endet_mit_exit_1_und_docx_bleibt(
     assert "Erkennungstext ist leer" in capsys.readouterr().err
     assert datei.read_bytes() == vorher
     assert not (tmp_path / "s.docx").exists()
+
+
+# --- Gesamt-Review M1 ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        subprocess.TimeoutExpired("winword", 120),
+        OSError("von Word gesperrt"),
+        PdfReadError("PDF kaputt"),
+    ],
+    ids=["timeout", "oserror", "pypdf"],
+)
+def test_cli_jeder_fehler_beim_pdf_endet_mit_exit_1_und_nennt_die_sicherung(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str], fehler: Exception
+):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    sicherung = tmp_path / "s.docx"
+
+    def scheitert(_docx_pfad, _pdf_pfad):
+        raise fehler
+
+    monkeypatch.setattr(render, "docx_to_pdf", scheitert)
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", "Agenten-Definitionen=42 Agenten",
+            "--sicherung", str(sicherung), "--pdf", str(tmp_path / "cv.pdf")]
+    assert cli.main(args) == 1
+    assert _texte(datei) == ["42 Agenten"]
+    err = capsys.readouterr().err
+    assert "lebenslauf-absatz: PDF:" in err
+    assert "bereits geändert" in err
+    assert str(sicherung) in err
+
+
+def _darf_nicht_laufen(*_args, **_kwargs):
+    raise AssertionError("Die Ablehnung muss vor jedem Schreiben und Rendern kommen")
+
+
+@pytest.fixture
+def repo_wurzel(tmp_path: Path, monkeypatch) -> Path:
+    wurzel = tmp_path / "repo"
+    wurzel.mkdir()
+    monkeypatch.setattr(cli, "ROOT", wurzel)
+    return wurzel
+
+
+@pytest.fixture
+def ohne_schreiben(monkeypatch) -> None:
+    monkeypatch.setattr(docx_text, "ersetze_in_docx", _darf_nicht_laufen)
+    monkeypatch.setattr(render, "docx_to_pdf", _darf_nicht_laufen)
+
+
+def test_cli_sicherung_im_repo_wird_abgelehnt(
+    tmp_path: Path, repo_wurzel: Path, ohne_schreiben: None, capsys: pytest.CaptureFixture[str]
+):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    vorher = datei.read_bytes()
+    ziel = repo_wurzel / "state" / "s.docx"
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", "Agenten-Definitionen=42 Agenten",
+            "--sicherung", str(ziel)]
+    assert cli.main(args) == 1
+    err = capsys.readouterr().err
+    assert "lebenslauf-absatz:" in err and "liegt im Repo" in err and str(ziel) in err
+    assert datei.read_bytes() == vorher
+    assert not ziel.exists() and not ziel.parent.exists()
+
+
+def test_cli_pdf_im_repo_wird_abgelehnt_bevor_die_docx_angefasst_wird(
+    tmp_path: Path, repo_wurzel: Path, ohne_schreiben: None, capsys: pytest.CaptureFixture[str]
+):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    vorher = datei.read_bytes()
+    sicherung = tmp_path / "aussen" / "s.docx"
+    ziel = repo_wurzel / "cv.pdf"
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", "Agenten-Definitionen=42 Agenten",
+            "--sicherung", str(sicherung), "--pdf", str(ziel)]
+    assert cli.main(args) == 1
+    err = capsys.readouterr().err
+    assert "liegt im Repo" in err and str(ziel) in err
+    assert datei.read_bytes() == vorher
+    assert not sicherung.exists() and not ziel.exists()
+
+
+def test_cli_pfad_mit_punkt_punkt_im_repo_wird_aufgeloest_und_abgelehnt(
+    tmp_path: Path, repo_wurzel: Path, ohne_schreiben: None, capsys: pytest.CaptureFixture[str]
+):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    schleich = repo_wurzel / "unter" / ".." / "s.docx"
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", "Agenten-Definitionen=42 Agenten",
+            "--sicherung", str(schleich)]
+    assert cli.main(args) == 1
+    assert "liegt im Repo" in capsys.readouterr().err
+
+
+def test_cli_ordner_mit_aehnlichem_namen_neben_dem_repo_ist_erlaubt(
+    tmp_path: Path, monkeypatch, repo_wurzel: Path
+):
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    nachbar = tmp_path / "repo-extern"
+    gerendert = []
+    monkeypatch.setattr(render, "docx_to_pdf", lambda d, p: gerendert.append(p) or p)
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", "Agenten-Definitionen=42 Agenten",
+            "--sicherung", str(nachbar / "s.docx"), "--pdf", str(nachbar / "cv.pdf")]
+    assert cli.main(args) == 0
+    assert _texte(datei) == ["42 Agenten"]
+    assert (nachbar / "s.docx").exists() and gerendert == [nachbar / "cv.pdf"]
+
+
+def test_cli_nimmt_die_echte_repo_wurzel_wenn_nichts_umgebogen_ist(
+    tmp_path: Path, ohne_schreiben: None, capsys: pytest.CaptureFixture[str]
+):
+    # Schutz: scheitert die Ablehnung, bricht der Attrappen-Aufruf ab, bevor etwas ins Repo geschrieben wird.
+    datei = _docx(tmp_path / "cv.docx", [["136 Agenten-Definitionen"]])
+    ziel = Path(cli.ROOT) / "nie-geschrieben" / "s.docx"
+    args = ["lebenslauf-absatz", str(datei), "--ersetze", "Agenten-Definitionen=42 Agenten",
+            "--sicherung", str(ziel)]
+    assert cli.main(args) == 1
+    assert "liegt im Repo" in capsys.readouterr().err
+    assert not ziel.parent.exists()

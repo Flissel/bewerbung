@@ -1,4 +1,5 @@
 import copy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -198,3 +199,52 @@ def test_cli_pruefen_nicht_lesbare_cv_weicht_ab(tmp_path: Path, capsys: pytest.C
     args = ["cv-export", "--profil", str(profil_dir), "--ziel", str(ziel), "--pruefen"]
     assert cli.main(args) == 1
     assert "weicht" in capsys.readouterr().out
+
+
+# --- Gesamt-Review M1 ----------------------------------------------------
+
+
+def test_bestaetigt_ohne_freigabe_fuers_anschreiben_wird_nicht_gezeigt():
+    nur_bestaetigt = replace(PROJEKT, slug="nur_bestaetigt", name="NurBestaetigt", darf_ins_anschreiben=False)
+    assert "NurBestaetigt" not in cv_markdown(MASTER, [PROJEKT, nur_bestaetigt])
+    with pytest.raises(CvExportError, match="bestätigten Projekte"):
+        cv_markdown(MASTER, [nur_bestaetigt])
+
+
+def test_freigabe_ohne_bestaetigung_wird_nicht_gezeigt():
+    # Der Reader lässt bestaetigt: false + darf_ins_anschreiben: true zu — gezeigt wird es nie.
+    nur_freigabe = replace(ENTWURF, slug="nur_freigabe", name="NurFreigabe", darf_ins_anschreiben=True)
+    assert nur_freigabe.bestaetigt is False and nur_freigabe.darf_ins_anschreiben is True
+    assert "NurFreigabe" not in cv_markdown(MASTER, [PROJEKT, nur_freigabe])
+    with pytest.raises(CvExportError, match="bestätigten Projekte"):
+        cv_markdown(MASTER, [nur_freigabe])
+
+
+def test_cli_ohne_bestaetigte_projekte_endet_mit_exit_1_und_legt_keine_datei_an(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    profil_dir = _profil_ordner(tmp_path)
+    (profil_dir / "portfolio" / "la_fungus_search.md").write_text(zu_text(ENTWURF), encoding="utf-8")
+    ziel = tmp_path / "cv.md"
+    assert cli.main(["cv-export", "--profil", str(profil_dir), "--ziel", str(ziel)]) == 1
+    assert "bestätigten Projekte" in capsys.readouterr().err
+    assert not ziel.exists()
+
+
+@pytest.mark.parametrize(
+    ("liste", "index", "eintrag"),
+    [
+        ("sprachen", 0, "Deutsch"),
+        ("weitere_taetigkeiten", 0, "Windsurflehrer"),
+        ("weitere_taetigkeiten", 1, "Festanstellung"),
+        ("ausbildung", 0, "x"),
+        ("stationen", 0, "x"),
+        ("sprachen", 0, None),
+    ],
+)
+def test_listeneintrag_ohne_felder_nennt_den_pfad(liste: str, index: int, eintrag: object):
+    master = copy.deepcopy(MASTER)
+    master[liste][index] = eintrag
+    with pytest.raises(CvExportError) as info:
+        cv_markdown(master, [PROJEKT])
+    assert str(info.value) == f"{liste}[{index}] muss ein Eintrag mit Feldern sein"

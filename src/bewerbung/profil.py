@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from bewerbung.verify import extract_claims
+
 REQUIRED_TOP = ["kontakt", "ausbildung", "stationen", "projekte", "skills", "sprachen", "zeugnisse", "stimme"]
 REQUIRED_CONTACT = ["name", "email", "telefon", "adresse", "geburtsdatum"]
 _YEAR = re.compile(r"\b(19|20)\d{2}\b")
@@ -61,8 +63,14 @@ _CONTACT_EXCLUDED_FROM_CORPUS = {"adresse", "telefon", "geburtsdatum", "email"}
 
 def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
     """Zerlegt Werte in den Korpus der Beleg-Prüfung: ganzer Wert,
-    einzelne Wörter (ohne Satzzeichen am Rand) und Jahreszahlen, alles
-    kleingeschrieben."""
+    einzelne Wörter (ohne Satzzeichen am Rand), Jahreszahlen und jede
+    Behauptung, die verify.extract_claims aus dem Wert zieht, alles
+    kleingeschrieben.
+
+    Das Letzte deckt Zahlen so, wie die Prüfung sie liest: "1,234" und
+    "12:34" zerfallen beim Wörter-Zerlegen in "1", "234", "12", "34", die
+    Prüfung fragt aber nach "1,234". Ohne diese Behauptungen im Korpus
+    meldete sie eine belegte Zahl als unbelegt."""
     corpus: set[str] = set()
     for raw in werte:
         text = str(raw).strip()
@@ -74,6 +82,8 @@ def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
                 corpus.add(token.strip(".:-").casefold())
         for match in _YEAR.finditer(text):
             corpus.add(match.group(0))
+        for claim in extract_claims(text):
+            corpus.add(claim.text.casefold())
     return corpus
 
 

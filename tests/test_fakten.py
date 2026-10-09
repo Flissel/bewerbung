@@ -120,3 +120,30 @@ def test_nicht_utf8_datei_nennt_den_namen(tmp_path: Path):
     (ordner / "stil" / "verbotene_formulierungen.txt").write_bytes("Gr\xfc\xdfe\n".encode("cp1252"))
     with pytest.raises(PortfolioError, match="verbotene_formulierungen.txt"):
         fakten.verbotene_formulierungen(ordner)
+
+
+# --- Gesamt-Review M1: eine Fehlerfamilie --------------------------------
+
+
+def test_portfolio_error_gehoert_zur_profil_fehlerfamilie():
+    assert issubclass(PortfolioError, profil.ProfileError)
+
+
+def test_kaputte_projektdatei_im_korpus_ist_ein_profile_error(tmp_path: Path):
+    ordner = _profil(tmp_path, "kaputt, kein YAML-Kopf")
+    with pytest.raises(profil.ProfileError, match="p.md"):
+        fakten.korpus(ordner)
+
+
+def test_kaputte_projektdatei_bei_den_verbotenen_formulierungen_ist_ein_profile_error(tmp_path: Path):
+    ordner = _profil(tmp_path, "kaputt, kein YAML-Kopf")
+    with pytest.raises(profil.ProfileError, match="p.md"):
+        fakten.verbotene_formulierungen(ordner)
+
+
+def test_nicht_utf8_formulierungsdatei_ist_ein_profile_error(tmp_path: Path):
+    ordner = _profil(tmp_path, PROJEKT)
+    (ordner / "stil").mkdir()
+    (ordner / "stil" / "verbotene_formulierungen.txt").write_bytes("Gr\xfc\xdfe\n".encode("cp1252"))
+    with pytest.raises(profil.ProfileError, match="verbotene_formulierungen.txt"):
+        fakten.verbotene_formulierungen(ordner)

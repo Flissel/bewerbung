@@ -176,3 +176,22 @@ def test_cli_portfolio_import_fehlende_datei_gibt_fehler_und_1(tmp_path: Path, c
     ])
     assert code == 1
     assert "FEHLER portfolio-import" in capsys.readouterr().err
+
+
+# --- Gesamt-Review M1 ------------------------------------------------------
+
+
+def test_nur_echtes_true_macht_einen_link_oeffentlich():
+    daten = copy.deepcopy(DOSSIER)
+    daten["projects"][0]["links"][0]["public"] = "false"   # Text ist kein Wahrheitswert
+    p = projekte_aus_dossier(daten, stand="2026-10-09")[0]
+    assert p.belege == ()
+    assert "vibemind-os" in p.abschnitte["Nicht öffentliche Links (nicht verlinken)"]
+
+
+@pytest.mark.parametrize("wert", ["false", "true", "ja", 1])
+def test_nur_echtes_true_macht_ein_sekundaeres_projekt_oeffentlich(wert):
+    daten = copy.deepcopy(DOSSIER)
+    daten["secondary_projects"][0]["public"] = wert
+    p = projekte_aus_dossier(daten, stand="2026-10-09")[1]
+    assert p.belege == ()
