@@ -10,6 +10,7 @@ import httpx
 import yaml
 
 from . import profil
+from . import profil_cli
 from .filter import split
 from .formular import felder_fuer
 from .portal.auftrag import schnuere_auftrag
@@ -391,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     zentrale_start.add_argument("--host", default="127.0.0.1")
     zentrale_start.add_argument("--port", type=int, default=8765)
 
+    profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
         return cmd_fetch()
@@ -406,6 +408,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_zentrale_init(args)
     if args.command == "zentrale-start":
         return cmd_zentrale_start(args)
+    ergebnis = profil_cli.ausfuehren(args)
+    if ergebnis is not None:
+        return ergebnis
     return 2
 
 
