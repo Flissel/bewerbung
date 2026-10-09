@@ -908,6 +908,14 @@ def test_verbotene_formulierungen_aus_datei_und_projekten(tmp_path: Path):
     assert fakten.verbotene_formulierungen(ordner) == ("Bachelor", "in Produktion")
 
 
+def test_leerzeichen_in_formulierungen_bleiben_erhalten(tmp_path: Path):
+    # " CTO" mit Leerzeichen trifft nicht "Vector"; "BSc " nicht "BScience".
+    ordner = _profil(tmp_path, PROJEKT.replace('verbotene_formulierungen: ["in Produktion"]', "verbotene_formulierungen: []"))
+    (ordner / "stil").mkdir()
+    (ordner / "stil" / "verbotene_formulierungen.txt").write_text(" CTO\r\nBSc \n", encoding="utf-8")
+    assert fakten.verbotene_formulierungen(ordner) == (" CTO", "BSc ")
+
+
 def test_verbotene_formulierungen_ohne_datei(tmp_path: Path):
     assert fakten.verbotene_formulierungen(_profil(tmp_path, PROJEKT)) == ("in Produktion",)
 ```
@@ -991,13 +999,16 @@ def korpus(profil_dir: Path) -> set[str]:
 def verbotene_formulierungen(profil_dir: Path) -> tuple[str, ...]:
     """Kurze Formulierungen, die nie im Anschreiben stehen dürfen.
     stil/verbotene_formulierungen.txt (eine je Zeile, '#' = Kommentar)
-    plus verbotene_formulierungen aller Projekte, auch unbestätigter."""
+    plus verbotene_formulierungen aller Projekte, auch unbestätigter.
+
+    Leerzeichen am Rand gehören zur Formulierung und bleiben erhalten:
+    " CTO" soll "Vector" nicht treffen, "BSc " nicht "BScience"."""
     alle: list[str] = []
     datei = profil_dir / "stil" / "verbotene_formulierungen.txt"
     if datei.exists():
         for zeile in datei.read_text(encoding="utf-8").splitlines():
             if zeile.strip() and not zeile.lstrip().startswith("#"):
-                alle.append(zeile.strip())
+                alle.append(zeile)
     for p in portfolio.lade_portfolio(profil_dir / "portfolio"):
         alle += p.verbotene_formulierungen
     return tuple(dict.fromkeys(alle))
@@ -1593,8 +1604,8 @@ Run: `mkdir -p profil/stil && cp "C:/Users/User/Desktop/Bewerbung/2026-09-30_The
 
 `profil/stil/verbotene_formulierungen.txt` aus career-ops übernehmen:
 
-Run: `node -e "const c=require('C:/Users/User/career-ops/config/cv-facts.json'); console.log('# übernommen aus career-ops config/cv-facts.json forbidden_phrases, 2026-10-09'); for (const f of c.forbidden_phrases) console.log(f.trim())" > profil/stil/verbotene_formulierungen.txt`
-Expected: 23 Zeilen (1 Kommentar + 22 Formulierungen), darunter `Bachelor`, `150+`, `CTO`.
+Run: `node -e "const c=require('C:/Users/User/career-ops/config/cv-facts.json'); console.log('# übernommen aus career-ops config/cv-facts.json forbidden_phrases, 2026-10-09 — Leerzeichen am Rand sind Absicht'); for (const f of c.forbidden_phrases) console.log(f)" > profil/stil/verbotene_formulierungen.txt`
+Expected: 23 Zeilen (1 Kommentar + 22 Formulierungen), darunter `Bachelor`, `150+`, ` CTO` (mit führendem Leerzeichen) und `BSc ` (mit Leerzeichen am Ende) — Leerzeichen nicht entfernen.
 
 `profil/stil/regeln.md`:
 
@@ -1772,7 +1783,7 @@ Expected: die freigegebenen Projekte mit `True, True`, keine Fehlermeldung.
 
 - [ ] **Step 4: Verbotene Formulierungen nach Antwort 2 und 8 anpassen**
 
-In `profil/stil/verbotene_formulierungen.txt` UND `C:\Users\User\career-ops\config\cv-facts.json` (`forbidden_phrases`) dieselbe Änderung: bei 2(b) `CTO` und `Chief Technology Officer` entfernen; bei 8(a) `seit 2021` ergänzen; die alten Zählformen aus Antwort 1 ergänzen, die nicht mehr gelten sollen (z. B. `136 Agenten`).
+In `profil/stil/verbotene_formulierungen.txt` UND `C:\Users\User\career-ops\config\cv-facts.json` (`forbidden_phrases`) dieselbe Änderung: bei 2(b) ` CTO` (mit Leerzeichen) und `Chief Technology Officer` entfernen; bei 8(a) `seit 2021` ergänzen; die alten Zählformen aus Antwort 1 ergänzen, die nicht mehr gelten sollen (z. B. `136 Agenten`).
 
 Run: `node -e "JSON.parse(require('fs').readFileSync('C:/Users/User/career-ops/config/cv-facts.json','utf8')); console.log('cv-facts.json gültig')"`
 Expected: `cv-facts.json gültig`
