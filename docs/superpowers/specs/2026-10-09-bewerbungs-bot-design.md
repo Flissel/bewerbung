@@ -181,7 +181,10 @@ Sendet nur Bewerbungen im Zustand mit gültiger Absende-Freigabe, prüft Fassung
 und Hash unmittelbar vor dem Versand erneut (`_send_approve`).
 
 - **E-Mail:** SMTP über Gmail mit App-Passwort, vom Nutzer selbst eingetragen.
-  Gesendete Mail liegt danach im Gmail-Ordner „Gesendet".
+  Gesendete Mail liegt danach im Gmail-Ordner „Gesendet". Gebaut nach dem
+  Muster von `sales-claw/sales-mcp/mail_dispatch.py` (nur TLS, Passwort nie in
+  argv oder Logs, Antworttexte des Servers gefiltert), erweitert um Anhänge.
+  Fehlt ein Anhang, wird nicht ohne ihn gesendet.
 - **Portal:** der Worker aus `2026-08-05-openclaw-portale-design.md` §5.2–5.5
   (aufloesen, formular_lesen, zuordnen, fuellen, beleg, absenden), Playwright
   mit dauerhaftem Profil, Portal-Anmeldung durch den Nutzer per noVNC (nur
@@ -346,14 +349,32 @@ auskommen.
 - Freiberufliche Projektbörsen als Quelle.
 - Plattformen mit Bot-Schutz oder Scraping-Verbot (LinkedIn, StepStone, Indeed).
 
-## 15. Offene Punkte
+## 15. Entschieden beim Gegenlesen (2026-10-09)
 
-- **Abo für Dauerbetrieb.** Ein persönliches Abo trägt den Bot nur für die
-  eigene Nutzung (so auch sales-claw). Wird das Kontingent knapp, wäre ein
-  eigener API-Schlüssel mit Ausgabenlimit der Ausweg — Entscheidung beim
-  Nutzer.
-- **LibreOffice-Layout.** Weicht es sichtbar von Word ab, muss die
-  Anschreiben-Vorlage für LibreOffice angepasst werden.
-- **Zustellweg der Freigabe-Nachricht bis VibeMind steht.** Vorschlag: Link in
-  der Web-UI plus Benachrichtigung über den VibeMind-Notify-Weg; zu klären in
-  Meilenstein 3.
+- **Abo für Dauerbetrieb:** bleibt. Kein API-Schlüssel; die Tagesgrenzen
+  schützen das Kontingent.
+- **LibreOffice statt Word:** in Ordnung. Weicht das Layout sichtbar ab, wird
+  die Anschreiben-Vorlage für LibreOffice angepasst (Test in §10).
+- **Freigabe aufs Handy — wie sales-claw, aber eigenes System.** Der Nutzer
+  schlug einen Freigabe-Platz in sales-claw vor. Dagegen sprachen zwei Befunde
+  aus `sales-claw/.env.example`: `sales-mail` versendet nur reinen Text, ein
+  Entwurf mit Unterlage wird absichtlich als fehlgeschlagen gebucht; und das
+  angebundene Postfach ist ein Geschäftspostfach (Namecheap/GMX) für den
+  Echtbetrieb bei MH Consulting — Bewerbungen kämen von dort, Unterlagen lägen
+  in deren System. Entschieden:
+  - Die Web-UI der Zentrale kommt wie die sales-claw-Oberfläche aufs iPhone:
+    Tailscale `serve` auf einem freien Port, nur Tailnet, kein Funnel. Die vier
+    bestehenden `serve`-Einträge des Knotens bleiben unberührt.
+  - Der erprobte Ablauf aus sales-claw (Entwürfe → Freigabe → Versanddienst,
+    nur `approved` wird zugestellt; `sales-mcp/mail_dispatch.py`) wird als
+    Muster **übernommen und kopiert**, nicht mitbenutzt — erweitert um Anhänge
+    und das Gmail-Postfach des Nutzers als Absender.
+  - Optional später: ein Knopf „Bewerbungen" in der sales-claw-Oberfläche, der
+    nur auf die Zentrale verlinkt. Keine Bewerbungsdaten in sales-claw.
+
+## 16. Offene Punkte
+
+- Ob der vorhandene Zustandsautomat den E-Mail-Weg ohne Portal-Zustand abbildet
+  (§7, Meilenstein 3).
+- Port für Tailscale `serve` der Zentrale — beim Einrichten gegen die belegten
+  Ports des Knotens prüfen.
