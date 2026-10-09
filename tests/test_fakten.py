@@ -1,0 +1,99 @@
+from pathlib import Path
+
+import yaml
+
+from bewerbung import fakten, profil
+
+MASTER = {
+    "kontakt": {"name": "Felix Baumann", "email": "beispiel@example.invalid", "telefon": "0000",
+                "adresse": "Musterstr. 5, 80331 München", "geburtsdatum": "1990-01-01"},
+    "ausbildung": [{"titel": "Bioprozessinformatik", "institution": "HSWT", "von": "2020", "bis": "2026-03"}],
+    "stationen": [{"rolle": "Mechatroniker (Ausbildung)", "firma": "BMW", "von": "2013", "bis": "2016"}],
+    "projekte": [{"name": "VibeMind"}],
+    "skills": ["Python"],
+    "sprachen": [{"sprache": "Deutsch", "niveau": "Muttersprache"}],
+    "zeugnisse": [{"titel": "Prüfungszeugnis", "datei": "x.pdf"}],
+    "stimme": "Kurze Sätze.",
+}
+
+PROJEKT = """---
+slug: la_fungus_search
+name: la_fungus_search
+bestaetigt: true
+darf_ins_anschreiben: true
+rolle: allein
+status: prototyp
+technik: [FAISS]
+ergebnis: ["67.077 — Dokumente im Index"]
+belege: []
+verbotene_formulierungen: ["in Produktion"]
+quelle: "Test"
+---
+## Problem
+
+Halluzinationen.
+
+## Was gebaut wurde
+
+Relevanzprüfung.
+
+## Quellen der Messwerte
+
+- `git ls-tree`
+"""
+
+
+def _profil(ordner: Path, projekt_text: str) -> Path:
+    (ordner / "master.yaml").write_text(yaml.safe_dump(MASTER, allow_unicode=True), encoding="utf-8")
+    (ordner / "portfolio").mkdir()
+    (ordner / "portfolio" / "p.md").write_text(projekt_text, encoding="utf-8")
+    return ordner
+
+
+def test_korpus_aus_werten_zerlegt_wie_bisher():
+    assert profil.korpus_aus_werten(["FAISS, BM25 (2025)"]) >= {"faiss, bm25 (2025)", "faiss", "bm25", "2025"}
+
+
+def test_fact_corpus_ist_unveraendert():
+    korpus = profil.fact_corpus(MASTER)
+    assert "bmw" in korpus and "5" not in korpus  # Hausnummer bleibt draussen
+
+
+def test_bestaetigtes_projekt_belegt_seine_zahl(tmp_path: Path):
+    korpus = fakten.korpus(_profil(tmp_path, PROJEKT))
+    assert "67.077" in korpus and "faiss" in korpus and "bmw" in korpus
+
+
+def test_entwurf_belegt_nichts(tmp_path: Path):
+    korpus = fakten.korpus(_profil(tmp_path, PROJEKT.replace("bestaetigt: true", "bestaetigt: false")))
+    assert "67.077" not in korpus
+
+
+def test_projekt_ohne_freigabe_fuers_anschreiben_belegt_nichts(tmp_path: Path):
+    text = PROJEKT.replace("darf_ins_anschreiben: true", "darf_ins_anschreiben: false")
+    assert "67.077" not in fakten.korpus(_profil(tmp_path, text))
+
+
+def test_quellen_abschnitt_fliesst_nicht_ein(tmp_path: Path):
+    assert "ls-tree" not in fakten.korpus(_profil(tmp_path, PROJEKT))
+
+
+def test_verbotene_formulierungen_aus_datei_und_projekten(tmp_path: Path):
+    ordner = _profil(tmp_path, PROJEKT)
+    (ordner / "stil").mkdir()
+    (ordner / "stil" / "verbotene_formulierungen.txt").write_text(
+        "# Kommentar\nBachelor\n\nin Produktion\n", encoding="utf-8"
+    )
+    assert fakten.verbotene_formulierungen(ordner) == ("Bachelor", "in Produktion")
+
+
+def test_leerzeichen_in_formulierungen_bleiben_erhalten(tmp_path: Path):
+    # " CTO" mit Leerzeichen trifft nicht "Vector"; "BSc " nicht "BScience".
+    ordner = _profil(tmp_path, PROJEKT.replace('verbotene_formulierungen: ["in Produktion"]', "verbotene_formulierungen: []"))
+    (ordner / "stil").mkdir()
+    (ordner / "stil" / "verbotene_formulierungen.txt").write_text(" CTO\r\nBSc \n", encoding="utf-8")
+    assert fakten.verbotene_formulierungen(ordner) == (" CTO", "BSc ")
+
+
+def test_verbotene_formulierungen_ohne_datei(tmp_path: Path):
+    assert fakten.verbotene_formulierungen(_profil(tmp_path, PROJEKT)) == ("in Produktion",)

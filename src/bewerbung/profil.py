@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import yaml
@@ -58,6 +59,24 @@ def _walk(value) -> list[str]:
 _CONTACT_EXCLUDED_FROM_CORPUS = {"adresse", "telefon", "geburtsdatum", "email"}
 
 
+def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
+    """Zerlegt Werte in den Korpus der Beleg-Prüfung: ganzer Wert,
+    einzelne Wörter (ohne Satzzeichen am Rand) und Jahreszahlen, alles
+    kleingeschrieben."""
+    corpus: set[str] = set()
+    for raw in werte:
+        text = str(raw).strip()
+        if not text:
+            continue
+        corpus.add(text.casefold())
+        for token in re.split(r"[\s,;/()]+", text):
+            if token:
+                corpus.add(token.strip(".:-").casefold())
+        for match in _YEAR.finditer(text):
+            corpus.add(match.group(0))
+    return corpus
+
+
 def fact_corpus(data: dict) -> set[str]:
     """Alle im Profil belegten Zeichenketten, kleingeschrieben, plus alle
     darin vorkommenden Jahreszahlen. Grundlage der Beleg-Prüfung.
@@ -69,20 +88,7 @@ def fact_corpus(data: dict) -> set[str]:
         for key, value in (data.get("kontakt") or {}).items()
         if key not in _CONTACT_EXCLUDED_FROM_CORPUS
     }
-    filtered = dict(data, kontakt=kontakt)
-
-    corpus: set[str] = set()
-    for raw in _walk(filtered):
-        text = raw.strip()
-        if not text:
-            continue
-        corpus.add(text.casefold())
-        for token in re.split(r"[\s,;/()]+", text):
-            if token:
-                corpus.add(token.strip(".:-").casefold())
-        for match in _YEAR.finditer(text):
-            corpus.add(match.group(0))
-    return corpus
+    return korpus_aus_werten(_walk(dict(data, kontakt=kontakt)))
 
 
 def load_snapshot(path: Path) -> tuple[dict, bytes]:
