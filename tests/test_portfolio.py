@@ -115,3 +115,60 @@ def test_lies_projekt_nennt_den_dateinamen(tmp_path: Path):
     datei.write_text(BESTAETIGT.replace("status: prototyp", "status: live"), encoding="utf-8")
     with pytest.raises(PortfolioError, match=r"x\.md: status"):
         lies_projekt(datei)
+
+
+def test_kaputtes_yaml_im_kopf_nennt_die_datei(tmp_path: Path):
+    datei = tmp_path / "x.md"
+    datei.write_text(BESTAETIGT.replace('quelle: "Portfolio-Dossier, Stand 2026-10-09"', "quelle: Dossier: Stand"), encoding="utf-8")
+    with pytest.raises(PortfolioError, match=r"x\.md: YAML-Kopf nicht lesbar"):
+        lies_projekt(datei)
+
+
+def test_steuerzeichen_im_kopf_ergibt_portfolio_error():
+    with pytest.raises(PortfolioError, match="YAML-Kopf nicht lesbar"):
+        aus_text(BESTAETIGT.replace("Portfolio-Dossier", "Portfolio\x07-Dossier"))
+
+
+def test_bom_wird_im_text_ignoriert():
+    assert aus_text("﻿" + BESTAETIGT).slug == "la_fungus_search"
+
+
+def test_bom_in_der_datei_wird_gelesen(tmp_path: Path):
+    datei = tmp_path / "x.md"
+    datei.write_text("﻿" + BESTAETIGT, encoding="utf-8")
+    assert lies_projekt(datei).name == "la_fungus_search"
+
+
+@pytest.mark.parametrize("kodierung", ["utf-16", "cp1252"])
+def test_nicht_utf8_datei_nennt_die_datei(tmp_path: Path, kodierung: str):
+    datei = tmp_path / "x.md"
+    datei.write_bytes(BESTAETIGT.encode(kodierung))
+    with pytest.raises(PortfolioError, match=r"x\.md: keine UTF-8-Datei.*UTF-8"):
+        lies_projekt(datei)
+
+
+def test_zahl_in_der_liste_wird_abgelehnt():
+    with pytest.raises(PortfolioError, match=r"technik\[1\]"):
+        aus_text(BESTAETIGT.replace("technik: [Python, FAISS, BM25]", "technik: [Python, 3.10]"))
+
+
+def test_zuordnung_in_der_liste_wird_abgelehnt():
+    text = BESTAETIGT.replace('  - "67.077 — Dokumente im Index (geprüft 05.08.2026)"', "  - Latenz: 20 ms")
+    with pytest.raises(PortfolioError, match=r"ergebnis\[0\]"):
+        aus_text(text)
+
+
+def test_leere_quelle_wird_abgelehnt():
+    text = BESTAETIGT.replace('quelle: "Portfolio-Dossier, Stand 2026-10-09"', "quelle:")
+    with pytest.raises(PortfolioError, match="quelle"):
+        aus_text(text)
+
+
+def test_leerer_slug_wird_abgelehnt():
+    with pytest.raises(PortfolioError, match="slug"):
+        aus_text(BESTAETIGT.replace("slug: la_fungus_search", "slug: "))
+
+
+def test_leerer_name_wird_abgelehnt():
+    with pytest.raises(PortfolioError, match="name"):
+        aus_text(BESTAETIGT.replace("name: la_fungus_search", "name: "))

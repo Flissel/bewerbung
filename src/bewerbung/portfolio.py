@@ -47,13 +47,23 @@ class Projekt:
     abschnitte: dict[str, str] = field(default_factory=dict)
 
 
+def _text(kopf: dict, key: str) -> str:
+    wert = kopf[key]
+    if not isinstance(wert, str) or not wert.strip():
+        raise PortfolioError(f"{key} muss ein nicht leerer Text sein")
+    return wert
+
+
 def _liste(kopf: dict, key: str) -> tuple[str, ...]:
     wert = kopf.get(key)
     if wert is None:
         return ()
     if not isinstance(wert, list):
         raise PortfolioError(f"{key} muss eine Liste sein")
-    return tuple(str(v) for v in wert)
+    for i, eintrag in enumerate(wert):
+        if not isinstance(eintrag, str):
+            raise PortfolioError(f"{key}[{i}] muss Text sein — Wert in Anführungszeichen setzen")
+    return tuple(wert)
 
 
 def _wahrheitswert(kopf: dict, key: str) -> bool:
@@ -72,11 +82,14 @@ def _abschnitte(text: str) -> dict[str, str]:
 
 
 def aus_text(text: str) -> Projekt:
-    text = text.replace("\r\n", "\n")
+    text = text.replace("\r\n", "\n").removeprefix("﻿")
     treffer = _KOPF.match(text)
     if not treffer:
         raise PortfolioError("YAML-Kopf zwischen zwei '---'-Zeilen fehlt")
-    kopf = yaml.safe_load(treffer.group(1)) or {}
+    try:
+        kopf = yaml.safe_load(treffer.group(1)) or {}
+    except yaml.YAMLError as exc:
+        raise PortfolioError(f"YAML-Kopf nicht lesbar: {getattr(exc, 'problem', None) or exc}") from exc
     if not isinstance(kopf, dict):
         raise PortfolioError("YAML-Kopf muss eine Zuordnung sein")
     for key in _PFLICHT_KOPF:
@@ -89,8 +102,8 @@ def aus_text(text: str) -> Projekt:
         raise PortfolioError(f"status unbekannt: {status}")
     abschnitte = _abschnitte(treffer.group(2))
     projekt = Projekt(
-        slug=str(kopf["slug"]),
-        name=str(kopf["name"]),
+        slug=_text(kopf, "slug"),
+        name=_text(kopf, "name"),
         bestaetigt=_wahrheitswert(kopf, "bestaetigt"),
         darf_ins_anschreiben=_wahrheitswert(kopf, "darf_ins_anschreiben"),
         rolle=rolle,
@@ -98,7 +111,7 @@ def aus_text(text: str) -> Projekt:
         technik=_liste(kopf, "technik"),
         ergebnis=_liste(kopf, "ergebnis"),
         belege=_liste(kopf, "belege"),
-        quelle=str(kopf["quelle"]),
+        quelle=_text(kopf, "quelle"),
         nicht_behaupten=_liste(kopf, "nicht_behaupten"),
         verbotene_formulierungen=_liste(kopf, "verbotene_formulierungen"),
         abschnitte=abschnitte,
@@ -135,7 +148,11 @@ def zu_text(projekt: Projekt) -> str:
 
 def lies_projekt(pfad: Path) -> Projekt:
     try:
-        return aus_text(pfad.read_text(encoding="utf-8"))
+        text = pfad.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise PortfolioError(f"{pfad.name}: keine UTF-8-Datei — bitte als UTF-8 speichern") from exc
+    try:
+        return aus_text(text)
     except PortfolioError as exc:
         raise PortfolioError(f"{pfad.name}: {exc}") from exc
 
