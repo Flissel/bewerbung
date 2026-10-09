@@ -1,0 +1,154 @@
+"""Portfolio-Projekte als Dateien in profil/portfolio/.
+
+Jede Datei hat einen YAML-Kopf zwischen zwei '---'-Zeilen und darunter
+Abschnitte mit '## Überschrift'. Nur Projekte mit bestaetigt: true UND
+darf_ins_anschreiben: true fliessen in Anschreiben, Faktencheck und cv.md
+(siehe fakten.py, cv_export.py). Entwürfe aus dem Dossier-Import stehen auf
+bestaetigt: false, rolle/status: offen — bestätigen darf nur Felix.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+ROLLEN = ("allein", "team", "angeleitet")
+STATUS = ("produktiv", "prototyp", "abgebrochen")
+OFFEN = "offen"
+PFLICHT_ABSCHNITTE = ("Problem", "Was gebaut wurde")
+_PFLICHT_KOPF = (
+    "slug", "name", "bestaetigt", "darf_ins_anschreiben", "rolle", "status",
+    "technik", "ergebnis", "belege", "quelle",
+)
+_KOPF = re.compile(r"\A---\n(.*?)\n---\n?(.*)\Z", re.S)
+_ABSCHNITT = re.compile(r"^## (.+?)[ \t]*$", re.M)
+
+
+class PortfolioError(Exception):
+    """Eine Projektdatei ist unvollständig oder falsch aufgebaut."""
+
+
+@dataclass(frozen=True)
+class Projekt:
+    slug: str
+    name: str
+    bestaetigt: bool
+    darf_ins_anschreiben: bool
+    rolle: str
+    status: str
+    technik: tuple[str, ...]
+    ergebnis: tuple[str, ...]
+    belege: tuple[str, ...]
+    quelle: str
+    nicht_behaupten: tuple[str, ...] = ()
+    verbotene_formulierungen: tuple[str, ...] = ()
+    abschnitte: dict[str, str] = field(default_factory=dict)
+
+
+def _liste(kopf: dict, key: str) -> tuple[str, ...]:
+    wert = kopf.get(key)
+    if wert is None:
+        return ()
+    if not isinstance(wert, list):
+        raise PortfolioError(f"{key} muss eine Liste sein")
+    return tuple(str(v) for v in wert)
+
+
+def _wahrheitswert(kopf: dict, key: str) -> bool:
+    # Ein String wie "ja" waere in Python wahr — als Bestätigung darf er
+    # trotzdem nicht durchgehen. Nur echtes YAML true/false zählt.
+    wert = kopf[key]
+    if not isinstance(wert, bool):
+        raise PortfolioError(f"{key} muss true oder false sein, nicht {wert!r}")
+    return wert
+
+
+def _abschnitte(text: str) -> dict[str, str]:
+    teile = _ABSCHNITT.split(text)
+    # teile = [vorspann, titel1, inhalt1, titel2, inhalt2, ...]
+    return {teile[i].strip(): teile[i + 1].strip() for i in range(1, len(teile) - 1, 2)}
+
+
+def aus_text(text: str) -> Projekt:
+    text = text.replace("\r\n", "\n")
+    treffer = _KOPF.match(text)
+    if not treffer:
+        raise PortfolioError("YAML-Kopf zwischen zwei '---'-Zeilen fehlt")
+    kopf = yaml.safe_load(treffer.group(1)) or {}
+    if not isinstance(kopf, dict):
+        raise PortfolioError("YAML-Kopf muss eine Zuordnung sein")
+    for key in _PFLICHT_KOPF:
+        if key not in kopf:
+            raise PortfolioError(f"Feld fehlt: {key}")
+    rolle, status = str(kopf["rolle"]), str(kopf["status"])
+    if rolle not in (*ROLLEN, OFFEN):
+        raise PortfolioError(f"rolle unbekannt: {rolle}")
+    if status not in (*STATUS, OFFEN):
+        raise PortfolioError(f"status unbekannt: {status}")
+    abschnitte = _abschnitte(treffer.group(2))
+    projekt = Projekt(
+        slug=str(kopf["slug"]),
+        name=str(kopf["name"]),
+        bestaetigt=_wahrheitswert(kopf, "bestaetigt"),
+        darf_ins_anschreiben=_wahrheitswert(kopf, "darf_ins_anschreiben"),
+        rolle=rolle,
+        status=status,
+        technik=_liste(kopf, "technik"),
+        ergebnis=_liste(kopf, "ergebnis"),
+        belege=_liste(kopf, "belege"),
+        quelle=str(kopf["quelle"]),
+        nicht_behaupten=_liste(kopf, "nicht_behaupten"),
+        verbotene_formulierungen=_liste(kopf, "verbotene_formulierungen"),
+        abschnitte=abschnitte,
+    )
+    if projekt.bestaetigt:
+        if OFFEN in (projekt.rolle, projekt.status):
+            raise PortfolioError("bestaetigt: true verlangt rolle und status ohne 'offen'")
+        for titel in PFLICHT_ABSCHNITTE:
+            if not abschnitte.get(titel):
+                raise PortfolioError(f"bestaetigt: true verlangt den Abschnitt '## {titel}'")
+    return projekt
+
+
+def zu_text(projekt: Projekt) -> str:
+    kopf = {
+        "slug": projekt.slug,
+        "name": projekt.name,
+        "bestaetigt": projekt.bestaetigt,
+        "darf_ins_anschreiben": projekt.darf_ins_anschreiben,
+        "rolle": projekt.rolle,
+        "status": projekt.status,
+        "technik": list(projekt.technik),
+        "ergebnis": list(projekt.ergebnis),
+        "belege": list(projekt.belege),
+        "nicht_behaupten": list(projekt.nicht_behaupten),
+        "verbotene_formulierungen": list(projekt.verbotene_formulierungen),
+        "quelle": projekt.quelle,
+    }
+    teile = ["---", yaml.safe_dump(kopf, allow_unicode=True, sort_keys=False, width=100).rstrip(), "---", ""]
+    for titel, inhalt in projekt.abschnitte.items():
+        teile += [f"## {titel}", "", inhalt, ""]
+    return "\n".join(teile)
+
+
+def lies_projekt(pfad: Path) -> Projekt:
+    try:
+        return aus_text(pfad.read_text(encoding="utf-8"))
+    except PortfolioError as exc:
+        raise PortfolioError(f"{pfad.name}: {exc}") from exc
+
+
+def lade_portfolio(ordner: Path) -> list[Projekt]:
+    if not ordner.is_dir():
+        return []
+    projekte: dict[str, tuple[Projekt, str]] = {}
+    for pfad in sorted(ordner.glob("*.md")):
+        projekt = lies_projekt(pfad)
+        if projekt.slug in projekte:
+            raise PortfolioError(
+                f"slug doppelt: {projekt.slug} ({projekte[projekt.slug][1]}, {pfad.name})"
+            )
+        projekte[projekt.slug] = (projekt, pfad.name)
+    return [projekte[slug][0] for slug in sorted(projekte)]
