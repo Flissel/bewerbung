@@ -42,9 +42,8 @@ Dateien 600, Eigentümer `debian` = uid 1000). Personenbezogen — gehört in
 kein Git-Repo.
 
     scraper-daten/
-    ├── portals.yml, cv.md
+    ├── portals.yml
     ├── config/profile.yml
-    ├── modes/_profile.md
     ├── data/       applications.md, pipeline.md, scan-history.tsv,
     │               blacklist.md (falls vorhanden), scan-runs.tsv, portal-health.tsv
     ├── laeufe/     Quittung, Protokolle, URL-Liste, Online-Prüfung je Lauf
@@ -62,15 +61,18 @@ Stellen wieder als neu ausgeben.
   (`/career-ops scan`, `node scan.mjs`).
 - `daten_hochladen.ps1` lädt den Zustand nur einmal hoch und verweigert jeden
   zweiten Versuch (Marke hier, `scan-history.tsv` dort).
-- Konfiguration (`portals.yml`, `config/profile.yml`, `cv.md`,
-  `modes/_profile.md`, `data/blacklist.md`) weiter auf Windows pflegen und mit
-  `daten_hochladen.ps1 -NurKonfiguration` nachladen.
+- Konfiguration (`portals.yml`, `config/profile.yml`, `data/blacklist.md`)
+  weiter auf Windows pflegen und mit `daten_hochladen.ps1 -NurKonfiguration`
+  nachladen. `cv.md` und `modes/_profile.md` bleiben auf Windows: Der
+  Job-Scraper liest sie nicht, und je weniger personenbezogene Dateien auf der
+  VM liegen, desto besser.
 - Zurück zu Windows: Abschnitt „Rückweg" im Plan — erst die drei
   Zustandsdateien von der VM holen, dann die Marke löschen.
 
 ## Bedienung (auf der VM)
 
     systemctl list-timers bewerbung-scraper.timer          # nächster Lauf
+    systemctl --failed                                     # ist der letzte Lauf gescheitert?
     sudo systemctl start bewerbung-scraper.service         # sofort laufen lassen
     journalctl -u bewerbung-scraper.service -n 60 -o cat   # Protokoll
     ls -t ~/bewerbung-bot/scraper-daten/kandidaten | head  # jüngste Ergebnisse
@@ -79,6 +81,22 @@ Abgebrochenen Lauf nachholen (die Meldung im Protokoll nennt den Stempel):
 
     docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml \
       --profile job run --rm -T job-scraper --nachholen 20261010T040312Z
+
+Offene Läufe: Jeder Lauf meldet zu Beginn jede Quittung ohne Kandidatenliste
+als `offen: Lauf <stempel> ohne Kandidatenliste - nachholen mit: …` (der Lauf
+geht trotzdem weiter). Ein gescheiterter Lauf bleibt sonst nur im Journal
+sichtbar:
+
+    journalctl -u bewerbung-scraper.service --since "3 days ago" -o cat | grep -E 'offen:|ABBRUCH'
+
+Betriebshinweise:
+
+- Nach einem Kill durch `TimeoutStartSec` kann der Container unter `dockerd`
+  weiterlaufen: `docker stop bot-job-scraper`.
+- Von Hand nichts anderes im Container starten (etwa `node scan.mjs` per
+  `--entrypoint`), solange der Timer feuern könnte: Das umgeht die Lauf-Sperre,
+  und `lauf.sh` räumt beim Start alle `data/*.lock` weg — also auch die
+  Sperren des Handlaufs. `lauf.sh` selbst (auch `--nachholen`) ist sicher.
 
 Tests im fertigen Abbild:
 
@@ -89,8 +107,12 @@ Tests im fertigen Abbild:
 ## Ändern und neu ausrollen
 
 1. Lokal: `node --test test/kandidaten.test.mjs test/lauf.test.mjs test/betrieb.test.mjs test/hochladen.test.mjs`
-2. Claim in `00_Meta/002_Koordination_Live.md` (secondbrain), dann
-   `docker-compose.yml` und `job-scraper/` per `scp` nach `~/bewerbung-bot/`
+2. Claim in `00_Meta/002_Koordination_Live.md` (secondbrain). Erneutes
+   Ausrollen: erst den alten Build-Ordner löschen
+   (`rm -rf ~/bewerbung-bot/job-scraper` — nur dieser, nie `scraper-daten`),
+   denn `scp -r` führt zusammen, und gelöschte Dateien blieben im
+   Build-Kontext. Dann `docker-compose.yml` und `job-scraper/` per `scp` nach
+   `~/bewerbung-bot/`.
 3. `docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml --profile job build job-scraper`
    — der Bau führt die Tests im Abbild aus.
 
@@ -103,8 +125,24 @@ Paketsperre und Playwright-Basisabbild zusammenpassen.
 
 - Keine Plattformen mit Bot-Schutz oder Scraping-Verbot (LinkedIn, StepStone,
   Indeed): `kandidaten.mjs` lässt solche URLs vor der Online-Prüfung weg.
-- `check-liveness` läuft mit `--no-fallback`: Eine Bot-Abwehr wird nie
-  umgangen; die Stelle endet als `uncertain`.
+- `check-liveness` nutzt wie das Original von career-ops einen browserähnlichen
+  User-Agent, aber kein Stealth-Plugin und keine CAPTCHA-Lösung, und mit
+  `--no-fallback` entfällt der zweite Versuch mit sichtbarem Browser. Eine
+  Schutzseite wird nie umgangen; die Stelle endet als `uncertain`. Neue
+  Portaltypen in `portals.yml` (Workday, Workable, iCIMS) bekämen im Scan-Schritt
+  denselben User-Agent.
+- Stirbt `scan.mjs` (Exit weder 0 noch 2, auch Zeitlimit) nach dem Eintrag in
+  `data/scan-history.tsv`, aber vor der Quittung, gibt es nichts nachzuholen.
+  Der Abbruch nennt dann die Zahl der neuen Verlaufszeilen: Diese Stellen
+  stehen in `data/pipeline.md`, erscheinen aber in keiner Kandidatenliste und
+  sind von Hand zu prüfen.
+- Scheitert `daten_hochladen.ps1` nach dem Kopieren der Zustandsdateien
+  (Prüfsumme oder Rechte), fehlt die Windows-Marke, und der Riegel auf der VM
+  verweigert jeden zweiten Versuch. Abhilfe, solange dort noch kein Lauf
+  stattfand: unter `~/bewerbung-bot/scraper-daten` die drei Dateien
+  `data/applications.md`, `data/pipeline.md` und `data/scan-history.tsv` auf der
+  VM löschen, dann erneut hochladen. Die Fehlermeldung des Skripts nennt das
+  ebenfalls.
 - RemoteOK liefert nur die jüngsten rund 100 Anzeigen; ältere bekommen `fehlt`.
 - `fetch-jd.mjs` kennt Greenhouse, Lever, Ashby und Workday. Personio und We
   Work Remotely bekommen `fehlt`.
