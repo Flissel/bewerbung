@@ -92,7 +92,14 @@ sichtbar:
 Betriebshinweise:
 
 - Nach einem Kill durch `TimeoutStartSec` kann der Container unter `dockerd`
-  weiterlaufen: `docker stop bot-job-scraper`.
+  weiterlaufen. `docker compose run` gibt ihm den Namen
+  `bewerbung-bot-job-scraper-run-<id>` (nicht `bot-job-scraper`), und die
+  flock-Sperre in `lauf.sh` (Exit 75) verhindert einen zweiten gleichzeitigen
+  Lauf. Den Container so finden und stoppen:
+
+      docker ps --filter label=com.docker.compose.project=bewerbung-bot --format '{{.Names}} {{.Status}}'
+      docker stop <Name aus der Liste>
+
 - Von Hand nichts anderes im Container starten (etwa `node scan.mjs` per
   `--entrypoint`), solange der Timer feuern könnte: Das umgeht die Lauf-Sperre,
   und `lauf.sh` räumt beim Start alle `data/*.lock` weg — also auch die
