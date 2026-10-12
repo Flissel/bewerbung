@@ -374,17 +374,33 @@ export async function holeRemoteokTexte(ids, { fetch: fetchFn }) {
 
 /**
  * Ruft career-ops' fetch-jd.mjs als eigenen Prozess auf. Exit 0 = Text auf
- * stdout, Exit 1 = kein Treffer (so dokumentiert fetch-jd.mjs es selbst).
- * Eine Zeitueberschreitung zaehlt wie kein Treffer.
+ * stdout (resolve), Exit 1 = kein Treffer (resolve null; so meldet es
+ * fetch-jd.mjs selbst). Alles andere ist ein Fehler und wird abgelehnt, damit
+ * `anreichern` es meldet statt es als "kein Treffer" zu verschlucken: Skript
+ * fehlt (falsches APP_DIR), Zeitueberschreitung nach 30 s, zu viel Ausgabe,
+ * Prozess nicht startbar.
+ * Das Skript wird eigens geprueft: fehlt es, beendet sich node selbst mit
+ * Exit 1 - von einem echten "kein Treffer" nicht zu unterscheiden.
  */
 export function fetchJdAusfuehren(skript) {
   return (url) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
+      if (!existsSync(skript)) {
+        reject(new Error(`fetch-jd-Skript nicht gefunden: ${skript}`));
+        return;
+      }
       execFile(
         process.execPath,
         [skript, url],
         { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
-        (fehler, stdout) => resolve(fehler ? null : stdout),
+        (fehler, stdout) => {
+          if (!fehler) return resolve(stdout);
+          // Nur ein Exit-Status ist die Antwort von fetch-jd.mjs. Beim Start-
+          // fehler ist code eine Zeichenkette (ENOENT), bei Zeitlimit und Abbruch
+          // null (signal gesetzt), beim Pufferueberlauf eine Zeichenkette.
+          if (typeof fehler.code === 'number') return resolve(null);
+          reject(fehler);
+        },
       );
     });
 }
@@ -415,7 +431,9 @@ export async function anreichern({ quittung, liveness, pipeline, gefundenAm }, a
   for (const url of quittung.added_urls) {
     const status = statusVon(url, liveness);
     if (status !== 'active') {
-      protokoll(`uebersprungen (${status}): ${url}`);
+      // Eine Nicht-Einzel-URL kann Zeilenumbrueche enthalten: als JSON-Zeichenkette
+      // ausgeben, sonst faelscht sie weitere Protokollzeilen.
+      protokoll(`uebersprungen (${status}): ${istEinzelneUrl(url) ? url : JSON.stringify(url)}`);
       continue;
     }
     const zeile = pipeline.get(urlSchluessel(url));

@@ -5,7 +5,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -423,6 +423,40 @@ test('keine einzelne http(s)-URL und Host mit Schlusspunkt werden nicht ausgegeb
   assert.deepEqual(liste.map((x) => x.url), [GH_URL]);
   assert.deepEqual(q.aufrufe, []);
   assert.deepEqual(q.jdAufrufe, [GH_URL]);
-  assert.ok(meldungen.some((m) => m.startsWith('uebersprungen (keine einzelne http(s)-URL): ')));
+  // die mehrzeilige URL steht als JSON-Zeichenkette im Protokoll: kein Umbruch,
+  // also keine erfundene Protokollzeile
+  assert.ok(meldungen.includes(`uebersprungen (keine einzelne http(s)-URL): ${JSON.stringify(mehrzeilig)}`));
+  assert.ok(meldungen.every((m) => !m.includes('\n')));
   assert.ok(meldungen.includes(`uebersprungen (gesperrte Plattform): ${schlusspunkt}`));
+});
+
+test('fetch-jd: Exit 1 ist kein Treffer, fehlendes Skript wird gemeldet', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fetchjd-'));
+  try {
+    const treffer = join(dir, 'treffer.mjs');
+    const keinTreffer = join(dir, 'kein-treffer.mjs');
+    const fehlt = join(dir, 'gibt-es-nicht.mjs');
+    writeFileSync(treffer, "process.stdout.write('Titel\\n\\nText zu ' + process.argv[2]);\n");
+    writeFileSync(keinTreffer, 'process.exit(1);\n');
+
+    // Exit 0: der Text von stdout
+    assert.equal(await k.fetchJdAusfuehren(treffer)(GH_URL), `Titel\n\nText zu ${GH_URL}`);
+    // Exit 1 ist fetch-jd.mjs' eigene Antwort "kein Treffer"
+    assert.equal(await k.fetchJdAusfuehren(keinTreffer)(GH_URL), null);
+    // alles andere (hier: Skript fehlt, z. B. falsches APP_DIR) ist ein Fehler, kein stilles "kein Treffer"
+    await assert.rejects(k.fetchJdAusfuehren(fehlt)(GH_URL), /gibt-es-nicht\.mjs/);
+
+    // anreichern faengt das ab, meldet es und macht weiter
+    const e = eingaben();
+    e.quittung = { ...e.quittung, added_urls: [GH_URL] };
+    e.liveness = new Map([[GH_URL, 'active']]);
+    const meldungen = [];
+    const q = { ...nachgestellteQuellen(), fuehreJdAus: k.fetchJdAusfuehren(fehlt), protokoll: (m) => meldungen.push(m) };
+    const liste = await k.anreichern(e, q);
+    assert.equal(liste.length, 1);
+    assert.equal(liste[0].jd_quelle, 'fehlt');
+    assert.ok(meldungen.some((m) => m.startsWith(`fetch-jd ${GH_URL}: `) && m.includes('gibt-es-nicht.mjs')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
