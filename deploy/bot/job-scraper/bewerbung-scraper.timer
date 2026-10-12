@@ -1,0 +1,15 @@
+[Unit]
+Description=Bewerbungs-Bot: Job-Scraper taeglich um 06:00
+
+[Timer]
+# 06:00 Berliner Zeit (Startwert der Spec, Abschnitt 5.2). Die VM laeuft auf
+# UTC; die Zeitzone in OnCalendar haelt 06:00 ueber Sommer- und Winterzeit.
+# Persistent holt einen verpassten Lauf nach, wenn die VM aus war.
+# RandomizedDelaySec streut den Start, damit die Portale nicht jeden Tag zur
+# selben Sekunde abgefragt werden.
+OnCalendar=*-*-* 06:00:00 Europe/Berlin
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

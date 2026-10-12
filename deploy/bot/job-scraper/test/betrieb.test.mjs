@@ -89,3 +89,48 @@ test('Compose: Warnung steht drin, kein Befehl raeumt fremde Container ab', () =
   const befehle = text.split('\n').filter((z) => !z.trimStart().startsWith('#')).join('\n');
   assert.doesNotMatch(befehle, /remove-orphans|prune/);
 });
+
+// ---- Task 6: systemd-Einheiten -----------------------------------------------
+
+// "Schluessel=Wert" je Abschnitt; Kommentare und Leerzeilen fallen weg.
+function einheit(name) {
+  const abschnitte = {};
+  let aktuell = null;
+  for (const zeile of lies(SCRAPER, name).split('\n')) {
+    const z = zeile.trim();
+    if (!z || z.startsWith('#')) continue;
+    const kopf = /^\[(.+)\]$/.exec(z);
+    if (kopf) {
+      aktuell = abschnitte[kopf[1]] = {};
+      continue;
+    }
+    const i = z.indexOf('=');
+    (aktuell[z.slice(0, i)] ??= []).push(z.slice(i + 1));
+  }
+  return abschnitte;
+}
+
+test('Service: Einmal-Lauf als debian, genau der vereinbarte Compose-Aufruf', () => {
+  const s = einheit('bewerbung-scraper.service');
+  assert.deepEqual(s.Unit.Requires, ['docker.service']);
+  assert.match(s.Unit.After[0], /(^| )docker\.service( |$)/);
+  assert.deepEqual(s.Service.Type, ['oneshot']);
+  assert.deepEqual(s.Service.User, ['debian']);
+  assert.deepEqual(s.Service.ExecStart, [
+    '/usr/bin/docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml --profile job run --rm job-scraper',
+  ]);
+  // Aufraeumen nur eines gestoppten Rests, nie mit -f
+  assert.deepEqual(s.Service.ExecStartPre, ['-/usr/bin/docker rm bot-job-scraper']);
+  assert.deepEqual(s.Service.TimeoutStartSec, ['3h']);
+  assert.equal(s.Install, undefined);
+  ohneCR(join(SCRAPER, 'bewerbung-scraper.service'));
+});
+
+test('Timer: taeglich 06:00 Berliner Zeit, holt Verpasstes nach, gestreut', () => {
+  const t = einheit('bewerbung-scraper.timer');
+  assert.deepEqual(t.Timer.OnCalendar, ['*-*-* 06:00:00 Europe/Berlin']);
+  assert.deepEqual(t.Timer.Persistent, ['true']);
+  assert.deepEqual(t.Timer.RandomizedDelaySec, ['10min']);
+  assert.deepEqual(t.Install.WantedBy, ['timers.target']);
+  ohneCR(join(SCRAPER, 'bewerbung-scraper.timer'));
+});

@@ -1,0 +1,18 @@
+[Unit]
+Description=Bewerbungs-Bot: Job-Scraper (career-ops) einmal laufen lassen
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=debian
+# Bleibt von einem abgebrochenen Lauf ein gestoppter Container dieses Namens
+# liegen, scheitert jeder weitere `run` am Namen. Ohne -f: ein laufender
+# Container wird nie angefasst. Fehlt der Container, sorgt das Minus dafuer,
+# dass der Fehler von `docker rm` den Lauf nicht verhindert.
+ExecStartPre=-/usr/bin/docker rm bot-job-scraper
+ExecStart=/usr/bin/docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml --profile job run --rm job-scraper
+# Obergrenze fuer einen haengenden Lauf. lauf.sh begrenzt jede Stufe selbst
+# (Scan 30 min, Online-Pruefung 90 min, Anreicherung 30 min).
+TimeoutStartSec=3h
