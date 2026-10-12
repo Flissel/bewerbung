@@ -34,6 +34,8 @@ export APP_DIR
 log() { printf '%s lauf: %s\n' "$(date -u +%H:%M:%SZ)" "$*" >&2; }
 abbruch() { log "ABBRUCH: $*"; exit 1; }
 aufruf() { echo "Aufruf: lauf.sh [--nachholen <stempel>]" >&2; exit 64; }
+# Anzahl der Zeilen einer Datei, 0 wenn es sie nicht gibt.
+zeilen() { if [[ -f "$1" ]]; then grep -c '' "$1" || true; else echo 0; fi; }
 
 # Genau eine Wurzel fuer alle career-ops-Daten. Die Einzelpfad-Variablen
 # von scan.mjs (CAREER_OPS_PIPELINE usw.) wuerden den Zustand still auf
@@ -65,6 +67,21 @@ flock -n 9 || { log "ein anderer Lauf haelt $daten/.lauf.sperre - nichts getan";
 # Halbe Dateien eines abgebrochenen Laufs nie liegen lassen.
 trap 'rm -f -- "$laeufe"/*.teil "$kandidaten"/*.teil' EXIT
 
+# Abgebrochene Laeufe sichtbar machen: eine Quittung ohne Kandidatenliste
+# ist ein Lauf, dessen Stellen nie bei einer spaeteren Stufe ankamen. Nur
+# ein Hinweis, der Lauf geht weiter. Der Lauf, der gerade nachgeholt wird,
+# zaehlt nicht.
+shopt -s nullglob
+for offen in "$laeufe"/*-scan.json; do
+  offen="${offen##*/}"
+  offen="${offen%-scan.json}"
+  [[ "$offen" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || continue
+  [[ "$offen" != "$nachholen" ]] || continue
+  [[ -e "$kandidaten/$offen.jsonl" ]] \
+    || log "offen: Lauf $offen ohne Kandidatenliste - nachholen mit: lauf.sh --nachholen $offen"
+done
+shopt -u nullglob
+
 for pflicht in portals.yml config/profile.yml; do
   [[ -s "$daten/$pflicht" ]] || abbruch "$daten/$pflicht fehlt - erst daten_hochladen.ps1 ausfuehren"
 done
@@ -92,13 +109,22 @@ else
   stempel="$(date -u +%Y%m%dT%H%M%SZ)"
   quittung="$laeufe/$stempel-scan.json"
   log "Scan startet ($stempel)"
+  # scan.mjs traegt neue Stellen in scan-history.tsv ein, bevor es die
+  # Quittung schreibt. Stirbt es dazwischen (Fehler, Zeitlimit), gelten die
+  # Stellen als bekannt, stehen aber in keiner Quittung. Darum vorher zaehlen.
+  verlauf="$daten/data/scan-history.tsv"
+  verlauf_vorher="$(zeilen "$verlauf")"
   scan_rc=0
   ( cd "$APP_DIR" && timeout 30m node scan.mjs --json --quiet ) \
     >"$quittung.teil" 2>"$laeufe/$stempel-scan.log" || scan_rc=$?
   case "$scan_rc" in
     0) ;;
     2) log "Scan mit Quellenfehlern (Exit 2) - die uebrigen Quellen gelten" ;;
-    *) abbruch "Scan endete mit Exit $scan_rc - Protokoll laeufe/$stempel-scan.log" ;;
+    *) neu=$(( $(zeilen "$verlauf") - verlauf_vorher ))
+       if (( neu > 0 )); then
+         abbruch "Scan endete mit Exit $scan_rc ohne Quittung, hat aber $neu neue Zeile(n) in data/scan-history.tsv eingetragen - diese Stellen stehen in data/pipeline.md und erscheinen in keiner Kandidatenliste; von Hand pruefen (Protokoll laeufe/$stempel-scan.log)"
+       fi
+       abbruch "Scan endete mit Exit $scan_rc - Protokoll laeufe/$stempel-scan.log" ;;
   esac
   mv -- "$quittung.teil" "$quittung"
 fi

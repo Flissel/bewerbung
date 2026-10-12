@@ -10,7 +10,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -121,6 +121,29 @@ test('Scan-Abbruch endet mit 1, ohne Quittung und ohne Kandidaten', { skip: ohne
   assert.match(readFileSync(join(daten, 'laeufe', dateien(daten, 'laeufe')[0]), 'utf8'), /portals\.yml kaputt/);
 });
 
+test('Scan stirbt nach dem Verlauf, ohne Quittung: Abbruch nennt die neuen Verlaufszeilen', { skip: ohneBash }, () => {
+  const daten = datenordner();
+  mkdirSync(join(daten, 'data'));
+  const verlauf = join(daten, 'data', 'scan-history.tsv');
+  writeFileSync(verlauf, 'url\tfirst_seen\tportal\ttitle\tcompany\tstatus\nhttps://beispiel.invalid/alt\t2026-10-01\tgreenhouse\tAlt\tAlt GmbH\tadded\n');
+
+  const r = lauf(daten, { FAKE_SCAN: 'nach-verlauf' });
+  assert.equal(r.status, 1);
+  assert.match(
+    r.stderr,
+    /ABBRUCH: Scan endete mit Exit 1 ohne Quittung, hat aber 1 neue Zeile\(n\) in data\/scan-history\.tsv eingetragen - diese Stellen stehen in data\/pipeline\.md und erscheinen in keiner Kandidatenliste; von Hand pruefen/,
+  );
+  assert.equal(readFileSync(verlauf, 'utf8').trim().split('\n').length, 3);
+  assert.deepEqual(dateien(daten, 'kandidaten'), []);
+  assert.equal(dateien(daten, 'laeufe').filter((n) => n.endsWith('.json') || n.endsWith('.teil')).length, 0);
+
+  // ohne neue Verlaufszeile bleibt es bei der schlichten Meldung
+  const schlicht = lauf(daten, { FAKE_SCAN: 'fatal' });
+  assert.equal(schlicht.status, 1);
+  assert.match(schlicht.stderr, /ABBRUCH: Scan endete mit Exit 1 - Protokoll laeufe\//);
+  assert.doesNotMatch(schlicht.stderr, /neue Zeile\(n\)/);
+});
+
 test('abgebrochene Online-Pruefung: Quittung bleibt, --nachholen scannt nicht erneut', { skip: ohneBash }, () => {
   const daten = datenordner();
   const erst = lauf(daten, { FAKE_LIVENESS: 'fatal' });
@@ -134,6 +157,34 @@ test('abgebrochene Online-Pruefung: Quittung bleibt, --nachholen scannt nicht er
   assert.equal(dann.status, 0, dann.stderr);
   assert.deepEqual(dateien(daten, 'kandidaten'), [`${stempel}.jsonl`]);
   assert.equal(aufrufe(daten).filter((a) => a.startsWith('scan')).length, 1);
+});
+
+test('Lauf meldet offene Laeufe (Quittung ohne Kandidatenliste), ohne zu blockieren', { skip: ohneBash }, () => {
+  const daten = datenordner();
+  const ersterLauf = lauf(daten);
+  assert.equal(ersterLauf.status, 0, ersterLauf.stderr);
+  assert.doesNotMatch(ersterLauf.stderr, /offen:/);
+  const fertig = dateien(daten, 'laeufe').find((n) => n.endsWith('-scan.json')).replace('-scan.json', '');
+
+  // Quittung eines frueheren, abgebrochenen Laufs: Stempel ohne Kandidatenliste
+  const offen = '20260101T040000Z';
+  copyFileSync(join(daten, 'laeufe', `${fertig}-scan.json`), join(daten, 'laeufe', `${offen}-scan.json`));
+
+  const zweiter = lauf(daten);
+  assert.equal(zweiter.status, 0, zweiter.stderr);
+  assert.match(zweiter.stderr, new RegExp(`offen: Lauf ${offen} ohne Kandidatenliste - nachholen mit: lauf\\.sh --nachholen ${offen}`));
+  assert.equal(zweiter.stderr.match(/offen: Lauf/g).length, 1);
+  assert.doesNotMatch(zweiter.stderr, new RegExp(`offen: Lauf ${fertig}`));
+
+  // Beim Nachholen wird der Lauf, der gerade nachgeholt wird, nicht als offen gemeldet
+  const nachholen = lauf(daten, {}, ['--nachholen', offen]);
+  assert.equal(nachholen.status, 0, nachholen.stderr);
+  assert.doesNotMatch(nachholen.stderr, /offen: Lauf/);
+  assert.ok(dateien(daten, 'kandidaten').includes(`${offen}.jsonl`));
+
+  const danach = lauf(daten);
+  assert.equal(danach.status, 0, danach.stderr);
+  assert.doesNotMatch(danach.stderr, /offen: Lauf/);
 });
 
 test('Lauf ohne neue Stellen: leere Kandidatendatei, keine Online-Pruefung', { skip: ohneBash }, () => {

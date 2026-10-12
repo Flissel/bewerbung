@@ -1,6 +1,9 @@
 // Nachbau von career-ops' scan.mjs fuer test/lauf.test.mjs. Verhalten ueber
-// FAKE_SCAN: ok | quellenfehler | fatal | leer. Schreibt wie das Original
-// eine Pipeline-Zeile und genau eine Quittung auf stdout.
+// FAKE_SCAN: ok | quellenfehler | fatal | leer | nach-verlauf. Schreibt wie
+// das Original eine Pipeline-Zeile und genau eine Quittung auf stdout.
+// nach-verlauf: wie das Original, wenn es nach den Schreibzugriffen auf
+// pipeline.md und scan-history.tsv stirbt - Verlaufszeile da, Exit 1, keine
+// Quittung.
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -21,6 +24,11 @@ const urls = modus === 'leer' ? [] : ['https://job-boards.greenhouse.io/beispiel
 mkdirSync(join(root, 'data'), { recursive: true });
 for (const url of urls) {
   appendFileSync(join(root, 'data', 'pipeline.md'), `- [ ] ${url} | Beispiel GmbH | KI-Entwickler (m/w/d) | München\n`);
+}
+if (modus === 'nach-verlauf') {
+  appendFileSync(join(root, 'data', 'scan-history.tsv'), `${urls[0]}\t2026-10-10\tgreenhouse\tKI-Entwickler (m/w/d)\tBeispiel GmbH\tadded\n`);
+  console.error('Fatal: write receipt: ENOSPC');
+  process.exit(1);
 }
 const errors = modus === 'quellenfehler' ? [{ company: 'RemoteOK', error: 'HTTP 503' }] : [];
 console.error('Portal Scan (Zusammenfassung fuer das Protokoll)');
