@@ -4,3 +4,8 @@
 # Container kein gueltiger Interpreterpfad mehr. eol=lf erzwingt LF im
 # Arbeitsverzeichnis unabhaengig von der lokalen autocrlf-Einstellung.
 *.sh text eol=lf
+
+# Alles unter deploy/bot/ laeuft auf der Linux-VM oder wird dort ins Abbild
+# gebaut: systemd-Einheiten, Dockerfile, Compose-Datei, Fixtures. Mit
+# core.autocrlf=true kaemen sie sonst als CRLF an.
+deploy/bot/** text eol=lf

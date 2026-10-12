@@ -1,0 +1,13 @@
+Checking 7 URL(s)... (throttle ~5-10s)
+
+✅ active     (api) https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-1234567890-S
+✅ active           https://www.arbeitnow.com/jobs/companies/beispiel-ag/ai-engineer-munich-424242
+✅ active           https://remoteOK.com/remote-jobs/remote-llm-engineer-beispiel-1234567
+✅ active     (api) https://job-boards.greenhouse.io/beispiel/jobs/4000001
+✅ active           https://beispiel.jobs.personio.de/job/777
+❌ expired    (api) https://job-boards.greenhouse.io/beispiel/jobs/4000002
+           ATS API 404 — posting removed
+⚠️ uncertain        https://weworkremotely.com/remote-jobs/beispiel-ai-developer
+           navigation timeout
+
+Results: 5 active  1 expired  1 uncertain  (3 via API, no browser)
