@@ -1,0 +1,60 @@
+# Bewerbungs-Bot - Compose-Projekt `bewerbung-bot` auf der Proxmox-VM (.65).
+#
+# Spec: docs/superpowers/specs/2026-10-09-bewerbungs-bot-design.md
+#
+# Eigenes Projekt neben den fremden Stacks auf der VM (captain-*, debian,
+# deploy, ivan-claw, respect-the-night, sales-claw). Die werden von hier aus
+# nie angefasst.
+#
+# Immer mit festem Projektnamen und Pfad aufrufen:
+#   docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml ...
+#
+#   Bauen:  ... --profile job build job-scraper
+#   Lauf:   ... --profile job run --rm job-scraper      (macht bewerbung-scraper.timer)
+#
+# NIEMALS --remove-orphans, kein `docker system prune`, kein `image prune`.
+# Spaetere Meilensteine fuegen hier Dienste hinzu (Zentrale, Bot, Versand),
+# jeweils mit eigenem Netz unter `networks:`. Der Dienst job-scraper bleibt
+# dabei, wie er ist: keine gemeinsamen Netze, keine gemeinsamen Volumes.
+
+name: bewerbung-bot
+
+services:
+
+  job-scraper:
+    # Einmal-Dienst: Das Profil haelt ihn aus `up` heraus; der Timer startet
+    # ihn mit `run --rm`, der Container verschwindet nach jedem Lauf.
+    # Kein Sprachmodell, keine Geheimnisse, kein Port.
+    profiles: ["job"]
+    build:
+      context: ./job-scraper
+    image: bewerbung-bot/job-scraper:lokal
+    container_name: bot-job-scraper
+    init: true
+    environment:
+      # Die EINE Stelle, die career-ops auf die Nutzerdaten zeigt
+      # (path-resolver.mjs: CAREER_OPS_ROOT vor CAREER_OPS_DATA_DIR vor
+      # .career-ops-data). Davon leiten scan.mjs und seine Module portals.yml,
+      # config/profile.yml, data/pipeline.md, data/scan-history.tsv,
+      # data/applications.md und data/blacklist.md ab. Die Einzelpfade
+      # (CAREER_OPS_PORTALS, _PROFILE, _PIPELINE, _SCAN_HISTORY) bleiben
+      # bewusst ungesetzt - lauf.sh bricht ab, wenn einer gesetzt ist.
+      CAREER_OPS_ROOT: /daten
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      TZ: Europe/Berlin
+    volumes:
+      # Personenbezogene Daten, nur hier und auf dem Windows-Rechner.
+      # create_host_path: false - fehlt der Ordner, scheitert der Start,
+      # statt dass Docker ihn root-eigen anlegt und lauf.sh nicht schreiben kann.
+      - type: bind
+        source: /home/debian/bewerbung-bot/scraper-daten
+        target: /daten
+        bind:
+          create_host_path: false
+    # Chromium braucht mehr als die 64 MB Standard (career-ops' compose: 1gb).
+    shm_size: "1gb"
+    networks: [bewerbung-scraper]
+
+networks:
+  bewerbung-scraper:
+    name: bot-scraper-netz

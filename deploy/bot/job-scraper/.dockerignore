@@ -1,0 +1,8 @@
+# Ins Abbild gehoeren nur Dockerfile, lauf.sh, kandidaten.mjs,
+# package-lock.json und die Tests, die beim Bau laufen.
+README.md
+daten_hochladen.ps1
+bewerbung-scraper.service
+bewerbung-scraper.timer
+test/betrieb.test.mjs
+test/hochladen.test.mjs
