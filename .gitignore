@@ -19,3 +19,7 @@ templates/*.teil
 
 # Secrets fuer den Portal-Container (Telegram-Token, Modell-Schluessel).
 container/.env
+
+# Nutzerdaten des Job-Scrapers (career-ops-Nutzerschicht, Laeufe,
+# Kandidaten) leben nur auf der VM und unter C:\Users\User\career-ops.
+deploy/bot/scraper-daten/

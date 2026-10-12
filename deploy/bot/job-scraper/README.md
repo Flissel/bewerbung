@@ -1,0 +1,113 @@
+# Job-Scraper (Bewerbungs-Bot, Meilenstein 2)
+
+career-ops als Einmal-Container auf der VM `192.168.178.65`, jeden Morgen um
+06:00 Berliner Zeit per systemd-Timer. Kein Sprachmodell, keine Geheimnisse,
+kein Port. Spec: `docs/superpowers/specs/2026-10-09-bewerbungs-bot-design.md`,
+Abschnitt 5.2; Plan: `docs/superpowers/plans/2026-10-09-bot-m2-job-scraper.md`.
+
+career-ops selbst liegt nicht in diesem Repo. Das Abbild klont den Tag
+`career-ops-v1.35.0` (Commit `e8332a8b`) von
+`https://github.com/career-ops-hq/career-ops`.
+
+## Ein Lauf (`lauf.sh`)
+
+1. `scan.mjs --json --quiet` → Quittung `laeufe/<stempel>-scan.json`
+   (Exit 2 = einzelne Quellen fielen aus; der Lauf geht weiter)
+2. `check-liveness.mjs --no-fallback --throttle` für die neuen URLs →
+   `laeufe/<stempel>-liveness.txt`
+3. `kandidaten.mjs anreichern` → `kandidaten/<stempel>.jsonl`
+
+Eine Zeile in `kandidaten/<stempel>.jsonl`:
+
+    {"url":"https://www.arbeitsagentur.de/jobsuche/jobdetail/…","firma":"…","titel":"…","ort":"…",
+     "quelle":"arbeitsagentur","jd_text":"…","jd_quelle":"arbeitsagentur-api",
+     "gefunden_am":"2026-10-10T04:03:12Z","vermittler":true,
+     "arbeitsagentur":{"verguetungsangabe":"KEINE_ANGABEN","homeoffice_moeglich":false,
+       "private_arbeitsvermittlung":false,"arbeitnehmerueberlassung":true,"externe_url":null}}
+
+- `jd_quelle`: `arbeitsagentur-api`, `arbeitnow-api`, `remoteok-api`,
+  `fetch-jd` oder `fehlt`. Bei `fehlt` ist `jd_text` `null` — der Text wird nie
+  erfunden.
+- `vermittler`: `true`/`false` nur bei Arbeitsagentur-Stellen (private
+  Arbeitsvermittlung oder Arbeitnehmerüberlassung), sonst `null` = nicht
+  geprüft. Die Vermittler-Regel (Bestätigung des Nutzers vor jeder Bearbeitung)
+  wenden spätere Stufen an.
+- Nur Stellen, die `check-liveness` als `active` meldet. `expired` und
+  `uncertain` stehen im Protokoll und in `laeufe/<stempel>-liveness.txt`.
+
+## Daten auf der VM
+
+`~/bewerbung-bot/scraper-daten/` (im Container `/daten`, Ordner 700,
+Dateien 600, Eigentümer `debian` = uid 1000). Personenbezogen — gehört in
+kein Git-Repo.
+
+    scraper-daten/
+    ├── portals.yml, cv.md
+    ├── config/profile.yml
+    ├── modes/_profile.md
+    ├── data/       applications.md, pipeline.md, scan-history.tsv,
+    │               blacklist.md (falls vorhanden), scan-runs.tsv, portal-health.tsv
+    ├── laeufe/     Quittung, Protokolle, URL-Liste, Online-Prüfung je Lauf
+    └── kandidaten/ eine .jsonl je Lauf
+
+## Welche Kopie gilt
+
+**Ab der Erstbefüllung gilt der Scan-Zustand auf der VM.** `scan-history.tsv`
+ist die Dublettenquelle von career-ops; zwei Stände davon (VM und Windows)
+würden dieselben Stellen zweimal melden oder, beim Zurückkopieren, gemeldete
+Stellen wieder als neu ausgeben.
+
+- `C:\Users\User\career-ops\data\` ist seitdem ein **Archiv**. Dort liegt die
+  Marke `SCAN-ZUSTAND-AUF-VM.txt`. Auf Windows nicht mehr scannen
+  (`/career-ops scan`, `node scan.mjs`).
+- `daten_hochladen.ps1` lädt den Zustand nur einmal hoch und verweigert jeden
+  zweiten Versuch (Marke hier, `scan-history.tsv` dort).
+- Konfiguration (`portals.yml`, `config/profile.yml`, `cv.md`,
+  `modes/_profile.md`, `data/blacklist.md`) weiter auf Windows pflegen und mit
+  `daten_hochladen.ps1 -NurKonfiguration` nachladen.
+- Zurück zu Windows: Abschnitt „Rückweg" im Plan — erst die drei
+  Zustandsdateien von der VM holen, dann die Marke löschen.
+
+## Bedienung (auf der VM)
+
+    systemctl list-timers bewerbung-scraper.timer          # nächster Lauf
+    sudo systemctl start bewerbung-scraper.service         # sofort laufen lassen
+    journalctl -u bewerbung-scraper.service -n 60 -o cat   # Protokoll
+    ls -t ~/bewerbung-bot/scraper-daten/kandidaten | head  # jüngste Ergebnisse
+
+Abgebrochenen Lauf nachholen (die Meldung im Protokoll nennt den Stempel):
+
+    docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml \
+      --profile job run --rm -T job-scraper --nachholen 20261010T040312Z
+
+Tests im fertigen Abbild:
+
+    docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml \
+      --profile job run --rm -T --entrypoint node job-scraper \
+      --test /bot/test/kandidaten.test.mjs /bot/test/lauf.test.mjs
+
+## Ändern und neu ausrollen
+
+1. Lokal: `node --test test/kandidaten.test.mjs test/lauf.test.mjs test/betrieb.test.mjs test/hochladen.test.mjs`
+2. Claim in `00_Meta/002_Koordination_Live.md` (secondbrain), dann
+   `docker-compose.yml` und `job-scraper/` per `scp` nach `~/bewerbung-bot/`
+3. `docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml --profile job build job-scraper`
+   — der Bau führt die Tests im Abbild aus.
+
+career-ops-Version anheben: im `Dockerfile` `CAREER_OPS_TAG` und
+`CAREER_OPS_COMMIT` setzen und `package-lock.json` aus einer frischen
+Installation dieses Tags übernehmen; `test/betrieb.test.mjs` prüft, dass Tag,
+Paketsperre und Playwright-Basisabbild zusammenpassen.
+
+## Grenzen
+
+- Keine Plattformen mit Bot-Schutz oder Scraping-Verbot (LinkedIn, StepStone,
+  Indeed): `kandidaten.mjs` lässt solche URLs vor der Online-Prüfung weg.
+- `check-liveness` läuft mit `--no-fallback`: Eine Bot-Abwehr wird nie
+  umgangen; die Stelle endet als `uncertain`.
+- RemoteOK liefert nur die jüngsten rund 100 Anzeigen; ältere bekommen `fehlt`.
+- `fetch-jd.mjs` kennt Greenhouse, Lever, Ashby und Workday. Personio und We
+  Work Remotely bekommen `fehlt`.
+- Nie `--remove-orphans`, nie `prune`. Fremde Compose-Projekte auf der VM
+  (captain-*, debian, deploy, ivan-claw, respect-the-night, sales-claw) werden
+  nicht angefasst.
