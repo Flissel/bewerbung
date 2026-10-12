@@ -126,3 +126,80 @@ test('CLI urls: gesperrte Plattformen gehen nicht in die Online-Pruefung', () =>
   assert.equal(r.stdout, `${AA_URL}\n`);
   assert.match(r.stderr, /ausgelassen \(Plattform mit Scraping-Verbot\): https:\/\/www\.linkedin\.com/);
 });
+
+// ---- Task 2: Text und Quellen ------------------------------------------------
+
+test('Quelle aus dem Host', () => {
+  assert.equal(k.quelleVon(AA_URL), 'arbeitsagentur');
+  assert.equal(k.quelleVon(AN_URL), 'arbeitnow');
+  assert.equal(k.quelleVon(RO_URL), 'remoteok');
+  assert.equal(k.quelleVon('https://job-boards.eu.greenhouse.io/parloa/jobs/1'), 'greenhouse');
+  assert.equal(k.quelleVon(PE_URL), 'personio');
+  assert.equal(k.quelleVon(WWR_UNSICHER), 'weworkremotely');
+  assert.equal(k.quelleVon('https://karriere.example.org/x'), 'karriere.example.org');
+  assert.equal(k.quelleVon('kein url'), 'unbekannt');
+});
+
+test('Referenznummer, Slug und ID aus der URL', () => {
+  assert.equal(k.arbeitsagenturRefnr(AA_URL), '10000-1234567890-S');
+  assert.equal(k.arbeitsagenturRefnr('https://www.arbeitsagentur.de/jobsuche/jobdetail/13635-2fec4937_JB5256623-S/'), '13635-2fec4937_JB5256623-S');
+  assert.equal(k.arbeitsagenturRefnr('https://www.arbeitsagentur.de/jobsuche/suche?was=KI'), null);
+  assert.equal(k.arbeitsagenturRefnr(GH_URL), null);
+  assert.equal(k.arbeitnowSlug(AN_URL), 'ai-engineer-munich-424242');
+  assert.equal(k.arbeitnowSlug(GH_URL), null);
+  assert.equal(k.remoteokId(RO_URL), '1234567');
+  assert.equal(k.remoteokId('https://remoteok.com/remote-jobs/'), null);
+});
+
+test('HTML wird zu Text: Absaetze, Listen, Zeichen, kein Skript', () => {
+  const t = k.htmlZuText(
+    '<p>Wir bauen <strong>KI-Agenten</strong> &amp; Automationen.</p><ul><li>Python</li><li>LLM&nbsp;APIs</li></ul><script>alert(1)</script>',
+  );
+  assert.equal(t, 'Wir bauen KI-Agenten & Automationen.\n\n- Python\n- LLM APIs');
+  assert.equal(k.htmlZuText('Gr&ouml;&szlig;e &#8364; &#x2013; &unbekannt;'), 'Größe € – &unbekannt;');
+  assert.equal(k.htmlZuText('<div>   </div>'), '');
+});
+
+test('Arbeitsagentur: Detail-API mit Schluessel, Text und Merkmale', async () => {
+  const aufrufe = [];
+  const fetch = async (url, init) => {
+    aufrufe.push({ url, init });
+    return { ok: true, status: 200, json: async () => json('aa-detail.json') };
+  };
+  const d = await k.holeArbeitsagentur(AA_URL, { fetch });
+  assert.equal(aufrufe.length, 1);
+  assert.equal(
+    aufrufe[0].url,
+    `https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/jobdetails/${Buffer.from('10000-1234567890-S').toString('base64url')}`,
+  );
+  assert.equal(aufrufe[0].init.headers['X-API-Key'], 'jobboerse-jobsuche');
+  assert.equal(d.jd_text, 'Wir suchen eine:n KI-Entwickler:in.\n\nIhre Aufgaben:\n- Agenten bauen\n- Ablaeufe automatisieren');
+  assert.equal(d.titel, 'KI-Entwickler (m/w/d)');
+  assert.equal(d.ort, 'München');
+  assert.deepEqual(d.merkmale, {
+    verguetungsangabe: 'KEINE_ANGABEN',
+    homeoffice_moeglich: true,
+    private_arbeitsvermittlung: false,
+    arbeitnehmerueberlassung: true,
+    externe_url: 'https://karriere.example.org/stelle/42',
+  });
+  assert.equal(k.vermittlerAus(d.merkmale), true);
+});
+
+test('Arbeitsagentur: fremde Referenznummer und HTTP-Fehler werfen, leerer Text ist null', async () => {
+  const mit = (antwort, status = 200) => ({
+    fetch: async () => ({ ok: status === 200, status, json: async () => antwort }),
+  });
+  await assert.rejects(k.holeArbeitsagentur(AA_URL, mit({ ...json('aa-detail.json'), referenznummer: 'X' })), /nicht die Stelle/);
+  await assert.rejects(k.holeArbeitsagentur(AA_URL, mit({}, 403)), /HTTP 403/);
+  const leer = await k.holeArbeitsagentur(AA_URL, mit({ ...json('aa-detail.json'), stellenangebotsBeschreibung: ' \r\n ' }));
+  assert.equal(leer.jd_text, null);
+  assert.equal(await k.holeArbeitsagentur(GH_URL, mit({})), null);
+});
+
+test('Vermittler: ja, nein, unbekannt', () => {
+  assert.equal(k.vermittlerAus({ private_arbeitsvermittlung: true, arbeitnehmerueberlassung: false }), true);
+  assert.equal(k.vermittlerAus({ private_arbeitsvermittlung: false, arbeitnehmerueberlassung: false }), false);
+  assert.equal(k.vermittlerAus({ private_arbeitsvermittlung: null, arbeitnehmerueberlassung: false }), null);
+  assert.equal(k.vermittlerAus(null), null);
+});

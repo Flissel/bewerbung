@@ -138,6 +138,175 @@ export function stempelZuIso(stempel) {
   return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
 }
 
+// ---- Text und Quellen ----------------------------------------------------
+
+/** Kurzname der Quelle aus dem Host der Anzeige. */
+export function quelleVon(url) {
+  let host;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return 'unbekannt';
+  }
+  if (host === 'www.arbeitsagentur.de') return 'arbeitsagentur';
+  if (host === 'www.arbeitnow.com') return 'arbeitnow';
+  if (host === 'remoteok.com' || host === 'www.remoteok.com') return 'remoteok';
+  if (host === 'greenhouse.io' || host.endsWith('.greenhouse.io')) return 'greenhouse';
+  if (/\.jobs\.personio\.(de|com)$/.test(host)) return 'personio';
+  if (host === 'weworkremotely.com') return 'weworkremotely';
+  if (host === 'jobs.lever.co' || host === 'jobs.eu.lever.co') return 'lever';
+  if (host === 'jobs.ashbyhq.com') return 'ashby';
+  if (host.endsWith('.myworkdayjobs.com')) return 'workday';
+  return host;
+}
+
+/**
+ * Referenznummer aus https://www.arbeitsagentur.de/jobsuche/jobdetail/<refnr>
+ * (letztes Pfadstueck, so baut der career-ops-Provider die URL).
+ */
+export function arbeitsagenturRefnr(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (u.hostname !== 'www.arbeitsagentur.de') return null;
+  const m = /^\/jobsuche\/jobdetail\/([^/]+)\/?$/.exec(u.pathname);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+/** Slug einer Arbeitnow-Anzeige = letztes Pfadstueck der URL. */
+export function arbeitnowSlug(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname !== 'www.arbeitnow.com') return null;
+    return u.pathname.split('/').filter(Boolean).pop() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** ID einer RemoteOK-Anzeige = Zahl am Ende der URL. */
+export function remoteokId(url) {
+  try {
+    const u = new URL(url);
+    if (!/^(www\.)?remoteok\.com$/i.test(u.hostname)) return null;
+    const m = /(\d+)\/?$/.exec(u.pathname);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+const BENANNTE_ZEICHEN = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0',
+  auml: 'ä', ouml: 'ö', uuml: 'ü', Auml: 'Ä', Ouml: 'Ö', Uuml: 'Ü',
+  szlig: 'ß', euro: '€', ndash: '–', mdash: '—', hellip: '…',
+  bdquo: '„', ldquo: '“', rdquo: '”', lsquo: '‘', rsquo: '’',
+  laquo: '«', raquo: '»', bull: '•', middot: '·',
+};
+
+// Unbekannte benannte Zeichen bleiben stehen, wie sie sind: lieber ein
+// sichtbares "&foo;" als ein geratenes Zeichen.
+function zeichenDekodieren(text) {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);/gi, (ganz, name) => {
+    if (name[0] === '#') {
+      const hex = name[1] === 'x' || name[1] === 'X';
+      const zahl = parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10);
+      return Number.isInteger(zahl) && zahl > 0 && zahl <= 0x10ffff ? String.fromCodePoint(zahl) : ganz;
+    }
+    return Object.hasOwn(BENANNTE_ZEICHEN, name) ? BENANNTE_ZEICHEN[name] : ganz;
+  });
+}
+
+/** Leerraum vereinheitlichen, Absaetze erhalten. */
+export function textGlaetten(text) {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v\u00a0]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** HTML einer Anzeige in lesbaren Text: Absaetze und Listen bleiben erkennbar. */
+export function htmlZuText(html) {
+  const ohneTags = String(html ?? '')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<li\b[^>]*>/gi, '\n- ')
+    .replace(/<\/(p|div|ul|ol|h[1-6]|tr|table|section|article|blockquote)\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '');
+  return textGlaetten(zeichenDekodieren(ohneTags));
+}
+
+// Leerer Text ist kein Text: null statt "", damit "fehlt" eindeutig bleibt.
+function jdText(text) {
+  const t = textGlaetten(text);
+  if (!t) return null;
+  return t.length > JD_MAX_ZEICHEN ? t.slice(0, JD_MAX_ZEICHEN) : t;
+}
+
+async function holeJson(fetchFn, url, kopf) {
+  const antwort = await fetchFn(url, {
+    headers: { accept: 'application/json', 'user-agent': USER_AGENT, ...kopf },
+    redirect: 'error',
+    signal: AbortSignal.timeout(ZEITLIMIT_MS),
+  });
+  if (!antwort.ok) throw new Error(`HTTP ${antwort.status} fuer ${url}`);
+  return antwort.json();
+}
+
+/**
+ * Detailabruf bei der Arbeitsagentur. Liefert den Anzeigentext und die
+ * Merkmale, an denen spaetere Stufen die Vermittler-Regel festmachen.
+ * Wirft bei Netz-/HTTP-Fehlern und wenn die Antwort zu einer anderen
+ * Referenznummer gehoert; null fuer URLs, die keine AA-Anzeige sind.
+ */
+export async function holeArbeitsagentur(url, { fetch: fetchFn }) {
+  const refnr = arbeitsagenturRefnr(url);
+  if (!refnr) return null;
+  const detail = await holeJson(fetchFn, AA_DETAIL + Buffer.from(refnr).toString('base64url'), {
+    'X-API-Key': AA_SCHLUESSEL,
+  });
+  if (!detail || detail.referenznummer !== refnr) {
+    throw new Error(`Arbeitsagentur lieferte nicht die Stelle ${refnr}`);
+  }
+  const jaNein = (v) => (typeof v === 'boolean' ? v : null);
+  const wert = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  return {
+    jd_text: jdText(detail.stellenangebotsBeschreibung),
+    firma: wert(detail.firma),
+    titel: wert(detail.stellenangebotsTitel),
+    ort: Array.isArray(detail.stellenlokationen) ? wert(detail.stellenlokationen[0]?.adresse?.ort) : null,
+    merkmale: {
+      verguetungsangabe: wert(detail.verguetungsangabe),
+      homeoffice_moeglich: jaNein(detail.homeofficemoeglich),
+      private_arbeitsvermittlung: jaNein(detail.istPrivateArbeitsvermittlung),
+      arbeitnehmerueberlassung: jaNein(detail.istArbeitnehmerUeberlassung),
+      externe_url: wert(detail.externeURL),
+    },
+  };
+}
+
+/**
+ * true = Vermittler (private Arbeitsvermittlung oder Arbeitnehmerueberlassung),
+ * false = beides ausdruecklich verneint, null = nicht feststellbar.
+ */
+export function vermittlerAus(merkmale) {
+  if (!merkmale) return null;
+  const { private_arbeitsvermittlung: pav, arbeitnehmerueberlassung: anue } = merkmale;
+  if (pav === true || anue === true) return true;
+  if (pav === false && anue === false) return false;
+  return null;
+}
+
 // ---- Kommandozeile -------------------------------------------------------
 
 export async function hauptprogramm(args, umgebung = {}) {

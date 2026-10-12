@@ -1,0 +1,12 @@
+{
+  "referenznummer": "10000-1234567890-S",
+  "stellenangebotsTitel": "KI-Entwickler (m/w/d)",
+  "stellenangebotsBeschreibung": "Wir suchen eine:n KI-Entwickler:in.\r\n\r\n\r\nIhre Aufgaben:\r\n- Agenten bauen\r\n- Ablaeufe automatisieren",
+  "firma": "Muster Personal GmbH",
+  "verguetungsangabe": "KEINE_ANGABEN",
+  "homeofficemoeglich": true,
+  "istPrivateArbeitsvermittlung": false,
+  "istArbeitnehmerUeberlassung": true,
+  "externeURL": "https://karriere.example.org/stelle/42",
+  "stellenlokationen": [{ "adresse": { "ort": "München", "plz": "80331" } }]
+}
