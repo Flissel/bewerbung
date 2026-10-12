@@ -430,7 +430,7 @@ test('keine einzelne http(s)-URL und Host mit Schlusspunkt werden nicht ausgegeb
   assert.ok(meldungen.includes(`uebersprungen (gesperrte Plattform): ${schlusspunkt}`));
 });
 
-test('fetch-jd: Exit 1 ist kein Treffer, fehlendes Skript wird gemeldet', async () => {
+test('fetch-jd: Exit 1 ohne stderr ist kein Treffer, mit stderr oder bei fehlendem Skript ein gemeldeter Fehler', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'fetchjd-'));
   try {
     const treffer = join(dir, 'treffer.mjs');
@@ -438,11 +438,16 @@ test('fetch-jd: Exit 1 ist kein Treffer, fehlendes Skript wird gemeldet', async 
     const fehlt = join(dir, 'gibt-es-nicht.mjs');
     writeFileSync(treffer, "process.stdout.write('Titel\\n\\nText zu ' + process.argv[2]);\n");
     writeFileSync(keinTreffer, 'process.exit(1);\n');
+    const stderrFehler = join(dir, 'stderr-fehler.mjs');
+    writeFileSync(stderrFehler, "console.error('\\n  fetch-jd: unexpected error - boom\\nzweite Zeile');\nprocess.exit(1);\n");
 
     // Exit 0: der Text von stdout
     assert.equal(await k.fetchJdAusfuehren(treffer)(GH_URL), `Titel\n\nText zu ${GH_URL}`);
     // Exit 1 ist fetch-jd.mjs' eigene Antwort "kein Treffer"
     assert.equal(await k.fetchJdAusfuehren(keinTreffer)(GH_URL), null);
+    // Exit-Status mit Text auf stderr ist ein echter Fehler (fetch-jd.mjs meldet
+    // "unexpected error" so); die erste nicht leere Zeile ist die Meldung
+    await assert.rejects(k.fetchJdAusfuehren(stderrFehler)(GH_URL), (e) => e instanceof Error && e.message === 'fetch-jd: unexpected error - boom');
     // alles andere (hier: Skript fehlt, z. B. falsches APP_DIR) ist ein Fehler, kein stilles "kein Treffer"
     await assert.rejects(k.fetchJdAusfuehren(fehlt)(GH_URL), /gibt-es-nicht\.mjs/);
 

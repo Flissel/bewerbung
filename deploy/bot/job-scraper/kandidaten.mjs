@@ -374,9 +374,11 @@ export async function holeRemoteokTexte(ids, { fetch: fetchFn }) {
 
 /**
  * Ruft career-ops' fetch-jd.mjs als eigenen Prozess auf. Exit 0 = Text auf
- * stdout (resolve), Exit 1 = kein Treffer (resolve null; so meldet es
- * fetch-jd.mjs selbst). Alles andere ist ein Fehler und wird abgelehnt, damit
- * `anreichern` es meldet statt es als "kein Treffer" zu verschlucken: Skript
+ * stdout (resolve), Exit 1 ohne Text auf stderr = kein Treffer (resolve null;
+ * so meldet es fetch-jd.mjs selbst). Alles andere ist ein Fehler und wird
+ * abgelehnt, damit `anreichern` es meldet statt es als "kein Treffer" zu
+ * verschlucken: Exit-Status mit Text auf stderr (fetch-jd.mjs meldet einen
+ * unerwarteten Fehler so; die erste nicht leere Zeile ist die Meldung), Skript
  * fehlt (falsches APP_DIR), Zeitueberschreitung nach 30 s, zu viel Ausgabe,
  * Prozess nicht startbar.
  * Das Skript wird eigens geprueft: fehlt es, beendet sich node selbst mit
@@ -393,12 +395,17 @@ export function fetchJdAusfuehren(skript) {
         process.execPath,
         [skript, url],
         { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
-        (fehler, stdout) => {
+        (fehler, stdout, stderr) => {
           if (!fehler) return resolve(stdout);
           // Nur ein Exit-Status ist die Antwort von fetch-jd.mjs. Beim Start-
           // fehler ist code eine Zeichenkette (ENOENT), bei Zeitlimit und Abbruch
           // null (signal gesetzt), beim Pufferueberlauf eine Zeichenkette.
-          if (typeof fehler.code === 'number') return resolve(null);
+          if (typeof fehler.code === 'number') {
+            // Ein echter Fehlschlag laesst Text auf stderr zurueck; "kein
+            // Treffer" ist still.
+            const meldung = String(stderr ?? '').split('\n').map((z) => z.trim()).find((z) => z !== '');
+            return meldung === undefined ? resolve(null) : reject(new Error(meldung));
+          }
           reject(fehler);
         },
       );
