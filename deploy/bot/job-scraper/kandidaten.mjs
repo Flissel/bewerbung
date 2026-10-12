@@ -125,10 +125,23 @@ const GESPERRT = /(^|\.)((linkedin|stepstone|indeed)\.[a-z]{2,}(\.[a-z]{2,})?|ln
 
 export function istGesperrt(url) {
   try {
-    return GESPERRT.test(new URL(url).hostname);
+    // "www.linkedin.com." (Punkt am Ende) ist derselbe Host, nur absolut geschrieben.
+    return GESPERRT.test(new URL(url).hostname.replace(/\.$/, ''));
   } catch {
     return false;
   }
+}
+
+/**
+ * Genau eine http(s)-URL, ohne Leerraum oder Zeilenumbruch. `new URL` streicht
+ * Tabulator und Zeilenumbruch still und liest dann nur den ersten Host; ein
+ * Eintrag wie "https://a.example/x\nhttps://www.linkedin.com/jobs/1" bestuende
+ * die Sperre, ginge aber als zwei Zeilen nach stdout. Solche Eintraege bleiben
+ * draussen. Die URL selbst wird nie veraendert: die Liveness-Zeilen haengen an
+ * genau dem Text, den `urls` ausgibt.
+ */
+export function istEinzelneUrl(url) {
+  return typeof url === 'string' && /^https?:\/\/\S+$/i.test(url);
 }
 
 /** Wandelt den Laufstempel 20261010T040312Z in 2026-10-10T04:03:12Z. */
@@ -307,19 +320,224 @@ export function vermittlerAus(merkmale) {
   return null;
 }
 
+// ---- Sammelquellen, fetch-jd und Anreicherung -----------------------------
+
+/**
+ * Sucht die Slugs in der Arbeitnow-API, Seite fuer Seite, bis alle gefunden
+ * sind, eine Seite leer ist, die API keine naechste Seite meldet oder
+ * ARBEITNOW_MAX_SEITEN erreicht ist. Ein Fehler beendet die Suche; was bis
+ * dahin gefunden war, bleibt.
+ * @returns {Promise<Map<string, string|null>>} slug -> Text
+ */
+export async function holeArbeitnowTexte(slugs, { fetch: fetchFn, pause }, protokoll = () => {}) {
+  const offen = new Set(slugs);
+  const texte = new Map();
+  for (let seite = 1; seite <= ARBEITNOW_MAX_SEITEN && offen.size > 0; seite++) {
+    if (seite > 1) await pause(1000);
+    let json;
+    try {
+      json = await holeJson(fetchFn, `${ARBEITNOW_API}?page=${seite}`, {});
+    } catch (err) {
+      protokoll(`Arbeitnow Seite ${seite}: ${err.message}`);
+      break;
+    }
+    const daten = Array.isArray(json?.data) ? json.data : [];
+    for (const job of daten) {
+      if (job && offen.has(job.slug)) {
+        texte.set(job.slug, jdText(htmlZuText(job.description)));
+        offen.delete(job.slug);
+      }
+    }
+    if (daten.length === 0 || json?.links?.next === null) break;
+  }
+  for (const slug of offen) protokoll(`Arbeitnow: ${slug} nicht in der API gefunden`);
+  return texte;
+}
+
+/**
+ * Ein Abruf des RemoteOK-Feeds (Liste, Eintrag 0 sind Metadaten), Abgleich
+ * ueber `id`. RemoteOK erwartet einen User-Agent; holeJson setzt ihn.
+ * @returns {Promise<Map<string, string|null>>} id -> Text
+ */
+export async function holeRemoteokTexte(ids, { fetch: fetchFn }) {
+  const texte = new Map();
+  if (ids.length === 0) return texte;
+  const liste = await holeJson(fetchFn, REMOTEOK_API, {});
+  if (!Array.isArray(liste)) throw new Error('RemoteOK: Antwort ist keine Liste');
+  const gesucht = new Set(ids);
+  for (const job of liste) {
+    const id = job && job.id != null ? String(job.id) : null;
+    if (id && gesucht.has(id)) texte.set(id, jdText(htmlZuText(job.description)));
+  }
+  return texte;
+}
+
+/**
+ * Ruft career-ops' fetch-jd.mjs als eigenen Prozess auf. Exit 0 = Text auf
+ * stdout, Exit 1 = kein Treffer (so dokumentiert fetch-jd.mjs es selbst).
+ * Eine Zeitueberschreitung zaehlt wie kein Treffer.
+ */
+export function fetchJdAusfuehren(skript) {
+  return (url) =>
+    new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [skript, url],
+        { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
+        (fehler, stdout) => resolve(fehler ? null : stdout),
+      );
+    });
+}
+
+const warte = (ms) => new Promise((r) => setTimeout(r, ms));
+const EIGENE_QUELLEN = new Set(['arbeitsagentur', 'arbeitnow', 'remoteok']);
+
+// Warum eine Quittungs-URL nicht weiterkommt - oder 'active', wenn sie darf.
+// Die Pruefung auf Einzel-URL und gesperrte Plattform steht vor der
+// Liveness-Datei: selbst eine dort als aktiv gefuehrte URL bleibt draussen.
+function statusVon(url, liveness) {
+  if (!istEinzelneUrl(url)) return 'keine einzelne http(s)-URL';
+  if (istGesperrt(url)) return 'gesperrte Plattform';
+  return liveness.get(url) ?? 'ungeprueft';
+}
+
+/**
+ * Baut die Kandidaten: nur URLs aus der Quittung, die check-liveness als
+ * `active` gemeldet hat, in der Reihenfolge der Quittung. Jede Quelle ist
+ * einzeln abgesichert - faellt eine aus, bekommen nur ihre Stellen
+ * `jd_quelle: "fehlt"`, die anderen laufen weiter.
+ */
+export async function anreichern({ quittung, liveness, pipeline, gefundenAm }, abh) {
+  const { fetch: fetchFn, fuehreJdAus, pause = warte, protokoll = () => {} } = abh;
+  const deps = { fetch: fetchFn, pause };
+
+  const kandidaten = [];
+  for (const url of quittung.added_urls) {
+    const status = statusVon(url, liveness);
+    if (status !== 'active') {
+      protokoll(`uebersprungen (${status}): ${url}`);
+      continue;
+    }
+    const zeile = pipeline.get(urlSchluessel(url));
+    if (!zeile) protokoll(`nicht in pipeline.md: ${url}`);
+    kandidaten.push({
+      url,
+      firma: zeile?.firma ?? null,
+      titel: zeile?.titel ?? null,
+      ort: zeile?.ort ?? null,
+      quelle: quelleVon(url),
+      jd_text: null,
+      jd_quelle: 'fehlt',
+      gefunden_am: gefundenAm,
+      vermittler: null,
+      arbeitsagentur: null,
+    });
+  }
+
+  const aa = kandidaten.filter((k) => k.quelle === 'arbeitsagentur');
+  for (const [i, k] of aa.entries()) {
+    if (i > 0) await pause(500);
+    try {
+      const d = await holeArbeitsagentur(k.url, deps);
+      if (!d) {
+        protokoll(`Arbeitsagentur: keine Referenznummer in ${k.url}`);
+        continue;
+      }
+      k.firma ??= d.firma;
+      k.titel ??= d.titel;
+      k.ort ??= d.ort;
+      k.arbeitsagentur = d.merkmale;
+      k.vermittler = vermittlerAus(d.merkmale);
+      if (d.jd_text) {
+        k.jd_text = d.jd_text;
+        k.jd_quelle = 'arbeitsagentur-api';
+      }
+    } catch (err) {
+      protokoll(`Arbeitsagentur ${k.url}: ${err.message}`);
+    }
+  }
+
+  const an = kandidaten.filter((k) => k.quelle === 'arbeitnow');
+  if (an.length > 0) {
+    const texte = await holeArbeitnowTexte(an.map((k) => arbeitnowSlug(k.url)).filter(Boolean), deps, protokoll);
+    for (const k of an) {
+      const t = texte.get(arbeitnowSlug(k.url));
+      if (t) {
+        k.jd_text = t;
+        k.jd_quelle = 'arbeitnow-api';
+      }
+    }
+  }
+
+  const ro = kandidaten.filter((k) => k.quelle === 'remoteok');
+  if (ro.length > 0) {
+    try {
+      const texte = await holeRemoteokTexte(ro.map((k) => remoteokId(k.url)).filter(Boolean), deps);
+      for (const k of ro) {
+        const t = texte.get(remoteokId(k.url));
+        if (t) {
+          k.jd_text = t;
+          k.jd_quelle = 'remoteok-api';
+        } else {
+          protokoll(`RemoteOK: ${k.url} nicht im Feed`);
+        }
+      }
+    } catch (err) {
+      protokoll(`RemoteOK: ${err.message}`);
+    }
+  }
+
+  const rest = kandidaten.filter((k) => !EIGENE_QUELLEN.has(k.quelle));
+  for (const [i, k] of rest.entries()) {
+    if (i > 0) await pause(500);
+    let roh = null;
+    try {
+      roh = await fuehreJdAus(k.url);
+    } catch (err) {
+      protokoll(`fetch-jd ${k.url}: ${err.message}`);
+    }
+    const t = roh == null ? null : jdText(roh);
+    if (t) {
+      k.jd_text = t;
+      k.jd_quelle = 'fetch-jd';
+    }
+  }
+
+  return kandidaten;
+}
+
 // ---- Kommandozeile -------------------------------------------------------
+
+function argument(args, name) {
+  const i = args.indexOf(name);
+  if (i === -1 || i + 1 >= args.length) throw new Error(`${name} fehlt`);
+  return args[i + 1];
+}
+
+// Fehlt pipeline.md oder die Liveness-Datei (Lauf ohne neue Stellen), ist
+// das leer, kein Fehler.
+function leseOderLeer(pfad, protokoll) {
+  if (existsSync(pfad)) return readFileSync(pfad, 'utf8');
+  protokoll(`${pfad} fehlt - gilt als leer`);
+  return '';
+}
 
 export async function hauptprogramm(args, umgebung = {}) {
   const protokoll = umgebung.protokoll ?? ((text) => process.stderr.write(`kandidaten: ${text}\n`));
   const schreibe = umgebung.schreibe ?? ((text) => process.stdout.write(text));
   const [befehl, ...rest] = args;
 
+  // Ohne Pfad faellt `urls` bis zur Aufrufhilfe durch (Exit 64).
   if (befehl === 'urls' && rest[0]) {
     const q = leseQuittung(readFileSync(rest[0], 'utf8'));
     const art = q.dry_run === true ? ' (Probelauf)' : '';
     protokoll(`Quittung${art}: gefunden ${q.found}, neu ${q.added}, Quellenfehler ${q.errors.length}`);
     for (const f of q.errors) protokoll(`Quellenfehler ${f.company}: ${f.error}`);
     const erlaubt = q.added_urls.filter((u) => {
+      if (!istEinzelneUrl(u)) {
+        protokoll(`ausgelassen (keine einzelne http(s)-URL): ${JSON.stringify(u)}`);
+        return false;
+      }
       if (!istGesperrt(u)) return true;
       protokoll(`ausgelassen (Plattform mit Scraping-Verbot): ${u}`);
       return false;
@@ -328,7 +546,30 @@ export async function hauptprogramm(args, umgebung = {}) {
     return 0;
   }
 
+  if (befehl === 'anreichern') {
+    const quittung = leseQuittung(readFileSync(argument(rest, '--quittung'), 'utf8'));
+    const liveness = leseLiveness(leseOderLeer(argument(rest, '--liveness'), protokoll));
+    const pipeline = lesePipeline(leseOderLeer(argument(rest, '--pipeline'), protokoll));
+    const gefundenAm = stempelZuIso(argument(rest, '--stempel'));
+    const appDir = process.env.APP_DIR || '/app';
+    const kandidaten = await anreichern(
+      { quittung, liveness, pipeline, gefundenAm },
+      {
+        fetch: umgebung.fetch ?? globalThis.fetch,
+        fuehreJdAus: umgebung.fuehreJdAus ?? fetchJdAusfuehren(join(appDir, 'fetch-jd.mjs')),
+        pause: umgebung.pause,
+        protokoll,
+      },
+    );
+    schreibe(kandidaten.map((k) => `${JSON.stringify(k)}\n`).join(''));
+    const jeQuelle = {};
+    for (const k of kandidaten) jeQuelle[k.jd_quelle] = (jeQuelle[k.jd_quelle] ?? 0) + 1;
+    protokoll(`Kandidaten: ${kandidaten.length} (${Object.entries(jeQuelle).map(([q, n]) => `${q} ${n}`).join(', ') || 'keine'})`);
+    return 0;
+  }
+
   protokoll('Aufruf: kandidaten.mjs urls <quittung.json>');
+  protokoll('        kandidaten.mjs anreichern --quittung F --liveness F --pipeline F --stempel JJJJMMTTThhmmssZ');
   return 64;
 }
 

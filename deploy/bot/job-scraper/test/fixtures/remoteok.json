@@ -1,0 +1,5 @@
+[
+  { "last_updated": 1791532804, "legal": "API Terms of Service" },
+  { "id": "1234567", "slug": "remote-llm-engineer-beispiel-1234567", "position": "LLM Engineer", "description": "<h1>Rolle</h1><p>Remote LLM role&nbsp;&mdash; build agents.</p>" },
+  { "id": "999", "slug": "other-999", "position": "Other", "description": "<p>other</p>" }
+]

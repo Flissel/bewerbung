@@ -1,0 +1,7 @@
+{
+  "data": [
+    { "slug": "data-analyst-hamburg-111", "title": "Data Analyst", "description": "<p>Andere Stelle</p>" },
+    { "slug": "werkstudent-berlin-222", "title": "Werkstudent", "description": "<p>Andere Stelle</p>" }
+  ],
+  "links": { "next": "https://www.arbeitnow.com/api/job-board-api?page=2" }
+}

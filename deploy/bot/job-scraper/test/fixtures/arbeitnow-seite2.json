@@ -1,0 +1,10 @@
+{
+  "data": [
+    {
+      "slug": "ai-engineer-munich-424242",
+      "title": "AI Engineer [Python]",
+      "description": "<p>Wir bauen <strong>KI-Agenten</strong> &amp; Automationen.</p><ul><li>Python</li><li>LLM&nbsp;APIs</li></ul><script>alert(1)</script>"
+    }
+  ],
+  "links": { "next": "https://www.arbeitnow.com/api/job-board-api?page=3" }
+}

@@ -203,3 +203,226 @@ test('Vermittler: ja, nein, unbekannt', () => {
   assert.equal(k.vermittlerAus({ private_arbeitsvermittlung: null, arbeitnehmerueberlassung: false }), null);
   assert.equal(k.vermittlerAus(null), null);
 });
+
+// ---- Task 3: Sammelquellen, fetch-jd, Anreicherung ----------------------------
+
+// Spielt die Quellen aus den Fixtures nach und merkt sich jeden Abruf.
+function nachgestellteQuellen({ aaFehler = false, remoteokFehler = false } = {}) {
+  const aufrufe = [];
+  const fetch = async (url, init = {}) => {
+    aufrufe.push({ url, headers: init.headers ?? {} });
+    const antwort = (daten) => ({ ok: true, status: 200, json: async () => structuredClone(daten) });
+    if (url.startsWith('https://rest.arbeitsagentur.de/')) {
+      if (aaFehler) throw new Error('getaddrinfo ENOTFOUND rest.arbeitsagentur.de');
+      return antwort(json('aa-detail.json'));
+    }
+    if (url === 'https://www.arbeitnow.com/api/job-board-api?page=1') return antwort(json('arbeitnow-seite1.json'));
+    if (url === 'https://www.arbeitnow.com/api/job-board-api?page=2') return antwort(json('arbeitnow-seite2.json'));
+    if (url.startsWith('https://www.arbeitnow.com/api/job-board-api?page=')) return antwort({ data: [], links: { next: null } });
+    if (url === 'https://remoteok.com/api') {
+      if (remoteokFehler) return { ok: false, status: 503, json: async () => ({}) };
+      return antwort(json('remoteok.json'));
+    }
+    throw new Error(`unerwarteter Abruf ${url}`);
+  };
+  const jdAufrufe = [];
+  const fuehreJdAus = async (url) => {
+    jdAufrufe.push(url);
+    return url === GH_URL ? 'Agent Engineer\n\nYou will build agents for robots.' : null;
+  };
+  return { fetch, aufrufe, fuehreJdAus, jdAufrufe, pause: async () => {}, protokoll: () => {} };
+}
+
+function eingaben() {
+  return {
+    quittung: k.leseQuittung(lies('quittung.json')),
+    liveness: k.leseLiveness(lies('liveness.txt')),
+    pipeline: k.lesePipeline(lies('pipeline.md')),
+    gefundenAm: '2026-10-10T04:03:12Z',
+  };
+}
+
+test('Anreichern: nur aktive Stellen, in Quittungsreihenfolge, jede mit ihrer Quelle', async () => {
+  const q = nachgestellteQuellen();
+  const liste = await k.anreichern(eingaben(), q);
+
+  assert.deepEqual(liste.map((x) => x.url), [AA_URL, AN_URL, RO_URL, GH_URL, PE_URL]);
+  for (const x of liste) {
+    assert.deepEqual(Object.keys(x), [
+      'url', 'firma', 'titel', 'ort', 'quelle', 'jd_text', 'jd_quelle', 'gefunden_am', 'vermittler', 'arbeitsagentur',
+    ]);
+    assert.equal(x.gefunden_am, '2026-10-10T04:03:12Z');
+  }
+  const [aa, an, ro, gh, pe] = liste;
+
+  assert.equal(aa.jd_quelle, 'arbeitsagentur-api');
+  assert.equal(aa.firma, 'Muster Personal GmbH');
+  assert.equal(aa.vermittler, true);
+  assert.equal(aa.arbeitsagentur.arbeitnehmerueberlassung, true);
+
+  assert.equal(an.jd_quelle, 'arbeitnow-api');
+  assert.equal(an.jd_text, 'Wir bauen KI-Agenten & Automationen.\n\n- Python\n- LLM APIs');
+  assert.equal(an.vermittler, null);
+
+  assert.equal(ro.jd_quelle, 'remoteok-api');
+  assert.equal(ro.jd_text, 'Rolle\nRemote LLM role — build agents.');
+
+  assert.equal(gh.jd_quelle, 'fetch-jd');
+  assert.equal(gh.titel, 'Agent Engineer');
+  assert.equal(gh.ort, 'München');
+
+  // fetch-jd kennt Personio nicht: kein Text, nichts erfunden
+  assert.equal(pe.jd_text, null);
+  assert.equal(pe.jd_quelle, 'fehlt');
+
+  // fetch-jd nur fuer Stellen ohne eigene Quelle
+  assert.deepEqual(q.jdAufrufe, [GH_URL, PE_URL]);
+});
+
+test('Anreichern: Arbeitnow hoert auf, sobald alle Slugs gefunden sind', async () => {
+  const q = nachgestellteQuellen();
+  await k.anreichern(eingaben(), q);
+  const seiten = q.aufrufe.filter((a) => a.url.startsWith('https://www.arbeitnow.com/')).map((a) => a.url);
+  assert.deepEqual(seiten, [
+    'https://www.arbeitnow.com/api/job-board-api?page=1',
+    'https://www.arbeitnow.com/api/job-board-api?page=2',
+  ]);
+});
+
+test('Anreichern: Arbeitnow fragt hoechstens 15 Seiten ab', async () => {
+  const aufrufe = [];
+  const fetch = async (url) => {
+    aufrufe.push(url);
+    return { ok: true, status: 200, json: async () => ({ data: [{ slug: 'anderes' }], links: { next: 'weiter' } }) };
+  };
+  const texte = await k.holeArbeitnowTexte(['gibt-es-nicht'], { fetch, pause: async () => {} });
+  assert.equal(aufrufe.length, k.ARBEITNOW_MAX_SEITEN);
+  assert.equal(texte.size, 0);
+});
+
+test('Anreichern: RemoteOK bekommt einen User-Agent', async () => {
+  const q = nachgestellteQuellen();
+  await k.anreichern(eingaben(), q);
+  const ro = q.aufrufe.find((a) => a.url === 'https://remoteok.com/api');
+  assert.match(ro.headers['user-agent'], /bewerbung-bot-job-scraper/);
+});
+
+test('Anreichern: faellt eine Quelle aus, laufen die anderen weiter', async () => {
+  const meldungen = [];
+  const q = { ...nachgestellteQuellen({ aaFehler: true, remoteokFehler: true }), protokoll: (m) => meldungen.push(m) };
+  const liste = await k.anreichern(eingaben(), q);
+  const nachUrl = new Map(liste.map((x) => [x.url, x]));
+
+  assert.equal(nachUrl.get(AA_URL).jd_quelle, 'fehlt');
+  assert.equal(nachUrl.get(AA_URL).jd_text, null);
+  assert.equal(nachUrl.get(AA_URL).vermittler, null);
+  assert.equal(nachUrl.get(AA_URL).firma, 'Muster Personal GmbH');
+  assert.equal(nachUrl.get(RO_URL).jd_quelle, 'fehlt');
+  assert.equal(nachUrl.get(AN_URL).jd_quelle, 'arbeitnow-api');
+  assert.equal(nachUrl.get(GH_URL).jd_quelle, 'fetch-jd');
+  assert.ok(meldungen.some((m) => m.includes('ENOTFOUND')));
+  assert.ok(meldungen.some((m) => m.includes('HTTP 503')));
+});
+
+test('Anreichern: fehlt die Pipeline-Zeile, fuellt die Arbeitsagentur Titel und Firma', async () => {
+  const e = eingaben();
+  e.pipeline = new Map();
+  const liste = await k.anreichern(e, nachgestellteQuellen());
+  const aa = liste.find((x) => x.url === AA_URL);
+  assert.equal(aa.titel, 'KI-Entwickler (m/w/d)');
+  assert.equal(aa.firma, 'Muster Personal GmbH');
+  assert.equal(aa.ort, 'München');
+  const gh = liste.find((x) => x.url === GH_URL);
+  assert.equal(gh.titel, null);
+});
+
+test('CLI anreichern: eine JSON-Zeile je Kandidat, Zusammenfassung ins Protokoll', async () => {
+  const q = nachgestellteQuellen();
+  let ausgabe = '';
+  const meldungen = [];
+  const code = await k.hauptprogramm(
+    ['anreichern', '--quittung', join(FIX, 'quittung.json'), '--liveness', join(FIX, 'liveness.txt'),
+      '--pipeline', join(FIX, 'pipeline.md'), '--stempel', '20261010T040312Z'],
+    { ...q, schreibe: (t) => { ausgabe += t; }, protokoll: (m) => meldungen.push(m) },
+  );
+  assert.equal(code, 0);
+  const zeilen = ausgabe.trimEnd().split('\n').map((z) => JSON.parse(z));
+  assert.equal(zeilen.length, 5);
+  assert.ok(meldungen.some((m) => /^Kandidaten: 5 \(/.test(m)));
+  assert.ok(meldungen.some((m) => m.includes('uebersprungen (expired)')));
+  assert.ok(meldungen.some((m) => m.includes('uebersprungen (uncertain)')));
+});
+
+test('CLI anreichern: fehlende Pipeline und Liveness gelten als leer', async () => {
+  let ausgabe = '';
+  const code = await k.hauptprogramm(
+    ['anreichern', '--quittung', join(FIX, 'quittung.json'), '--liveness', join(FIX, 'gibt-es-nicht.txt'),
+      '--pipeline', join(FIX, 'gibt-es-nicht.md'), '--stempel', '20261010T040312Z'],
+    { ...nachgestellteQuellen(), schreibe: (t) => { ausgabe += t; } },
+  );
+  assert.equal(code, 0);
+  assert.equal(ausgabe, '');
+});
+
+test('Anreichern: gesperrte Plattform bleibt draussen, auch wenn sie als aktiv gemeldet waere', async () => {
+  const gesperrt = 'https://www.linkedin.com/jobs/view/4242424242';
+  const e = eingaben();
+  e.quittung = { ...e.quittung, added_urls: [gesperrt, GH_URL] };
+  e.liveness = new Map([[gesperrt, 'active'], [GH_URL, 'active']]);
+  const meldungen = [];
+  const q = { ...nachgestellteQuellen(), protokoll: (m) => meldungen.push(m) };
+  const liste = await k.anreichern(e, q);
+  assert.deepEqual(liste.map((x) => x.url), [GH_URL]);
+  assert.deepEqual(q.jdAufrufe, [GH_URL]);
+  assert.ok(meldungen.includes(`uebersprungen (gesperrte Plattform): ${gesperrt}`));
+});
+
+test('urls ohne Pfad: Aufruf und Exit 64', () => {
+  const r = spawnSync(process.execPath, [KANDIDATEN, 'urls'], { encoding: 'utf8' });
+  assert.equal(r.status, 64, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /Aufruf: kandidaten\.mjs urls <quittung\.json>/);
+  assert.match(r.stderr, /kandidaten\.mjs anreichern --quittung F --liveness F --pipeline F --stempel/);
+});
+
+test('keine einzelne http(s)-URL und Host mit Schlusspunkt werden nicht ausgegeben', async () => {
+  // new URL() streicht den Zeilenumbruch und sieht nur den ersten Host: ohne
+  // eigene Pruefung ginge das LinkedIn-Stueck als zweite Zeile nach stdout.
+  const mehrzeilig = 'https://ok.example/x\nhttps://www.linkedin.com/jobs/1';
+  const schlusspunkt = 'https://www.linkedin.com./jobs/2';
+  const urls = [mehrzeilig, schlusspunkt, GH_URL];
+
+  assert.equal(k.istEinzelneUrl(GH_URL), true);
+  assert.equal(k.istEinzelneUrl(mehrzeilig), false);
+  assert.equal(k.istEinzelneUrl('https://ok.example/x https://www.linkedin.com/jobs/1'), false);
+  assert.equal(k.istEinzelneUrl('ftp://ok.example/x'), false);
+  assert.equal(k.istEinzelneUrl(null), false);
+  assert.equal(k.istGesperrt(schlusspunkt), true);
+  assert.equal(k.istGesperrt('https://de.indeed.com./viewjob?jk=1'), true);
+  assert.equal(k.istGesperrt('https://www.notlinkedin.com./x'), false);
+
+  const pfad = join(mkdtempSync(join(tmpdir(), 'quittung-')), 'unsauber.json');
+  writeFileSync(pfad, JSON.stringify({ ...json('quittung.json'), added_urls: urls }));
+  const r = spawnSync(process.execPath, [KANDIDATEN, 'urls', pfad], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, `${GH_URL}\n`);
+  assert.match(
+    r.stderr,
+    /ausgelassen \(keine einzelne http\(s\)-URL\): "https:\/\/ok\.example\/x\\nhttps:\/\/www\.linkedin\.com\/jobs\/1"/,
+  );
+  assert.match(r.stderr, /ausgelassen \(Plattform mit Scraping-Verbot\): https:\/\/www\.linkedin\.com\.\/jobs\/2/);
+
+  // anreichern wendet dieselben Regeln an, bevor irgendein Abruf passiert -
+  // selbst wenn die Liveness-Datei die rohen URLs als aktiv fuehrt.
+  const e = eingaben();
+  e.quittung = { ...e.quittung, added_urls: urls };
+  e.liveness = new Map(urls.map((u) => [u, 'active']));
+  const meldungen = [];
+  const q = { ...nachgestellteQuellen(), protokoll: (m) => meldungen.push(m) };
+  const liste = await k.anreichern(e, q);
+  assert.deepEqual(liste.map((x) => x.url), [GH_URL]);
+  assert.deepEqual(q.aufrufe, []);
+  assert.deepEqual(q.jdAufrufe, [GH_URL]);
+  assert.ok(meldungen.some((m) => m.startsWith('uebersprungen (keine einzelne http(s)-URL): ')));
+  assert.ok(meldungen.includes(`uebersprungen (gesperrte Plattform): ${schlusspunkt}`));
+});
