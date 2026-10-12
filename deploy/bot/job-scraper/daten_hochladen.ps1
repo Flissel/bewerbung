@@ -13,8 +13,15 @@
 # Dublettenpruefung der VM zuruecksetzen - laengst gemeldete Stellen kaemen
 # als "neu" wieder.
 #
-# Konfiguration (portals.yml, config\profile.yml, cv.md, modes\_profile.md,
-# data\blacklist.md) darf jederzeit nachgeladen werden: -NurKonfiguration.
+# Konfiguration (portals.yml, config\profile.yml, data\blacklist.md) darf
+# jederzeit nachgeladen werden: -NurKonfiguration. cv.md und modes\_profile.md
+# bleiben bewusst auf Windows: Der Job-Scraper liest sie nicht, und je weniger
+# personenbezogene Dateien auf der VM liegen, desto besser.
+#
+# Scheitert die Pruefung nach dem Kopieren des Zustands (Pruefsumme, Rechte),
+# fehlt hier die Marke, und der Riegel auf der VM verweigert einen zweiten
+# Versuch. Abhilfe steht in der Fehlermeldung: dort die drei Zustandsdateien
+# loeschen, dann erneut hochladen.
 #
 # Alles hier ist personenbezogen: auf der VM Ordner 700, Dateien 600.
 # Nichts davon gehoert in ein Git-Repo.
@@ -28,10 +35,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$konfiguration = @('portals.yml', 'config/profile.yml', 'cv.md', 'modes/_profile.md')
+$konfiguration = @('portals.yml', 'config/profile.yml')
 $freiwillig    = @('data/blacklist.md')
 $zustand       = @('data/applications.md', 'data/pipeline.md', 'data/scan-history.tsv')
 $marke         = 'data/SCAN-ZUSTAND-AUF-VM.txt'
+$zustandAufVm  = $false   # Zustandsdateien sind kopiert, die Marke hier fehlt noch
 
 function Lokal([string]$rel) { Join-Path $Quelle ($rel -replace '/', '\') }
 
@@ -59,7 +67,7 @@ try {
     }
 
     # 3. Ordner auf der VM, nur fuer debian.
-    $ordner = @('', '/config', '/modes', '/data', '/laeufe', '/kandidaten') | ForEach-Object { "'$Ziel$_'" }
+    $ordner = @('', '/config', '/data', '/laeufe', '/kandidaten') | ForEach-Object { "'$Ziel$_'" }
     Fern "umask 077 && mkdir -p $($ordner -join ' ') && chmod 700 $($ordner -join ' ')" | Out-Null
 
     # 4. Riegel dort: Liegt schon ein Scan-Zustand auf der VM, gilt er.
@@ -77,6 +85,9 @@ try {
         if ($LASTEXITCODE) { throw "Kopieren fehlgeschlagen: $rel" }
         Fern "chmod 600 '$Ziel/$rel.teil' && mv '$Ziel/$rel.teil' '$Ziel/$rel'" | Out-Null
     }
+    # Ab hier liegt scan-history.tsv auf der VM (sie kommt als Letzte): der
+    # Riegel dort verweigert jeden weiteren Versuch, auch wenn unten etwas scheitert.
+    if (-not $NurKonfiguration) { $zustandAufVm = $true }
 
     # 6. Am Inhalt pruefen: Pruefsummen hier und dort, Rechte dort.
     $fern = @{}
@@ -101,9 +112,13 @@ try {
             'Konfiguration nachladen: deploy\bot\job-scraper\daten_hochladen.ps1 -NurKonfiguration',
             'Rueckweg: Abschnitt "Rueckweg" in docs\superpowers\plans\2026-10-09-bot-m2-job-scraper.md (Repo bewerbung)'
         )
+        $zustandAufVm = $false   # Marke liegt, der Riegel hier greift wieder
     }
     Write-Host "ok: $($dateien.Count) Dateien nach ${Rechner}:$Ziel, Pruefsummen gleich, Rechte 700/600"
 } catch {
     [Console]::Error.WriteLine("FEHLER: $($_.Exception.Message)")
+    if ($zustandAufVm) {
+        [Console]::Error.WriteLine("Der Scan-Zustand liegt schon auf der VM, aber hier fehlt die Archiv-Marke - ein neuer Versuch wird vom Riegel auf der VM verweigert. Abhilfe (nur solange dort noch kein Lauf stattfand): auf der VM $Ziel/data/applications.md, $Ziel/data/pipeline.md und $Ziel/data/scan-history.tsv loeschen, dann erneut hochladen.")
+    }
     exit 1
 }
