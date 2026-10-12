@@ -7,6 +7,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=debian
+# Auf der VM laeuft auch ein rootloser Docker-Daemon fuer uid 1000. Ohne diese
+# Zeile entschiede ~/.docker/config.json (`docker context use`), welcher
+# Daemon den Lauf bekommt - der rootlose hat weder das Abbild noch passende
+# Rechte auf die Datenordner.
+Environment=DOCKER_HOST=unix:///run/docker.sock
 # Bleibt von einem abgebrochenen Lauf ein gestoppter Container dieses Namens
 # liegen, scheitert jeder weitere `run` am Namen. Ohne -f: ein laufender
 # Container wird nie angefasst. Fehlt der Container, sorgt das Minus dafuer,

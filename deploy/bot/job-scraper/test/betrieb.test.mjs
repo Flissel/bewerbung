@@ -121,6 +121,8 @@ test('Service: Einmal-Lauf als debian, genau der vereinbarte Compose-Aufruf', ()
   ]);
   // Aufraeumen nur eines gestoppten Rests, nie mit -f
   assert.deepEqual(s.Service.ExecStartPre, ['-/usr/bin/docker rm bot-job-scraper']);
+  // der Docker-Daemon ist festgelegt, nicht aus ~/.docker/config.json gewaehlt
+  assert.deepEqual(s.Service.Environment, ['DOCKER_HOST=unix:///run/docker.sock']);
   assert.deepEqual(s.Service.TimeoutStartSec, ['3h']);
   assert.equal(s.Install, undefined);
   ohneCR(join(SCRAPER, 'bewerbung-scraper.service'));
