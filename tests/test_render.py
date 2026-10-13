@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -8,6 +9,9 @@ from bewerbung import render
 from bewerbung.render import RenderError, docx_to_pdf, word_available
 
 needs_word = pytest.mark.skipif(not word_available(), reason="Word ist nicht installiert")
+needs_libreoffice = pytest.mark.skipif(
+    shutil.which("soffice") is None, reason="LibreOffice ist nicht installiert"
+)
 
 
 def _make_fake_run(pdf_path: Path):
@@ -153,3 +157,86 @@ def test_an_unreadable_pdf_does_not_break_a_successful_conversion(tmp_path, monk
 
     assert docx_to_pdf(docx_path, pdf_path) == pdf_path
     assert pdf_path.exists()
+
+
+def _fake_soffice(captured: dict):
+    """Faengt den soffice-Aufruf ab und legt das PDF dort ab, wo LibreOffice
+    es hinschreiben wuerde: <outdir>/<stamm>.pdf."""
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        outdir = Path(args[args.index("--outdir") + 1])
+        (outdir / f"{Path(args[-1]).stem}.pdf").write_bytes(b"%PDF-fake")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    return fake_run
+
+
+def test_ohne_word_wandelt_libreoffice_headless_mit_eigenem_profil(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"irrelevant, nur Existenzpruefung")
+    pdf_path = tmp_path / "ziel" / "brief.pdf"
+    captured: dict = {}
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(render.subprocess, "run", _fake_soffice(captured))
+
+    assert docx_to_pdf(docx_path, pdf_path) == pdf_path.resolve()
+
+    args = captured["args"]
+    assert args[0] == "/usr/bin/soffice"
+    assert "--headless" in args
+    assert args[args.index("--convert-to") + 1] == "pdf"
+    assert any(arg.startswith("-env:UserInstallation=file:") for arg in args)
+    assert "powershell" not in args
+    assert captured["kwargs"]["timeout"] == render.LIBREOFFICE_TIMEOUT_S
+    assert pdf_path.read_bytes() == b"%PDF-fake"
+
+
+def test_libreoffice_ohne_pdf_ist_ein_fehler_auch_bei_exit_null(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"x")
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(
+        render.subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, stdout="", stderr="Error: source file could not be loaded"
+        ),
+    )
+
+    with pytest.raises(RenderError) as excinfo:
+        docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert "LibreOffice-Konvertierung fehlgeschlagen" in str(excinfo.value)
+    assert "could not be loaded" in str(excinfo.value)
+
+
+def test_ohne_word_und_ohne_libreoffice_nennt_der_fehler_beide(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"x")
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: None)
+
+    with pytest.raises(RenderError) as excinfo:
+        docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert "Word" in str(excinfo.value) and "LibreOffice" in str(excinfo.value)
+
+
+@needs_libreoffice
+def test_libreoffice_wandelt_ein_echtes_docx_in_eine_lesbare_seite(tmp_path, monkeypatch):
+    from pypdf import PdfReader
+
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    docx_path = tmp_path / "brief.docx"
+    document = Document()
+    document.add_paragraph("Sehr geehrte Damen und Herren,")
+    document.save(docx_path)
+
+    pdf_path = docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert pdf_path.read_bytes().startswith(b"%PDF")
+    assert len(PdfReader(str(pdf_path)).pages) == 1
