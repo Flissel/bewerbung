@@ -13,6 +13,12 @@ Markup in anschreiben.txt:
     "> " am Anfang   ein Punkt im grauen Kasten (je Zeile einer)
     **fett**         fett
 
+Eingaben: datum endet auf TT.MM.JJJJ (davor hoechstens ein Ort ohne Ziffern),
+Empfaengerzeilen sind einzeilig und haben hoechstens 80 Zeichen. Steuerzeichen,
+unsichtbare Formatzeichen und einzelne Surrogate sind in brief.json und im
+Brieftext unzulaessig (pruefe_zeichen). klartext(text) ist genau der Text, der
+im PDF steht.
+
 Warum auf der Lebenslauf-Vorlage aufgebaut: In templates/lebenslauf_de.docx
 sind Montserrat und Source Sans Pro VOLLSTAENDIG eingebettet
 (embedTrueTypeFonts, kein saveSubsetFonts). Ein Brief auf einer leeren Vorlage
@@ -35,18 +41,23 @@ import json
 import os
 import re
 import sys
+import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from zipfile import BadZipFile
 
 import docx
 import pypdf
 from docx.document import Document as DocxDocument
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.opc.exceptions import PackageNotFoundError
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
+from pypdf.errors import PyPdfError
 
 from bewerbung import profil, render
 
@@ -65,10 +76,67 @@ GROESSE = 11
 _PFLICHTFELDER = ("empfaenger", "datum", "betreff", "anrede")
 _MAX_FELD = 300
 _MAX_EMPFAENGERZEILEN = 6
+_MAX_EMPFAENGERZEILE = 80
+# Ort (ohne Ziffern, hoechstens 60 Zeichen), dann TT.MM.JJJJ — "Muenchen, 09.10.2026".
+# Das Datum steht gedruckt im Brief und geht in die Pflichtpruefung ein; als
+# Freitextfeld koennte darin ein Satz stehen, den keine Pruefung des Brieftexts sieht.
+_DATUM = re.compile(r"[^\d\n]{0,60}\d{1,2}\.\d{1,2}\.\d{4}")
+# Unicode-Kategorien, die in einem Brief nichts verloren haben: Steuerzeichen
+# (Cc), einzelne Surrogate (Cs), Zeilen-/Absatztrenner (Zl, Zp) und unsichtbare
+# Formatzeichen (Cf: Nullbreitenleerzeichen, weicher Trennstrich, Bidi-Marken).
+_VERBOTENE_KATEGORIEN = frozenset({"Cc", "Cs", "Zl", "Zp", "Cf"})
 
 
 class AnschreibenFehler(Exception):
     """Das Anschreiben konnte nicht als genau eine Seite gebaut werden."""
+
+
+def _zeilenenden(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _ist_nichtzeichen(zeichen: str) -> bool:
+    code = ord(zeichen)
+    return 0xFDD0 <= code <= 0xFDEF or (code & 0xFFFE) == 0xFFFE
+
+
+def pruefe_zeichen(text: str, feld: str, *, mehrzeilig: bool) -> None:
+    """Weist Zeichen ab, die unsichtbar sind oder eine Pruefung austricksen:
+    Steuerzeichen, einzelne Surrogate, U+2028/U+2029, Formatzeichen wie das
+    Nullbreitenleerzeichen (aus "Vec\\u200btor" wird sonst kein "Vector") und
+    Nichtzeichen. Einzeilige Felder duerfen gar kein Steuerzeichen enthalten,
+    ein mehrzeiliger Text (der Brieftext) nur Zeilenumbrueche — "\\r\\n" und
+    "\\r" gelten dort wie im Rest des Moduls als "\\n". Die Meldung nennt Feld,
+    Codepunkt und Namen, nie das Zeichen selbst. Gemeinsame Pruefung fuer
+    brief.json und Brieftext; die spaetere Annahme von Entwuerfen ruft sie auf."""
+    if mehrzeilig:
+        text = _zeilenenden(text)
+    for stelle, zeichen in enumerate(text):
+        if mehrzeilig and zeichen == "\n":
+            continue
+        kategorie = unicodedata.category(zeichen)
+        if kategorie in _VERBOTENE_KATEGORIEN or _ist_nichtzeichen(zeichen):
+            ort = f" (Zeile {text.count(chr(10), 0, stelle) + 1})" if mehrzeilig else ""
+            name = unicodedata.name(zeichen, f"Kategorie {kategorie}")
+            raise AnschreibenFehler(
+                f"{feld} enthaelt ein unzulaessiges Zeichen{ort}: U+{ord(zeichen):04X} ({name})"
+            )
+
+
+def _einzeile(wert: object, feld: str, *, maximum: int = _MAX_FELD) -> str:
+    """Ein einzeiliges Textfeld aus brief.json, ohne Randleerraum zurueck."""
+    # Ein Zeilenumbruch in Betreff oder Anrede waere spaeter in einer
+    # E-Mail-Kopfzeile eine Injektion (Bcc:). Hier ist er schlicht
+    # unzulaessig — ebenso in den Empfaengerzeilen, die gedruckt werden.
+    if not isinstance(wert, str) or "\n" in wert or "\r" in wert:
+        raise AnschreibenFehler(f"brief.json: {feld} muss eine einzelne Zeile sein")
+    if len(wert.strip()) > maximum:
+        raise AnschreibenFehler(f"brief.json: {feld} ist laenger als {maximum} Zeichen")
+    if "**" in wert:
+        # Fett-Markup gibt es nur im Brieftext; hier wuerde es woertlich gedruckt.
+        raise AnschreibenFehler(f"brief.json: {feld} darf kein Fett-Markup (**) enthalten")
+    pruefe_zeichen(wert, f"brief.json: {feld}", mehrzeilig=False)
+    return wert.strip()
 
 
 @dataclass(frozen=True)
@@ -84,33 +152,35 @@ class Brief:
         if not isinstance(daten, dict):
             raise AnschreibenFehler("brief.json: ein JSON-Objekt wird erwartet")
         for feld in _PFLICHTFELDER:
-            if not daten.get(feld):
+            wert = daten.get(feld)
+            if isinstance(wert, str):
+                wert = wert.strip()
+            if not wert:
                 raise AnschreibenFehler(f"brief.json: Feld fehlt oder ist leer: {feld}")
         empfaenger = daten["empfaenger"]
-        if (
-            not isinstance(empfaenger, list)
-            or not 1 <= len(empfaenger) <= _MAX_EMPFAENGERZEILEN
-            or not all(
-                isinstance(zeile, str) and zeile.strip() and len(zeile) <= _MAX_FELD
-                for zeile in empfaenger
-            )
-        ):
+        if not isinstance(empfaenger, list) or not 1 <= len(empfaenger) <= _MAX_EMPFAENGERZEILEN:
             raise AnschreibenFehler(
-                "brief.json: empfaenger muss eine Liste von 1 bis 6 Zeilen sein"
+                f"brief.json: empfaenger muss eine Liste von 1 bis {_MAX_EMPFAENGERZEILEN} "
+                "Zeilen sein"
             )
-        werte: dict[str, str] = {}
-        for feld in ("datum", "betreff", "anrede", "gruss"):
-            wert = daten.get(feld) or ""
-            # Ein Zeilenumbruch in Betreff oder Anrede waere spaeter in einer
-            # E-Mail-Kopfzeile eine Injektion (Bcc:). Hier ist er schlicht
-            # unzulaessig.
-            if not isinstance(wert, str) or "\n" in wert or "\r" in wert:
-                raise AnschreibenFehler(f"brief.json: {feld} muss eine einzelne Zeile sein")
-            if len(wert) > _MAX_FELD:
-                raise AnschreibenFehler(f"brief.json: {feld} ist laenger als {_MAX_FELD} Zeichen")
-            werte[feld] = wert.strip()
+        zeilen: list[str] = []
+        for nummer, zeile in enumerate(empfaenger, start=1):
+            feld = f"empfaenger Zeile {nummer}"
+            bereinigt = _einzeile(zeile, feld, maximum=_MAX_EMPFAENGERZEILE)
+            if not bereinigt:
+                raise AnschreibenFehler(f"brief.json: {feld} ist leer")
+            zeilen.append(bereinigt)
+        werte = {
+            feld: _einzeile(daten.get(feld) or "", feld)
+            for feld in ("datum", "betreff", "anrede", "gruss")
+        }
+        if not _DATUM.fullmatch(werte["datum"]):
+            raise AnschreibenFehler(
+                "brief.json: datum muss mit einem Datum TT.MM.JJJJ enden, davor hoechstens "
+                "ein Ort ohne Ziffern, z. B. 'München, 09.10.2026'"
+            )
         return cls(
-            empfaenger=tuple(zeile.strip() for zeile in empfaenger),
+            empfaenger=tuple(zeilen),
             datum=werte["datum"],
             betreff=werte["betreff"],
             anrede=werte["anrede"],
@@ -125,6 +195,11 @@ class Brief:
             "anrede": self.anrede,
             "gruss": self.gruss,
         }
+
+    def adressblock(self) -> str:
+        """Empfaengerzeilen und Datum, wie sie im Brief stehen — Text, der vor dem
+        Versand mitgeprueft werden muss, obwohl er nicht im Brieftext steht."""
+        return "\n".join((*self.empfaenger, self.datum))
 
 
 @dataclass(frozen=True)
@@ -158,17 +233,37 @@ def vorlage_pfad() -> Path:
     return Path(wert) if wert else _STANDARD_VORLAGE
 
 
-def klartext(text: str) -> str:
-    """Brieftext ohne Markup — Grundlage fuer Pruefungen und Wortzaehlung."""
-    return re.sub(r"^> ", "", text.replace("\r\n", "\n").replace("**", ""), flags=re.M)
-
-
 def bloecke(text: str) -> list[str]:
-    return [
-        block.strip("\n")
-        for block in text.replace("\r\n", "\n").split("\n\n")
-        if block.strip()
-    ]
+    return [block.strip("\n") for block in _zeilenenden(text).split("\n\n") if block.strip()]
+
+
+def _absaetze(text: str) -> list[tuple[str, list[str]]]:
+    """Der Brieftext als (art, zeilen) — die EINZIGE Zerlegung, aus der sowohl
+    der Druck (baue_docx) als auch klartext entstehen. Art "zitat": jede Zeile
+    des Blocks beginnt mit "> ", die Zeilen kommen ohne dieses Praefix zurueck
+    und werden je ein Absatz im grauen Kasten. Art "text": alle anderen Bloecke,
+    die Zeilen werden zu einem Absatz zusammengezogen. Ein Block, in dem nur
+    einige Zeilen mit "> " beginnen, ist ein "text"-Block und behaelt das
+    "> " woertlich — so wie er gedruckt wird."""
+    absaetze: list[tuple[str, list[str]]] = []
+    for block in bloecke(text):
+        zeilen = block.split("\n")
+        if all(zeile.startswith("> ") for zeile in zeilen):
+            absaetze.append(("zitat", [zeile[2:] for zeile in zeilen]))
+        else:
+            absaetze.append(("text", zeilen))
+    return absaetze
+
+
+def klartext(text: str) -> str:
+    """Der gedruckte Brieftext ohne Markup — Grundlage fuer Pruefungen und
+    Wortzaehlung. Stimmt Zeichen fuer Zeichen mit den Absaetzen ueberein, die
+    baue_docx schreibt: Textzeilen mit einem Leerzeichen verbunden, Zitatzeilen
+    je eine Zeile ohne "> ", Bloecke durch eine Leerzeile getrennt."""
+    return "\n\n".join(
+        ("\n" if art == "zitat" else " ").join(zeilen).replace("**", "")
+        for art, zeilen in _absaetze(text)
+    )
 
 
 def _schrift(
@@ -255,7 +350,12 @@ def _leeres_dokument(vorlage: Path) -> DocxDocument:
         raise AnschreibenFehler(
             f"Vorlage fehlt: {vorlage} (abweichender Pfad ueber {VORLAGE_UMGEBUNG})"
         )
-    d = docx.Document(str(vorlage))
+    try:
+        d = docx.Document(str(vorlage))
+    except (PackageNotFoundError, BadZipFile, KeyError, ValueError, SyntaxError) as fehler:
+        raise AnschreibenFehler(
+            f"Vorlage nicht lesbar: {vorlage.name} (keine gueltige .docx-Datei)"
+        ) from fehler
     body = d.element.body
     for el in list(body):
         if el.tag != qn("w:sectPr"):
@@ -283,9 +383,25 @@ def baue_docx(
     *,
     vorlage: Path | None = None,
 ) -> DocxDocument:
-    teile = bloecke(text)
+    pruefe_zeichen(text, "anschreiben.txt", mehrzeilig=True)
+    absaetze = _absaetze(text)
     d = _leeres_dokument(vorlage or vorlage_pfad())
+    try:
+        _schreibe(d, absaetze, brief, absender)
+    except ValueError as fehler:
+        # Letzte Absicherung: ein Zeichen, das XML nicht fassen kann (und das die
+        # Zeichenpruefung nicht kannte, etwa im Profil des Absenders), soll als
+        # Anschreiben-Fehler enden und nicht als Traceback.
+        raise AnschreibenFehler(f"Brief nicht baubar: {fehler}") from fehler
+    return d
 
+
+def _schreibe(
+    d: DocxDocument,
+    absaetze: list[tuple[str, list[str]]],
+    brief: Brief,
+    absender: Absender,
+) -> None:
     # Kopf wie im Lebenslauf: Name gesperrt in Montserrat, Titel darunter,
     # feine Linie, dann die Kontaktzeile.
     p = _absatz(d)
@@ -313,9 +429,8 @@ def baue_docx(
     p = _absatz(d, nach=6, zeile=1.15)
     _schrift(p.add_run(brief.anrede), TEXT, GROESSE, DUNKEL)
 
-    for block in teile:
-        zeilen = block.split("\n")
-        if all(z.startswith("> ") for z in zeilen):
+    for art, zeilen in absaetze:
+        if art == "zitat":
             # Grauer Kasten mit Balken links — dieselbe Flaechenfarbe wie die
             # Tabellenzeilen im Lebenslauf.
             for i, z in enumerate(zeilen):
@@ -329,7 +444,7 @@ def baue_docx(
                 p.paragraph_format.right_indent = Cm(0.1)
                 _rahmen(p, "left", 2.25, "404040", 7)
                 _schattierung(p, FLAECHE)
-                _text_mit_fett(p, z[2:], GROESSE - 0.5, DUNKEL)
+                _text_mit_fett(p, z, GROESSE - 0.5, DUNKEL)
             # Trennabsatz mit fester, kleiner Zeilenhoehe: ohne ihn zieht Word
             # die Schattierung in den Folgeabsatz, mit normaler Zeilenhoehe
             # klafft darunter eine Luecke.
@@ -343,11 +458,13 @@ def baue_docx(
     _schrift(p.add_run(brief.gruss), TEXT, GROESSE, DUNKEL)
     p = _absatz(d)
     _schrift(p.add_run(absender.name), KOPF, 11, DUNKEL)
-    return d
 
 
 def seitenzahl(pdf: Path) -> int:
-    return len(pypdf.PdfReader(str(pdf)).pages)
+    try:
+        return len(pypdf.PdfReader(str(pdf)).pages)
+    except (PyPdfError, ValueError, KeyError) as fehler:
+        raise AnschreibenFehler(f"{Path(pdf).name}: kein lesbares PDF ({fehler})") from fehler
 
 
 def baue_pdf(
@@ -360,21 +477,27 @@ def baue_pdf(
 ) -> Path:
     ausgabe = Path(ausgabe)
     ausgabe.parent.mkdir(parents=True, exist_ok=True)
-    dokument = baue_docx(text, brief, absender, vorlage=vorlage)
-    docx_pfad = ausgabe.with_suffix(".docx")
-    dokument.save(str(docx_pfad))
+    # Ein PDF einer frueheren Fassung darf nach einem gescheiterten Lauf nicht
+    # liegen bleiben und wie das Ergebnis aussehen.
+    ausgabe.unlink(missing_ok=True)
     try:
-        render.docx_to_pdf(docx_pfad, ausgabe)
-    finally:
-        docx_pfad.unlink(missing_ok=True)
-    seiten = seitenzahl(ausgabe)
-    if seiten != 1:
-        # Eine Seite oder nichts: ein zweiseitiges PDF darf nirgends als
-        # fertige Unterlage liegen bleiben.
+        dokument = baue_docx(text, brief, absender, vorlage=vorlage)
+        # Die .docx entsteht in einem eigenen temporaeren Ordner, nie neben der
+        # Ausgabe: ein Absturz hinterlaesst so keine Datei in der Mappe.
+        with tempfile.TemporaryDirectory(prefix="anschreiben-", ignore_cleanup_errors=True) as arbeit:
+            docx_pfad = Path(arbeit) / ausgabe.with_suffix(".docx").name
+            dokument.save(str(docx_pfad))
+            render.docx_to_pdf(docx_pfad, ausgabe)
+        seiten = seitenzahl(ausgabe)
+        if seiten != 1:
+            raise AnschreibenFehler(
+                f"{ausgabe.name}: {seiten} Seiten — der Brief muss auf eine Seite passen. Kuerzen."
+            )
+    except BaseException:
+        # Eine Seite oder nichts: ein zweiseitiges oder halbes PDF darf nirgends
+        # als fertige Unterlage liegen bleiben.
         ausgabe.unlink(missing_ok=True)
-        raise AnschreibenFehler(
-            f"{ausgabe.name}: {seiten} Seiten — der Brief muss auf eine Seite passen. Kuerzen."
-        )
+        raise
     return ausgabe
 
 
@@ -391,10 +514,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profil", type=Path, default=_STANDARD_PROFIL, help="master.yaml")
     args = parser.parse_args(argv)
     try:
+        # utf-8-sig: Editoren, die eine Byte-Order-Mark vorausschicken (Notepad),
+        # sollen nicht an der Zeichenpruefung scheitern (U+FEFF ist ein Formatzeichen).
         brief = Brief.aus_dict(
-            json.loads((args.brief or args.mappe / "brief.json").read_text(encoding="utf-8"))
+            json.loads((args.brief or args.mappe / "brief.json").read_text(encoding="utf-8-sig"))
         )
-        text = (args.mappe / "anschreiben.txt").read_text(encoding="utf-8")
+        text = (args.mappe / "anschreiben.txt").read_text(encoding="utf-8-sig")
         absender = absender_aus_profil(profil.load(args.profil))
         pdf = baue_pdf(
             text, brief, absender, (args.ausgabe or args.mappe / "Anschreiben.pdf").resolve()
