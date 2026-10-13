@@ -353,8 +353,11 @@ def cmd_entwurf_einreichen(args) -> int:
     # Aufrufers. Es legt keine Datenbank an und zaehlt nicht als abgelehnter Entwurf
     # (die Zentrale zaehlt Ablehnungen je Fassung, drei loesen die Frage an den Nutzer aus).
     try:
-        text = Path(args.anschreiben).read_text(encoding="utf-8")
-        brief_text = Path(args.brief).read_text(encoding="utf-8")
+        # utf-8-sig wie anschreiben.main: Ein BOM (Notepad) ist kein Text. Im
+        # Brieftext waere U+FEFF ein unzulaessiges Zeichen und zaehlte als Ablehnung;
+        # in brief.json bricht json.loads daran.
+        text = Path(args.anschreiben).read_text(encoding="utf-8-sig")
+        brief_text = Path(args.brief).read_text(encoding="utf-8-sig")
         try:
             brief_daten = _json.loads(brief_text)
         except _json.JSONDecodeError as fehler:
@@ -383,7 +386,11 @@ def cmd_entwurf_einreichen(args) -> int:
             verboten=verboten,
             actor="cli",
         )
-    except KeyError:
+    except KeyError as fehler:
+        # entwurf_einreichen wirft KeyError(application_id) fuer eine unbekannte
+        # Bewerbung; jeder andere KeyError ist ein Programmfehler und bleibt sichtbar.
+        if fehler.args != (args.application_id,):
+            raise
         print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
         return 1
     except (ControlPreconditionError, ValueError) as fehler:
@@ -402,13 +409,10 @@ def cmd_entwurf_einreichen(args) -> int:
             print("Bitte sichten: " + ", ".join(c.text for c in quittung.befund.sichten))
         return 0
     print(f"Entwurf abgewiesen ({quittung.grund}):", file=sys.stderr)
-    # Die Meldungen tragen alle Gruende (Zeichen, Briefdaten, Laenge, Befund) -
-    # auch dort, wo der Befund fehlt oder ok ist. Befundzeilen, die dort nicht
-    # stehen, kommen dazu; doppelt wird keine Zeile ausgegeben.
-    zeilen = list(quittung.meldungen)
-    if quittung.befund is not None:
-        zeilen += [zeile for zeile in quittung.befund.zeilen() if zeile not in zeilen]
-    for zeile in zeilen:
+    # Die Meldungen tragen alle Gruende (Zeichen, Briefdaten, Laenge und die Zeilen
+    # des Befunds) - auch dort, wo der Befund fehlt oder ok ist. Darum nicht
+    # `befund.zeilen()`: Das fehlte bei Zeichen- und Laengenablehnungen.
+    for zeile in quittung.meldungen:
         print(f"  - {zeile}", file=sys.stderr)
     if quittung.grund == "frage_an_nutzer":
         print("  Dreimal nicht bestanden — jetzt entscheidet der Nutzer.", file=sys.stderr)

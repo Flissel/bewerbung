@@ -602,16 +602,21 @@ def test_start_ansteht_nur_solange_das_kommando_nicht_verbraucht_ist(tmp_path: P
 # --- Task 8: bewerbung entwurf-einreichen --------------------------------------------
 
 
+def _profil_ersetzen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Die Profilfunktionen liefern die Test-Werte (kein Profil auf der Platte)."""
+    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
+    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
+    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
+
+
 def _cli_bewerbung(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path, Path]:
-    """Datenbank mit einer neuen Bewerbung und ein brief.json; die Profilfunktionen
-    liefern die Test-Werte (kein Profil auf der Platte)."""
+    """Datenbank mit einer neuen Bewerbung und ein brief.json, dazu die Test-Werte
+    fuer das Profil."""
     datenbank = tmp_path / "zentrale.sqlite3"
     repository = ZentraleRepository.open(datenbank)
     application_id = neue_bewerbung(repository)
     repository.connection.close()
-    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
-    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
-    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
+    _profil_ersetzen(monkeypatch)
     brief = tmp_path / "brief.json"
     brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
     return application_id, datenbank, brief
@@ -625,9 +630,10 @@ def _cli_einreichen(
     text: str,
     *,
     profil_verzeichnis: Path | None = None,
+    kodierung: str = "utf-8",
 ) -> int:
     anschreiben = tmp_path / "anschreiben.txt"
-    anschreiben.write_text(text, encoding="utf-8")
+    anschreiben.write_text(text, encoding=kodierung)
     argumente = [
         "entwurf-einreichen",
         application_id,
@@ -651,15 +657,7 @@ def _ereignistypen(datenbank: Path, application_id: str) -> list[str]:
 
 
 def test_kommando_entwurf_einreichen(tmp_path: Path, monkeypatch, capsys) -> None:
-    datenbank = tmp_path / "zentrale.sqlite3"
-    repository = ZentraleRepository.open(datenbank)
-    application_id = neue_bewerbung(repository)
-    repository.connection.close()
-    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
-    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
-    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
-    brief = tmp_path / "brief.json"
-    brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
     gut = tmp_path / "gut.txt"
     gut.write_text(TEXT_GUT, encoding="utf-8")
     erfunden = tmp_path / "erfunden.txt"
@@ -691,7 +689,7 @@ def test_kommando_nennt_auch_zeichen_und_laengengruende(
     application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
 
     zeichen = _cli_einreichen(
-        tmp_path, application_id, datenbank, brief, "Mit Vec​tor habe ich gearbeitet."
+        tmp_path, application_id, datenbank, brief, "Mit Vec\u200btor habe ich gearbeitet."
     )
     zeichen_ausgabe = capsys.readouterr()
     zu_lang = _cli_einreichen(
@@ -787,6 +785,49 @@ def test_kommando_verschluckt_keinen_programmierfehler_als_meldung(
         _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
 
 
+def test_kommando_meldet_nur_die_unbekannte_bewerbung_als_unbekannt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ein anderer KeyError aus der Annahme ist ein Programmfehler, keine Meldung."""
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise KeyError("ein_anderer_schluessel")
+
+    monkeypatch.setattr(entwuerfe, "entwurf_einreichen", kaputt)
+
+    with pytest.raises(KeyError, match="ein_anderer_schluessel"):
+        _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+
+
+def test_bom_in_anschreiben_und_brief_zaehlt_nicht_als_fehler(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Notepad schreibt UTF-8 mit BOM (U+FEFF). Das ist kein Text: kein Zeichenfehler
+    im Brieftext (eine gezaehlte Ablehnung), kein unlesbares brief.json."""
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+    brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8-sig")
+    assert brief.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    code = _cli_einreichen(
+        tmp_path, application_id, datenbank, brief, TEXT_GUT, kodierung="utf-8-sig"
+    )
+
+    ausgabe = capsys.readouterr()
+
+    assert (tmp_path / "anschreiben.txt").read_bytes().startswith(b"\xef\xbb\xbf")
+    assert code == 0, ausgabe.err
+    assert "Entwurf angenommen" in ausgabe.out
+    typen = _ereignistypen(datenbank, application_id)
+    assert ABGELEHNT not in typen and typen.count(EINGEREICHT) == 1
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        entwurf = entwurf_fuer_version(repository, application_id, 1)
+    finally:
+        repository.connection.close()
+    assert entwurf is not None and (entwurf.anschreiben, entwurf.brief) == (TEXT_GUT, BRIEF)
+
+
 @pytest.mark.parametrize(
     "inhalt",
     [
@@ -823,9 +864,7 @@ def test_defekter_brief_ist_ein_fehler_des_aufrufers_und_zaehlt_nicht(
 def test_fehlende_eingabedatei_legt_keine_datenbank_an(
     tmp_path: Path, monkeypatch, capsys, fehlt: str
 ) -> None:
-    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
-    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
-    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
+    _profil_ersetzen(monkeypatch)
     brief = tmp_path / "brief.json"
     if fehlt != "brief":
         brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
