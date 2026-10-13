@@ -428,6 +428,50 @@ def cmd_entwurf_einreichen(args) -> int:
     return 1
 
 
+def _bedienung(args, eingriff) -> int:
+    """Gemeinsamer Rahmen der Betreiber-Eingriffe: nie eine leere Datenbank
+    anlegen, Fehler als eine deutsche Zeile mit Exit 1."""
+    from .zentrale.bedienung import BedienungsFehler
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        bewerbung = eingriff(repository)
+    except KeyError as fehler:
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except BedienungsFehler as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+    print(
+        f"Bewerbung {bewerbung.application_id} ({bewerbung.company} — {bewerbung.role}) "
+        f"ist jetzt '{bewerbung.status.value}'."
+    )
+    return 0
+
+
+def cmd_bewerbung_archivieren(args) -> int:
+    from .zentrale.bedienung import archivieren
+
+    return _bedienung(
+        args, lambda repository: archivieren(repository, args.application_id, args.grund)
+    )
+
+
+def cmd_bewerbung_reaktivieren(args) -> int:
+    from .zentrale.bedienung import reaktivieren
+
+    return _bedienung(args, lambda repository: reaktivieren(repository, args.application_id))
+
+
 def cmd_zentrale_tick(args) -> int:
     from .zentrale.betrieb import Betriebsumgebung, schleife
 
@@ -597,6 +641,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     zentrale_tick.add_argument("--einmal", action="store_true")
 
+    archivieren = subparsers.add_parser(
+        "bewerbung-archivieren",
+        help="Blockierte oder unzustellbar wartende Bewerbung ohne Versand beenden",
+    )
+    archivieren.add_argument("application_id")
+    archivieren.add_argument("--grund", required=True, help="Warum (steht im Ereignis)")
+    archivieren.add_argument("--database", default=_standard_datenbank())
+
+    reaktivieren = subparsers.add_parser(
+        "bewerbung-reaktivieren",
+        help="Archivierte, nie versendete Bewerbung nach 'neu' zurueckholen",
+    )
+    reaktivieren.add_argument("application_id")
+    reaktivieren.add_argument("--database", default=_standard_datenbank())
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -622,6 +681,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_entwurf_einreichen(args)
     if args.command == "zentrale-tick":
         return cmd_zentrale_tick(args)
+    if args.command == "bewerbung-archivieren":
+        return cmd_bewerbung_archivieren(args)
+    if args.command == "bewerbung-reaktivieren":
+        return cmd_bewerbung_reaktivieren(args)
     return 2
 
 

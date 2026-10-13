@@ -185,7 +185,18 @@ class ControlRuntime:
             if revision
             else ApplicationStatus.NEU
         )
-        initial_version = approval.artifact_version if approval is not None else 0
+        if approval is not None:
+            initial_version = approval.artifact_version
+        elif application.status is ApplicationStatus.NEU:
+            # Eine reaktivierte Bewerbung (archiviert -> neu, zentrale/bedienung.py)
+            # behaelt ihre Fassung; der Start reserviert die naechste.
+            initial_version = application.artifact_version
+        elif checkpoint is not None:
+            # Wiederaufnahme dieses Kommandos: die reservierte Fassung steht im
+            # Checkpoint. Jeder Zweig unten verlangt, dass er diesem Kommando gehoert.
+            initial_version = int(checkpoint["artifact_version"]) - 1
+        else:
+            initial_version = 0
         reserved_version = initial_version + 1
         checkpoint_owned = checkpoint is not None and self._checkpoint_owned_by(
             claim, checkpoint

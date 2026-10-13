@@ -220,7 +220,16 @@ def _versand_je_firma(repository: ZentraleRepository) -> dict[str, date]:
     return je_firma
 
 
-def _sperrfrist_laeuft(repository: ZentraleRepository, firma: str, heute: date) -> bool:
+def sperrfrist_laeuft(
+    repository: ZentraleRepository,
+    firma: str,
+    heute: date,
+    *,
+    ausser: str | None = None,
+) -> bool:
+    """Ob fuer diese Firma die Sperrfrist laeuft. `ausser` laesst eine
+    Bewerbung aussen vor — die, die reaktiviert werden soll (sie sperrte sich
+    sonst selbst)."""
     schluessel = _firmenschluessel(firma)
     letzte = _versand_je_firma(repository).get(schluessel)
     if letzte is not None and (heute - letzte).days < SPERRFRIST_TAGE:
@@ -230,13 +239,14 @@ def _sperrfrist_laeuft(repository: ZentraleRepository, firma: str, heute: date) 
         SELECT a.company, a.created_at
         FROM applications AS a
         WHERE a.status != ?
+          AND a.application_id IS NOT ?
           AND NOT EXISTS (
             SELECT 1 FROM events AS e
             WHERE e.application_id = a.application_id
               AND e.event_type = 'application.imported'
           )
         """,
-        (ApplicationStatus.ARCHIVIERT,),
+        (ApplicationStatus.ARCHIVIERT, ausser),
     ).fetchall()
     for zeile in zeilen:
         if _firmenschluessel(zeile["company"]) != schluessel:
@@ -288,7 +298,7 @@ def nimm_auf(
         return AufnahmeErgebnis(job_id, fit, "unter_schwelle")
     if hat_bewerbung:
         return AufnahmeErgebnis(job_id, fit, "bewerbung_existiert")
-    if _sperrfrist_laeuft(repository, kandidat.firma, stichtag):
+    if sperrfrist_laeuft(repository, kandidat.firma, stichtag):
         return AufnahmeErgebnis(job_id, fit, "sperrfrist")
     application_id = "bw-" + job_id
     try:
