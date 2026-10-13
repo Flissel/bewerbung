@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Callable, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
 from bewerbung.control.approvals import ApprovalEnvelope
 from bewerbung.control.contracts import (
@@ -24,7 +24,6 @@ from bewerbung.control.store import (
     fail_command,
 )
 from bewerbung.processing.contracts import ProcessingRequestV1, ProcessingResultV1
-from bewerbung.processing.service import ProcessingService
 from bewerbung.zentrale.datenbank import (
     ControlEffectConflictError,
     ControlPreconditionError,
@@ -35,6 +34,9 @@ from bewerbung.zentrale.modelle import (
     ApplicationStatus,
     ClaimedCommand,
 )
+
+if TYPE_CHECKING:
+    from bewerbung.processing.service import ProcessingService
 
 
 TickCode = Literal[

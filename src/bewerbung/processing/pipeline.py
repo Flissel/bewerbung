@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Literal, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from bewerbung.processing.agents import StructuredAgent
 from bewerbung.processing.contracts import (
     DraftBundleV1,
     EvidenceMatrixV1,
     FactV1,
     ReviewResultV1,
 )
-from bewerbung.processing.research import ResearchBundle
+
+if TYPE_CHECKING:
+    # Nur Annotationen (from __future__ import annotations): zur Laufzeit
+    # darf dieses Modul AutoGen nicht laden, sonst braeuchte die Zentrale
+    # (publish -> pipeline) die processing-Extra.
+    from bewerbung.processing.agents import StructuredAgent
+    from bewerbung.processing.research import ResearchBundle
 
 
 _BEGIN_UNTRUSTED_DATA = "BEGIN_UNTRUSTED_DATA"
