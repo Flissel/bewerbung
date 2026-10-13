@@ -181,3 +181,166 @@ def test_betriebsdateien_haben_lf_zeilenenden() -> None:
         BOT / "zentrale" / "Dockerfile.dockerignore",
     ):
         assert b"\r" not in pfad.read_bytes(), pfad
+
+
+def test_sicherung_nutzt_online_backup_und_prueft_vor_dem_ablegen() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    assert skript.startswith("#!/bin/bash\n")
+    for teil in (
+        "set -euo pipefail",
+        "umask 077",
+        "docker exec -i bewerbung-zentrale-tick python -",
+        "quelle.backup(kopie)",
+        "PRAGMA integrity_check",
+        "SQLite format 3",
+        "-mtime +60 -delete",
+    ):
+        assert teil in skript, teil
+    timer = (BOT / "bewerbung-bot-sicherung.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* 06,18:30:00 Europe/Berlin" in timer
+    assert "Persistent=true" in timer
+    dienst = (BOT / "bewerbung-bot-sicherung.service").read_text(encoding="utf-8")
+    assert "User=debian" in dienst
+    assert "ExecStart=/home/debian/bewerbung-bot/sichere_db.sh" in dienst
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+    assert "E:\\Backup\\bewerbung-bot" in holen
+    assert "SQLite format 3" in holen
+    assert "offload-vm" in holen
+
+
+def test_linux_dateien_haben_lf_zeilenenden() -> None:
+    for name in (
+        "sichere_db.sh",
+        "bewerbung-bot-sicherung.service",
+        "bewerbung-bot-sicherung.timer",
+        "zentrale/Dockerfile",
+    ):
+        assert b"\r\n" not in (BOT / name).read_bytes(), name
+
+
+COMPOSE_FEST = (
+    "-p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml"
+)
+
+
+def _befehle(pfad: Path) -> list[str]:
+    """Skriptzeilen ohne Kommentare und Leerzeilen."""
+    return [
+        zeile.strip()
+        for zeile in pfad.read_text(encoding="utf-8").splitlines()
+        if zeile.strip() and not zeile.lstrip().startswith("#")
+    ]
+
+
+def test_sicherung_holt_die_kopie_per_exec_cat_und_nicht_per_docker_cp() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sichere_db.sh")
+
+    # /tmp im Tick-Container ist ein tmpfs; `docker cp` liest daraus nichts.
+    # Die Kopie wird darum als Strom aus dem Container geholt.
+    assert not any(zeile.startswith("docker cp") or " docker cp " in zeile for zeile in befehle)
+    assert 'docker exec bewerbung-zentrale-tick cat "$im_container" > "$teil"' in skript
+    # Der Strom wird gegen den Hash der im Container geprueften Kopie gehalten.
+    assert "sha256sum" in skript
+    # Nie eine Kopie der Lebenden: die Quelle wird nur lesend geoeffnet.
+    assert "mode=ro" in skript
+    # Der Daemon ist gepinnt, auch bei Aufruf von Hand (rootloser Daemon fuer uid 1000).
+    assert "DOCKER_HOST" in skript and "unix:///run/docker.sock" in skript
+    # Nie Verwaltung, die Fremdes anfasst; Compose nur mit festem Projekt und Pfad.
+    for verboten in ("--remove-orphans", "prune", "compose down", "docker rm", "docker stop"):
+        assert verboten not in "\n".join(befehle), verboten
+    for zeile in befehle:
+        if "docker compose" in zeile:
+            assert COMPOSE_FEST in zeile, zeile
+
+
+def test_sicherung_archiviert_scraper_daten_unter_der_lauf_sperre() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
+
+    # Dieselbe Sperrdatei, die lauf.sh des Job-Scrapers mit `flock -n` haelt.
+    assert "scraper-daten" in skript
+    assert ".lauf.sperre" in skript
+    assert "flock -w 600" in befehle
+    # Ausgang 75 bei Zeitueberschreitung wie lauf.sh; tar laeuft unter der Sperre.
+    assert "-E 75" in befehle
+    sperre = [zeile for zeile in _befehle(BOT / "sichere_db.sh") if "flock -w 600" in zeile]
+    assert len(sperre) == 1
+    assert "tar" in sperre[0]
+    # Genau die Ordner und Dateien aus der Absprache.
+    for teil in ("data", "portals.yml", "config", "kandidaten", "laeufe"):
+        assert re.search(rf"(?<![\w./-]){re.escape(teil)}(?![\w/-])", skript), teil
+    assert "scraper-daten-$stempel.tar.gz" in skript
+    # Pruefung: abgeschnittenes gzip und kaputtes tar fallen auf.
+    assert "gzip -t" in skript
+    assert "tar -tzf" in skript
+    # 60 Tage auf der VM, auch fuer die Archive.
+    assert re.search(r"-name 'scraper-daten-\*\.tar\.gz' -mtime \+60 -delete", skript)
+    assert re.search(r"-name 'zentrale-\*\.sqlite3\.gz' -mtime \+60 -delete", skript)
+    # Personenbezogen: Rechte 600/700.
+    assert "chmod 700 sicherung" in skript
+    assert "chmod 600" in skript
+
+
+def test_sicherung_legt_pruefsummen_vor_dem_artefakt_ab() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+
+    # Die Windows-Seite vergleicht gegen <datei>.sha256; die Datei muss da sein,
+    # sobald das Artefakt sichtbar wird.
+    assert ".sha256" in skript
+    ablage = skript[skript.index("lege_ab()"):]
+    assert ablage.index(".sha256") < ablage.index('mv "$1" "$2"')
+    assert "-name '*.sha256' -mtime +60 -delete" in skript
+
+
+def test_dienst_pinnt_den_docker_daemon_und_hat_eine_obergrenze() -> None:
+    dienst = (BOT / "bewerbung-bot-sicherung.service").read_text(encoding="utf-8")
+    zeilen = [z.strip() for z in dienst.splitlines()]
+
+    # Auf der VM laeuft neben dem System-Daemon ein rootloser fuer uid 1000.
+    assert "Environment=DOCKER_HOST=unix:///run/docker.sock" in zeilen
+    assert "Type=oneshot" in zeilen
+    assert "Requires=docker.service" in zeilen and "After=docker.service" in zeilen
+    # flock wartet bis 10 Minuten; ein haengendes docker exec darf nicht ewig laufen.
+    assert any(z.startswith("TimeoutStartSec=") for z in zeilen)
+    for verboten in ("--remove-orphans", "prune", "compose down"):
+        assert verboten not in dienst, verboten
+    for zeile in zeilen:
+        if "docker compose" in zeile:
+            assert COMPOSE_FEST in zeile, zeile
+
+
+def test_timer_liegt_hinter_dem_scraper_und_bleibt_persistent() -> None:
+    timer = (BOT / "bewerbung-bot-sicherung.timer").read_text(encoding="utf-8")
+    scraper = (BOT / "job-scraper" / "bewerbung-scraper.timer").read_text(encoding="utf-8")
+
+    assert "OnCalendar=*-*-* 06:00:00 Europe/Berlin" in scraper
+    assert "OnCalendar=*-*-* 06,18:30:00 Europe/Berlin" in timer
+    assert "WantedBy=timers.target" in timer
+    assert re.search(r"^RandomizedDelaySec=\d+min$", timer, re.MULTILINE)
+
+
+def test_windows_abholung_holt_beide_artefakte_und_prueft_pruefsummen() -> None:
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+
+    assert "zentrale-*.sqlite3.gz" in holen
+    assert "scraper-daten-*.tar.gz" in holen
+    # Pruefsumme der VM gegen die geholte Datei.
+    assert ".sha256" in holen
+    assert "Get-FileHash" in holen and "SHA256" in holen
+    # Der Kopf der Datenbank und der eines tar-Archivs.
+    assert "SQLite format 3" in holen
+    assert "ustar" in holen
+    # Nie etwas auf der VM loeschen: ssh/scp lesen nur (ls/find/cat-artige Aufrufe).
+    aufrufe = re.findall(r"& (?:ssh|scp)[^\n]*", holen)
+    assert aufrufe
+    for aufruf in aufrufe:
+        assert not re.search(r"\brm\b|\bunlink\b|-delete|\bmv\b", aufruf), aufruf
+    # Ein Jahr lokal.
+    assert "AddDays(-365)" in holen
+
+
+def test_pull_skript_ist_reines_ascii() -> None:
+    # Windows PowerShell 5.1 liest eine Datei ohne BOM als ANSI; darum nur ASCII.
+    holen = (BOT / "sicherung_holen.ps1").read_bytes()
+    assert all(byte < 128 for byte in holen)
