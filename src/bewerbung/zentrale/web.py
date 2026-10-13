@@ -3,6 +3,7 @@ from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -13,9 +14,12 @@ from pydantic import BaseModel, Field
 
 from .abfragen import ApplicationDetail, get_detail, list_queue
 from .datenbank import ControlPreconditionError, ZentraleRepository
+from .entwuerfe import neuer_entwurf_liegt_vor
 from .freigaben import (
     ApprovalBinding,
     ApprovalError,
+    approval_binding_by_id,
+    approval_token_matches,
     consume_approval,
     current_binding_exists_sql,
 )
@@ -43,6 +47,18 @@ _ACTION_PRESENTATION = {
     "application.archive": (None, "reject", "Bewerbung archivieren"),
 }
 
+# Der Freigabe-Token steht in der URL. Kein Cache, kein Referer, keine
+# Indizierung; die Seite selbst laedt nichts von aussen.
+_FREIGABE_KOPFZEILEN = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex",
+}
+_ENTSCHEIDUNG_TEXT = {"approve": "Freigeben", "revise": "Überarbeiten", "reject": "Ablehnen"}
+_STUFE_TEXT = {"documents": "Unterlagen", "send": "Versand"}
+_LINK_UNGUELTIG = "Dieser Link ist ungültig, abgelaufen oder bereits verwendet."
+_MAX_FORMULAR_BYTES = 2_048
+
 
 def create_app(
     database_path: Path,
@@ -60,16 +76,20 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def sanitized_validation_error(
-        _request: Request,
+        request: Request,
         error: RequestValidationError,
     ) -> JSONResponse:
         safe_errors = [
             {key: item[key] for key in ("type", "loc", "msg") if key in item}
             for item in error.errors()
         ]
+        # Auch ein verstuemmelter Freigabe-Link (Token zu kurz/lang) traegt
+        # den Token in der URL: dieselben Kopfzeilen wie die Freigabe-Seite.
+        freigabe = request.url.path.startswith("/freigabe/")
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={"detail": safe_errors},
+            headers=dict(_FREIGABE_KOPFZEILEN) if freigabe else None,
         )
 
     def open_repository() -> Iterator[ZentraleRepository]:
@@ -227,6 +247,83 @@ def create_app(
             command_id=command.command_id,
             command_type=command.command_type,
         )
+
+    def freigabe_seite(request: Request, status_code: int, **werte: object) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "freigabe.html",
+            werte,
+            status_code=status_code,
+            headers=dict(_FREIGABE_KOPFZEILEN),
+        )
+
+    def freigabe_kontext(
+        repository: ZentraleRepository, approval_id: str, binding: ApprovalBinding
+    ) -> dict[str, object]:
+        bewerbung = repository.get_application(binding.application_id)
+        return {
+            "firma": bewerbung.company if bewerbung is not None else "",
+            "rolle": bewerbung.role if bewerbung is not None else "",
+            "stufe": _STUFE_TEXT[binding.stage],
+            "fassung": binding.artifact_version,
+            "entscheidung": _ENTSCHEIDUNG_TEXT[binding.decision],
+            "approval_id": approval_id,
+            "mit_pdf": False,
+        }
+
+    @app.get("/freigabe/{approval_id}", response_class=HTMLResponse)
+    def freigabe_ansehen(
+        approval_id: str,
+        request: Request,
+        repository: Repository,
+        t: Annotated[str, Query(min_length=20, max_length=300)],
+    ) -> HTMLResponse:
+        """Zeigt die Entscheidung an, ohne sie zu verbrauchen."""
+        binding = approval_binding_by_id(repository, approval_id)
+        if binding is None or not approval_token_matches(repository, approval_id, t):
+            return freigabe_seite(request, status.HTTP_404_NOT_FOUND, fehler=_LINK_UNGUELTIG)
+        return freigabe_seite(
+            request,
+            status.HTTP_200_OK,
+            token=t,
+            **freigabe_kontext(repository, approval_id, binding),
+        )
+
+    @app.post("/freigabe/{approval_id}", response_class=HTMLResponse)
+    async def freigabe_bestaetigen(
+        approval_id: str,
+        request: Request,
+        repository: Repository,
+    ) -> HTMLResponse:
+        """Verbraucht die Freigabe genau einmal und reiht das Kommando ein."""
+        roh = await request.body()
+        token = ""
+        if len(roh) <= _MAX_FORMULAR_BYTES:
+            try:
+                felder = parse_qs(roh.decode("utf-8"), max_num_fields=4)
+            except (UnicodeDecodeError, ValueError):
+                felder = {}
+            token = (felder.get("token") or [""])[0]
+        binding = approval_binding_by_id(repository, approval_id)
+        if binding is None or not approval_token_matches(repository, approval_id, token):
+            return freigabe_seite(request, status.HTTP_409_CONFLICT, fehler=_LINK_UNGUELTIG)
+        if binding.decision == "revise" and not neuer_entwurf_liegt_vor(
+            repository, binding.application_id
+        ):
+            return freigabe_seite(
+                request,
+                status.HTTP_409_CONFLICT,
+                fehler=(
+                    "„Überarbeiten“ braucht zuerst einen neuen Entwurf. "
+                    "Der Link bleibt gültig."
+                ),
+            )
+        kontext = freigabe_kontext(repository, approval_id, binding)
+        try:
+            consume_approval(repository, approval_id, token, binding, binding.decision)
+        except ApprovalError:
+            return freigabe_seite(request, status.HTTP_409_CONFLICT, fehler=_LINK_UNGUELTIG)
+        return freigabe_seite(request, status.HTTP_200_OK, erledigt=True, **kontext)
 
     return app
 
