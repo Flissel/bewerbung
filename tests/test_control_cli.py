@@ -4,15 +4,47 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tomllib
 
 import pytest
 
+from bot_hilfen import (
+    BRIEF,
+    KORPUS,
+    TEXT_GUT,
+    VERBOTEN,
+    ZAHL_KONTEXTE,
+    gesendete_nachrichten,
+    neue_bewerbung,
+    pdf_attrappe,
+    profil_anlegen,
+    smtp_attrappe,
+    werkstatt_attrappe,
+)
 from bewerbung.control.cli import main
 from bewerbung.control.openfang import CommandResult
 from bewerbung.control.runtime import ControlRuntime, TickResult
+from bewerbung.zentrale import betrieb
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+
+BOT_UMGEBUNG = {
+    "BEWERBUNG_BASIS_URL": "https://zentrale.example.test:8444",
+    "BENACHRICHTIGUNG_SMTP_USER": "bot@example.org",
+    "BENACHRICHTIGUNG_SMTP_PASSWORT": "app-passwort-geheim",
+}
+# Dieselben Zaehler wie `bewerbung zentrale-tick` (TickBericht.als_json).
+LEERLAUF = {
+    "code": "idle",
+    "processed": 0,
+    "zugestellt": 0,
+    "nachgestellt": 0,
+    "fehlgeschlagen": 0,
+    "unterlage_fehlt": 0,
+}
+_FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 
 
 class FakeRunner:
@@ -31,8 +63,7 @@ def _local_control_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     repository.connection.close()
     artifacts = tmp_path / "applications"
     artifacts.mkdir()
-    profile = tmp_path / "master.yaml"
-    profile.write_text("skills:\n  - Python\nprojekte: []\n", encoding="utf-8")
+    profile = profil_anlegen(tmp_path)
     return database, artifacts, profile
 
 
@@ -67,10 +98,10 @@ def test_tick_invokes_exactly_one_runtime_step_and_prints_closed_json(
 
     monkeypatch.setattr(ControlRuntime, "tick", fake_tick)
 
-    exit_code = main(_tick_args(database, artifacts, profile), environ={})
+    exit_code = main(_tick_args(database, artifacts, profile), environ=BOT_UMGEBUNG)
 
     assert exit_code == 0
-    assert json.loads(capsys.readouterr().out) == {"code": "idle", "processed": 0}
+    assert json.loads(capsys.readouterr().out) == LEERLAUF
     assert calls == ["openfang-dispatcher"]
 
 
@@ -232,6 +263,7 @@ def test_installed_control_script_executes_exact_allowlisted_idle_tick(
             "BEWERBUNG_PROFILE": str(profile),
         }
     )
+    environment.update(BOT_UMGEBUNG)
 
     completed = subprocess.run(
         ("bewerbung-control", "tick"),
@@ -243,5 +275,179 @@ def test_installed_control_script_executes_exact_allowlisted_idle_tick(
     )
 
     assert completed.returncode == 0
-    assert json.loads(completed.stdout) == {"code": "idle", "processed": 0}
+    assert json.loads(completed.stdout) == LEERLAUF
     assert completed.stderr == ""
+
+
+def test_tick_ohne_benachrichtiger_claimt_nichts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Bruch: ein Tick ohne Zustellweg stellt Freigaben aus, deren Tokens niemand erreicht."""
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    calls: list[str] = []
+
+    async def forbidden_tick(_runtime: ControlRuntime, worker_id: str) -> TickResult:
+        calls.append(worker_id)
+        return TickResult(code="idle", processed=0)
+
+    monkeypatch.setattr(ControlRuntime, "tick", forbidden_tick)
+
+    exit_code = main(_tick_args(database, artifacts, profile), environ={})
+
+    assert exit_code == 2
+    assert json.loads(capsys.readouterr().out) == {"code": "invalid_config"}
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "wert"),
+    [
+        ("BEWERBUNG_BASIS_URL", None),
+        ("BENACHRICHTIGUNG_SMTP_USER", None),
+        ("BENACHRICHTIGUNG_SMTP_PASSWORT", None),
+        ("BENACHRICHTIGUNG_SMTP_PASSWORT", "   "),
+        ("BEWERBUNG_BASIS_URL", "http://zentrale.example.test"),
+        ("BENACHRICHTIGUNG_SMTP_USER", "kein-adresse"),
+    ],
+)
+def test_tick_mit_unvollstaendiger_umgebung_nennt_nur_den_variablennamen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    wert: str | None,
+) -> None:
+    """Ruling 4: fehlende oder ungueltige Variable -> Exit 2 vor dem Claim; die
+    deutsche Meldung (stderr) nennt den Namen, nie den Wert; stdout bleibt der
+    geschlossene Code. Auch dann verlaesst das Passwort die Prozessumgebung."""
+    smtp = smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    monkeypatch.setenv("BENACHRICHTIGUNG_SMTP_PASSWORT", "app-passwort-geheim")
+    umgebung = dict(BOT_UMGEBUNG)
+    if wert is None:
+        del umgebung[name]
+    else:
+        umgebung[name] = wert
+    calls: list[str] = []
+
+    async def forbidden_tick(_runtime: ControlRuntime, worker_id: str) -> TickResult:
+        calls.append(worker_id)
+        return TickResult(code="idle", processed=0)
+
+    monkeypatch.setattr(ControlRuntime, "tick", forbidden_tick)
+
+    exit_code = main(_tick_args(database, artifacts, profile), environ=umgebung)
+
+    erfasst = capsys.readouterr()
+    assert exit_code == 2
+    assert json.loads(erfasst.out) == {"code": "invalid_config"}
+    assert name in erfasst.err
+    assert "app-passwort-geheim" not in erfasst.err
+    if wert is not None and wert.strip():
+        assert wert not in erfasst.err
+    assert calls == []
+    assert smtp.instanzen == []
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in os.environ
+
+
+def test_tick_stellt_freigaben_zu_statt_tokens_zu_verwerfen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    repository = ZentraleRepository.open(database)
+    application_id = neue_bewerbung(repository)
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    repository.connection.close()
+    monkeypatch.setattr(
+        betrieb, "werkstatt", lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil)
+    )
+
+    exit_code = main(_tick_args(database, artifacts, profile), environ=BOT_UMGEBUNG)
+
+    erfasst = capsys.readouterr()
+    assert exit_code == 0
+    assert json.loads(erfasst.out) == {
+        "code": "awaiting_documents_approval",
+        "processed": 1,
+        "zugestellt": 1,
+        "nachgestellt": 0,
+        "fehlgeschlagen": 0,
+        "unterlage_fehlt": 0,
+    }
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == ["erika@example.org"]
+    text = nachricht.get_body(preferencelist=("plain",)).get_content()
+    assert text.count("/freigabe/") == 3
+    # Review Focus 1: Ausgabe nur Codes und Zahlen, nie Token, Link oder Passwort.
+    links = _FREIGABE_LINK.findall(text)
+    assert len(links) == 3
+    ausgabe = erfasst.out + erfasst.err
+    for _approval_id, token in links:
+        assert token not in ausgabe
+    assert "freigabe/" not in ausgabe
+    assert "app-passwort-geheim" not in ausgabe
+
+
+@pytest.mark.parametrize("quelle", ["prozess", "getrennt"])
+def test_tick_haelt_das_passwort_vom_libreoffice_kindprozess_fern(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quelle: str,
+) -> None:
+    """Ruling 3. Bruch: render startet LibreOffice mit {**os.environ, ...}; das
+    Benachrichtigungs-Passwort stuende dort im Kindprozess. Der Benachrichtiger
+    meldet sich trotzdem an. Eine uebergebene Umgebung wird nie veraendert."""
+    smtp = smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    repository = ZentraleRepository.open(database)
+    assert entwurf_einreichen(
+        repository,
+        neue_bewerbung(repository),
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    repository.connection.close()
+    for name, wert in BOT_UMGEBUNG.items():
+        monkeypatch.setenv(name, wert)
+    beim_rendern: list[str | None] = []
+
+    def rendern(text: str, brief: object, absender: object, ausgabe: Path) -> Path:
+        beim_rendern.append(os.environ.get("BENACHRICHTIGUNG_SMTP_PASSWORT"))
+        return pdf_attrappe(text, brief, absender, ausgabe)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        betrieb,
+        "werkstatt",
+        lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil, pdf_bauen=rendern),
+    )
+    getrennt = dict(BOT_UMGEBUNG)
+
+    exit_code = main(
+        _tick_args(database, artifacts, profile),
+        environ=None if quelle == "prozess" else getrennt,
+    )
+
+    assert exit_code == 0
+    assert beim_rendern == [None]
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in os.environ
+    if quelle == "getrennt":
+        assert getrennt == BOT_UMGEBUNG
+    (instanz,) = smtp.instanzen
+    assert instanz.login_daten == ("bot@example.org", "app-passwort-geheim")
+    assert len(gesendete_nachrichten(smtp)) == 1

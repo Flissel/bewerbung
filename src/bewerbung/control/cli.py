@@ -6,8 +6,6 @@ import argparse
 import asyncio
 import ctypes
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -28,10 +26,17 @@ from bewerbung.control.openfang import (
 from bewerbung.zentrale.schema import SCHEMA_VERSION
 
 if TYPE_CHECKING:
-    from bewerbung.control.runtime import TickResult
+    from bewerbung.zentrale.betrieb import TickBericht
 
 
 _WORKER_ID = "openfang-dispatcher"
+# Aus der Umgebung gelesen (Pfade kommen validiert aus den Argumenten). Ohne
+# diese Werte gibt es keinen Zustellweg und damit keinen Tick.
+_BENACHRICHTIGUNG_VARIABLEN = (
+    "BEWERBUNG_BASIS_URL",
+    "BENACHRICHTIGUNG_SMTP_USER",
+    "BENACHRICHTIGUNG_SMTP_PASSWORT",
+)
 _PATH_ENVIRONMENT = {
     "database": "BEWERBUNG_DATABASE",
     "artifacts": "BEWERBUNG_ARTIFACTS",
@@ -81,35 +86,6 @@ class SubprocessCommandRunner:
             stdout=completed.stdout,
             stderr=completed.stderr,
             exit_code=completed.returncode,
-        )
-
-
-class _UnavailableProcessing:
-    async def process(self, *args: object, **kwargs: object) -> object:
-        from bewerbung.processing.contracts import ProcessingResultV1
-
-        return ProcessingResultV1(
-            status="blockiert",
-            revision_count=0,
-            warnings=("context_unavailable",),
-        )
-
-
-class _BlockedExecutionPorts:
-    def prepare(self, _binding: object) -> object:
-        from bewerbung.control.contracts import ExecutionReceiptV1
-
-        return ExecutionReceiptV1(
-            outcome="blocked_before_effect",
-            receipt_ref=None,
-        )
-
-    def send_once(self, _binding: object, _effect_key: str) -> object:
-        from bewerbung.control.contracts import ExecutionReceiptV1
-
-        return ExecutionReceiptV1(
-            outcome="blocked_before_effect",
-            receipt_ref=None,
         )
 
 
@@ -164,8 +140,10 @@ def main(
     try:
         args = _parser(active_environment).parse_args(argv)
         if args.command == "tick":
-            result = asyncio.run(_tick_once(_control_paths(args)))
-            _emit({"code": result.code, "processed": result.processed})
+            bericht = asyncio.run(_tick_once(_control_paths(args), active_environment))
+            # Dieselbe geschlossene Zeile wie `bewerbung zentrale-tick`: Code und
+            # Anzahlen, nie Tokens, Links oder Mailrumpf.
+            sys.stdout.write(bericht.als_json() + "\n")
             return 0
         if args.command == "doctor":
             settings = _openfang_paths(args, require_manifest=False)
@@ -282,73 +260,54 @@ def _verify_database(database: Path) -> None:
             connection.close()
 
 
-async def _tick_once(paths: _ControlPaths) -> TickResult:
-    from bewerbung.control.runtime import ControlRuntime
-    from bewerbung.processing.contracts import ProcessingRequestV1, SourceDocumentV1
+async def _tick_once(paths: _ControlPaths, environ: Mapping[str, str]) -> TickBericht:
+    """Ein Tick mit demselben Zusammenbau wie `bewerbung zentrale-tick`.
+
+    Frueher verwarf dieser Pfad die TickResult.approvals samt Klartext-Token;
+    jede so ausgestellte Freigabe war unerreichbar. Ohne Zustellweg wird
+    deshalb gar nicht erst getickt (kein Claim, keine geoeffnete Datenbank)."""
+    from bewerbung.zentrale.betrieb import (
+        Betriebsumgebung,
+        baue_runtime,
+        tick_und_zustellen,
+    )
     from bewerbung.zentrale.datenbank import ZentraleRepository
 
-    repository = ZentraleRepository.open(paths.database)
-    blocked_ports = _BlockedExecutionPorts()
-
-    def processing_input(
-        application_id: str,
-        run_id: str,
-        artifact_version: int,
-    ) -> tuple[ProcessingRequestV1, Path]:
-        row = repository.connection.execute(
-            """
-            SELECT application.job_id, application.company, application.role,
-                   job.title, job.description
-            FROM applications AS application
-            LEFT JOIN jobs AS job ON job.job_id = application.job_id
-            WHERE application.application_id = ? AND application.run_id = ?
-            """,
-            (application_id, run_id),
-        ).fetchone()
-        if row is None or row["title"] is None or row["description"] is None:
-            raise ValueError("processing input is unavailable")
-        job_content = row["description"]
-        return (
-            ProcessingRequestV1(
-                application_id=application_id,
-                run_id=run_id,
-                artifact_version=artifact_version,
-                language="de",
-                job=SourceDocumentV1(
-                    source_ref=f"job:{row['job_id']}",
-                    source_version=(
-                        "sha256:" + sha256(job_content.encode("utf-8")).hexdigest()
-                    ),
-                    title=row["title"],
-                    content=job_content,
-                    trust="untrusted",
-                ),
-                company_materials=(),
-                profile_query=f"{row['company']} {row['role']}",
-            ),
-            paths.profile,
-        )
-
-    def unavailable_portal_binding(
-        _application_id: str,
-        _run_id: str,
-        _artifact_version: int,
-        _processing_binding: str,
-    ) -> object:
-        raise ValueError("portal binding is unavailable in the offline dispatcher")
-
-    runtime = ControlRuntime(
-        repository=repository,
-        processing_service=_UnavailableProcessing(),  # type: ignore[arg-type]
-        portal_port=blocked_ports,  # type: ignore[arg-type]
-        send_port=blocked_ports,  # type: ignore[arg-type]
-        clock=lambda: datetime.now(timezone.utc),
-        lease_seconds=60,
-        processing_input_provider=processing_input,
-        portal_binding_provider=unavailable_portal_binding,  # type: ignore[arg-type]
-    )
     try:
-        return await runtime.tick(_WORKER_ID)
+        # Pfade: die validierten Argumente. Benachrichtigung: die Umgebung, geprueft
+        # wie bei zentrale-tick (leer, nur Leerraum oder ungueltig -> ValueError,
+        # dessen Text nur den Variablennamen nennt, nie den Wert).
+        umgebung = Betriebsumgebung.aus_umgebung(
+            {
+                **{name: environ.get(name, "") for name in _BENACHRICHTIGUNG_VARIABLEN},
+                "BEWERBUNG_DATABASE": str(paths.database),
+                "BEWERBUNG_ARTIFACTS": str(paths.artifacts),
+                "BEWERBUNG_PROFILE": str(paths.profile),
+            }
+        )
+        benachrichtiger = umgebung.benachrichtiger()
+    except ValueError as fehler:
+        # stdout bleibt der geschlossene Code fuer den Dispatcher; die Meldung
+        # (stderr) hilft dem Betreiber.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        raise _CliBoundaryError("invalid_config") from None
+    finally:
+        # Ab hier lebt das Passwort nur in `umgebung`: Kindprozesse erben
+        # os.environ (render startet LibreOffice mit {**os.environ, ...}). Nur
+        # die Prozessumgebung wird bereinigt; eine uebergebene Umgebung bleibt
+        # unveraendert.
+        os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+    repository = ZentraleRepository.open(paths.database)
+    try:
+        runtime = baue_runtime(umgebung, repository)
+        return await tick_und_zustellen(
+            runtime,
+            repository,
+            benachrichtiger,
+            basis_url=umgebung.basis_url,
+            artifact_root=umgebung.artefakte,
+            worker_id=_WORKER_ID,
+        )
     finally:
         repository.connection.close()
 
