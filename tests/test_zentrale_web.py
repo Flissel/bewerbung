@@ -782,12 +782,15 @@ def test_parallel_api_requests_use_distinct_cross_thread_safe_connections(
 
 
 _FREMD = (
+    # Ohne Sec-Fetch-Site entscheidet der Origin (Host samt Port); "null" ist fremd.
     {"Origin": "https://angreifer.example"},
     {"Origin": "null"},
     {"Origin": "http://testserver.example"},
+    # Mit Sec-Fetch-Site entscheidet allein sie - auch gegen einen passenden Origin.
     {"Sec-Fetch-Site": "cross-site"},
     {"Sec-Fetch-Site": "same-site"},
     {"Sec-Fetch-Site": "same-site", "Origin": "http://testserver"},
+    {"Sec-Fetch-Site": "cross-site", "Origin": "null"},
 )
 
 
@@ -862,6 +865,7 @@ def test_cross_site_link_confirmation_is_forbidden(
         {"Origin": "http://testserver"},
         {"Origin": "https://TestServer"},
         {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"},
+        {"Sec-Fetch-Site": "same-origin", "Origin": "null"},
         {"Sec-Fetch-Site": "none"},
     ),
 )
@@ -878,6 +882,60 @@ def test_same_origin_requests_still_work(tmp_path: Path, headers: dict[str, str]
     )
 
     assert response.status_code == 202
+
+
+def test_link_confirmation_from_the_link_page_is_consumed_exactly_once(
+    tmp_path: Path,
+) -> None:
+    """Kritisch (Re-Review): Die Link-Seite sendet Referrer-Policy no-referrer;
+    ihr Formular-POST kommt im Browser mit Origin "null" und Sec-Fetch-Site
+    same-origin an (Chromium). Das darf nicht als fremd gelten."""
+    client, database, approval_id, token = prepared_client(tmp_path)
+    browser = {"Origin": "null", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"}
+
+    first = client.post(f"/freigabe/{approval_id}", data={"token": token}, headers=browser)
+    second = client.post(f"/freigabe/{approval_id}", data={"token": token}, headers=browser)
+
+    assert first.status_code == 200
+    assert "Entscheidung eingereiht" in first.text
+    assert second.status_code == 409
+    repository = ZentraleRepository.open(database)
+    try:
+        assert [c.command_type for c in repository.list_pending_commands()] == [
+            "documents.approve"
+        ]
+        assert repository.connection.execute(
+            "SELECT COUNT(*) FROM approvals WHERE approval_id = ? AND consumed_at IS NOT NULL",
+            (approval_id,),
+        ).fetchone()[0] == 1
+        assert [
+            e.event_type for e in repository.list_events("app-1")
+        ].count("approval.consumed") == 1
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    ({"Origin": "null"}, {"Origin": "null", "Sec-Fetch-Site": "cross-site"}),
+    ids=["null-ohne-sec-fetch-site", "null-cross-site"],
+)
+def test_link_confirmation_with_null_origin_stays_forbidden_otherwise(
+    tmp_path: Path, headers: dict[str, str]
+) -> None:
+    client, database, approval_id, token = prepared_client(tmp_path)
+
+    response = client.post(f"/freigabe/{approval_id}", data={"token": token}, headers=headers)
+
+    assert response.status_code == 403
+    repository = ZentraleRepository.open(database)
+    try:
+        assert repository.list_pending_commands() == []
+        assert repository.connection.execute(
+            "SELECT consumed_at FROM approvals WHERE approval_id = ?", (approval_id,)
+        ).fetchone()[0] is None
+    finally:
+        repository.connection.close()
 
 
 def test_reads_stay_open_for_cross_site_navigation(tmp_path: Path) -> None:

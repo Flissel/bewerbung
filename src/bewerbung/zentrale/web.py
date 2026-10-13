@@ -81,14 +81,19 @@ _ENTWURF_FEHLT = "„Überarbeiten“ braucht zuerst einen neuen Entwurf."
 def _fremde_herkunft(headers: Headers) -> bool:
     """Ob eine Anfrage erkennbar nicht von dieser Seite kommt.
 
-    Sec-Fetch-Site ausser same-origin/none oder ein Origin, dessen Host samt
-    Port nicht der Host der Anfrage ist. Das Schema zaehlt nicht: `tailscale
-    serve` beendet TLS und reicht http mit dem Host des Tailnet-Namens weiter,
-    der Browser schickt https als Origin. Fehlen beide Kopfzeilen (curl,
-    Tests), entscheidet nichts hiervon."""
+    Schickt der Browser Sec-Fetch-Site, entscheidet sie allein: same-origin
+    und none duerfen, alles andere nicht. Der Origin zaehlt dann nicht — die
+    Link-Seite sendet Referrer-Policy no-referrer, und ihr Formular-POST kommt
+    darum mit `Origin: null` (und Sec-Fetch-Site same-origin) an.
+
+    Nur ohne Sec-Fetch-Site (aeltere Browser) vergleicht der Origin Host samt
+    Port mit dem Host der Anfrage; `null` ist dann fremd. Das Schema zaehlt
+    nicht: `tailscale serve` beendet TLS und reicht http mit dem Host des
+    Tailnet-Namens weiter, der Browser schickt https als Origin. Fehlen beide
+    Kopfzeilen (curl, Tests), entscheidet nichts hiervon."""
     site = headers.getlist("sec-fetch-site")
-    if site and (len(site) > 1 or site[0].strip().lower() not in _EIGENE_FETCH_SITES):
-        return True
+    if site:
+        return len(site) > 1 or site[0].strip().lower() not in _EIGENE_FETCH_SITES
     origin = headers.getlist("origin")
     if not origin:
         return False
