@@ -362,3 +362,96 @@ def test_tick_meldet_seine_gesundheit_ueber_den_herzschlag() -> None:
     assert int(pruefung["start_period"][:-1]) >= 240
     # Schleife und Pruefung nutzen denselben Standardpfad unter /tmp (tmpfs).
     assert "BEWERBUNG_HERZSCHLAG" not in tick["environment"]
+
+
+# --- I3 und Task-20-Punkte (finale Fix-Runde M3) -------------------------------------
+
+
+def test_sicherung_archiviert_die_artefakte_der_zentrale_als_strom() -> None:
+    """I3: /daten/applications (PDFs, Verarbeitungsergebnisse) fehlte in der
+    Sicherung; die Datenbank bindet beide per Hash, neu bauen geht nicht."""
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
+
+    assert (
+        'docker exec bewerbung-zentrale-tick tar -C /daten -czf - applications > "$art_teil"'
+        in befehle
+    )
+    assert 'ziel_art="sicherung/artefakte-$stempel.tar.gz"' in befehle
+    # Wie die anderen Arten: erst vollstaendig lesen, dann mit .sha256 ablegen.
+    assert 'gzip -t "$art_teil" && tar -tzf "$art_teil"' in befehle
+    assert "grep -qx 'applications/'" in befehle
+    assert 'lege_ab "$art_teil" "$ziel_art"' in befehle
+    assert re.search(r"-name 'artefakte-\*\.tar\.gz' -mtime \+60 -delete", befehle)
+    # Der falsche Kommentar ("PDFs lassen sich neu bauen") ist weg.
+    assert "bleiben aussen vor" not in skript
+    assert "lassen sich aus den" not in skript
+
+
+def test_sicherung_stempelt_mit_sekunden() -> None:
+    befehle = _befehle(BOT / "sichere_db.sh")
+
+    assert "stempel=$(date -u +%Y-%m-%dT%H%M%SZ)" in befehle
+
+
+def test_sicherung_laeuft_alle_stufen_und_endet_mit_dem_ersten_fehler() -> None:
+    """Task 20: eine gescheiterte Stufe (etwa die Datenbank) darf die Archive
+    nicht verhindern; der Ausgang nennt die erste gescheiterte Stufe."""
+    befehle = _befehle(BOT / "sichere_db.sh")
+    text = "\n".join(befehle)
+
+    stufen = [z for z in befehle if z.startswith("stufe ")]
+    assert stufen == [
+        "stufe sichere_datenbank",
+        "stufe sichere_artefakte",
+        "stufe sichere_scraper_daten",
+    ]
+    assert befehle[-1] == 'exit "$erster_fehler"'
+    # Eigene Subshell mit eigenem errexit, nicht in einer ||-Liste (dort
+    # schaltet bash errexit auch in der Subshell ab).
+    assert '( set -e; "$1" )' in befehle
+    assert not re.search(r'\( set -e; "\$1" \)\s*\|\|', text)
+    assert "set +e" in befehle and befehle.count("set -e") == 1
+    # 75 (Sperre) kommt aus der Scraper-Stufe, nicht als sofortiges Ende des Skripts.
+    funktion = text[text.index("sichere_scraper_daten() {"):text.index("stufe() {")]
+    assert "exit 75" in funktion
+
+
+def test_windows_abholung_holt_auch_die_artefakte_mit_sekundenstempel() -> None:
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+
+    assert "-name 'artefakte-*.tar.gz'" in holen
+    assert r"$stempelMuster = '\d{4}-\d{2}-\d{2}T\d{6}Z'" in holen
+    assert r'Muster = "^artefakte-($stempelMuster)\.tar\.gz$"' in holen
+    assert r"artefakte-.+\.tar\.gz" in holen  # Aufbewahrung ein Jahr
+
+
+def test_windows_abholung_beschraenkt_die_rechte_des_zielordners() -> None:
+    """Task 20: der Zielordner auf E: erbte die Rechte der Datenplatte."""
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sicherung_holen.ps1")
+
+    (icacls,) = [z for z in befehle if z.startswith("& icacls")]
+    assert "/inheritance:r" in icacls and "/grant:r" in icacls
+    gewaehrt = re.findall(r"\*(\$\{ich\}|S-1-[0-9-]+):\(OI\)\(CI\)F", icacls)
+    assert gewaehrt == ["${ich}", "S-1-5-18", "S-1-5-32-544"]
+    assert "/grant " not in icacls and "/remove" not in icacls
+    assert "WindowsIdentity]::GetCurrent().User.Value" in holen
+    # Vor dem ersten Zugriff auf die VM, im try: ein Fehler landet in holen.log.
+    rumpf = holen[holen.index("\ntry {"):]
+    assert rumpf.index("Set-NurEigeneRechte $Ziel") < rumpf.index("& ssh")
+
+
+def test_windows_abholung_meldet_veraltete_sicherungen() -> None:
+    """Task 20: Exit 1, wenn die neueste Sicherung einer Art aelter als 36
+    Stunden ist - auch wenn das Abholen selbst gelang."""
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+
+    assert "$hoechstalterStunden = 36" in holen
+    assert "[DateTime]::UtcNow.AddHours(-$hoechstalterStunden)" in holen
+    assert "\"yyyy-MM-dd'T'HHmmss'Z'\"" in holen
+    for art in ("Datenbank", "Artefakt", "Scraper"):
+        assert f"Name = '{art}'" in holen
+    rumpf = holen[holen.index("\ntry {"):]
+    assert rumpf.index("$probleme += @(Get-Veraltet)") < rumpf.index("if ($probleme.Count)")
+    assert "Veraltet: neueste" in holen

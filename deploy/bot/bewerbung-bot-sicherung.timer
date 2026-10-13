@@ -1,5 +1,5 @@
 [Unit]
-Description=Bewerbungs-Bot: Datenbank der Zentrale zweimal taeglich sichern
+Description=Bewerbungs-Bot: Zentrale und Scraper-Daten zweimal taeglich sichern
 
 [Timer]
 # Eine halbe Stunde nach der Sicherung von respect-the-night (06:00/18:00),

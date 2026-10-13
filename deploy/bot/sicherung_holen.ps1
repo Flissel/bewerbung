@@ -5,22 +5,30 @@
 #
 #     powershell -NoProfile -ExecutionPolicy Bypass -File deploy\bot\sicherung_holen.ps1
 #
-# Die VM legt zweimal taeglich zwei Sicherungen an (sichere_db.sh):
+# Die VM legt zweimal taeglich drei Sicherungen an (sichere_db.sh):
 #
 #     zentrale-<Stempel>.sqlite3.gz     Datenbank der Zentrale
+#     artefakte-<Stempel>.tar.gz        PDFs und Verarbeitungsergebnisse der Zentrale
 #     scraper-daten-<Stempel>.tar.gz    Daten des Job-Scrapers
 #
-# jeweils mit <name>.sha256. Liegen sie nur dort, sind sie mit der VM verloren -
+# jeweils mit <name>.sha256; der Stempel ist UTC mit Sekunden
+# (2026-10-13T063012Z). Liegen sie nur dort, sind sie mit der VM verloren -
 # darum eine zweite Kopie auf E:, einer eigenen Festplatte. Kopiert wird nur,
 # was hier fehlt; jede Datei wird erst nach der Pruefung unter ihrem Namen
 # abgelegt: Pruefsumme der VM (SHA-256), dann die gzip-Laenge gegen die
 # entpackten Bytes, dann der Kopf (SQLite-Kopf bzw. tar-Kopf).
 #
+# Exit 1 auch nach einem fehlerfreien Abholen, wenn die neueste Sicherung einer
+# Art aelter als 36 Stunden ist (Stempel im Namen): dann sichert die VM nicht
+# mehr, und ohne diese Pruefung fiele das niemandem auf.
+#
 # Auf der VM wird nichts geloescht oder veraendert; deren Aufbewahrung (60 Tage)
 # erledigt sichere_db.sh. Hier bleiben die Kopien ein Jahr.
 #
 # Die Sicherungen enthalten Bewerbungs- und Profildaten - der Ordner gehoert in
-# kein Git-Repo und in keinen Cloud-Sync. Muster: respect-the-night/deploy/sicherung_holen.ps1.
+# kein Git-Repo und in keinen Cloud-Sync, und nur der angemeldete Benutzer,
+# SYSTEM und die Administratoren duerfen ihn lesen. Muster:
+# respect-the-night/deploy/sicherung_holen.ps1.
 
 param(
     [string]$Ziel = 'E:\Backup\bewerbung-bot',
@@ -30,9 +38,27 @@ param(
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Ziel | Out-Null
 $protokoll = Join-Path $Ziel 'holen.log'
+$stempelMuster = '\d{4}-\d{2}-\d{2}T\d{6}Z'
+$arten = @(
+    @{ Name = 'Datenbank'; Art = 'db'; Muster = "^zentrale-($stempelMuster)\.sqlite3\.gz$" },
+    @{ Name = 'Artefakt'; Art = 'tar'; Muster = "^artefakte-($stempelMuster)\.tar\.gz$" },
+    @{ Name = 'Scraper'; Art = 'tar'; Muster = "^scraper-daten-($stempelMuster)\.tar\.gz$" }
+)
+$hoechstalterStunden = 36
 
 function Notiz([string]$text) {
     "$(Get-Date -Format s)  $text" | Add-Content -Encoding utf8 $protokoll
+}
+
+function Set-NurEigeneRechte([string]$ordner) {
+    # Keine geerbten Rechte (auf E: duerften sonst alle Benutzer mitlesen),
+    # nur Vollzugriff fuer den angemeldeten Benutzer, SYSTEM (S-1-5-18) und
+    # die Administratoren (S-1-5-32-544), vererbt auf Dateien und Unterordner.
+    # /grant:r ersetzt die Rechte dieser drei, statt sie zu ergaenzen: ein
+    # zweiter Lauf aendert nichts, und erweitert wird nie etwas.
+    $ich = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $ordner /inheritance:r /grant:r "*${ich}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE) { throw "Rechte fuer $ordner nicht gesetzt (icacls $LASTEXITCODE)" }
 }
 
 function Test-SicherungVollstaendig([string]$pfad, [string]$art) {
@@ -114,8 +140,38 @@ function Hole-Sicherung([string]$pfad, [string]$name, [string]$art) {
     }
 }
 
+function Get-Veraltet {
+    # Je Art der neueste Stempel unter den lokalen Kopien (der Name traegt die
+    # Zeit der Sicherung; die Dateizeit waere nur die Zeit des Abholens).
+    $grenze = [DateTime]::UtcNow.AddHours(-$hoechstalterStunden)
+    $befunde = @()
+    $namen = @(Get-ChildItem $Ziel -File | ForEach-Object { $_.Name })
+    foreach ($art in $arten) {
+        $neuester = $namen |
+            ForEach-Object { if ($_ -match $art.Muster) { $Matches[1] } } |
+            Sort-Object |
+            Select-Object -Last 1
+        if (-not $neuester) {
+            $befunde += "Keine $($art.Name)-Sicherung vorhanden"
+            continue
+        }
+        $zeit = [DateTime]::ParseExact(
+            $neuester,
+            "yyyy-MM-dd'T'HHmmss'Z'",
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
+        )
+        if ($zeit -lt $grenze) {
+            $befunde += "Veraltet: neueste $($art.Name)-Sicherung ($neuester) ist aelter als $hoechstalterStunden Stunden"
+        }
+    }
+    return $befunde
+}
+
 try {
-    $befehl = "find ~/bewerbung-bot/sicherung -maxdepth 1 -type f \( -name 'zentrale-*.sqlite3.gz' -o -name 'scraper-daten-*.tar.gz' \) | sort"
+    Set-NurEigeneRechte $Ziel
+
+    $befehl = "find ~/bewerbung-bot/sicherung -maxdepth 1 -type f \( -name 'zentrale-*.sqlite3.gz' -o -name 'artefakte-*.tar.gz' -o -name 'scraper-daten-*.tar.gz' \) | sort"
     $liste = @(& ssh -o BatchMode=yes -o ConnectTimeout=20 $Rechner $befehl)
     if ($LASTEXITCODE) { throw "VM nicht erreichbar oder Sicherungsordner fehlt (ssh $LASTEXITCODE)" }
     if ($liste.Count -eq 0) { throw 'Auf der VM liegt keine Sicherung' }
@@ -126,19 +182,16 @@ try {
         $pfad = "$pfad".Trim()
         if (-not $pfad) { continue }
         $name = ($pfad -split '/')[-1]
-        # Der Name kommt von der VM und wird Teil eines lokalen Pfads: nur das
-        # erwartete Muster mit UTC-Stempel (2026-10-13T0630Z) kommt durch.
-        if ($name -match '^zentrale-\d{4}-\d{2}-\d{2}T\d{4}Z\.sqlite3\.gz$') {
-            $art = 'db'
-        } elseif ($name -match '^scraper-daten-\d{4}-\d{2}-\d{2}T\d{4}Z\.tar\.gz$') {
-            $art = 'tar'
-        } else {
+        # Der Name kommt von der VM und wird Teil eines lokalen Pfads: nur die
+        # erwarteten Muster mit UTC-Stempel (2026-10-13T063012Z) kommen durch.
+        $passend = @($arten | Where-Object { $name -match $_.Muster })
+        if ($passend.Count -ne 1) {
             $probleme += "Unerwarteter Dateiname auf der VM, uebersprungen: $name"
             continue
         }
         if (Test-Path -LiteralPath (Join-Path $Ziel $name)) { continue }
 
-        $grund = Hole-Sicherung $pfad $name $art
+        $grund = Hole-Sicherung $pfad $name $passend[0].Art
         if ($grund) {
             # Eine kaputte Datei darf die uebrigen nicht aufhalten.
             $probleme += $grund
@@ -150,16 +203,20 @@ try {
     # Ein Jahr aufbewahren (Artefakte und ihre Pruefsummen).
     Get-ChildItem $Ziel -File |
         Where-Object {
-            $_.Name -match '^(zentrale-.+\.sqlite3\.gz|scraper-daten-.+\.tar\.gz)(\.sha256)?$' -and
+            $_.Name -match '^(zentrale-.+\.sqlite3\.gz|artefakte-.+\.tar\.gz|scraper-daten-.+\.tar\.gz)(\.sha256)?$' -and
             $_.LastWriteTime -lt (Get-Date).AddDays(-365)
         } |
         Remove-Item
 
+    # Auch ein fehlerfreies Abholen ist kein Erfolg, wenn die VM nicht mehr sichert.
+    $probleme += @(Get-Veraltet)
+
     $db = @(Get-ChildItem $Ziel -Filter 'zentrale-*.sqlite3.gz').Count
+    $artefakte = @(Get-ChildItem $Ziel -Filter 'artefakte-*.tar.gz').Count
     $archive = @(Get-ChildItem $Ziel -Filter 'scraper-daten-*.tar.gz').Count
-    $stand = "$neu neu geholt, $db Datenbank- und $archive Scraper-Sicherungen vorhanden"
+    $stand = "$neu neu geholt, $db Datenbank-, $artefakte Artefakt- und $archive Scraper-Sicherungen vorhanden"
     if ($probleme.Count) {
-        Notiz "teilweise: $stand"
+        Notiz "nicht ok: $stand"
         foreach ($p in $probleme) { Notiz "FEHLER: $p" }
         exit 1
     }

@@ -1,5 +1,5 @@
 [Unit]
-Description=Bewerbungs-Bot: Datenbank der Zentrale und Scraper-Daten sichern
+Description=Bewerbungs-Bot: Datenbank und Artefakte der Zentrale, Scraper-Daten sichern
 Requires=docker.service
 After=docker.service
 
