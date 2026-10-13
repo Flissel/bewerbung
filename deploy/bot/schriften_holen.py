@@ -30,11 +30,15 @@ from pathlib import Path
 # defusedxml (Basisabhaengigkeit des Projekts): die Vorlage ist eine Datei aus
 # Word, das stdlib-XML waere fuer XXE und Entity-Expansion offen.
 from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
 
 _REPO = Path(__file__).resolve().parents[2]
 ZIEL = _REPO / "deploy" / "bot" / "zentrale" / "fonts"
 VORLAGE = _REPO / "templates" / "lebenslauf_de.docx"
 FAMILIEN = ("Montserrat", "Source Sans Pro")
+# w:name kommt aus der Vorlage und wird Teil des Dateinamens: nur Buchstaben,
+# Ziffern und Leerzeichen, nie Pfadtrenner, Punkte oder Doppelpunkte.
+_FAMILIENNAME = re.compile(r"[A-Za-z0-9 ]+")
 _DATEIMUSTER = re.compile(r"^(Montserrat|SourceSansPro|SourceSans3)[-_ A-Za-z0-9]*\.(ttf|otf)$", re.I)
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -49,7 +53,10 @@ _MAGIE = (b"\x00\x01\x00\x00", b"OTTO", b"true")
 
 
 def entschluesseln(daten: bytes, font_key: str) -> bytes:
-    schluessel = bytes.fromhex(font_key.strip().strip("{}").replace("-", ""))[::-1]
+    try:
+        schluessel = bytes.fromhex(font_key.strip().strip("{}").replace("-", ""))[::-1]
+    except ValueError:
+        raise ValueError("fontKey ist kein GUID") from None
     if len(schluessel) != 16:
         raise ValueError("fontKey ist kein GUID")
     kopf = bytes(byte ^ schluessel[i % 16] for i, byte in enumerate(daten[:32]))
@@ -73,11 +80,28 @@ def aus_windows(ziel: Path) -> list[Path]:
     return kopiert
 
 
-def aus_vorlage(vorlage: Path, ziel: Path) -> list[Path]:
-    geschrieben: list[Path] = []
+def _teil(paket: zipfile.ZipFile, pfad: str) -> bytes:
+    try:
+        return paket.read(pfad)
+    except KeyError:
+        raise ValueError(f"Teil fehlt in der Vorlage: {pfad!r}") from None
+
+
+def _xml(paket: zipfile.ZipFile, pfad: str) -> ElementTree.Element:
+    try:
+        # forbid_dtd: Word schreibt in fontTable.xml und den Beziehungen nie eine DTD.
+        return ElementTree.fromstring(_teil(paket, pfad), forbid_dtd=True)
+    except DefusedXmlException:
+        raise ValueError(f"{pfad!r} enthaelt eine DTD oder Entity-Deklaration (abgelehnt)") from None
+    except ElementTree.ParseError:
+        raise ValueError(f"{pfad!r} ist kein gueltiges XML") from None
+
+
+def _entschluesselte_schriften(vorlage: Path, ziel: Path) -> list[tuple[Path, bytes]]:
+    ausgabe: list[tuple[Path, bytes]] = []
     with zipfile.ZipFile(vorlage) as paket:
-        tabelle = ElementTree.fromstring(paket.read("word/fontTable.xml"))
-        beziehungen = ElementTree.fromstring(paket.read("word/_rels/fontTable.xml.rels"))
+        tabelle = _xml(paket, "word/fontTable.xml")
+        beziehungen = _xml(paket, "word/_rels/fontTable.xml.rels")
         ziele = {
             rel.get("Id"): rel.get("Target", "")
             for rel in beziehungen.findall(f"{{{_REL}}}Relationship")
@@ -86,6 +110,9 @@ def aus_vorlage(vorlage: Path, ziel: Path) -> list[Path]:
             name = schrift.get(f"{{{_W}}}name", "")
             if not name.startswith(FAMILIEN):
                 continue
+            if not _FAMILIENNAME.fullmatch(name):
+                # Die Meldung nennt den Namen bewusst nicht: er stammt aus der Vorlage.
+                raise ValueError("Schriftname in der Vorlage enthaelt unzulaessige Zeichen")
             for knoten, schnitt in _SCHNITTE.items():
                 eintrag = schrift.find(f"{{{_W}}}{knoten}")
                 if eintrag is None:
@@ -96,13 +123,31 @@ def aus_vorlage(vorlage: Path, ziel: Path) -> list[Path]:
                     continue
                 teil = ziele[rid].lstrip("/")
                 pfad = teil if teil.startswith("word/") else f"word/{teil}"
-                daten = entschluesseln(paket.read(pfad), font_key)
+                datei = ziel / f"{name.replace(' ', '')}-{schnitt}.ttf"
+                if datei.resolve().parent != ziel.resolve():
+                    raise ValueError("Ausgabedatei laege ausserhalb des Zielordners (abgelehnt)")
+                daten = entschluesseln(_teil(paket, pfad), font_key)
                 if not daten.startswith(_MAGIE):
                     raise ValueError(f"{name} {schnitt}: nach dem Entschluesseln keine Schriftdatei")
-                datei = ziel / f"{name.replace(' ', '')}-{schnitt}.ttf"
-                datei.write_bytes(daten)
-                geschrieben.append(datei)
-    return geschrieben
+                ausgabe.append((datei, daten))
+    return ausgabe
+
+
+def aus_vorlage(vorlage: Path, ziel: Path) -> list[Path]:
+    """Entschluesselt die eingebetteten Schriften der Vorlage nach `ziel`.
+
+    Jeder Fehler der Vorlage (kein ZIP, Teil fehlt, kaputtes XML, DTD, ungueltiger
+    Name oder GUID) wird zu einem ValueError mit klarer Meldung. Geschrieben wird
+    erst, wenn alle Eintraege geprueft sind: ein boesartiger Eintrag laesst keine
+    Teilausgabe zurueck.
+    """
+    try:
+        ausgabe = _entschluesselte_schriften(vorlage, ziel)
+    except zipfile.BadZipFile:
+        raise ValueError("Vorlage ist keine gueltige Word-Datei (kein lesbares ZIP-Paket)") from None
+    for datei, daten in ausgabe:
+        datei.write_bytes(daten)
+    return [datei for datei, _ in ausgabe]
 
 
 def main() -> int:
@@ -116,7 +161,11 @@ def main() -> int:
         if not VORLAGE.is_file():
             print(f"FEHLER  Weder installiert noch Vorlage vorhanden: {VORLAGE}", file=sys.stderr)
             return 1
-        dateien += aus_vorlage(VORLAGE, ZIEL)
+        try:
+            dateien += aus_vorlage(VORLAGE, ZIEL)
+        except ValueError as fehler:
+            print(f"FEHLER  {fehler}", file=sys.stderr)
+            return 1
     namen = sorted({datei.name for datei in dateien})
     for name in namen:
         print(f"  {name}")
