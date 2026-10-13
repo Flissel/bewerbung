@@ -32,6 +32,7 @@ from bewerbung.processing.contracts import (
 from bewerbung.processing.pipeline import ReflectionOutcome
 from bewerbung.processing.publish import _manifest_bytes, publish_processing_result
 from bewerbung.processing.validation import validate_outcome
+from bewerbung.zentrale.bedienung import archivieren, reaktivieren
 from bewerbung.zentrale.datenbank import ControlPreconditionError, ZentraleRepository
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
 from bewerbung.zentrale.modelle import (
@@ -1136,6 +1137,116 @@ async def test_unrelated_task_cannot_publish_with_another_calls_permit(
             for event in repository.list_events("app-1")
         )
         == 1
+    )
+
+
+def neu_bei_fassung_2(repository: ZentraleRepository) -> None:
+    """Zweimal blockiert, archiviert und reaktiviert (zentrale/bedienung.py):
+    `neu` bei Fassung 2 - der Weg aus C1 der finalen Fix-Runde."""
+    for fassung in (1, 2):
+        repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+        blocked = tick(make_runtime(repository, Processing(repository, ("blockiert",))))
+        assert blocked.code == "blocked"
+        application = repository.get_application("app-1")
+        assert (application.status, application.artifact_version) == (
+            ApplicationStatus.BLOCKIERT,
+            fassung,
+        )
+        archivieren(repository, "app-1", "Test")
+        reaktivieren(repository, "app-1")
+    application = repository.get_application("app-1")
+    assert (application.status, application.artifact_version) == (ApplicationStatus.NEU, 2)
+
+
+class CrashOnce:
+    """processing_input_provider, der beim ersten Aufruf hart abbricht - nach
+    der Reservierung der Fassung, vor jeder Verarbeitung."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, application_id: str, run_id: str, version: int):
+        self.calls += 1
+        if self.calls == 1:
+            raise Crash("provider-secret")
+        return request_for(application_id, run_id, version), Path(__file__).resolve()
+
+
+def test_reactivated_new_application_reserves_the_next_version(tmp_path: Path) -> None:
+    """Break caught: `neu` only started at version 0, so a reactivated
+    application (archiviert -> neu at version 2) ended as stale_command."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    neu_bei_fassung_2(repository)
+    processing = Processing(repository, ("pruefbereit",))
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+
+    result = tick(make_runtime(repository, processing))
+
+    assert result.code == "awaiting_documents_approval"
+    application = repository.get_application("app-1")
+    assert application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+    assert application.artifact_version == 3
+    assert [call[0].artifact_version for call in processing.calls] == [3]
+    assert {item.artifact_version for item in result.approvals} == {3}
+
+
+def test_lease_lost_after_reserving_v3_resumes_from_its_checkpoint(tmp_path: Path) -> None:
+    """Break caught: a resumed start derived its reserved version as 1 and
+    left the reactivated application in verarbeitung_laeuft for good."""
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    neu_bei_fassung_2(repository)
+    processing = Processing(repository, ("pruefbereit",))
+    provider = CrashOnce()
+    clock = Clock()
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    runtime = make_runtime(
+        repository, processing, clock=clock, lease_seconds=1, processing_provider=provider
+    )
+
+    with pytest.raises(Crash):
+        tick(runtime, "dead-worker")
+    checkpoint = repository.connection.execute(
+        "SELECT checkpoint, artifact_version FROM workflow_checkpoints"
+    ).fetchone()
+    assert tuple(checkpoint) == ("processing_reserved", 3)
+    assert repository.get_application("app-1").status is ApplicationStatus.VERARBEITUNG_LAEUFT
+    clock.now += timedelta(seconds=2)
+
+    resumed = tick(runtime, "live-worker")
+
+    assert resumed.code == "awaiting_documents_approval"
+    application = repository.get_application("app-1")
+    assert application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+    assert application.artifact_version == 3
+    assert [call[0].artifact_version for call in processing.calls] == [3]
+    assert provider.calls == 2
+
+
+def test_foreign_command_cannot_take_over_a_v3_reservation(tmp_path: Path) -> None:
+    repository = make_repository(tmp_path / "zentrale.sqlite3")
+    neu_bei_fassung_2(repository)
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+    repository.enqueue_command("app-1", "run-1", "processing.start", {}, "user")
+
+    with pytest.raises(Crash):
+        tick(
+            make_runtime(
+                repository,
+                Processing(repository, ("pruefbereit",)),
+                processing_provider=CrashOnce(),
+            ),
+            "worker-a",
+        )
+    foreign_processing = Processing(repository, ("pruefbereit",))
+
+    foreign = tick(make_runtime(repository, foreign_processing), "worker-b")
+
+    assert foreign.code == "stale_command"
+    assert foreign_processing.calls == []
+    application = repository.get_application("app-1")
+    assert (application.status, application.artifact_version) == (
+        ApplicationStatus.VERARBEITUNG_LAEUFT,
+        3,
     )
 
 
