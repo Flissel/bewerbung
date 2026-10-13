@@ -204,12 +204,64 @@ def test_dashboard_renders_queue_and_detail_with_only_allowed_actions(
     assert "Jetzt absenden" not in response.text
 
 
+def _entwurf_ablegen(database: Path, application_id: str = "app-new") -> None:
+    """Ein angenommener Entwurf fuer die naechste Fassung (wie entwurf_einreichen
+    ihn ablegt), ohne dessen Start-Kommando."""
+    from bot_hilfen import BRIEF, TEXT_GUT
+    from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_sha256
+
+    repository = ZentraleRepository.open(database)
+    try:
+        application = repository.get_application(application_id)
+        assert application is not None
+        repository.append_event(
+            application_id,
+            application.run_id,
+            EINGEREICHT,
+            "test",
+            {
+                "basis_version": application.artifact_version,
+                "entwurf_sha256": entwurf_sha256(TEXT_GUT, BRIEF),
+                "anschreiben": TEXT_GUT,
+                "brief": BRIEF.als_dict(),
+            },
+        )
+    finally:
+        repository.connection.close()
+
+
+def test_new_application_offers_no_start_and_start_requires_a_draft(
+    tmp_path: Path,
+) -> None:
+    """I1: "Verarbeitung starten" schob eine `neu`-Bewerbung ohne Entwurf in
+    `blockiert` (entwurf_fehlt)."""
+    client, database = new_application_client(tmp_path)
+
+    dashboard = client.get("/?selected=app-new")
+    without_draft = client.post("/api/applications/app-new/commands/start")
+
+    assert dashboard.status_code == 200
+    assert "Verarbeitung starten" not in dashboard.text
+    assert "data-start-command" not in dashboard.text
+    assert "/commands/start" not in dashboard.text
+    assert client.get("/api/applications/app-new").json()["allowed_actions"] == []
+    assert without_draft.status_code == 409
+    assert without_draft.json()["detail"] == (
+        "Ohne eingereichten Entwurf startet keine Verarbeitung."
+    )
+    repository = ZentraleRepository.open(database)
+    try:
+        assert repository.list_pending_commands() == []
+    finally:
+        repository.connection.close()
+
+
 def test_start_action_queues_exact_current_command_without_browser_authority(
     tmp_path: Path,
 ) -> None:
     client, database = new_application_client(tmp_path)
+    _entwurf_ablegen(database)
 
-    dashboard = client.get("/?selected=app-new")
     response = client.post(
         "/api/applications/app-new/commands/start",
         json={
@@ -220,9 +272,6 @@ def test_start_action_queues_exact_current_command_without_browser_authority(
     )
     replay = client.post("/api/applications/app-new/commands/start")
 
-    assert dashboard.status_code == 200
-    assert "Verarbeitung starten" in dashboard.text
-    assert 'data-start-command="processing.start"' in dashboard.text
     assert response.status_code == 202
     assert response.json()["command_type"] == "processing.start"
     assert replay.status_code == 409
@@ -727,3 +776,115 @@ def test_parallel_api_requests_use_distinct_cross_thread_safe_connections(
 
     assert [response.status_code for response in responses] == [200, 200]
     assert len(seen_connections) == 2
+
+
+# --- I1: zustandsaendernde Anfragen nur aus der eigenen Herkunft ----------------
+
+
+_FREMD = (
+    {"Origin": "https://angreifer.example"},
+    {"Origin": "null"},
+    {"Origin": "http://testserver.example"},
+    {"Sec-Fetch-Site": "cross-site"},
+    {"Sec-Fetch-Site": "same-site"},
+    {"Sec-Fetch-Site": "same-site", "Origin": "http://testserver"},
+)
+
+
+@pytest.mark.parametrize("headers", _FREMD)
+def test_cross_site_start_is_forbidden_and_queues_nothing(
+    tmp_path: Path, headers: dict[str, str]
+) -> None:
+    client, database = new_application_client(tmp_path)
+    _entwurf_ablegen(database)
+
+    response = client.post("/api/applications/app-new/commands/start", headers=headers)
+
+    assert response.status_code == 403
+    assert response.content == b""
+    repository = ZentraleRepository.open(database)
+    try:
+        assert repository.list_pending_commands() == []
+        assert [e.event_type for e in repository.list_events("app-new")] == [
+            "application.created",
+            "entwurf.eingereicht",
+        ]
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize("headers", _FREMD)
+def test_cross_site_decision_is_forbidden_and_consumes_nothing(
+    tmp_path: Path, headers: dict[str, str]
+) -> None:
+    client, database, approval_id, token = prepared_client(tmp_path)
+
+    response = client.post(
+        f"/api/applications/app-1/approvals/{approval_id}/decision",
+        json=approval_payload(token),
+        headers=headers,
+    )
+
+    assert response.status_code == 403
+    assert token not in response.text
+    repository = ZentraleRepository.open(database)
+    try:
+        assert repository.list_pending_commands() == []
+        assert repository.connection.execute(
+            "SELECT consumed_at FROM approvals WHERE approval_id = ?", (approval_id,)
+        ).fetchone()[0] is None
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize("headers", _FREMD)
+def test_cross_site_link_confirmation_is_forbidden(
+    tmp_path: Path, headers: dict[str, str]
+) -> None:
+    client, database, approval_id, token = prepared_client(tmp_path)
+
+    response = client.post(f"/freigabe/{approval_id}", data={"token": token}, headers=headers)
+
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert token not in response.text
+    repository = ZentraleRepository.open(database)
+    try:
+        assert repository.list_pending_commands() == []
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    (
+        {},
+        {"Origin": "http://testserver"},
+        {"Origin": "https://TestServer"},
+        {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"},
+        {"Sec-Fetch-Site": "none"},
+    ),
+)
+def test_same_origin_requests_still_work(tmp_path: Path, headers: dict[str, str]) -> None:
+    """Hinter `tailscale serve` kommt die Anfrage per http mit dem Host des
+    Tailnet-Namens an, der Browser schickt https als Origin: verglichen wird
+    der Host samt Port, nicht das Schema."""
+    client, database, approval_id, token = prepared_client(tmp_path)
+
+    response = client.post(
+        f"/api/applications/app-1/approvals/{approval_id}/decision",
+        json=approval_payload(token),
+        headers=headers,
+    )
+
+    assert response.status_code == 202
+
+
+def test_reads_stay_open_for_cross_site_navigation(tmp_path: Path) -> None:
+    client, _, approval_id, token = prepared_client(tmp_path)
+    fremd = {"Sec-Fetch-Site": "cross-site", "Origin": "https://angreifer.example"}
+
+    assert client.get("/", headers=fremd).status_code == 200
+    assert client.get(
+        f"/freigabe/{approval_id}", params={"t": token}, headers=fremd
+    ).status_code == 200

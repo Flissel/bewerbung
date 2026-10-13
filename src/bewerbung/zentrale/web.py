@@ -5,7 +5,7 @@ from hashlib import sha256
 from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exception_handlers import http_exception_handler
@@ -14,7 +14,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .abfragen import ApplicationDetail, get_detail, list_queue
 from .datenbank import ControlPreconditionError, ZentraleRepository
@@ -44,7 +46,6 @@ class CommandResponse(BaseModel):
 
 
 _ACTION_PRESENTATION = {
-    "processing.start": (None, None, "Verarbeitung starten"),
     "documents.approve": ("documents", "approve", "Unterlagen freigeben"),
     "documents.revise": ("documents", "revise", "Unterlagen überarbeiten"),
     "send.approve": ("send", "approve", "Jetzt absenden"),
@@ -70,6 +71,62 @@ _MAX_FORMULAR_BYTES = 2_048
 _PDF_ANZEIGE = 'inline; filename="Anschreiben.pdf"'
 
 
+_SICHERE_METHODEN = frozenset({"GET", "HEAD", "OPTIONS"})
+_EIGENE_FETCH_SITES = frozenset({"same-origin", "none"})
+_KEIN_ENTWURF = "Ohne eingereichten Entwurf startet keine Verarbeitung."
+
+
+def _fremde_herkunft(headers: Headers) -> bool:
+    """Ob eine Anfrage erkennbar nicht von dieser Seite kommt.
+
+    Sec-Fetch-Site ausser same-origin/none oder ein Origin, dessen Host samt
+    Port nicht der Host der Anfrage ist. Das Schema zaehlt nicht: `tailscale
+    serve` beendet TLS und reicht http mit dem Host des Tailnet-Namens weiter,
+    der Browser schickt https als Origin. Fehlen beide Kopfzeilen (curl,
+    Tests), entscheidet nichts hiervon."""
+    site = headers.getlist("sec-fetch-site")
+    if site and (len(site) > 1 or site[0].strip().lower() not in _EIGENE_FETCH_SITES):
+        return True
+    origin = headers.getlist("origin")
+    if not origin:
+        return False
+    if len(origin) > 1:
+        return True
+    teile = urlsplit(origin[0].strip())
+    host = headers.get("host", "").strip().lower()
+    return (
+        teile.scheme not in {"http", "https"}
+        or not teile.netloc
+        or teile.path not in {"", "/"}
+        or not host
+        or teile.netloc.lower() != host
+    )
+
+
+class _NurEigeneHerkunft:
+    """Jede zustandsaendernde Anfrage (alles ausser GET/HEAD/OPTIONS, also
+    /api/*-Kommandos und die Link-Bestaetigung unter /freigabe/) aus fremder
+    Herkunft endet mit 403 ohne Einzelheiten, bevor eine Route sie sieht."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] not in _SICHERE_METHODEN
+            and _fremde_herkunft(Headers(scope=scope))
+        ):
+            kopfzeilen = (
+                dict(_FREIGABE_KOPFZEILEN) if scope["path"].startswith("/freigabe/") else None
+            )
+            await Response(status_code=status.HTTP_403_FORBIDDEN, headers=kopfzeilen)(
+                scope, receive, send
+            )
+            return
+        await self._app(scope, receive, send)
+
+
 def _laenge_zu_gross(laenge: str | None) -> bool:
     """Content-Length ueber der Grenze; eine unlesbare Angabe gilt als zu gross."""
     if laenge is None:
@@ -88,6 +145,7 @@ def create_app(
     module_directory = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(module_directory / "templates"))
     app = FastAPI(title="Bewerbungszentrale")
+    app.add_middleware(_NurEigeneHerkunft)
     app.mount(
         "/static",
         StaticFiles(directory=str(module_directory / "static")),
@@ -223,6 +281,12 @@ def create_app(
         application_id: str,
         repository: Repository,
     ) -> CommandResponse:
+        if repository.get_application(application_id) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        # Ohne Entwurf fuer die naechste Fassung endete die Verarbeitung in
+        # `blockiert` (entwurf_fehlt), aus dem nur der Betreiber herausfuehrt.
+        if not neuer_entwurf_liegt_vor(repository, application_id):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_KEIN_ENTWURF)
         try:
             command = repository.enqueue_processing_start(
                 application_id,
@@ -233,7 +297,7 @@ def create_app(
         except ControlPreconditionError as error:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Processing start cannot be queued",
+                detail="Verarbeitung kann nicht eingereiht werden.",
             ) from error
         return CommandResponse(
             command_id=command.command_id,
@@ -450,15 +514,6 @@ def _action_controls(
     controls: list[dict[str, object]] = []
     for action in detail.allowed_actions:
         stage, decision, label = _ACTION_PRESENTATION[action]
-        if action == "processing.start":
-            controls.append(
-                {
-                    "action": action,
-                    "label": label,
-                    "direct": True,
-                }
-            )
-            continue
         if action == "application.archive":
             if "send.approve" in detail.allowed_actions:
                 stage = "send"
@@ -481,7 +536,6 @@ def _action_controls(
                 "approval": approval,
                 "stage": stage or (approval.stage if approval is not None else None),
                 "decision": decision,
-                "direct": False,
             }
         )
     return controls
