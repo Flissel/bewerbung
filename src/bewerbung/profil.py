@@ -72,7 +72,8 @@ def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
     "1,234". Ohne diese Behauptungen im Korpus meldete sie eine belegte Zahl
     als unbelegt.
 
-    Monat und Tag eines Datums ("2025-12", "2026-08-05", "05.08.2026") sowie
+    Monat und Tag eines Datums ("2025-12", "2026-08-05", "05.08.2026",
+    "06/2024") sowie
     Stunde und Minute einer Uhrzeit ("12:34") sind keine Behauptungen
     (verify.extract_claims unterdrückt sie) und landen deshalb auch nicht
     einzeln im Korpus — sonst belegte "2025-12" ein erfundenes "12 Jahre

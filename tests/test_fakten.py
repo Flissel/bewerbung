@@ -173,3 +173,10 @@ def test_zahl_kontexte_aus_master_yaml(tmp_path: Path):
     master = dict(MASTER, projekte=[{"name": "VibeMind", "ergebnis": "42 Agenten im Betrieb"}])
     (tmp_path / "master.yaml").write_text(yaml.safe_dump(master, allow_unicode=True), encoding="utf-8")
     assert fakten.zahl_kontexte(tmp_path) == {("42", "agent")}
+
+
+def test_zahl_kontexte_lesen_fett_markierte_zahlen_und_tabellenzellen(tmp_path: Path):
+    """Fix-Runde 1 (I1): Markup im Profil versteckt das Folgewort nicht."""
+    master = dict(MASTER, projekte=[{"name": "VibeMind", "ergebnis": ["**7** Tools", "| 9 | Repos |"]}])
+    (tmp_path / "master.yaml").write_text(yaml.safe_dump(master, allow_unicode=True), encoding="utf-8")
+    assert fakten.zahl_kontexte(tmp_path) == {("7", "tools"), ("9", "repos")}

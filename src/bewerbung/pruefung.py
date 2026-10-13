@@ -18,21 +18,32 @@ Teilt die unbelegten Fundstellen aus verify.uncovered() in zwei Gruppen:
 Bewusste Verschaerfungen gegenueber dem frueheren Skript:
   - Reine Zahlen aus der Stellenanzeige decken KEINE Zahl im Anschreiben.
     Sonst belegte "Ueber 400 Mitarbeitende" ein erfundenes "400 Agenten".
-  - Zahl + Folgewort: mit zahl_kontexte (fakten.zahl_kontexte) gilt eine Zahl
-    im Entwurf nur als belegt, wenn das Profil dieselbe Zahl mit einem Wort
-    desselben Stamms (erste fuenf Buchstaben) dahinter fuehrt — "20 — Spaces"
-    belegt kein "20 Jahre", "42 Agenten" deckt "42 Agent-Prozesse". Steht
-    hinter der Zahl im Entwurf kein Wort (Satzende), reicht die Zahl allein.
-    Jahreszahlen zaehlen immer allein.
+  - Zahl + Folgewort: zahl_kontexte (fakten.zahl_kontexte) ist Pflicht. Eine
+    Zahl im Entwurf gilt nur als belegt, wenn das Profil dieselbe Zahl mit
+    einem Wort desselben Stamms (erste fuenf Buchstaben) dahinter fuehrt —
+    "20 — Spaces" belegt kein "20 Jahre" (auch nicht "20 (Jahre)" oder
+    "20 *Jahre*"), "42 Agenten" deckt "42 Agent-Prozesse". Steht hinter der
+    Zahl im Entwurf kein Wort (Satzzeichen, Zeilenende), reicht die Zahl
+    allein. zahl_kontexte=None schaltet bewusst auf "Zahl allein" zurueck.
   - Bindestrich-Komposita werden segmentweise eingeordnet: "KI-Systeme" ist
     nur zu sichten, wenn "KI" belegt ist; "AWS-Systeme" bleibt MUSS, wenn
     "AWS" nirgends steht. (Frueher meldete die Heuristik jedes "-S" als MUSS.)
 
-Verbotene Formulierungen: Teilstring ohne Gross-/Kleinschreibung, NICHT
-getrimmt — ein Leerzeichen am Rand (" CTO" in cv-facts.json) verlangt dort
-eine Wortgrenze: Textanfang/-ende oder ein Zeichen, das kein Buchstabe und
-keine Ziffer ist. " CTO" trifft also "CTO" am Zeilenanfang und "(CTO)", aber
-nie "Vector".
+Bekannte, bewusst hingenommene Grenzen (Felix liest jeden Brief vor der
+Freigabe):
+  - Jahreszahlen zaehlen allein, ohne Folgewort. Eine Anzahl, die zufaellig
+    einer Jahreszahl aus dem Profil gleicht, geht durch ("2025 Tests", wenn
+    2025 irgendwo im Profil steht).
+  - Zahlwoerter ("zwoelf Jahre", "hundert Kunden", "ein Dutzend") sind keine
+    Behauptungen und werden nicht geprueft — sonst meldete die Pruefung jedes
+    "drei Monate".
+
+Verbotene Formulierungen: Teilstring ohne Gross-/Kleinschreibung, Leerraum
+(auch geschuetzte Leerzeichen und Tabulatoren) in Text und Formulierung zu
+einem Leerzeichen zusammengefasst, Rand NICHT getrimmt — ein Leerzeichen am
+Rand (" CTO" in cv-facts.json) verlangt dort eine Wortgrenze: Textanfang/-ende
+oder ein Zeichen, das kein Buchstabe und keine Ziffer ist. " CTO" trifft also
+"CTO" am Zeilenanfang und "(CTO)", aber nie "Vector".
 """
 
 from __future__ import annotations
@@ -46,11 +57,13 @@ from pathlib import Path
 
 from bewerbung import verify
 from bewerbung.anschreiben import klartext
+from bewerbung.profil import ProfileError
 from bewerbung.verify import Claim
 
 _ANZEIGE_WORT = re.compile(r"[A-Za-zÄÖÜäöüß0-9_.+#-]{2,}")
 _REINE_ZAHL = re.compile(r"[\d.,%+/-]+")
 _EIGENNAME = re.compile(r"\d|_|.[A-ZÄÖÜ]")
+_LEERRAUM = re.compile(r"\s+")
 _REPO_PROFIL = Path(__file__).resolve().parents[2] / "profil"
 
 
@@ -60,13 +73,22 @@ class Befund:
     sichten: tuple[Claim, ...]
     verboten: tuple[str, ...]
     woerter: int
+    # Zahlen, die das Profil kennt, aber nur mit einem anderen Folgewort:
+    # (Zahl, Folgewort im Entwurf) — fuer eine verstaendliche Befundzeile.
+    folgewoerter: tuple[tuple[str, str], ...] = ()
 
     @property
     def ok(self) -> bool:
         return not self.muss and not self.verboten
 
     def zeilen(self) -> tuple[str, ...]:
-        zeilen = [f"unbelegt ({claim.kind}): {claim.text}" for claim in self.muss]
+        anders = dict(self.folgewoerter)
+        zeilen = [
+            f"unbelegt (zahl): {claim.text} {anders[claim.text]} – im Profil nur mit anderem Wort"
+            if claim.kind == "zahl" and claim.text in anders
+            else f"unbelegt ({claim.kind}): {claim.text}"
+            for claim in self.muss
+        ]
         zeilen += [f"verbotene Formulierung: {phrase.strip()}" for phrase in self.verboten]
         return tuple(zeilen)
 
@@ -101,9 +123,11 @@ def _muss(claim: Claim, erlaubt: set[str]) -> bool:
 
 
 def _trifft(gefaltet: str, phrase: str) -> bool:
-    """Eine Formulierung im casefold-Text: Teilstring; ein Leerzeichen am Rand
-    der Formulierung verlangt an diesem Rand eine Wortgrenze."""
-    kern = phrase.strip().casefold()
+    """Eine Formulierung im zusammengefassten casefold-Text: Teilstring; ein
+    Leerzeichen am Rand der Formulierung verlangt an diesem Rand eine
+    Wortgrenze. Leerraum im Inneren der Formulierung zaehlt als ein
+    Leerzeichen, wie im Text."""
+    kern = _LEERRAUM.sub(" ", phrase.strip()).casefold()
     if not kern:
         return False
     links, rechts = phrase[:1].isspace(), phrase[-1:].isspace()
@@ -119,21 +143,28 @@ def _trifft(gefaltet: str, phrase: str) -> bool:
 
 
 def verbotene_treffer(text: str, verboten: Iterable[str]) -> tuple[str, ...]:
-    gefaltet = text.casefold()
+    gefaltet = _LEERRAUM.sub(" ", text).casefold()
     return tuple(
         phrase for phrase in verboten if isinstance(phrase, str) and _trifft(gefaltet, phrase)
     )
 
 
-def _zahlen_ohne_kontext(text: str, zahl_kontexte: set[tuple[str, str]]) -> set[str]:
-    """Zahlen im Entwurf, bei denen mindestens eine Fundstelle ein Folgewort
-    hat, dessen (Zahl, Stamm) das Profil nicht fuehrt. Fundstellen ohne
+def _abweichende_folgewoerter(
+    text: str, zahl_kontexte: set[tuple[str, str]], unbelegt: set[Claim]
+) -> dict[str, str]:
+    """Zahlen, die das Profil kennt (nicht in unbelegt), bei denen aber
+    mindestens eine Fundstelle ein Folgewort hat, dessen (Zahl, Stamm) das
+    Profil nicht fuehrt — mit dem ersten solchen Folgewort. Fundstellen ohne
     Folgewort fallen auf die Pruefung der Zahl allein zurueck."""
-    return {
-        zahl
-        for zahl, stamm in verify.zahlen_mit_kontext(text)
-        if stamm is not None and (zahl, stamm) not in zahl_kontexte
-    }
+    abweichend: dict[str, str] = {}
+    for zahl, wort in verify.zahlen_mit_folgewort(text):
+        if (
+            wort is not None
+            and (zahl, verify.wortstamm(wort)) not in zahl_kontexte
+            and Claim(zahl, "zahl") not in unbelegt
+        ):
+            abweichend.setdefault(zahl, wort)
+    return abweichend
 
 
 def pruefe_entwurf(
@@ -142,34 +173,36 @@ def pruefe_entwurf(
     korpus: set[str],
     verboten: Iterable[str],
     *,
-    zahl_kontexte: set[tuple[str, str]] | None = None,
+    zahl_kontexte: set[tuple[str, str]] | None,
 ) -> Befund:
     """Prueft den gedruckten Klartext des Entwurfs.
 
-    zahl_kontexte (aus fakten.zahl_kontexte) schaltet die Zahl+Folgewort-Regel
-    ein. Ohne sie (None) gilt eine Zahl schon als belegt, wenn sie allein im
-    Korpus steht — nur fuer Aufrufer ohne Profilverzeichnis gedacht."""
+    zahl_kontexte (aus fakten.zahl_kontexte) ist Pflicht und schaltet die
+    Zahl+Folgewort-Regel ein. Nur ein ausdrueckliches None prueft eine Zahl
+    allein gegen den Korpus."""
     rein = klartext(text)
     begriffe = anzeige_begriffe(anzeige)
     erlaubt = {wert.casefold() for wert in korpus} | {wert.casefold() for wert in begriffe}
     offen = verify.uncovered(rein, korpus, begriffe)
+    folgewoerter: dict[str, str] = {}
     if zahl_kontexte is not None:
         unbelegt = set(offen)
-        ohne_kontext = _zahlen_ohne_kontext(rein, zahl_kontexte)
+        folgewoerter = _abweichende_folgewoerter(rein, zahl_kontexte, unbelegt)
         offen = [
             claim
             for claim in verify.extract_claims(rein)
-            if claim in unbelegt or (claim.kind == "zahl" and claim.text in ohne_kontext)
+            if claim in unbelegt or (claim.kind == "zahl" and claim.text in folgewoerter)
         ]
     return Befund(
         muss=tuple(claim for claim in offen if _muss(claim, erlaubt)),
         sichten=tuple(claim for claim in offen if not _muss(claim, erlaubt)),
         verboten=verbotene_treffer(rein, verboten),
         woerter=len(rein.split()),
+        folgewoerter=tuple(folgewoerter.items()),
     )
 
 
-def _profilverzeichnis() -> Path:
+def profilverzeichnis_aus_umgebung() -> Path:
     """Ordner von BEWERBUNG_PROFILE (Pfad zur master.yaml, wie in der Zentrale
     und im Container), sonst profil/ im Repo."""
     profil_datei = os.environ.get("BEWERBUNG_PROFILE")
@@ -190,22 +223,28 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(__doc__, file=sys.stderr)
         return 2
-    anzeige = anzeige_pfad.read_text(encoding="utf-8") if anzeige_pfad.exists() else ""
+    try:
+        anzeige = anzeige_pfad.read_text(encoding="utf-8") if anzeige_pfad.exists() else ""
+        text = brief_pfad.read_text(encoding="utf-8")
+        profil_verzeichnis = profilverzeichnis_aus_umgebung()
+        korpus = fakten.korpus(profil_verzeichnis)
+        verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
+        zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
+    except (ProfileError, OSError, UnicodeDecodeError) as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
     if not anzeige:
         print("Hinweis: keine stelle.txt — Begriffe aus der Anzeige gelten als unbelegt.")
-    profil_verzeichnis = _profilverzeichnis()
-    befund = pruefe_entwurf(
-        brief_pfad.read_text(encoding="utf-8"),
-        anzeige,
-        fakten.korpus(profil_verzeichnis),
-        fakten.verbotene_formulierungen(profil_verzeichnis),
-        zahl_kontexte=fakten.zahl_kontexte(profil_verzeichnis),
-    )
+    befund = pruefe_entwurf(text, anzeige, korpus, verboten, zahl_kontexte=zahl_kontexte)
+    anders = dict(befund.folgewoerter)
     print("Woerter:", befund.woerter)
     print()
     print(f"MUSS BELEGT SEIN ({len(befund.muss)}):")
     for claim in befund.muss:
-        print("  -", claim.kind, repr(claim.text))
+        hinweis = ""
+        if claim.kind == "zahl" and claim.text in anders:
+            hinweis = f" vor {anders[claim.text]!r} – im Profil nur mit anderem Wort"
+        print("  -", claim.kind, repr(claim.text) + hinweis)
     print()
     print(f"VERBOTENE FORMULIERUNGEN ({len(befund.verboten)}):")
     for phrase in befund.verboten:

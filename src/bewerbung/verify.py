@@ -3,8 +3,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
-_NUMBER = re.compile(r"\b\d{1,6}(?:[.,]\d+)?\b")
+# Zahlen enden an der letzten Ziffer, nicht an einer Wortgrenze: "10x",
+# "40h", "100GB", "42Agenten" und Zahlen mit mehr als sechs Stellen sind
+# Behauptungen (M3 Task 4, Fix-Runde 1). Mit "\b" am Ende blieben sie
+# unsichtbar - auf beiden Seiten, weil Korpus und Pruefung dieselbe Funktion
+# nutzen. Dasselbe fuer Jahreszahlen ("2048GB" ist eine Jahr-Behauptung,
+# keine stille Luecke zwischen _YEAR und _NUMBER).
+_YEAR = re.compile(r"\b(?:19|20)\d{2}(?!\d)")
+_NUMBER = re.compile(r"\b\d+(?:[.,]\d+)?(?!\d)")
 _TERM = re.compile(r"\b[A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9_.+#-]{2,}\b")
 # Deutsches Datum TT.MM.JJJJ. Der Tag-Monat-Teil ("13.09") ist keine
 # pruefbare Zahlenbehauptung - er steht nie im Corpus, weil das Profil Daten
@@ -26,11 +32,16 @@ _DATE = re.compile(r"\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d
 # Kalender- und Uhrzeitwerte, damit "2025-13" oder "25:61" sichtbar bleiben.
 _ISO_DATE = re.compile(r"\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?\b")
 _TIME = re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b")
-# Das Wort hinter einer Zahl: Leerzeichen (ohne Zeilenumbruch), Plus,
-# Prozentzeichen und Striche duerfen dazwischen stehen ("400+ Nutzer",
-# "35 % weniger", "20 — Spaces"); jedes andere Zeichen (Satzzeichen,
-# Zeilenumbruch, Ziffer) beendet den Kontext.
-_FOLGEWORT = re.compile(r"(?:[^\S\r\n]|[+%\-–—])*([^\W\d_]+)")
+# Monat/Jahr ("seit 06/2024"): der Monat ist keine Zahlenbehauptung, die
+# Jahreszahl bleibt eine. Nur gueltige Monate, "13/2024" bleibt sichtbar.
+_MONAT_JAHR = re.compile(r"\b(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}\b")
+# Das Wort hinter einer Zahl: uebersprungen wird Leerraum ohne
+# Zeilenumbruch und jedes Zeichen, das weder Wortzeichen noch Satzzeichen
+# (.,;:!?) ist - Striche, Klammern, Anfuehrungszeichen, Markup ("*", "|"),
+# Schraegstrich, Plus, Prozent ("20 — Spaces", "20 (Jahre)", "**7** Tools",
+# "| 9 | Repos |"). Satzzeichen, Zeilenumbruch und Ziffern beenden den
+# Kontext; dann gibt es kein Folgewort (Fix-Runde 1, I1).
+_FOLGEWORT = re.compile(r"(?:[^\S\r\n]|[^\w\s.,;:!?])*([^\W\d_]+)")
 _STAMM_LAENGE = 5
 
 # Groß geschriebene Wörter ohne Faktengehalt: Anrede, Grußformel, Pronomen,
@@ -120,11 +131,13 @@ def extract_claims(text: str) -> list[Claim]:
 
 def _zahl_treffer(text: str) -> list[re.Match[str]]:
     """Jede Fundstelle einer Zahl der Art "zahl" — ohne Jahreszahlen und ohne
-    Ziffern innerhalb eines deutschen Datums, eines ISO-Datums oder einer
-    Uhrzeit. extract_claims und zahlen_mit_kontext lesen beide hieraus, damit
-    sie dieselben Zahlen sehen."""
+    Ziffern innerhalb eines deutschen Datums, eines ISO-Datums, einer
+    Monat/Jahr-Angabe oder einer Uhrzeit. extract_claims und
+    zahlen_mit_folgewort lesen beide hieraus, damit sie dieselben Zahlen sehen."""
     date_spans = [
-        match.span() for pattern in (_DATE, _ISO_DATE, _TIME) for match in pattern.finditer(text)
+        match.span()
+        for pattern in (_DATE, _ISO_DATE, _MONAT_JAHR, _TIME)
+        for match in pattern.finditer(text)
     ]
 
     def _inside_a_date(start: int, end: int) -> bool:
@@ -137,19 +150,33 @@ def _zahl_treffer(text: str) -> list[re.Match[str]]:
     ]
 
 
-def zahlen_mit_kontext(text: str) -> list[tuple[str, str | None]]:
+def zahlen_mit_folgewort(text: str) -> list[tuple[str, str | None]]:
     """Jede Fundstelle einer "zahl"-Behauptung (in Textreihenfolge, ohne
-    Zusammenfassen) mit dem Stamm des Worts direkt dahinter: die ersten fuenf
-    Buchstaben, casefold ("42 Agenten" -> ("42", "agent")). None, wenn kein Wort
-    folgt (Satzende, Zeilenende, Ziffer). Grundlage der Zahl+Folgewort-Regel der
-    Pflichtpruefung — auf der Entwurfsseite (bewerbung.pruefung) wie auf der
-    Profilseite (fakten.zahl_kontexte)."""
+    Zusammenfassen) mit dem Wort direkt dahinter, so wie es im Text steht.
+    None, wenn kein Wort folgt (Satzzeichen, Zeilenende, Ziffer), siehe
+    _FOLGEWORT."""
     paare: list[tuple[str, str | None]] = []
     for match in _zahl_treffer(text):
         folgewort = _FOLGEWORT.match(text, match.end())
-        stamm = folgewort.group(1).casefold()[:_STAMM_LAENGE] if folgewort else None
-        paare.append((match.group(0), stamm))
+        paare.append((match.group(0), folgewort.group(1) if folgewort else None))
     return paare
+
+
+def wortstamm(wort: str) -> str:
+    """Die ersten fuenf Buchstaben, casefold — "Agenten" und "Agent" teilen
+    den Stamm "agent"."""
+    return wort.casefold()[:_STAMM_LAENGE]
+
+
+def zahlen_mit_kontext(text: str) -> list[tuple[str, str | None]]:
+    """zahlen_mit_folgewort mit dem Wortstamm statt des Worts ("42 Agenten" ->
+    ("42", "agent")). Grundlage der Zahl+Folgewort-Regel der Pflichtpruefung —
+    auf der Entwurfsseite (bewerbung.pruefung) wie auf der Profilseite
+    (fakten.zahl_kontexte)."""
+    return [
+        (zahl, wortstamm(wort) if wort is not None else None)
+        for zahl, wort in zahlen_mit_folgewort(text)
+    ]
 
 
 def _is_covered(value: str, allowed: set[str]) -> bool:

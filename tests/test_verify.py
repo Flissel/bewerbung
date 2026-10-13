@@ -250,3 +250,42 @@ def test_a_line_break_ends_the_context_of_a_number():
 
 def test_the_same_number_is_reported_once_per_occurrence():
     assert zahlen_mit_kontext("12 Agenten und 12 Jahre") == [("12", "agent"), ("12", "jahre")]
+
+
+# --- M3 Task 4, Fix-Runde 1 ---------------------------------------------------
+
+
+def test_brackets_quotes_and_markup_do_not_hide_the_word_after_a_number():
+    """I1: jedes Zeichen ausser Satzzeichen und Zeilenumbruch wird uebersprungen."""
+    for text in ("20 (Jahre)", "20 „Jahre“", "20 «Jahre»", "20 *Jahre*", "20 | Jahre", "20/Jahre"):
+        assert zahlen_mit_kontext(text) == [("20", "jahre")], text
+
+
+def test_profile_side_bold_numbers_and_table_cells_yield_pairs():
+    assert zahlen_mit_kontext("**7** Tools") == [("7", "tools")]
+    assert zahlen_mit_kontext("| 9 | Repos |") == [("9", "repos")]
+
+
+def test_clause_punctuation_and_line_breaks_still_end_the_context():
+    for text in ("Agenten: 42.", "42. Agenten", "20, Jahre", "20; Jahre", "42\nAgenten", "42\r\nAgenten"):
+        assert [stamm for _zahl, stamm in zahlen_mit_kontext(text)] == [None], text
+
+
+def test_numbers_with_an_attached_unit_or_more_than_six_digits_are_claims():
+    """I3: "10x", "40h", "100GB", "42Agenten" und lange Zahlen sind Zahlen -
+    auf der Profil- wie auf der Entwurfsseite (dieselbe Funktion)."""
+    claims = extract_claims("10x schneller, 40h, 100GB, 42Agenten, 12345678 Zeilen")
+    assert [c.text for c in claims if c.kind == "zahl"] == ["10", "40", "100", "42", "12345678"]
+    assert zahlen_mit_kontext("100GB und 42Agenten") == [("100", "gb"), ("42", "agent")]
+
+
+def test_a_year_with_an_attached_unit_is_still_a_year_claim():
+    kinds = {(c.kind, c.text) for c in extract_claims("2048GB Speicher")}
+    assert ("jahr", "2048") in kinds
+
+
+def test_month_and_year_with_a_slash_is_a_date_not_a_number():
+    kinds = {(c.kind, c.text) for c in extract_claims("seit 06/2024 und 6/2023")}
+    assert ("jahr", "2024") in kinds and ("jahr", "2023") in kinds
+    assert [text for kind, text in kinds if kind == "zahl"] == []
+    assert ("zahl", "13") in {(c.kind, c.text) for c in extract_claims("am 13/2024")}
