@@ -322,11 +322,18 @@ _ANZEIGE = re.compile(
     re.M | re.S,
 )
 # Manche Berichte archivieren die Anzeige ohne ```text-Zaun; sie reicht dann bis
-# zum "---" vor der naechsten "## "-Ueberschrift (Machine Summary).
+# zur Ueberschrift "## Machine Summary" (career-ops legt sie fest), davor steht
+# meist ein "---". Fehlt die Ueberschrift, gibt es keinen Treffer. Ein leerer
+# Abschnitt liefert einen leeren Text; _pruefe_anzeige weist ihn ab.
 _ANZEIGE_OHNE_ZAUN = re.compile(
-    r"^## Job Description \(archived verbatim\)[ \t]*\n+(?!`{3})(?P<text>\S.*?)\n+---[ \t]*\n+(?=## )",
+    r"^## Job Description \(archived verbatim\)[ \t]*\n+(?!`{3})(?P<text>.*?)\n+(?:---[ \t]*\n+)?(?=## Machine Summary)",
     re.M | re.S,
 )
+_BERICHTSABSCHNITT = re.compile(r"^## (?:Machine Summary|[A-G]\))", re.M)
+_NUR_VERWEIS = re.compile(r"See\s+jds/[^\n]*", re.I)
+_POSTED_ZEILE = re.compile(r"^Posted:[^\n]*\n?", re.I | re.M)
+# Beschriftete Segmente wie "posted: 2026-10-07" sind kein Ort.
+_BESCHRIFTET = re.compile(r"(?:posted|trust|note|rank)\s*:", re.I)
 # PIPELINE: url | firma | rolle | ort [| posted: Datum]. Der Ort ist das vierte
 # Feld; fehlt es (drei Felder) oder ist es leer, bleibt der Ort leer. [ \t] statt
 # \s: ein leeres Ortsfeld darf nicht die naechste Zeile der Anzeige verschlucken.
@@ -335,9 +342,33 @@ _PIPELINE = re.compile(
 )
 
 
+def _pruefe_anzeige(name: str, anzeige: str) -> None:
+    """Die Anzeige ist die Gegenseite der Faktenpruefung. Was nach einem
+    Berichtsabschnitt (die eigene Bewertung des Agenten) oder einem Verweis
+    statt Anzeigentext aussieht, wird nicht geraten, sondern abgewiesen."""
+    text = anzeige.strip()
+    if not text:
+        raise ValueError(f"{name}: Anzeigentext ist leer — nichts archiviert")
+    if text.startswith("---"):
+        raise ValueError(f"{name}: Anzeigentext beginnt mit einer Trennlinie statt mit der Anzeige")
+    if _BERICHTSABSCHNITT.search(text):
+        raise ValueError(
+            f"{name}: Anzeigentext enthaelt Berichtsabschnitte (Machine Summary / A)-G)) "
+            "— die Anzeige ist nicht sauber abgegrenzt"
+        )
+    if _NUR_VERWEIS.fullmatch(_POSTED_ZEILE.sub("", text).strip()):
+        raise ValueError(
+            f"{name}: Anzeigentext ist nur ein Verweis auf jds/ — ohne den archivierten Text "
+            "gibt es keine Faktenpruefung"
+        )
+
+
 def kandidat_aus_report(pfad: Path, *, kanal: Channel) -> Kandidat:
     """Liest einen Bewertungsbericht von career-ops (reports/NNN-*.md)."""
-    text = Path(pfad).read_text(encoding="utf-8")
+    try:
+        text = Path(pfad).read_text(encoding="utf-8")
+    except UnicodeDecodeError as fehler:
+        raise ValueError(f"{Path(pfad).name}: keine gueltige UTF-8-Datei ({fehler.reason})") from fehler
     titel = _TITEL.search(text)
     score = _SCORE.search(text)
     url = _URL.search(text)
@@ -346,13 +377,17 @@ def kandidat_aus_report(pfad: Path, *, kanal: Channel) -> Kandidat:
         if treffer is None:
             raise ValueError(f"{Path(pfad).name}: {name} nicht gefunden")
     assert titel is not None and score is not None and url is not None and anzeige is not None
+    _pruefe_anzeige(Path(pfad).name, anzeige.group("text"))
     ort = _PIPELINE.search(anzeige.group("text"))
+    ort_text = ort.group("ort") if ort is not None else ""
+    if _BESCHRIFTET.match(ort_text):
+        ort_text = ""
     try:
         return Kandidat(
             url=url.group("url"),
             firma=titel.group("firma").strip(),
             rolle=titel.group("rolle").strip(),
-            ort=ort.group("ort") if ort is not None else "",
+            ort=ort_text,
             score=float(score.group("score").replace(",", ".")),
             report=str(pfad),
             kanal=kanal,

@@ -377,6 +377,29 @@ Wir suchen Python-Erfahrung für Automatisierung.
 """
 
 
+def _ohne_zaun(abschnitt: str, *, trenner: str = "---\n\n") -> str:
+    """Bericht, dessen Anzeige ohne Codezaun im Archivabschnitt steht."""
+    luecke = "\n\n" if abschnitt else ""
+    return (
+        "# Evaluation: Beispiel GmbH — Automation Engineer (m/w/d)\n\n"
+        "**Score:** 4.3/5\n**URL:** https://jobs.example.test/stelle/7\n\n---\n\n"
+        "## Job Description (archived verbatim)\n\n"
+        f"{abschnitt}{luecke}{trenner}## Machine Summary\n\n"
+        f'{FENCE}yaml\ncompany: "Beispiel GmbH"\nscore: 4.3\n{FENCE}\n\n'
+        "---\n\n## A) Role Summary\n\nPasst gut.\n"
+    )
+
+
+def _mit_zaun(inhalt: str, *, schliessen: bool = True) -> str:
+    ende = f"\n{FENCE}" if schliessen else ""
+    return (
+        "# Bewertung: Beispiel GmbH — Automation Engineer (m/w/d)\n\n"
+        "**Score:** 4.3/5\n**URL:** https://jobs.example.test/stelle/7\n\n---\n\n"
+        f"## Job Description (archived verbatim)\n\n{FENCE}text\n{inhalt}{ende}\n\n---\n\n"
+        f'## Machine Summary\n\n{FENCE}yaml\ncompany: "Beispiel GmbH"\n{FENCE}\n'
+    )
+
+
 def test_bericht_wird_zum_kandidaten(tmp_path: Path) -> None:
     pfad = tmp_path / "007-beispiel-2026-10-07.md"
     pfad.write_text(BERICHT, encoding="utf-8")
@@ -440,8 +463,15 @@ def test_bericht_mit_evaluation_titel_wird_gelesen(tmp_path: Path) -> None:
         "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Automation Engineer",
         "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle | ",
         "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle |  | posted: 2026-10-07",
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle | posted: 2026-10-07",
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle | trust: high | posted: 2026-10-07",
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle | note: Quereinstieg",
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle | Rank : 3",
     ],
-    ids=["drei-felder", "leerer-ort", "leerer-ort-mit-datum"],
+    ids=[
+        "drei-felder", "leerer-ort", "leerer-ort-mit-datum",
+        "beschriftet-posted", "beschriftet-trust", "beschriftet-note", "beschriftet-rank",
+    ],
 )
 def test_pipeline_zeile_ohne_ort_laesst_den_ort_leer(tmp_path: Path, zeile: str) -> None:
     # Der leere Ort darf nicht die naechste Zeile des Anzeigentexts verschlucken.
@@ -460,7 +490,9 @@ def test_pipeline_zeile_ohne_ort_laesst_den_ort_leer(tmp_path: Path, zeile: str)
     assert "Wir suchen Python-Erfahrung" in gelesen.anzeigentext
 
 
-@pytest.mark.parametrize("report", ["fehlt.md", "adresse.md", "kaputte-adresse.md"])
+@pytest.mark.parametrize(
+    "report", ["fehlt.md", "adresse.md", "kaputte-adresse.md", "latin1.md", "leere-anzeige.md"]
+)
 def test_kommando_meldet_unbrauchbare_berichte_auf_deutsch_ohne_traceback(
     tmp_path: Path, capsys, report: str
 ) -> None:
@@ -469,6 +501,10 @@ def test_kommando_meldet_unbrauchbare_berichte_auf_deutsch_ohne_traceback(
         pfad.write_text(BERICHT.replace("**URL:** https", "**URL:** ftp"), encoding="utf-8")
     elif report == "kaputte-adresse.md":  # urlsplit wirft erst in job_id_fuer
         pfad.write_text(BERICHT.replace("**URL:** https://jobs", "**URL:** https://[jobs"), encoding="utf-8")
+    elif report == "latin1.md":  # kein UTF-8
+        pfad.write_bytes(BERICHT.encode("latin-1", errors="replace"))
+    elif report == "leere-anzeige.md":
+        pfad.write_text(_ohne_zaun(""), encoding="utf-8")
     datenbank = tmp_path / "zentrale.sqlite3"
 
     code = cli.main(
@@ -478,13 +514,29 @@ def test_kommando_meldet_unbrauchbare_berichte_auf_deutsch_ohne_traceback(
     ausgabe = capsys.readouterr()
     assert code == 1
     assert ausgabe.err.startswith("FEHLER  ") and "Traceback" not in ausgabe.err
+    if report != "fehlt.md":  # die Meldung nennt die Berichtsdatei
+        assert report in ausgabe.err
     assert ausgabe.out == ""
-    if datenbank.exists():
-        repository = ZentraleRepository.open(datenbank)
-        try:
-            assert _anzahl(repository, "applications") == 0 and _anzahl(repository, "jobs") == 0
-        finally:
-            repository.connection.close()
+    assert not datenbank.exists()  # unbrauchbare Eingaben legen keine Datenbank an
+
+
+@pytest.mark.parametrize("wert", ["nan", "inf", "-inf", "Infinity", "abc"])
+def test_kommando_weist_unendliche_oder_keine_schwellen_ab(
+    tmp_path: Path, capsys, wert: str
+) -> None:
+    pfad = tmp_path / "012.md"
+    pfad.write_text(BERICHT, encoding="utf-8")
+    datenbank = tmp_path / "zentrale.sqlite3"
+
+    with pytest.raises(SystemExit) as beenden:
+        cli.main(
+            ["stelle-aufnehmen", "--report", str(pfad), "--kanal", "email",
+             "--schwelle", wert, "--database", str(datenbank)]
+        )
+
+    assert beenden.value.code == 2
+    assert "--schwelle" in capsys.readouterr().err
+    assert not datenbank.exists()
 
 
 def test_pipeline_zeile_mit_datumsfeld_liefert_den_ort(tmp_path: Path) -> None:
@@ -535,3 +587,94 @@ company: "Beispiel GmbH"
     assert gelesen.anzeigentext.startswith("URL: https://jobs.example.test/stelle/7")
     assert gelesen.anzeigentext.endswith("Zweiter Absatz der Anzeige.")
     assert "Machine Summary" not in gelesen.anzeigentext
+
+
+VERWEIS = "See jds/042-beispiel-2026-10-07.md for the full archive (archive-posting.mjs --report=042)."
+
+
+@pytest.mark.parametrize("trenner", ["---\n\n", ""], ids=["mit-trennlinie", "ohne-trennlinie"])
+def test_leerer_archivabschnitt_wird_nicht_zur_anzeige(tmp_path: Path, trenner: str) -> None:
+    # Ohne Anzeige darf nicht die Machine Summary (die Bewertung des Agenten)
+    # als Anzeigentext einspringen.
+    pfad = tmp_path / "leer.md"
+    pfad.write_text(_ohne_zaun("", trenner=trenner), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"leer\.md: Anzeigentext"):
+        kandidat_aus_report(pfad, kanal="email")
+
+
+def test_fehlende_trennlinie_vor_der_machine_summary_schluckt_sie_nicht(tmp_path: Path) -> None:
+    anzeige = "URL: https://jobs.example.test/stelle/7\nWir suchen Python-Erfahrung."
+    pfad = tmp_path / "ohne-trenner.md"
+    pfad.write_text(_ohne_zaun(anzeige, trenner=""), encoding="utf-8")
+
+    gelesen = kandidat_aus_report(pfad, kanal="email")
+
+    assert gelesen.anzeigentext == anzeige  # kein Machine-Summary-YAML dahinter
+
+
+def test_ohne_machine_summary_ueberschrift_gibt_es_keine_anzeige(tmp_path: Path) -> None:
+    pfad = tmp_path / "ohne-summary.md"
+    pfad.write_text(
+        _ohne_zaun("Wir suchen Python-Erfahrung.").replace("## Machine Summary", "## Zusammenfassung"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Anzeigentext nicht gefunden"):
+        kandidat_aus_report(pfad, kanal="email")
+
+
+@pytest.mark.parametrize(
+    "bericht",
+    [
+        _ohne_zaun(VERWEIS),
+        _ohne_zaun("Posted: 2026-10-07\n" + VERWEIS),
+        _mit_zaun(VERWEIS),
+    ],
+    ids=["ohne-zaun", "ohne-zaun-mit-posted", "mit-zaun"],
+)
+def test_nur_ein_verweis_auf_jds_ist_keine_anzeige(tmp_path: Path, bericht: str) -> None:
+    pfad = tmp_path / "verweis.md"
+    pfad.write_text(bericht, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"verweis\.md: Anzeigentext ist nur ein Verweis"):
+        kandidat_aus_report(pfad, kanal="email")
+
+
+def test_anzeige_die_nur_nebenbei_jds_nennt_bleibt_eine_anzeige(tmp_path: Path) -> None:
+    text = "Wir suchen Python-Erfahrung. See jds/regeln.md fuer Details zum Ablauf."
+    pfad = tmp_path / "nebenbei.md"
+    pfad.write_text(_ohne_zaun(text), encoding="utf-8")
+
+    assert kandidat_aus_report(pfad, kanal="email").anzeigentext == text
+
+
+@pytest.mark.parametrize(
+    ("inhalt", "schliessen", "meldung"),
+    [
+        ("", True, "ist leer"),
+        ("---\n\nWir suchen Python-Erfahrung.", True, "beginnt mit einer Trennlinie"),
+        ("Wir suchen Python-Erfahrung.\n\n## A) Role Summary\nPasst gut.", True, "Berichtsabschnitte"),
+        ("Wir suchen Python-Erfahrung.\n\n## G) Legitimacy\nHoch.", True, "Berichtsabschnitte"),
+        # Fehlt der schliessende Zaun, reicht der Treffer bis in die Machine Summary.
+        ("Wir suchen Python-Erfahrung.", False, "Berichtsabschnitte"),
+    ],
+    ids=["leer", "trennlinie", "abschnitt-a", "abschnitt-g", "zaun-nicht-geschlossen"],
+)
+def test_angezaeunte_anzeige_mit_berichtsinhalt_wird_abgewiesen(
+    tmp_path: Path, inhalt: str, schliessen: bool, meldung: str
+) -> None:
+    pfad = tmp_path / "zaun.md"
+    pfad.write_text(_mit_zaun(inhalt, schliessen=schliessen), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=meldung):
+        kandidat_aus_report(pfad, kanal="email")
+
+
+def test_bericht_in_fremder_kodierung_nennt_die_datei(tmp_path: Path) -> None:
+    pfad = tmp_path / "kodierung.md"
+    pfad.write_bytes("# Bewertung: Müller — Rolle\n".encode("latin-1", errors="replace"))
+
+    with pytest.raises(ValueError, match=r"kodierung\.md: keine gueltige UTF-8-Datei"):
+        kandidat_aus_report(pfad, kanal="email")
+

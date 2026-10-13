@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sqlite3
 import sys
@@ -324,22 +325,35 @@ def cmd_zentrale_start(args) -> int:
     return 0
 
 
+def _endliche_schwelle(text: str) -> float:
+    try:
+        wert = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' ist keine Zahl") from None
+    if not math.isfinite(wert):
+        raise argparse.ArgumentTypeError(f"'{text}' ist keine endliche Zahl")
+    return wert
+
+
 def cmd_stelle_aufnehmen(args) -> int:
-    from .zentrale.aufnahme import kandidat_aus_report, nimm_auf
+    from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
 
+    # Bericht und Adresse zuerst pruefen: unbrauchbare Eingaben legen keine
+    # Datenbank an. job_id_fuer wirft bei Adressen, die sich nicht zerlegen lassen.
     try:
         kandidat = kandidat_aus_report(Path(args.report), kanal=args.kanal)
     except (OSError, ValueError) as fehler:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return 1
+    try:
+        job_id_fuer(kandidat.url)
+    except ValueError as fehler:
+        print(f"FEHLER  {Path(args.report).name}: Adresse unbrauchbar ({fehler})", file=sys.stderr)
+        return 1
     repository = ZentraleRepository.open(Path(args.database))
     try:
-        try:
-            ergebnis = nimm_auf(repository, kandidat, schwelle=args.schwelle)
-        except ValueError as fehler:  # z. B. eine Adresse, die sich nicht zerlegen laesst
-            print(f"FEHLER  {Path(args.report).name}: {fehler}", file=sys.stderr)
-            return 1
+        ergebnis = nimm_auf(repository, kandidat, schwelle=args.schwelle)
     finally:
         repository.connection.close()
     if ergebnis.application_id is not None:
@@ -442,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     aufnehmen.add_argument("--report", required=True)
     aufnehmen.add_argument("--kanal", required=True, choices=["email", "portal"])
     # Startwert der Spec (§7 Schritt 4); aufnahme.SCHWELLE ist derselbe Wert.
-    aufnehmen.add_argument("--schwelle", type=float, default=4.0)
+    aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=4.0)
     aufnehmen.add_argument("--database", default=_standard_datenbank())
 
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
