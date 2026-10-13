@@ -82,6 +82,12 @@ def brieftext(anschreiben: str, brief: Brief) -> str:
     return f"{kopf}\n\n{anschreiben.strip()}\n\n{brief.gruss}\n"
 
 
+def wortzahl(anschreiben: str, brief: Brief) -> int:
+    """Woerter des ganzen Briefs (an Leerraum getrennt) — die Zahl, gegen die
+    MAX_WOERTER gilt."""
+    return len(brieftext(anschreiben, brief).split())
+
+
 @dataclass(frozen=True)
 class Pflichtbefund:
     """Ergebnis von `pflichtpruefung`: der Faktencheck-Befund (verbotene
@@ -133,7 +139,7 @@ def pflichtpruefung(
     if im_adressblock:
         befund = replace(befund, verboten=(*befund.verboten, *im_adressblock))
     zeilen = befund.zeilen()
-    woerter = len(brieftext(anschreiben, brief).split())
+    woerter = wortzahl(anschreiben, brief)
     if woerter > MAX_WOERTER:
         zeilen = (*zeilen, f"anschreiben_zu_lang: {woerter} Woerter > {MAX_WOERTER}")
     return Pflichtbefund(befund, woerter, zeilen)

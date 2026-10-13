@@ -25,14 +25,20 @@ der PDF-Hash steht deshalb nur in dieser einmal geschriebenen Zeile.)
 Fehler: Ein nicht lesbares Profil oder ein gescheitertes PDF (AnschreibenFehler,
 RenderError, ProfileError, OSError) endet als veroeffentlichtes `blockiert`
 mit Befundzeile; die Bewerbung bleibt nie in `verarbeitung_laeuft` haengen.
+Das PDF entsteht in einem Bauordner und ersetzt Anschreiben.pdf atomar. Scheitert
+seine Bindung oder danach die Veroeffentlichung, nimmt die Werkstatt genau diese
+Zeile und Datei zurueck: keine `anschreiben-pdf`-Zeile ohne Verarbeitungsergebnis.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 
 from bewerbung import profil
 from bewerbung.anschreiben import (
@@ -58,7 +64,6 @@ from bewerbung.processing.publish import (
     publish_processing_result,
 )
 from bewerbung.processing.validation import validate_outcome
-from bewerbung.pruefung import Befund
 from bewerbung.render import RenderError
 from bewerbung.zentrale.datenbank import (
     ArtifactPublicationPreconditionError,
@@ -67,12 +72,15 @@ from bewerbung.zentrale.datenbank import (
 from bewerbung.zentrale.entwuerfe import (
     MAX_WOERTER,
     Entwurf,
+    Pflichtbefund,
     entwurf_fuer_version,
     pflichtpruefung,
+    wortzahl,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 ANSCHREIBEN_PDF = "anschreiben-pdf"
+_PDF_NAME = "Anschreiben.pdf"
 # MAX_WOERTER kommt aus entwuerfe (eine Grenze fuer Annahme und Werkstatt).
 __all__ = [
     "ANSCHREIBEN_PDF",
@@ -102,6 +110,24 @@ def baue_anschreiben_pdf(text: str, brief: Brief, absender: Absender, ausgabe: P
 def _gekuerzt(text: str, grenze: int = 1_000) -> str:
     einzeilig = " ".join(str(text).split()) or "-"
     return einzeilig if len(einzeilig) <= grenze else einzeilig[: grenze - 1] + "…"
+
+
+def _unter_wurzel(pfad: Path, wurzel: Path) -> None:
+    """Wie publish.py: der aufgeloeste Pfad bleibt unter output_root — eine
+    verlinkte Pfadkomponente verlegt nichts nach draussen."""
+    try:
+        pfad.resolve().relative_to(wurzel)
+    except ValueError:
+        raise ValueError("Anschreiben-Pfad muss unter output_root bleiben") from None
+
+
+def _pdf_entfernen(pfad: Path, digest: str) -> None:
+    """Loescht die Datei nur, solange sie genau die gebundenen Bytes traegt."""
+    try:
+        if pfad.is_file() and sha256(pfad.read_bytes()).hexdigest() == digest:
+            pfad.unlink()
+    except OSError:
+        pass
 
 
 def _blockiert(warnung: str) -> ProcessingResultV1:
@@ -162,49 +188,27 @@ class WerkstattVerarbeitung:
         if entwurf is None:
             return _blockiert("entwurf_fehlt")
 
-        befund, probleme = self._pruefen(request, entwurf)
-        brieftext = entwurf.brieftext()
-        woerter = len(brieftext.split())
+        pflicht, probleme = self._pruefen(request, entwurf)
+        woerter = (
+            pflicht.woerter
+            if pflicht is not None
+            else wortzahl(entwurf.anschreiben, entwurf.brief)
+        )
+        pdf: tuple[str, str] | None = None
         if not probleme:
-            probleme.extend(
-                self._rendern(request, entwurf, Path(profile_path), publication_permit)
+            render_probleme, pdf = self._rendern(
+                request, entwurf, Path(profile_path), publication_permit
             )
-        bereit = not probleme
+            probleme.extend(render_probleme)
 
-        if bereit:
-            sichten = (
-                ", ".join(claim.text for claim in befund.sichten) if befund is not None else ""
-            )
-            review = ReviewResultV1(
-                verdict="approved",
-                issues=(_gekuerzt(f"Bitte sichten: {sichten}"),) if sichten else (),
-                unsupported_claims=(),
-                word_count=min(woerter, 20_000),
-            )
-        else:
-            muss = befund.muss if befund is not None else ()
-            review = ReviewResultV1(
-                verdict="blocked",
-                issues=tuple(_gekuerzt(zeile) for zeile in probleme[:100]),
-                unsupported_claims=tuple(
-                    _gekuerzt(f"{claim.kind}: {claim.text}") for claim in muss[:100]
-                ),
-                word_count=min(woerter, 20_000),
-            )
-        outcome = ReflectionOutcome(
-            matrix=EvidenceMatrixV1(rows=()),
-            draft=DraftBundleV1(cover_letter=brieftext, cv_adjustments=(), used_fact_ids=()),
-            review=review,
-            revision_count=0,
-            status="pruefbereit" if bereit else "blockiert",
-        )
-        validierung = validate_outcome(outcome, (), max_cover_letter_words=MAX_WOERTER)
-        veroeffentlichen = (
-            publish_processing_result
-            if validierung.status == "pruefbereit"
-            else publish_blocked_processing_result
-        )
         try:
+            outcome = self._ausgang(entwurf, pflicht, probleme, woerter)
+            validierung = validate_outcome(outcome, (), max_cover_letter_words=MAX_WOERTER)
+            veroeffentlichen = (
+                publish_processing_result
+                if validierung.status == "pruefbereit"
+                else publish_blocked_processing_result
+            )
             veroeffentlichen(
                 self._repository,
                 self._output_root,
@@ -215,10 +219,16 @@ class WerkstattVerarbeitung:
                 max_cover_letter_words=MAX_WOERTER,
                 publication_permit=publication_permit,
             )
-        except ArtifactPublicationPreconditionError:
-            return _blockiert("processing_precondition_failed")
-        except PublishConflict:
-            return _blockiert("publication_conflict")
+        except BaseException as fehler:
+            # Das PDF ist schon gebunden, das Ergebnis aber nicht veroeffentlicht:
+            # keine `anschreiben-pdf`-Zeile ohne Verarbeitungsergebnis.
+            if pdf is not None:
+                self._pdf_zuruecknehmen(request, pdf)
+            if isinstance(fehler, ArtifactPublicationPreconditionError):
+                return _blockiert("processing_precondition_failed")
+            if isinstance(fehler, PublishConflict):
+                return _blockiert("publication_conflict")
+            raise
         warnungen = (
             ()
             if validierung.status == "pruefbereit"
@@ -238,9 +248,49 @@ class WerkstattVerarbeitung:
             warnings=warnungen,
         )
 
+    @staticmethod
+    def _ausgang(
+        entwurf: Entwurf,
+        pflicht: Pflichtbefund | None,
+        probleme: list[str],
+        woerter: int,
+    ) -> ReflectionOutcome:
+        bereit = not probleme
+        if bereit:
+            sichten = (
+                ", ".join(claim.text for claim in pflicht.befund.sichten)
+                if pflicht is not None
+                else ""
+            )
+            review = ReviewResultV1(
+                verdict="approved",
+                issues=(_gekuerzt(f"Bitte sichten: {sichten}"),) if sichten else (),
+                unsupported_claims=(),
+                word_count=min(woerter, 20_000),
+            )
+        else:
+            muss = pflicht.befund.muss if pflicht is not None else ()
+            review = ReviewResultV1(
+                verdict="blocked",
+                issues=tuple(_gekuerzt(zeile) for zeile in probleme[:100]),
+                unsupported_claims=tuple(
+                    _gekuerzt(f"{claim.kind}: {claim.text}") for claim in muss[:100]
+                ),
+                word_count=min(woerter, 20_000),
+            )
+        return ReflectionOutcome(
+            matrix=EvidenceMatrixV1(rows=()),
+            draft=DraftBundleV1(
+                cover_letter=entwurf.brieftext(), cv_adjustments=(), used_fact_ids=()
+            ),
+            review=review,
+            revision_count=0,
+            status="pruefbereit" if bereit else "blockiert",
+        )
+
     def _pruefen(
         self, request: ProcessingRequestV1, entwurf: Entwurf
-    ) -> tuple[Befund | None, list[str]]:
+    ) -> tuple[Pflichtbefund | None, list[str]]:
         """Dieselbe Pflichtpruefung wie bei der Annahme, gegen das Profil von
         jetzt. Ein unlesbares Profil ist ein Befund, kein Absturz: Die
         Bewerbung endet veroeffentlicht in `blockiert`."""
@@ -258,19 +308,18 @@ class WerkstattVerarbeitung:
             zahl_kontexte=zahl_kontexte,
             verboten=verboten,
         )
-        return pflicht.befund, list(pflicht.zeilen)
+        return pflicht, list(pflicht.zeilen)
 
     def _versionsordner(self, request: ProcessingRequestV1) -> Path:
         for wert in (request.application_id, request.run_id):
             if _SICHERE_KOMPONENTE.fullmatch(wert) is None:
                 raise ValueError("unsichere Pfadkomponente")
+        wurzel = self._output_root.resolve()
         ordner = (
-            self._output_root.resolve()
-            / request.application_id
-            / request.run_id
-            / f"v{request.artifact_version:03d}"
+            wurzel / request.application_id / request.run_id / f"v{request.artifact_version:03d}"
         )
         ordner.mkdir(parents=True, exist_ok=True)
+        _unter_wurzel(ordner, wurzel)
         return ordner
 
     def _rendern(
@@ -279,23 +328,59 @@ class WerkstattVerarbeitung:
         entwurf: Entwurf,
         profile_path: Path,
         permit: ProcessingPublicationPermit,
-    ) -> list[str]:
+    ) -> tuple[list[str], tuple[str, str] | None]:
+        """Baut das PDF und bindet es an die Fassung.
+
+        Liefert Befundzeilen (nichts gebunden) oder die gebundene Identitaet
+        (Pfad, Hash), damit `process` sie zuruecknehmen kann, wenn die
+        Veroeffentlichung danach scheitert.
+
+        Atomar: Der Bauer schreibt in einen eigenen Bauordner im
+        Versionsordner; der Hash wird ueber genau diese Bytes gebildet, dann
+        ersetzt `os.replace` Anschreiben.pdf in einem Schritt. Ein Abbruch
+        hinterlaesst nie ein halbes Anschreiben.pdf. Scheitert die Bindung,
+        wird die Datei wieder entfernt und der Fehler weitergereicht."""
         try:
-            ziel = self._versionsordner(request) / "Anschreiben.pdf"
             absender = absender_aus_profil(profil.load(profile_path))
-            pdf = Path(self._pdf_bauen(entwurf.anschreiben, entwurf.brief, absender, ziel))
-            inhalt = pdf.read_bytes()
-            am_ort = pdf.resolve() == ziel.resolve()
+            ordner = self._versionsordner(request)
+            ziel = ordner / _PDF_NAME
+            bauordner = Path(tempfile.mkdtemp(prefix=".anschreiben-", dir=ordner))
+            try:
+                teil = bauordner / _PDF_NAME
+                pdf = Path(self._pdf_bauen(entwurf.anschreiben, entwurf.brief, absender, teil))
+                if pdf.resolve() != teil.resolve():
+                    return ["rendern_fehlgeschlagen: PDF liegt nicht am erwarteten Ort"], None
+                digest = sha256(teil.read_bytes()).hexdigest()
+                os.replace(teil, ziel)
+            finally:
+                shutil.rmtree(bauordner, ignore_errors=True)
         except AnschreibenFehler as fehler:
-            return [f"anschreiben_nicht_gebaut: {fehler}"]
+            return [f"anschreiben_nicht_gebaut: {fehler}"], None
         except (RenderError, profil.ProfileError, OSError) as fehler:
-            return [f"rendern_fehlgeschlagen: {type(fehler).__name__}: {fehler}"]
-        if not am_ort:
-            return ["rendern_fehlgeschlagen: PDF liegt nicht am erwarteten Ort"]
-        self._repository.record_document_artifact(
-            permit, kind=ANSCHREIBEN_PDF, path=str(ziel), digest=sha256(inhalt).hexdigest()
+            return [f"rendern_fehlgeschlagen: {type(fehler).__name__}: {fehler}"], None
+        try:
+            _unter_wurzel(ziel, self._output_root.resolve())
+            self._repository.record_document_artifact(
+                permit, kind=ANSCHREIBEN_PDF, path=str(ziel), digest=digest
+            )
+        except BaseException:
+            _pdf_entfernen(ziel, digest)
+            raise
+        return [], (str(ziel), digest)
+
+    def _pdf_zuruecknehmen(self, request: ProcessingRequestV1, pdf: tuple[str, str]) -> None:
+        """Kompensation nach gescheiterter Veroeffentlichung: genau die
+        gebundene Zeile (Pfad und Hash) entfernen, dann die Datei, solange sie
+        noch diese Bytes traegt."""
+        pfad, digest = pdf
+        self._repository.remove_artifact_evidence(
+            application_id=request.application_id,
+            kind=ANSCHREIBEN_PDF,
+            version=request.artifact_version,
+            path=pfad,
+            sha256=digest,
         )
-        return []
+        _pdf_entfernen(Path(pfad), digest)
 
 
 def eingabe_anbieter(repository: ZentraleRepository, profil_pfad: Path) -> EingabeAnbieter:

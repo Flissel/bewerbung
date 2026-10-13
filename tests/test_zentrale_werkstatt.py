@@ -20,9 +20,14 @@ from bot_hilfen import (
 )
 from bewerbung import profil as profil_modul
 from bewerbung.anschreiben import AnschreibenFehler
+from bewerbung.processing.publish import PublishConflict
 from bewerbung.render import RenderError
 from bewerbung.zentrale import entwuerfe, werkstatt
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import (
+    ArtifactPublicationConflictError,
+    ArtifactPublicationPreconditionError,
+    ZentraleRepository,
+)
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -239,3 +244,206 @@ def test_render_und_profilfehler_enden_veroeffentlicht_in_blockiert(
     manifest = _manifest(artefakte)
     assert manifest["validation"]["status"] == "blockiert"
     assert any(zeile.startswith(praefix) for zeile in manifest["review"]["issues"])
+
+
+# --- Fix-Runde 1: keine PDF-Zeile ohne Ergebnis, atomarer PDF-Bau -----------------
+
+
+def _eingereicht(tmp_path: Path) -> tuple[ZentraleRepository, Path, str]:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    profil = profil_anlegen(tmp_path / "profil")
+    application_id = neue_bewerbung(repository)
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    return repository, profil, application_id
+
+
+def _freigaben(repository: ZentraleRepository, application_id: str) -> int:
+    return repository.connection.execute(
+        "SELECT COUNT(*) FROM approvals WHERE application_id = ?", (application_id,)
+    ).fetchone()[0]
+
+
+def _pdf_dateien(wurzel: Path) -> list[Path]:
+    return sorted(pfad for pfad in wurzel.rglob("*") if pfad.is_file() and ".pdf" in pfad.name)
+
+
+def _wirft(fehler: BaseException):
+    def werfen(*_werte: object, **_benannt: object) -> None:
+        raise fehler
+
+    return werfen
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        PublishConflict("anders gebunden"),
+        ArtifactPublicationPreconditionError("Zustand weg"),
+        RuntimeError("Lease verloren"),
+    ],
+    ids=["publish_conflict", "precondition", "anderer_fehler"],
+)
+def test_gescheiterte_veroeffentlichung_nimmt_die_pdf_bindung_zurueck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fehler: BaseException
+) -> None:
+    """I1: Das PDF ist gebunden, die Veroeffentlichung scheitert — keine
+    `anschreiben-pdf`-Zeile ohne Verarbeitungsergebnis, keine Datei."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    monkeypatch.setattr(werkstatt, "publish_processing_result", _wirft(fehler))
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _artefakte(repository, application_id) == {}
+    assert _freigaben(repository, application_id) == 0
+    assert _pdf_dateien(tmp_path / "applications") == []
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        ArtifactPublicationConflictError("document artifact is already bound to different bytes"),
+        ArtifactPublicationPreconditionError("artifact publication precondition failed"),
+    ],
+    ids=["conflict", "precondition"],
+)
+def test_gescheiterte_pdf_bindung_blockiert_ohne_zeilen_und_datei(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fehler: BaseException
+) -> None:
+    repository, profil, application_id = _eingereicht(tmp_path)
+    monkeypatch.setattr(repository, "record_document_artifact", _wirft(fehler))
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _artefakte(repository, application_id) == {}
+    assert _freigaben(repository, application_id) == 0
+    assert _pdf_dateien(tmp_path / "applications") == []
+
+
+def test_pdf_entsteht_unter_anderem_pfad_und_ein_abbruch_hinterlaesst_nichts(
+    tmp_path: Path,
+) -> None:
+    """Der Bauer schreibt nie direkt auf das gebundene Anschreiben.pdf: ein halb
+    geschriebenes PDF darf nach einem Abbruch nicht als Unterlage liegen bleiben."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    ziele: list[Path] = []
+
+    def halb_geschrieben(_text, _brief, _absender, ausgabe):
+        ziele.append(Path(ausgabe))
+        Path(ausgabe).write_bytes(b"%PDF-1.7 halb")
+        raise RenderError("LibreOffice abgebrochen")
+
+    ergebnis = tick(
+        werkstatt_runtime(repository, tmp_path / "applications", profil, pdf_bauen=halb_geschrieben)
+    )
+
+    assert ergebnis.code == "blocked"
+    assert ziele and ziele[0].name == "Anschreiben.pdf"
+    assert ziele[0].parent.name != "v001"  # eigener Bauordner, nicht der Versionsordner
+    assert _pdf_dateien(tmp_path / "applications") == []
+    artefakte = _artefakte(repository, application_id)
+    assert ("anschreiben-pdf", 1) not in artefakte
+    assert _manifest(artefakte)["validation"]["status"] == "blockiert"
+
+
+def test_gebundenes_pdf_liegt_als_anschreiben_pdf_im_versionsordner(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    profil = profil_anlegen(tmp_path / "profil")
+
+    application_id, _ergebnis = bis_zur_unterlagenfreigabe(
+        repository, tmp_path / "applications", profil
+    )
+
+    artefakte = _artefakte(repository, application_id)
+    pdf_pfad, pdf_hash = artefakte[("anschreiben-pdf", 1)]
+    pdf = Path(pdf_pfad)
+    assert (pdf.name, pdf.parent.name) == ("Anschreiben.pdf", "v001")
+    assert pdf.parent == Path(artefakte[("processing-result", 1)][0]).parent
+    assert sha256(pdf.read_bytes()).hexdigest() == pdf_hash
+    # Kein Bauordner und keine Teildatei bleibt zurueck.
+    assert sorted(p.name for p in pdf.parent.iterdir()) == ["Anschreiben.pdf", "processing.json"]
+
+
+def test_unlesbares_profil_beim_rendern_endet_veroeffentlicht_in_blockiert(
+    tmp_path: Path,
+) -> None:
+    """profil.load(profile_path) in _rendern: ProfileError ist ein Befund."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    profil.write_text("kontakt: [\n", encoding="utf-8")
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    artefakte = _artefakte(repository, application_id)
+    assert ("anschreiben-pdf", 1) not in artefakte
+    manifest = _manifest(artefakte)
+    assert manifest["validation"]["status"] == "blockiert"
+    assert any(
+        zeile.startswith("rendern_fehlgeschlagen: ProfileError:")
+        for zeile in manifest["review"]["issues"]
+    )
+
+
+def test_mkdir_fehler_im_versionsordner_endet_veroeffentlicht_in_blockiert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Der erste mkdir des Versionsordners (Werkstatt) scheitert, der zweite
+    (Veroeffentlichung) gelingt: der Fehler wird ein Befund, kein Absturz."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    echtes_mkdir = Path.mkdir
+    gescheitert: list[Path] = []
+
+    def mkdir_einmal_voll(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name == "v001" and not gescheitert:
+            gescheitert.append(self)
+            raise OSError(28, "No space left on device")
+        echtes_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir_einmal_voll)
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert gescheitert
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    artefakte = _artefakte(repository, application_id)
+    assert ("anschreiben-pdf", 1) not in artefakte
+    manifest = _manifest(artefakte)
+    assert manifest["validation"]["status"] == "blockiert"
+    assert any(
+        zeile.startswith("rendern_fehlgeschlagen: OSError:")
+        for zeile in manifest["review"]["issues"]
+    )
+
+
+def test_versionsordner_ausserhalb_der_wurzel_bindet_kein_pdf(tmp_path: Path) -> None:
+    """Ein Symlink in einer Pfadkomponente darf das PDF nicht aus output_root
+    hinaus verlegen."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    wurzel = tmp_path / "applications"
+    draussen = tmp_path / "draussen"
+    wurzel.mkdir()
+    draussen.mkdir()
+    try:
+        (wurzel / application_id).symlink_to(draussen, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks sind hier nicht erlaubt")
+
+    ergebnis = tick(werkstatt_runtime(repository, wurzel, profil))
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _artefakte(repository, application_id) == {}
+    assert _pdf_dateien(draussen) == []
