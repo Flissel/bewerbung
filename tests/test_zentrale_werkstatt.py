@@ -447,3 +447,122 @@ def test_versionsordner_ausserhalb_der_wurzel_bindet_kein_pdf(tmp_path: Path) ->
     assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
     assert _artefakte(repository, application_id) == {}
     assert _pdf_dateien(draussen) == []
+
+
+# --- C1 (finale Fix-Runde): jeder Werkstatt-Block nennt seinen Grund -------------
+
+
+def _blockgruende(repository: ZentraleRepository, application_id: str) -> list:
+    return [
+        (e.actor, e.payload)
+        for e in repository.list_events(application_id)
+        if e.event_type == "werkstatt.blockiert"
+    ]
+
+
+def _keine_inhalte(repository: ZentraleRepository, application_id: str) -> None:
+    for _akteur, nutzlast in _blockgruende(repository, application_id):
+        text = json.dumps(nutzlast, ensure_ascii=False)
+        for inhalt in ("Agenten", BRIEF.betreff, BRIEF.anrede, "Kuerzen", "anders gebunden"):
+            assert inhalt not in text, inhalt
+
+
+def _zwei_seiten(_text, _brief, _absender, ausgabe):
+    raise AnschreibenFehler(f"{Path(ausgabe).name}: 2 Seiten. Kuerzen.")
+
+
+@pytest.mark.parametrize(
+    ("optionen", "code"),
+    [
+        ({"pdf_bauen": _zwei_seiten}, "anschreiben_nicht_gebaut"),
+        ({"pdf_bauen": _render_fehler}, "rendern_fehlgeschlagen"),
+        ({"korpus": _profil_kaputt}, "profil_nicht_lesbar"),
+        ({"verboten": ("leidenschaftlich", "Agenten")}, "pflichtpruefung_nicht_bestanden"),
+    ],
+)
+def test_veroeffentlichter_block_vermerkt_einen_festen_grund(
+    tmp_path: Path, optionen: dict, code: str
+) -> None:
+    """Bruch: eine blockierte Bewerbung zeigt im Ereignisprotokoll nur
+    `status.changed`; warum, steht nur im Manifest."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil, **optionen))
+
+    assert ergebnis.code == "blocked"
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {"code": code, "artifact_version": 1})
+    ]
+    _keine_inhalte(repository, application_id)
+
+
+def test_block_ohne_entwurf_vermerkt_entwurf_fehlt(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    profil = profil_anlegen(tmp_path / "profil")
+    application_id = neue_bewerbung(repository)
+    repository.enqueue_processing_start(application_id, actor="test")
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert ergebnis.code == "blocked"
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {"code": "entwurf_fehlt", "artifact_version": 1})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fehler", "erwartet"),
+    [
+        (PublishConflict("anders gebunden"), {"code": "publication_conflict"}),
+        (
+            ArtifactPublicationPreconditionError("Zustand weg"),
+            {"code": "processing_precondition_failed"},
+        ),
+        (RuntimeError("anders gebunden"), {"code": "unerwarteter_fehler", "art": "RuntimeError"}),
+    ],
+    ids=["publish_conflict", "precondition", "anderer_fehler"],
+)
+def test_unveroeffentlichter_block_vermerkt_seinen_grund_ohne_inhalt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fehler: BaseException, erwartet: dict
+) -> None:
+    repository, profil, application_id = _eingereicht(tmp_path)
+    monkeypatch.setattr(werkstatt, "publish_processing_result", _wirft(fehler))
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert ergebnis.code == "blocked"
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {**erwartet, "artifact_version": 1})
+    ]
+    _keine_inhalte(repository, application_id)
+
+
+def test_vorbedingung_ohne_permit_vermerkt_den_grund(tmp_path: Path) -> None:
+    import asyncio
+
+    from bewerbung.zentrale.werkstatt import eingabe_anbieter
+
+    repository, profil, application_id = _eingereicht(tmp_path)
+    bewerbung = repository.get_application(application_id)
+    anfrage, _pfad = eingabe_anbieter(repository, profil)(application_id, bewerbung.run_id, 1)
+    port = werkstatt_runtime(repository, tmp_path / "applications", profil)._processing_service
+
+    ergebnis = asyncio.run(port.process(anfrage, profil, publication_permit=None))
+
+    assert ergebnis.status == "blockiert"
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {"code": "processing_precondition_failed", "artifact_version": 1})
+    ]
+
+
+def test_bereite_verarbeitung_vermerkt_keinen_block(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    profil = profil_anlegen(tmp_path / "profil")
+
+    application_id, _ergebnis = bis_zur_unterlagenfreigabe(
+        repository, tmp_path / "applications", profil
+    )
+
+    assert _blockgruende(repository, application_id) == []

@@ -28,6 +28,11 @@ mit Befundzeile; die Bewerbung bleibt nie in `verarbeitung_laeuft` haengen.
 Das PDF entsteht in einem Bauordner und ersetzt Anschreiben.pdf atomar. Scheitert
 seine Bindung oder danach die Veroeffentlichung, nimmt die Werkstatt genau diese
 Zeile und Datei zurueck: keine `anschreiben-pdf`-Zeile ohne Verarbeitungsergebnis.
+
+Jeder Block — veroeffentlicht oder nicht — hinterlaesst ein Ereignis
+`werkstatt.blockiert` mit festem Code und Fassung (nie Token, Entwurf oder
+Fehlertext). Herausfuehren kann danach nur der Betreiber
+(`bewerbung bewerbung-archivieren`, zentrale/bedienung.py).
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import tempfile
 
 from bewerbung import profil
@@ -80,10 +86,17 @@ from bewerbung.zentrale.entwuerfe import (
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 ANSCHREIBEN_PDF = "anschreiben-pdf"
+# Ereignis je Werkstatt-Block mit festem Code (entwurf_fehlt, publication_conflict,
+# processing_precondition_failed, profil_nicht_lesbar, pflichtpruefung_nicht_bestanden,
+# anschreiben_nicht_gebaut, rendern_fehlgeschlagen, validierung_blockiert,
+# unerwarteter_fehler).
+BLOCKIERT_EREIGNIS = "werkstatt.blockiert"
+_RENDER_GRUENDE = ("anschreiben_nicht_gebaut", "rendern_fehlgeschlagen")
 _PDF_NAME = "Anschreiben.pdf"
 # MAX_WOERTER kommt aus entwuerfe (eine Grenze fuer Annahme und Werkstatt).
 __all__ = [
     "ANSCHREIBEN_PDF",
+    "BLOCKIERT_EREIGNIS",
     "MAX_WOERTER",
     "EingabeAnbieter",
     "KorpusQuelle",
@@ -181,14 +194,19 @@ class WerkstattVerarbeitung:
             or bewerbung.artifact_version != request.artifact_version
             or bewerbung.status is not ApplicationStatus.VERARBEITUNG_LAEUFT
         ):
+            self._grund_vermerken(request, "processing_precondition_failed")
             return _blockiert("processing_precondition_failed")
         entwurf = entwurf_fuer_version(
             self._repository, request.application_id, request.artifact_version
         )
         if entwurf is None:
+            self._grund_vermerken(request, "entwurf_fehlt")
             return _blockiert("entwurf_fehlt")
 
         pflicht, probleme = self._pruefen(request, entwurf)
+        grund: str | None = None
+        if probleme:
+            grund = "profil_nicht_lesbar" if pflicht is None else "pflichtpruefung_nicht_bestanden"
         woerter = (
             pflicht.woerter
             if pflicht is not None
@@ -199,6 +217,15 @@ class WerkstattVerarbeitung:
             render_probleme, pdf = self._rendern(
                 request, entwurf, Path(profile_path), publication_permit
             )
+            if render_probleme:
+                grund = next(
+                    (
+                        code
+                        for code in _RENDER_GRUENDE
+                        if render_probleme[0].startswith(code + ":")
+                    ),
+                    "rendern_fehlgeschlagen",
+                )
             probleme.extend(render_probleme)
 
         try:
@@ -225,10 +252,17 @@ class WerkstattVerarbeitung:
             if pdf is not None:
                 self._pdf_zuruecknehmen(request, pdf)
             if isinstance(fehler, ArtifactPublicationPreconditionError):
+                self._grund_vermerken(request, "processing_precondition_failed")
                 return _blockiert("processing_precondition_failed")
             if isinstance(fehler, PublishConflict):
+                self._grund_vermerken(request, "publication_conflict")
                 return _blockiert("publication_conflict")
+            if isinstance(fehler, Exception):
+                # Die Runtime blockiert danach selbst; hier nur die Art, nie der Text.
+                self._grund_vermerken(request, "unerwarteter_fehler", art=type(fehler).__name__)
             raise
+        if validierung.status != "pruefbereit":
+            self._grund_vermerken(request, grund or "validierung_blockiert")
         warnungen = (
             ()
             if validierung.status == "pruefbereit"
@@ -247,6 +281,24 @@ class WerkstattVerarbeitung:
             review=outcome.review,
             warnings=warnungen,
         )
+
+    def _grund_vermerken(self, request: ProcessingRequestV1, code: str, **mehr: str) -> None:
+        """Ereignis `werkstatt.blockiert`: fester Code und Fassung — nie Token,
+        Entwurf, Brief oder Fehlertext. Es ist ein Hinweis fuer den Betreiber,
+        der Block selbst haengt nicht daran: Eine offene fremde Transaktion wird
+        nicht mitbestaetigt, ein Datenbankfehler hier aendert nichts."""
+        if self._repository.connection.in_transaction:
+            return
+        try:
+            self._repository.append_event(
+                request.application_id,
+                request.run_id,
+                BLOCKIERT_EREIGNIS,
+                "werkstatt",
+                {"code": code, "artifact_version": request.artifact_version, **mehr},
+            )
+        except sqlite3.Error:
+            pass
 
     @staticmethod
     def _ausgang(
