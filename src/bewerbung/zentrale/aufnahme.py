@@ -2,10 +2,27 @@
 
 Eine bewertete Stelle wird zu Job und Ranking (fit = Score x 20). Ab der
 Schwelle (Startwert 4,0, Spec §7 Schritt 4) entsteht genau eine Bewerbung im
-Zustand `neu` — aber nur, wenn es fuer diese Stelle noch keine gibt und fuer
-dieselbe Firma (Gross-/Kleinschreibung egal) in den letzten 180 Tagen keine
-angelegt bzw. bei Altbewerbungen keine versendet wurde (Spec §7 Schritt 8,
-§9 "Stelle bei Firma mit laufender Sperrfrist").
+Zustand `neu` — aber nur, wenn es fuer diese Stelle noch keine gibt und die
+Sperrfrist fuer dieselbe Firma nicht laeuft (Spec §7 Schritt 8, §9 "Stelle bei
+Firma mit laufender Sperrfrist").
+
+Sperrfrist (180 Tage): Sie folgt dem Versand. Es zaehlen versendete
+Altbewerbungen (mit ihrem `versendet_am`) und Bewerbungen, die noch laufen
+(neu, in Arbeit, wartend, blockiert, Versand unklar — vom Anlegedatum an).
+Eine archivierte Bewerbung — der einzige Zustand, in dem eine Bewerbung ohne
+Versand endet — sperrt die Firma nicht: ein verworfener Entwurf darf keine
+bessere Stelle derselben Firma blockieren. "Dieselbe Firma" heisst gleicher
+`_firmenschluessel`: Schreibweise, Leerraum, Punkte und eine angehaengte
+Rechtsform (GmbH, AG, GmbH & Co. KG ...) spielen keine Rolle.
+
+Ist zu einer Stelle schon eine Bewerbung entstanden, bleibt ihr Job-Datensatz
+(der Anzeigentext ist die Eingabe der Pflichtpruefung) unveraendert; nur das
+Ranking wird aktualisiert.
+
+Grenze: Pruefen und Anlegen laufen nicht in einer gemeinsamen Transaktion.
+Dieselbe Stelle zweimal gleichzeitig sichert der deterministische
+Primaerschluessel ab; zwei gleichzeitige Aufnahmen VERSCHIEDENER Stellen
+derselben Firma koennen die Sperrfrist dagegen beide passieren.
 
 Bis Meilenstein 4 ruft `bewerbung stelle-aufnehmen` diese Funktion mit einem
 career-ops-Bericht auf; danach das Werkzeug `bewertung_einreichen`.
@@ -15,21 +32,41 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import secrets
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from bewerbung.zentrale.datenbank import ZentraleRepository
-from bewerbung.zentrale.modelle import Channel, JobRecord, NewApplication, RankingRecord
+from bewerbung.zentrale.modelle import (
+    ApplicationStatus,
+    Channel,
+    JobRecord,
+    NewApplication,
+    RankingRecord,
+)
 
 SCHWELLE = 4.0
 SPERRFRIST_TAGE = 180
 MAX_ANZEIGE_ZEICHEN = 50_000
 _MAX_ROLLE = 300
 Grund = Literal["angelegt", "unter_schwelle", "bewerbung_existiert", "sperrfrist"]
+
+_TEXTFELDER = ("url", "firma", "rolle", "ort", "report", "anzeigentext", "groesste_luecke", "quelle")
+# Nullbreite Zeichen (ZWSP, ZWNJ, ZWJ, Word Joiner, BOM) trennen wie ein Leerzeichen.
+_NULLBREITE = {ord(zeichen): " " for zeichen in "\u200b\u200c\u200d\u2060\ufeff"}
+# Punkte und Apostrophe verschwinden ("A.G." -> "ag"), ohne Woerter zu trennen.
+_OHNE_LUECKE = {ord(zeichen): None for zeichen in ".'\u2019`\u00b4"}
+_RECHTSFORMEN = frozenset(
+    {
+        "gmbh", "mbh", "ag", "se", "kg", "ug", "co", "ev", "gbr", "ohg", "kgaa",
+        "ltd", "inc", "llc", "plc", "sarl", "bv", "nv", "haftungsbeschränkt",
+    }
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -47,6 +84,9 @@ class Kandidat:
     quelle: str = "career-ops"
 
     def __post_init__(self) -> None:
+        for feld in _TEXTFELDER:
+            if not isinstance(getattr(self, feld), str):
+                raise ValueError(f"{feld} muss ein Text sein")
         if (
             isinstance(self.score, bool)
             or not isinstance(self.score, (int, float))
@@ -55,10 +95,12 @@ class Kandidat:
             raise ValueError("score muss zwischen 0 und 5 liegen")
         if self.kanal not in ("email", "portal"):
             raise ValueError("kanal muss email oder portal sein")
-        if not isinstance(self.url, str) or not self.url.startswith(("https://", "http://")):
+        if not self.url.startswith(("https://", "http://")):
             raise ValueError("url muss mit http:// oder https:// beginnen")
         if not self.firma.strip() or not self.rolle.strip():
             raise ValueError("firma und rolle sind Pflicht")
+        if not _firmenschluessel(self.firma):
+            raise ValueError("firma enthaelt keinen erkennbaren Namen")
         if len(self.rolle) > _MAX_ROLLE:
             raise ValueError(f"rolle ist laenger als {_MAX_ROLLE} Zeichen")
         if not self.anzeigentext.strip():
@@ -75,12 +117,71 @@ class AufnahmeErgebnis:
     application_id: str | None = None
 
 
+def _kanonische_url(url: str) -> str:
+    """Gleiche Stelle, gleiche Adresse: Schema und Host klein, ohne Fragment,
+    ohne utm_*-Parameter, ohne abschliessenden Schraegstrich."""
+    teile = urlsplit(url.strip())
+    zugang, trenner, host = teile.netloc.rpartition("@")
+    abfrage = "&".join(
+        stueck
+        for stueck in teile.query.split("&")
+        if stueck and not stueck.split("=", 1)[0].lower().startswith("utm_")
+    )
+    return urlunsplit(
+        (
+            teile.scheme.lower(),
+            zugang + trenner + host.lower(),
+            teile.path.rstrip("/"),
+            abfrage,
+            "",
+        )
+    )
+
+
 def job_id_fuer(url: str) -> str:
-    return "co-" + sha256(url.strip().encode("utf-8")).hexdigest()[:16]
+    return "co-" + sha256(_kanonische_url(url).encode("utf-8")).hexdigest()[:16]
 
 
 def fit_aus_score(score: float) -> int:
     return max(0, min(100, round(score * 20)))
+
+
+def _rechtsformende(woerter: list[str]) -> int:
+    """Wie viele Woerter am Ende eine Rechtsform bilden (0 = keine).
+    Einzelbuchstaben-Folgen wie "e v" oder "a g" (aus "e. V.", "A. G.")
+    zaehlen als ein Wort."""
+    if woerter[-1] in _RECHTSFORMEN:
+        return 1
+    for laenge in range(2, min(4, len(woerter)) + 1):
+        gruppe = woerter[-laenge:]
+        if all(len(wort) == 1 for wort in gruppe) and "".join(gruppe) in _RECHTSFORMEN:
+            return laenge
+    return 0
+
+
+def _firmenschluessel(name: str) -> str:
+    """Vergleichsschluessel fuer "dieselbe Firma" (Sperrfrist).
+
+    NFKC, Leerraum (auch geschuetzt) und nullbreite Zeichen werden zu einem
+    Leerzeichen, Gross-/Kleinschreibung entfaellt, Punkte und Apostrophe
+    verschwinden, sonstige Satzzeichen (auch "&") trennen Woerter; angehaengte
+    Rechtsformen werden abgeschnitten, auch mehrfach ("GmbH & Co. KG"). Keine
+    Transliteration: "Mueller" ist nicht "Müller". Bestuende der Name nur aus
+    Rechtsformen, bleibt er ganz stehen.
+    """
+    text = unicodedata.normalize("NFKC", name).translate(_NULLBREITE).casefold()
+    text = text.translate(_OHNE_LUECKE)
+    text = "".join(
+        " " if unicodedata.category(zeichen).startswith("P") else zeichen for zeichen in text
+    )
+    woerter = text.split()
+    rest = list(woerter)
+    while rest:
+        laenge = _rechtsformende(rest)
+        if not laenge:
+            break
+        del rest[-laenge:]
+    return " ".join(rest or woerter)
 
 
 def _begruendung(kandidat: Kandidat) -> str:
@@ -100,24 +201,45 @@ def _bewerbung_fuer_job(repository: ZentraleRepository, job_id: str) -> bool:
     )
 
 
+def _job_vorhanden(repository: ZentraleRepository, job_id: str) -> bool:
+    return (
+        repository.connection.execute(
+            "SELECT 1 FROM jobs WHERE job_id = ? LIMIT 1", (job_id,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _versand_je_firma(repository: ZentraleRepository) -> dict[str, date]:
+    """Letztes Versanddatum der Altbewerbungen, nach Firmenschluessel."""
+    je_firma: dict[str, date] = {}
+    for name, tag in repository.last_application_dates_by_company().items():
+        schluessel = _firmenschluessel(name)
+        if schluessel not in je_firma or tag > je_firma[schluessel]:
+            je_firma[schluessel] = tag
+    return je_firma
+
+
 def _sperrfrist_laeuft(repository: ZentraleRepository, firma: str, heute: date) -> bool:
-    schluessel = firma.strip().casefold()
-    letzte = repository.last_application_dates_by_company().get(schluessel)
+    schluessel = _firmenschluessel(firma)
+    letzte = _versand_je_firma(repository).get(schluessel)
     if letzte is not None and (heute - letzte).days < SPERRFRIST_TAGE:
         return True
     zeilen = repository.connection.execute(
         """
         SELECT a.company, a.created_at
         FROM applications AS a
-        WHERE NOT EXISTS (
+        WHERE a.status != ?
+          AND NOT EXISTS (
             SELECT 1 FROM events AS e
             WHERE e.application_id = a.application_id
               AND e.event_type = 'application.imported'
-        )
-        """
+          )
+        """,
+        (ApplicationStatus.ARCHIVIERT,),
     ).fetchall()
     for zeile in zeilen:
-        if zeile["company"].strip().casefold() != schluessel:
+        if _firmenschluessel(zeile["company"]) != schluessel:
             continue
         angelegt = datetime.fromisoformat(zeile["created_at"]).date()
         if (heute - angelegt).days < SPERRFRIST_TAGE:
@@ -135,20 +257,24 @@ def nimm_auf(
     jetzt = datetime.now(timezone.utc)
     stichtag = heute or jetzt.date()
     job_id = job_id_fuer(kandidat.url)
-    repository.upsert_job(
-        JobRecord(
-            job_id=job_id,
-            source=kandidat.quelle,
-            company=kandidat.firma.strip(),
-            title=kandidat.rolle.strip(),
-            location=kandidat.ort.strip(),
-            remote=kandidat.remote,
-            url=kandidat.url.strip(),
-            description=kandidat.anzeigentext,
-            posted_at=None,
-            fetched_at=jetzt.isoformat(),
+    hat_bewerbung = _bewerbung_fuer_job(repository, job_id)
+    # Mit einer Bewerbung darf sich der gepruefte Anzeigentext nicht mehr
+    # aendern. (Fehlt der Job-Datensatz trotzdem, braucht ihn das Ranking.)
+    if not hat_bewerbung or not _job_vorhanden(repository, job_id):
+        repository.upsert_job(
+            JobRecord(
+                job_id=job_id,
+                source=kandidat.quelle,
+                company=kandidat.firma.strip(),
+                title=kandidat.rolle.strip(),
+                location=kandidat.ort.strip(),
+                remote=kandidat.remote,
+                url=kandidat.url.strip(),
+                description=kandidat.anzeigentext,
+                posted_at=None,
+                fetched_at=jetzt.isoformat(),
+            )
         )
-    )
     fit = fit_aus_score(kandidat.score)
     repository.upsert_ranking(
         RankingRecord(
@@ -160,7 +286,7 @@ def nimm_auf(
     )
     if kandidat.score < schwelle:
         return AufnahmeErgebnis(job_id, fit, "unter_schwelle")
-    if _bewerbung_fuer_job(repository, job_id):
+    if hat_bewerbung:
         return AufnahmeErgebnis(job_id, fit, "bewerbung_existiert")
     if _sperrfrist_laeuft(repository, kandidat.firma, stichtag):
         return AufnahmeErgebnis(job_id, fit, "sperrfrist")
@@ -178,6 +304,11 @@ def nimm_auf(
         )
     except sqlite3.IntegrityError:
         # Zwei gleichzeitige Aufnahmen derselben Stelle: der deterministische
-        # Primaerschluessel laesst genau eine durch.
+        # Primaerschluessel laesst genau eine durch. Jeden anderen
+        # Integritaetsfehler (oder eine gleichnamige Bewerbung zu einer
+        # anderen Stelle) nicht verschlucken.
+        vorhanden = repository.get_application(application_id)
+        if vorhanden is None or vorhanden.job_id != job_id:
+            raise
         return AufnahmeErgebnis(job_id, fit, "bewerbung_existiert")
     return AufnahmeErgebnis(job_id, fit, "angelegt", application_id)
