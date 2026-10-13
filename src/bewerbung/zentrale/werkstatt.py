@@ -29,9 +29,10 @@ Das PDF entsteht in einem Bauordner und ersetzt Anschreiben.pdf atomar. Scheiter
 seine Bindung oder danach die Veroeffentlichung, nimmt die Werkstatt genau diese
 Zeile und Datei zurueck: keine `anschreiben-pdf`-Zeile ohne Verarbeitungsergebnis.
 
-Jeder Block — veroeffentlicht oder nicht — hinterlaesst ein Ereignis
-`werkstatt.blockiert` mit festem Code und Fassung (nie Token, Entwurf oder
-Fehlertext). Herausfuehren kann danach nur der Betreiber
+Jeder Block — veroeffentlicht oder nicht, auch nach einer Ausnahme beim
+Rendern, beim Binden des PDFs oder beim Veroeffentlichen — hinterlaesst ein
+Ereignis `werkstatt.blockiert` mit festem Code und Fassung (nie Token, Entwurf
+oder Fehlertext). Herausfuehren kann danach nur der Betreiber
 (`bewerbung bewerbung-archivieren`, zentrale/bedienung.py).
 """
 
@@ -72,7 +73,9 @@ from bewerbung.processing.publish import (
 from bewerbung.processing.validation import validate_outcome
 from bewerbung.render import RenderError
 from bewerbung.zentrale.datenbank import (
+    ArtifactPublicationConflictError,
     ArtifactPublicationPreconditionError,
+    ControlPreconditionError,
     ZentraleRepository,
 )
 from bewerbung.zentrale.entwuerfe import (
@@ -141,6 +144,16 @@ def _pdf_entfernen(pfad: Path, digest: str) -> None:
             pfad.unlink()
     except OSError:
         pass
+
+
+def _render_ausnahme_grund(fehler: Exception) -> tuple[str, dict[str, str]]:
+    """Fester Code fuer eine Ausnahme aus _rendern; die Art nur, wo der Code
+    allein nichts sagt — nie der Fehlertext."""
+    if isinstance(fehler, (ArtifactPublicationPreconditionError, ControlPreconditionError)):
+        return "processing_precondition_failed", {}
+    if isinstance(fehler, ArtifactPublicationConflictError):
+        return "publication_conflict", {}
+    return "rendern_fehlgeschlagen", {"art": type(fehler).__name__}
 
 
 def _blockiert(warnung: str) -> ProcessingResultV1:
@@ -214,9 +227,17 @@ class WerkstattVerarbeitung:
         )
         pdf: tuple[str, str] | None = None
         if not probleme:
-            render_probleme, pdf = self._rendern(
-                request, entwurf, Path(profile_path), publication_permit
-            )
+            try:
+                render_probleme, pdf = self._rendern(
+                    request, entwurf, Path(profile_path), publication_permit
+                )
+            except Exception as fehler:
+                # Unsicherer Pfad (ValueError) oder gescheiterte PDF-Bindung:
+                # _rendern hat Datei und Zeile schon zurueckgenommen, die
+                # Runtime blockiert. Hier nur der Grund, dann weiter wie bisher.
+                code, mehr = _render_ausnahme_grund(fehler)
+                self._grund_vermerken(request, code, **mehr)
+                raise
             if render_probleme:
                 grund = next(
                     (

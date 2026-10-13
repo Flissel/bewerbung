@@ -26,6 +26,7 @@ from bewerbung.zentrale import entwuerfe, werkstatt
 from bewerbung.zentrale.datenbank import (
     ArtifactPublicationConflictError,
     ArtifactPublicationPreconditionError,
+    ControlPreconditionError,
     ZentraleRepository,
 )
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -566,3 +567,57 @@ def test_bereite_verarbeitung_vermerkt_keinen_block(tmp_path: Path) -> None:
     )
 
     assert _blockgruende(repository, application_id) == []
+
+
+@pytest.mark.parametrize(
+    ("fehler", "erwartet"),
+    [
+        (
+            ArtifactPublicationConflictError("anders gebunden"),
+            {"code": "publication_conflict"},
+        ),
+        (
+            ArtifactPublicationPreconditionError("Zustand weg"),
+            {"code": "processing_precondition_failed"},
+        ),
+        (ControlPreconditionError("Lease weg"), {"code": "processing_precondition_failed"}),
+    ],
+    ids=["conflict", "artifact_precondition", "control_precondition"],
+)
+def test_gescheiterte_pdf_bindung_vermerkt_ihren_grund(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fehler: BaseException, erwartet: dict
+) -> None:
+    """Re-Review: Ausnahmen in _rendern (Bindung des PDFs) liefen ohne
+    `werkstatt.blockiert` in den Block der Runtime."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    monkeypatch.setattr(repository, "record_document_artifact", _wirft(fehler))
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {**erwartet, "artifact_version": 1})
+    ]
+    _keine_inhalte(repository, application_id)
+    assert _pdf_dateien(tmp_path / "applications") == []
+
+
+def test_unsicherer_versionsordner_vermerkt_den_grund(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, profil, application_id = _eingereicht(tmp_path)
+    monkeypatch.setattr(
+        werkstatt.WerkstattVerarbeitung,
+        "_versionsordner",
+        _wirft(ValueError("Anschreiben-Pfad muss unter output_root bleiben")),
+    )
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert ergebnis.code == "blocked"
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {"code": "rendern_fehlgeschlagen", "art": "ValueError", "artifact_version": 1})
+    ]
+    _keine_inhalte(repository, application_id)
