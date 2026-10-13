@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -34,6 +35,12 @@ FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 MASTER_PROFIL_PATH = ROOT / "profil" / "master.yaml"
 DATABASE_PATH = ROOT / "state" / "zentrale.sqlite3"
 ARTIFACTS_PATH = ROOT / "state" / "applications"
+
+
+def _standard_datenbank() -> str:
+    """Im Container zeigt BEWERBUNG_DATABASE auf das Volume; ROOT laege dort
+    in site-packages."""
+    return os.environ.get("BEWERBUNG_DATABASE") or str(DATABASE_PATH)
 
 
 def load_config() -> dict:
@@ -317,6 +324,42 @@ def cmd_zentrale_start(args) -> int:
     return 0
 
 
+def cmd_stelle_aufnehmen(args) -> int:
+    from .zentrale.aufnahme import kandidat_aus_report, nimm_auf
+    from .zentrale.datenbank import ZentraleRepository
+
+    try:
+        kandidat = kandidat_aus_report(Path(args.report), kanal=args.kanal)
+    except (OSError, ValueError) as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(Path(args.database))
+    try:
+        try:
+            ergebnis = nimm_auf(repository, kandidat, schwelle=args.schwelle)
+        except ValueError as fehler:  # z. B. eine Adresse, die sich nicht zerlegen laesst
+            print(f"FEHLER  {Path(args.report).name}: {fehler}", file=sys.stderr)
+            return 1
+    finally:
+        repository.connection.close()
+    if ergebnis.application_id is not None:
+        print(
+            f"Bewerbung angelegt: {ergebnis.application_id} "
+            f"({kandidat.firma} — {kandidat.rolle}, Fit {ergebnis.fit})"
+        )
+        return 0
+    gruende = {
+        "unter_schwelle": f"Score {kandidat.score:.1f} liegt unter der Schwelle {args.schwelle:.1f}",
+        "bewerbung_existiert": "für diese Stelle gibt es schon eine Bewerbung",
+        "sperrfrist": "für diese Firma läuft die Sperrfrist von 180 Tagen",
+    }
+    print(
+        f"Keine Bewerbung angelegt ({ergebnis.grund}): {gruende[ergebnis.grund]}. "
+        f"Stelle {ergebnis.job_id} mit Fit {ergebnis.fit} gespeichert."
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Unter Windows PowerShell 5.1 mit -NoProfile -NonInteractive - genau die Aufrufart,
     # die dieser Task fuer die taegliche Automation nutzt - steht die Konsolenkodierung
@@ -392,6 +435,16 @@ def main(argv: list[str] | None = None) -> int:
     zentrale_start.add_argument("--host", default="127.0.0.1")
     zentrale_start.add_argument("--port", type=int, default=8765)
 
+    aufnehmen = subparsers.add_parser(
+        "stelle-aufnehmen",
+        help="Bewertete Stelle (career-ops-Bericht) aufnehmen; ab der Schwelle entsteht eine Bewerbung",
+    )
+    aufnehmen.add_argument("--report", required=True)
+    aufnehmen.add_argument("--kanal", required=True, choices=["email", "portal"])
+    # Startwert der Spec (§7 Schritt 4); aufnahme.SCHWELLE ist derselbe Wert.
+    aufnehmen.add_argument("--schwelle", type=float, default=4.0)
+    aufnehmen.add_argument("--database", default=_standard_datenbank())
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -411,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
     ergebnis = profil_cli.ausfuehren(args)
     if ergebnis is not None:
         return ergebnis
+    if args.command == "stelle-aufnehmen":
+        return cmd_stelle_aufnehmen(args)
     return 2
 
 

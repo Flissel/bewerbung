@@ -312,3 +312,51 @@ def nimm_auf(
             raise
         return AufnahmeErgebnis(job_id, fit, "bewerbung_existiert")
     return AufnahmeErgebnis(job_id, fit, "angelegt", application_id)
+
+
+_TITEL = re.compile(r"^# (?:Bewertung|Evaluation): (?P<firma>.+?) — (?P<rolle>.+?)\s*$", re.M)
+_SCORE = re.compile(r"^\*\*Score:\*\*\s*(?P<score>\d+(?:[.,]\d+)?)\s*/\s*5", re.M)
+_URL = re.compile(r"^\*\*URL:\*\*\s*(?P<url>\S+)", re.M)
+_ANZEIGE = re.compile(
+    r"^## Job Description \(archived verbatim\)[ \t]*\n+`{3}text[ \t]*\n(?P<text>.*?)\n`{3}",
+    re.M | re.S,
+)
+# Manche Berichte archivieren die Anzeige ohne ```text-Zaun; sie reicht dann bis
+# zum "---" vor der naechsten "## "-Ueberschrift (Machine Summary).
+_ANZEIGE_OHNE_ZAUN = re.compile(
+    r"^## Job Description \(archived verbatim\)[ \t]*\n+(?!`{3})(?P<text>\S.*?)\n+---[ \t]*\n+(?=## )",
+    re.M | re.S,
+)
+# PIPELINE: url | firma | rolle | ort [| posted: Datum]. Der Ort ist das vierte
+# Feld; fehlt es (drei Felder) oder ist es leer, bleibt der Ort leer. [ \t] statt
+# \s: ein leeres Ortsfeld darf nicht die naechste Zeile der Anzeige verschlucken.
+_PIPELINE = re.compile(
+    r"^PIPELINE: [^|\n]*\|[^|\n]*\|[^|\n]*\|[ \t]*(?P<ort>[^|\n]*?)[ \t]*(?:\|[^\n]*)?$", re.M
+)
+
+
+def kandidat_aus_report(pfad: Path, *, kanal: Channel) -> Kandidat:
+    """Liest einen Bewertungsbericht von career-ops (reports/NNN-*.md)."""
+    text = Path(pfad).read_text(encoding="utf-8")
+    titel = _TITEL.search(text)
+    score = _SCORE.search(text)
+    url = _URL.search(text)
+    anzeige = _ANZEIGE.search(text) or _ANZEIGE_OHNE_ZAUN.search(text)
+    for name, treffer in (("Titel", titel), ("Score", score), ("URL", url), ("Anzeigentext", anzeige)):
+        if treffer is None:
+            raise ValueError(f"{Path(pfad).name}: {name} nicht gefunden")
+    assert titel is not None and score is not None and url is not None and anzeige is not None
+    ort = _PIPELINE.search(anzeige.group("text"))
+    try:
+        return Kandidat(
+            url=url.group("url"),
+            firma=titel.group("firma").strip(),
+            rolle=titel.group("rolle").strip(),
+            ort=ort.group("ort") if ort is not None else "",
+            score=float(score.group("score").replace(",", ".")),
+            report=str(pfad),
+            kanal=kanal,
+            anzeigentext=anzeige.group("text"),
+        )
+    except ValueError as fehler:
+        raise ValueError(f"{Path(pfad).name}: {fehler}") from fehler

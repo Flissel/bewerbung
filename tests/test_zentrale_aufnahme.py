@@ -351,3 +351,187 @@ def test_andere_parameter_oder_pfade_sind_andere_stellen() -> None:
     assert job_id_fuer(STELLE + "?id=2") != job_id_fuer(STELLE + "?id=3")
     assert job_id_fuer(STELLE + "?id=2&utm_a=1") == job_id_fuer(STELLE + "?id=2")
     assert job_id_fuer(STELLE) != job_id_fuer("https://jobs.example.test/stelle/2")
+
+
+from bewerbung import cli  # noqa: E402
+from bewerbung.zentrale.aufnahme import kandidat_aus_report  # noqa: E402
+
+FENCE = "`" * 3
+BERICHT = f"""# Bewertung: Beispiel GmbH — Automation Engineer (m/w/d)
+
+**Date:** 2026-10-07
+**Score:** 4.3/5
+**URL:** https://jobs.example.test/stelle/7
+
+---
+
+## Job Description (archived verbatim)
+
+{FENCE}text
+URL: https://jobs.example.test/stelle/7
+PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Automation Engineer (m/w/d) | München
+Wir suchen Python-Erfahrung für Automatisierung.
+{FENCE}
+
+## Bewertung
+"""
+
+
+def test_bericht_wird_zum_kandidaten(tmp_path: Path) -> None:
+    pfad = tmp_path / "007-beispiel-2026-10-07.md"
+    pfad.write_text(BERICHT, encoding="utf-8")
+
+    gelesen = kandidat_aus_report(pfad, kanal="portal")
+
+    assert (gelesen.firma, gelesen.rolle) == ("Beispiel GmbH", "Automation Engineer (m/w/d)")
+    assert (gelesen.score, gelesen.url, gelesen.ort) == (4.3, "https://jobs.example.test/stelle/7", "München")
+    assert gelesen.anzeigentext.endswith("Wir suchen Python-Erfahrung für Automatisierung.")
+    assert gelesen.report == str(pfad)
+    assert gelesen.kanal == "portal"
+
+
+def test_bericht_ohne_score_wird_abgewiesen(tmp_path: Path) -> None:
+    pfad = tmp_path / "kaputt.md"
+    pfad.write_text(BERICHT.replace("**Score:** 4.3/5", ""), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Score"):
+        kandidat_aus_report(pfad, kanal="email")
+
+
+def test_kommando_stelle_aufnehmen(tmp_path: Path, capsys) -> None:
+    pfad = tmp_path / "007.md"
+    pfad.write_text(BERICHT, encoding="utf-8")
+    datenbank = tmp_path / "zentrale.sqlite3"
+
+    hoch = cli.main(
+        ["stelle-aufnehmen", "--report", str(pfad), "--kanal", "email",
+         "--schwelle", "4.5", "--database", str(datenbank)]
+    )
+    ausgabe_hoch = capsys.readouterr().out
+    normal = cli.main(
+        ["stelle-aufnehmen", "--report", str(pfad), "--kanal", "email", "--database", str(datenbank)]
+    )
+    ausgabe_normal = capsys.readouterr().out
+
+    assert (hoch, normal) == (0, 0)
+    assert "Keine Bewerbung angelegt (unter_schwelle)" in ausgabe_hoch
+    assert "Bewerbung angelegt: bw-co-" in ausgabe_normal
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        assert _anzahl(repository, "applications") == 1
+    finally:
+        repository.connection.close()
+
+
+def test_bericht_mit_evaluation_titel_wird_gelesen(tmp_path: Path) -> None:
+    # career-ops schreibt den Titel teils englisch ("# Evaluation:"), teils deutsch.
+    pfad = tmp_path / "008-evaluation.md"
+    pfad.write_text(BERICHT.replace("# Bewertung: Beispiel", "# Evaluation: Beispiel"), encoding="utf-8")
+
+    gelesen = kandidat_aus_report(pfad, kanal="email")
+
+    assert (gelesen.firma, gelesen.rolle) == ("Beispiel GmbH", "Automation Engineer (m/w/d)")
+    assert gelesen.score == 4.3
+
+
+@pytest.mark.parametrize(
+    "zeile",
+    [
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Automation Engineer",
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle | ",
+        "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Rolle |  | posted: 2026-10-07",
+    ],
+    ids=["drei-felder", "leerer-ort", "leerer-ort-mit-datum"],
+)
+def test_pipeline_zeile_ohne_ort_laesst_den_ort_leer(tmp_path: Path, zeile: str) -> None:
+    # Der leere Ort darf nicht die naechste Zeile des Anzeigentexts verschlucken.
+    pfad = tmp_path / "009.md"
+    pfad.write_text(
+        BERICHT.replace(
+            "PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Automation Engineer (m/w/d) | München",
+            zeile,
+        ),
+        encoding="utf-8",
+    )
+
+    gelesen = kandidat_aus_report(pfad, kanal="email")
+
+    assert gelesen.ort == ""
+    assert "Wir suchen Python-Erfahrung" in gelesen.anzeigentext
+
+
+@pytest.mark.parametrize("report", ["fehlt.md", "adresse.md", "kaputte-adresse.md"])
+def test_kommando_meldet_unbrauchbare_berichte_auf_deutsch_ohne_traceback(
+    tmp_path: Path, capsys, report: str
+) -> None:
+    pfad = tmp_path / report
+    if report == "adresse.md":  # Kandidat lehnt die Adresse ab
+        pfad.write_text(BERICHT.replace("**URL:** https", "**URL:** ftp"), encoding="utf-8")
+    elif report == "kaputte-adresse.md":  # urlsplit wirft erst in job_id_fuer
+        pfad.write_text(BERICHT.replace("**URL:** https://jobs", "**URL:** https://[jobs"), encoding="utf-8")
+    datenbank = tmp_path / "zentrale.sqlite3"
+
+    code = cli.main(
+        ["stelle-aufnehmen", "--report", str(pfad), "--kanal", "email", "--database", str(datenbank)]
+    )
+
+    ausgabe = capsys.readouterr()
+    assert code == 1
+    assert ausgabe.err.startswith("FEHLER  ") and "Traceback" not in ausgabe.err
+    assert ausgabe.out == ""
+    if datenbank.exists():
+        repository = ZentraleRepository.open(datenbank)
+        try:
+            assert _anzahl(repository, "applications") == 0 and _anzahl(repository, "jobs") == 0
+        finally:
+            repository.connection.close()
+
+
+def test_pipeline_zeile_mit_datumsfeld_liefert_den_ort(tmp_path: Path) -> None:
+    # career-ops haengt teils "| posted: JJJJ-MM-TT" als fuenftes Feld an.
+    pfad = tmp_path / "011.md"
+    pfad.write_text(
+        BERICHT.replace("| München\n", "| Hamburg, Remote | posted: 2026-10-07\n"), encoding="utf-8"
+    )
+
+    gelesen = kandidat_aus_report(pfad, kanal="email")
+
+    assert gelesen.ort == "Hamburg, Remote"
+    assert "Wir suchen Python-Erfahrung" in gelesen.anzeigentext
+
+
+def test_bericht_ohne_codezaun_um_die_anzeige_wird_gelesen(tmp_path: Path) -> None:
+    # Manche career-ops-Berichte archivieren die Anzeige ohne ```text-Zaun; sie
+    # reicht dann bis zum "---" vor der naechsten Ueberschrift.
+    ohne_zaun = f"""# Evaluation: Beispiel GmbH — Automation Engineer (m/w/d)
+
+**Score:** 4.3/5
+**URL:** https://jobs.example.test/stelle/7
+
+---
+
+## Job Description (archived verbatim)
+
+URL: https://jobs.example.test/stelle/7
+PIPELINE: https://jobs.example.test/stelle/7 | Beispiel GmbH | Automation Engineer (m/w/d) | Berlin
+Wir suchen Python-Erfahrung.
+----
+Zweiter Absatz der Anzeige.
+
+---
+
+## Machine Summary
+
+{FENCE}yaml
+company: "Beispiel GmbH"
+{FENCE}
+"""
+    pfad = tmp_path / "010.md"
+    pfad.write_text(ohne_zaun, encoding="utf-8")
+
+    gelesen = kandidat_aus_report(pfad, kanal="email")
+
+    assert gelesen.ort == "Berlin"
+    assert gelesen.anzeigentext.startswith("URL: https://jobs.example.test/stelle/7")
+    assert gelesen.anzeigentext.endswith("Zweiter Absatz der Anzeige.")
+    assert "Machine Summary" not in gelesen.anzeigentext
