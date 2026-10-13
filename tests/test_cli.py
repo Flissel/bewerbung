@@ -521,6 +521,7 @@ def test_zentrale_init_defaults_are_absolute_repo_paths(monkeypatch, tmp_path):
 def test_zentrale_start_refuses_every_non_literal_loopback_host(
     monkeypatch, tmp_path, capsys
 ):
+    monkeypatch.delenv("BEWERBUNG_IM_CONTAINER", raising=False)
     imported_uvicorn = False
 
     def reject_import(name, *args, **kwargs):
@@ -570,7 +571,12 @@ def test_zentrale_start_runs_local_app_without_real_server(monkeypatch, tmp_path
     assert len(calls) == 1
     app, options = calls[0]
     assert app.title == "Bewerbungszentrale"
-    assert options == {"host": "localhost", "port": 9876, "log_level": "info"}
+    assert options == {
+        "host": "localhost",
+        "port": 9876,
+        "log_level": "info",
+        "access_log": False,
+    }
 
 
 def test_zentrale_start_passes_explicit_trusted_artifact_root(
@@ -746,3 +752,26 @@ def test_portal_import_after_init_uses_sqlite_jobs_and_is_idempotent(
     finally:
         repository.connection.close()
     assert applications.read_text(encoding="utf-8") == ""
+
+
+def test_zentrale_start_im_container_ohne_zugriffsprotokoll(monkeypatch, tmp_path):
+    """Bruch: der Freigabe-Token aus der URL landet im uvicorn-Zugriffsprotokoll,
+    oder 0.0.0.0 ist auch ausserhalb des Containers erlaubt."""
+    calls = []
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(run=lambda app, **options: calls.append(options)),
+    )
+    database = str(tmp_path / "db.sqlite3")
+    monkeypatch.setenv("BEWERBUNG_IM_CONTAINER", "1")
+
+    im_container = cli.main(["zentrale-start", "--database", database, "--host", "0.0.0.0"])
+    ipv6 = cli.main(["zentrale-start", "--database", database, "--host", "::"])
+    monkeypatch.setenv("BEWERBUNG_IM_CONTAINER", "ja")
+    falscher_wert = cli.main(["zentrale-start", "--database", database, "--host", "0.0.0.0"])
+
+    assert (im_container, ipv6, falscher_wert) == (0, 1, 1)
+    assert calls == [
+        {"host": "0.0.0.0", "port": 8765, "log_level": "info", "access_log": False}
+    ]

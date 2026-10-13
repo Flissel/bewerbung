@@ -302,9 +302,16 @@ def cmd_zentrale_init(args) -> int:
 
 
 def cmd_zentrale_start(args) -> int:
-    if args.host not in {"127.0.0.1", "localhost"}:
+    erlaubt = {"127.0.0.1", "localhost"}
+    if os.environ.get("BEWERBUNG_IM_CONTAINER") == "1":
+        # 0.0.0.0 meint hier die Schnittstellen DES CONTAINERS. Nach aussen
+        # bindet Compose den Port ausschliesslich an 127.0.0.1 der VM
+        # (deploy/bot/docker-compose.yml), ins Tailnet holt ihn tailscale serve.
+        erlaubt.add("0.0.0.0")
+    if args.host not in erlaubt:
         print(
-            "FEHLER  Bewerbungszentrale bindet nur an 127.0.0.1 oder localhost.",
+            "FEHLER  Bewerbungszentrale bindet nur an 127.0.0.1 oder localhost "
+            "(im Container mit BEWERBUNG_IM_CONTAINER=1 zusaetzlich 0.0.0.0).",
             file=sys.stderr,
         )
         return 1
@@ -321,6 +328,8 @@ def cmd_zentrale_start(args) -> int:
         host=args.host,
         port=args.port,
         log_level="info",
+        # Kein Zugriffsprotokoll: der Freigabe-Token steht in der URL.
+        access_log=False,
     )
     return 0
 
