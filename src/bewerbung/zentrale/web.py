@@ -1,16 +1,20 @@
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import asdict
+from hashlib import sha256
+from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .abfragen import ApplicationDetail, get_detail, list_queue
 from .datenbank import ControlPreconditionError, ZentraleRepository
@@ -48,16 +52,32 @@ _ACTION_PRESENTATION = {
 }
 
 # Der Freigabe-Token steht in der URL. Kein Cache, kein Referer, keine
-# Indizierung; die Seite selbst laedt nichts von aussen.
+# Indizierung, keine Einbettung in fremde Seiten; das Formular sendet nur an
+# die eigene Herkunft. Die Seite selbst laedt nichts von aussen.
 _FREIGABE_KOPFZEILEN = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
     "X-Robots-Tag": "noindex",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'; form-action 'self'",
 }
 _ENTSCHEIDUNG_TEXT = {"approve": "Freigeben", "revise": "Überarbeiten", "reject": "Ablehnen"}
 _STUFE_TEXT = {"documents": "Unterlagen", "send": "Versand"}
 _LINK_UNGUELTIG = "Dieser Link ist ungültig, abgelaufen oder bereits verwendet."
+_ZU_GROSS = "Die Anfrage ist zu groß."
 _MAX_FORMULAR_BYTES = 2_048
+# Fester Name — nie aus Datenbank- oder Nutzerdaten abgeleitet.
+_PDF_ANZEIGE = 'inline; filename="Anschreiben.pdf"'
+
+
+def _laenge_zu_gross(laenge: str | None) -> bool:
+    """Content-Length ueber der Grenze; eine unlesbare Angabe gilt als zu gross."""
+    if laenge is None:
+        return False
+    try:
+        return int(laenge) > _MAX_FORMULAR_BYTES
+    except ValueError:
+        return True
 
 
 def create_app(
@@ -91,6 +111,18 @@ def create_app(
             content={"detail": safe_errors},
             headers=dict(_FREIGABE_KOPFZEILEN) if freigabe else None,
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def freigabe_http_fehler(
+        request: Request,
+        error: StarletteHTTPException,
+    ) -> Response:
+        # 404/405 unter /freigabe/ (falscher Token, HEAD eines Link-Pruefers)
+        # tragen den Token ebenfalls in der URL: dieselben Kopfzeilen.
+        antwort = await http_exception_handler(request, error)
+        if request.url.path.startswith("/freigabe/"):
+            antwort.headers.update(_FREIGABE_KOPFZEILEN)
+        return antwort
 
     def open_repository() -> Iterator[ZentraleRepository]:
         repository = ZentraleRepository.open(database_path)
@@ -268,7 +300,11 @@ def create_app(
             "fassung": binding.artifact_version,
             "entscheidung": _ENTSCHEIDUNG_TEXT[binding.decision],
             "approval_id": approval_id,
-            "mit_pdf": False,
+            "mit_pdf": binding.stage == "documents"
+            and repository.document_artifact(
+                binding.application_id, "anschreiben-pdf", binding.artifact_version
+            )
+            is not None,
         }
 
     @app.get("/freigabe/{approval_id}", response_class=HTMLResponse)
@@ -296,14 +332,22 @@ def create_app(
         repository: Repository,
     ) -> HTMLResponse:
         """Verbraucht die Freigabe genau einmal und reiht das Kommando ein."""
-        roh = await request.body()
-        token = ""
-        if len(roh) <= _MAX_FORMULAR_BYTES:
-            try:
-                felder = parse_qs(roh.decode("utf-8"), max_num_fields=4)
-            except (UnicodeDecodeError, ValueError):
-                felder = {}
-            token = (felder.get("token") or [""])[0]
+        # Groessengrenze vor dem Lesen (Content-Length) und waehrend des
+        # Lesens (chunked): nie mehr als _MAX_FORMULAR_BYTES im Speicher.
+        if _laenge_zu_gross(request.headers.get("content-length")):
+            return freigabe_seite(request, status.HTTP_413_CONTENT_TOO_LARGE, fehler=_ZU_GROSS)
+        roh = bytearray()
+        async for teil in request.stream():
+            roh += teil
+            if len(roh) > _MAX_FORMULAR_BYTES:
+                return freigabe_seite(
+                    request, status.HTTP_413_CONTENT_TOO_LARGE, fehler=_ZU_GROSS
+                )
+        try:
+            felder = parse_qs(roh.decode("utf-8"), max_num_fields=4)
+        except (UnicodeDecodeError, ValueError):
+            felder = {}
+        token = (felder.get("token") or [""])[0]
         binding = approval_binding_by_id(repository, approval_id)
         if binding is None or not approval_token_matches(repository, approval_id, token):
             return freigabe_seite(request, status.HTTP_409_CONFLICT, fehler=_LINK_UNGUELTIG)
@@ -324,6 +368,47 @@ def create_app(
         except ApprovalError:
             return freigabe_seite(request, status.HTTP_409_CONFLICT, fehler=_LINK_UNGUELTIG)
         return freigabe_seite(request, status.HTTP_200_OK, erledigt=True, **kontext)
+
+    @app.get("/freigabe/{approval_id}/anschreiben.pdf")
+    def freigabe_anschreiben(
+        approval_id: str,
+        repository: Repository,
+        t: Annotated[str, Query(min_length=20, max_length=300)],
+    ) -> Response:
+        """Das Anschreiben-PDF dieser Fassung — nur mit gueltigem Link-Token und
+        nur, wenn die Bytes dem Beleg in der Datenbank entsprechen. Jeder
+        Fehlschlag ist ein 404 ohne Einzelheiten."""
+        binding = approval_binding_by_id(repository, approval_id)
+        if (
+            binding is None
+            or binding.stage != "documents"
+            or artifact_root is None
+            or not approval_token_matches(repository, approval_id, t)
+        ):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        beleg = repository.document_artifact(
+            binding.application_id, "anschreiben-pdf", binding.artifact_version
+        )
+        if beleg is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        try:
+            wurzel = Path(artifact_root).resolve(strict=True)
+            pfad = Path(beleg[0]).resolve(strict=True)
+            pfad.relative_to(wurzel)
+            inhalt = pfad.read_bytes()
+        except (OSError, ValueError):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from None
+        # Ausgeliefert werden genau die Bytes, deren Hash geprueft wurde. Der
+        # Vergleich laeuft auf Bytes: ein beschaedigter Beleg ist ein 404, kein 500.
+        if not compare_digest(
+            sha256(inhalt).hexdigest().encode("ascii"), beleg[1].encode("utf-8")
+        ):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        return Response(
+            content=inhalt,
+            media_type="application/pdf",
+            headers={**_FREIGABE_KOPFZEILEN, "Content-Disposition": _PDF_ANZEIGE},
+        )
 
     return app
 

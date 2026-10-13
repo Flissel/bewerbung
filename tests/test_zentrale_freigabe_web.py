@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -161,3 +162,197 @@ def test_ueberarbeiten_ohne_neuen_entwurf_wird_nicht_verbraucht(tmp_path: Path) 
     assert _lesen(
         datenbank, "SELECT command_type FROM commands WHERE consumed_at IS NULL"
     ) == [("documents.revise",)]
+
+
+def test_pdf_vorschau_nur_mit_gueltigem_unverbrauchtem_token(tmp_path: Path) -> None:
+    client, datenbank, application_id, ergebnis, _profil = _bereit(tmp_path)
+    freigeben = umschlag(ergebnis, "approve")
+    pfad = f"/freigabe/{freigeben.approval_id}/anschreiben.pdf"
+    pdf = Path(
+        _lesen(
+            datenbank,
+            "SELECT path FROM artifacts WHERE application_id = ? AND kind = 'anschreiben-pdf'",
+            (application_id,),
+        )[0][0]
+    )
+
+    antwort = client.get(pfad, params={"t": freigeben.token})
+
+    assert antwort.status_code == 200
+    assert antwort.headers["content-type"] == "application/pdf"
+    assert antwort.headers["cache-control"] == "no-store"
+    assert antwort.content == pdf.read_bytes()
+    seite = client.get(f"/freigabe/{freigeben.approval_id}", params={"t": freigeben.token})
+    assert "Anschreiben (PDF) ansehen" in seite.text
+    assert client.get(pfad, params={"t": "x" * 43}).status_code == 404
+    pdf.write_bytes(b"%PDF-1.4 verfaelscht")
+    assert client.get(pfad, params={"t": freigeben.token}).status_code == 404
+
+
+def test_neue_fassung_widerruft_den_alten_link(tmp_path: Path) -> None:
+    """Bruch: nach einem neuen Entwurf (Fassung 2) wirkt der Link der Fassung 1 noch."""
+    client, datenbank, application_id, ergebnis, profil = _bereit(tmp_path)
+    _neuer_entwurf(datenbank, application_id)
+    ueberarbeiten = umschlag(ergebnis, "revise")
+    assert client.post(
+        f"/freigabe/{ueberarbeiten.approval_id}", data={"token": ueberarbeiten.token}
+    ).status_code == 200
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        zweite = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+    finally:
+        repository.connection.close()
+    alt = umschlag(ergebnis, "approve")
+    alte_pdf_datei = Path(
+        _lesen(
+            datenbank,
+            "SELECT path FROM artifacts"
+            " WHERE application_id = ? AND kind = 'anschreiben-pdf' AND version = 1",
+            (application_id,),
+        )[0][0]
+    )
+
+    alt_seite = client.get(f"/freigabe/{alt.approval_id}", params={"t": alt.token})
+    alt_pdf = client.get(f"/freigabe/{alt.approval_id}/anschreiben.pdf", params={"t": alt.token})
+    antwort = client.post(f"/freigabe/{alt.approval_id}", data={"token": alt.token})
+
+    assert zweite.code == "awaiting_documents_approval"
+    # Die Datei der Fassung 1 liegt noch da: verweigert wird wegen des Widerrufs.
+    assert alte_pdf_datei.is_file()
+    assert alt_seite.status_code == 404 and "Beispiel GmbH" not in alt_seite.text
+    assert alt_pdf.status_code == 404 and not alt_pdf.content.startswith(b"%PDF")
+    assert antwort.status_code == 409
+    assert _lesen(
+        datenbank,
+        "SELECT revocation_reason, consumed_at FROM approvals WHERE approval_id = ?",
+        (alt.approval_id,),
+    ) == [("binding_changed", None)]
+    assert _lesen(datenbank, "SELECT COUNT(*) FROM commands WHERE consumed_at IS NULL") == [(0,)]
+    neu = umschlag(zweite, "approve")
+    seite = client.get(f"/freigabe/{neu.approval_id}", params={"t": neu.token})
+    assert seite.status_code == 200 and "Fassung 2" in seite.text
+    assert client.get(
+        f"/freigabe/{neu.approval_id}/anschreiben.pdf", params={"t": neu.token}
+    ).status_code == 200
+
+
+def test_pdf_nur_unter_der_artefaktwurzel_und_vor_dem_verbrauch(tmp_path: Path) -> None:
+    """Bruch: die Vorschau liefert eine Datei ausserhalb der Artefaktwurzel aus,
+    oder sie wirkt noch, nachdem der Link verbraucht ist."""
+    client, datenbank, _application_id, ergebnis, _profil = _bereit(tmp_path)
+    freigeben = umschlag(ergebnis, "approve")
+    pfad = f"/freigabe/{freigeben.approval_id}/anschreiben.pdf"
+    (tmp_path / "anderswo").mkdir()
+    fremde_wurzel = TestClient(create_app(datenbank, artifact_root=tmp_path / "anderswo"))
+    ohne_wurzel = TestClient(create_app(datenbank))
+
+    fremd = fremde_wurzel.get(pfad, params={"t": freigeben.token})
+    ohne = ohne_wurzel.get(pfad, params={"t": freigeben.token})
+
+    assert (fremd.status_code, ohne.status_code) == (404, 404)
+    assert fremd.headers["cache-control"] == "no-store"
+    assert freigeben.token not in fremd.text
+    assert client.get(pfad, params={"t": freigeben.token}).status_code == 200
+    assert client.post(
+        f"/freigabe/{freigeben.approval_id}", data={"token": freigeben.token}
+    ).status_code == 200
+    assert client.get(pfad, params={"t": freigeben.token}).status_code == 404
+
+
+def test_freigabe_kopfzeilen_verbieten_einbetten_und_indizierung(tmp_path: Path) -> None:
+    client, _datenbank, _application_id, ergebnis, _profil = _bereit(tmp_path)
+    freigeben = umschlag(ergebnis, "approve")
+
+    seite = client.get(f"/freigabe/{freigeben.approval_id}", params={"t": freigeben.token})
+    pdf = client.get(
+        f"/freigabe/{freigeben.approval_id}/anschreiben.pdf", params={"t": freigeben.token}
+    )
+
+    for antwort in (seite, pdf):
+        assert antwort.status_code == 200
+        assert antwort.headers["x-robots-tag"] == "noindex"
+        assert antwort.headers["referrer-policy"] == "no-referrer"
+        assert antwort.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in antwort.headers["content-security-policy"]
+    assert "form-action 'self'" in seite.headers["content-security-policy"]
+    assert pdf.headers["content-disposition"] == 'inline; filename="Anschreiben.pdf"'
+
+
+def test_head_auf_den_link_verbraucht_nichts(tmp_path: Path) -> None:
+    """Bruch: ein Link-Pruefer im Mailprogramm (HEAD) loest die Freigabe aus."""
+    client, datenbank, _application_id, ergebnis, _profil = _bereit(tmp_path)
+    freigeben = umschlag(ergebnis, "approve")
+    pfad = f"/freigabe/{freigeben.approval_id}"
+
+    seite = client.head(pfad, params={"t": freigeben.token})
+    pdf = client.head(f"{pfad}/anschreiben.pdf", params={"t": freigeben.token})
+
+    assert (seite.status_code, pdf.status_code) == (405, 405)
+    assert seite.headers["cache-control"] == "no-store"
+    assert _lesen(datenbank, "SELECT COUNT(*) FROM approvals WHERE consumed_at IS NOT NULL") == [(0,)]
+    assert _lesen(datenbank, "SELECT COUNT(*) FROM commands WHERE consumed_at IS NULL") == [(0,)]
+    assert client.post(pfad, data={"token": freigeben.token}).status_code == 200
+
+
+async def _endloser_rumpf(app: object, pfad: str) -> tuple[int, int]:
+    """Schickt einen chunked Rumpf in 1-KiB-Stuecken (Notbremse nach 64 KiB)
+    und zaehlt, wie viele Stuecke die App davon liest."""
+    gelesen = 0
+    antwort_status = 0
+
+    async def receive() -> dict[str, object]:
+        nonlocal gelesen
+        if gelesen >= 64:
+            return {"type": "http.disconnect"}
+        gelesen += 1
+        return {"type": "http.request", "body": b"a" * 1024, "more_body": gelesen < 64}
+
+    async def send(nachricht: dict[str, object]) -> None:
+        nonlocal antwort_status
+        if nachricht["type"] == "http.response.start":
+            antwort_status = int(nachricht["status"])  # type: ignore[call-overload]
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": pfad,
+        "raw_path": pfad.encode("ascii"),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/x-www-form-urlencoded"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+    }
+    await app(scope, receive, send)  # type: ignore[operator]
+    return antwort_status, gelesen
+
+
+def test_uebergrosser_rumpf_wird_abgewiesen_und_verbraucht_nichts(tmp_path: Path) -> None:
+    """Bruch: ein riesiger (auch chunked) Rumpf wird ganz gelesen, oder ein
+    gueltiger Token darin verbraucht die Freigabe trotz Groessengrenze."""
+    client, datenbank, _application_id, ergebnis, _profil = _bereit(tmp_path)
+    freigeben = umschlag(ergebnis, "approve")
+    pfad = f"/freigabe/{freigeben.approval_id}"
+    rumpf = f"token={freigeben.token}&rest={'a' * 3000}".encode("ascii")
+    formular = {"content-type": "application/x-www-form-urlencoded"}
+
+    gross = client.post(pfad, content=rumpf, headers=formular)
+    gestueckelt = client.post(pfad, content=iter([rumpf]), headers=formular)
+    endlos_status, endlos_gelesen = asyncio.run(_endloser_rumpf(client.app, pfad))
+
+    assert gross.status_code == 413
+    assert gross.headers["cache-control"] == "no-store"
+    assert freigeben.token not in gross.text
+    assert "content-length" not in gestueckelt.request.headers
+    assert gestueckelt.status_code == 413
+    assert (endlos_status, endlos_gelesen <= 3) == (413, True)
+    assert _lesen(datenbank, "SELECT COUNT(*) FROM approvals WHERE consumed_at IS NOT NULL") == [(0,)]
+    assert _lesen(datenbank, "SELECT COUNT(*) FROM commands WHERE consumed_at IS NULL") == [(0,)]
+    assert client.post(pfad, data={"token": freigeben.token}).status_code == 200

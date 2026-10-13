@@ -583,9 +583,11 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         "/api/applications/{application_id}/commands/start",
         "/api/applications/{application_id}/approvals/{approval_id}/decision",
         "/freigabe/{approval_id}",
+        "/freigabe/{approval_id}/anschreiben.pdf",
         "/healthz",
     }
     assert set(schema["paths"]["/freigabe/{approval_id}"]) == {"get", "post"}
+    assert set(schema["paths"]["/freigabe/{approval_id}/anschreiben.pdf"]) == {"get"}
     decision_path = schema["paths"][
         "/api/applications/{application_id}/approvals/{approval_id}/decision"
     ]
