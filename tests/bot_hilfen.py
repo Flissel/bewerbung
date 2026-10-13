@@ -37,3 +37,35 @@ def profil_anlegen(verzeichnis: Path) -> Path:
     pfad = verzeichnis / "master.yaml"
     pfad.write_text(PROFIL_YAML, encoding="utf-8")
     return pfad
+
+
+# --- Stelle -> Bewerbung (Task 5) ---------------------------------------------
+
+from bewerbung.zentrale.aufnahme import Kandidat, nimm_auf  # noqa: E402
+from bewerbung.zentrale.datenbank import ZentraleRepository  # noqa: E402
+
+ANZEIGE = (
+    "Automation Engineer (m/w/d) gesucht: Python, Automatisierung, KI-Tools. "
+    "Über 400 Mitarbeitende in 50 Teams."
+)
+
+
+def kandidat(**werte: object) -> Kandidat:
+    daten: dict[str, object] = {
+        "url": "https://jobs.example.test/stelle/1",
+        "firma": "Beispiel GmbH",
+        "rolle": "Automation Engineer (m/w/d)",
+        "ort": "München",
+        "score": 4.2,
+        "report": "reports/001-beispiel.md",
+        "kanal": "email",
+        "anzeigentext": ANZEIGE,
+    }
+    daten.update(werte)
+    return Kandidat(**daten)  # type: ignore[arg-type]
+
+
+def neue_bewerbung(repository: ZentraleRepository, **werte: object) -> str:
+    ergebnis = nimm_auf(repository, kandidat(**werte))
+    assert ergebnis.application_id is not None, ergebnis
+    return ergebnis.application_id
