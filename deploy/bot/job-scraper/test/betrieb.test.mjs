@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HIER = dirname(fileURLToPath(import.meta.url));
@@ -53,34 +53,55 @@ test('.dockerignore haelt Betriebsdateien aus dem Abbild', () => {
 const docker = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
 const ohneDocker = docker.status === 0 ? false : 'docker compose fehlt auf diesem Rechner';
 
+// Die Definition aus Meilenstein 2, so wie `docker compose config` sie
+// ausgibt - ohne leere Felder (null), Build-Kontext relativ zur Compose-Datei.
+const JOB_SCRAPER_M2 = {
+  profiles: ['job'],
+  build: { context: 'job-scraper', dockerfile: 'Dockerfile' },
+  container_name: 'bot-job-scraper',
+  environment: {
+    CAREER_OPS_ROOT: '/daten',
+    PLAYWRIGHT_BROWSERS_PATH: '/ms-playwright',
+    TZ: 'Europe/Berlin',
+  },
+  image: 'bewerbung-bot/job-scraper:lokal',
+  init: true,
+  networks: { 'bewerbung-scraper': null },
+  shm_size: 1024 ** 3,
+  volumes: [
+    { type: 'bind', source: '/home/debian/bewerbung-bot/scraper-daten', target: '/daten', bind: { create_host_path: false } },
+  ],
+};
+
+function ohneLeereFelder(dienst) {
+  const d = Object.fromEntries(Object.entries(dienst).filter(([, wert]) => wert !== null && wert !== undefined));
+  d.build = { ...d.build, context: relative(BOT, d.build.context) };
+  d.shm_size = Number(d.shm_size);
+  return d;
+}
+
 test('Compose: Einmal-Dienst mit genau einer Datenwurzel, ohne Port', { skip: ohneDocker }, () => {
+  // Ohne --env-file und ohne .env, genau wie der Timer: Compose setzt die
+  // ganze Datei ein, bevor Profile wirken - kein Dienst darf hier scheitern.
   const r = spawnSync('docker', ['compose', '-f', join(BOT, 'docker-compose.yml'), '--profile', 'job', 'config', '--format', 'json'], {
     encoding: 'utf8',
   });
   assert.equal(r.status, 0, r.stderr);
   const c = JSON.parse(r.stdout);
   assert.equal(c.name, 'bewerbung-bot');
-  assert.deepEqual(Object.keys(c.services), ['job-scraper']);
-
-  const d = c.services['job-scraper'];
-  assert.deepEqual(d.profiles, ['job']);
-  assert.equal(d.container_name, 'bot-job-scraper');
-  assert.equal(d.image, 'bewerbung-bot/job-scraper:lokal');
-  assert.equal(d.init, true);
-  assert.equal(d.ports, undefined);
-  assert.equal(d.restart, undefined);
-  assert.deepEqual(d.environment, {
-    CAREER_OPS_ROOT: '/daten',
-    PLAYWRIGHT_BROWSERS_PATH: '/ms-playwright',
-    TZ: 'Europe/Berlin',
-  });
-  assert.deepEqual(d.volumes, [
-    { type: 'bind', source: '/home/debian/bewerbung-bot/scraper-daten', target: '/daten', bind: { create_host_path: false } },
-  ]);
-  assert.equal(Number(d.shm_size), 1024 ** 3);
-  assert.deepEqual(Object.keys(d.networks), ['bewerbung-scraper']);
+  // Spaetere Meilensteine fuegen Dienste hinzu; der Job-Scraper bleibt, wie er ist.
+  assert.ok('job-scraper' in c.services);
+  assert.deepEqual(ohneLeereFelder(c.services['job-scraper']), JOB_SCRAPER_M2);
   assert.equal(c.networks['bewerbung-scraper'].name, 'bot-scraper-netz');
-  assert.equal(c.volumes, undefined);
+
+  // Keine gemeinsamen Netze, keine gemeinsamen Volumes mit anderen Diensten.
+  for (const [name, dienst] of Object.entries(c.services)) {
+    if (name === 'job-scraper') continue;
+    assert.equal(Object.keys(dienst.networks ?? {}).includes('bewerbung-scraper'), false, `${name} haengt am Scraper-Netz`);
+    for (const v of dienst.volumes ?? []) {
+      assert.notEqual(v.source, '/home/debian/bewerbung-bot/scraper-daten', `${name} bindet scraper-daten ein`);
+    }
+  }
 });
 
 test('Compose: Warnung steht drin, kein Befehl raeumt fremde Container ab', () => {
@@ -117,7 +138,7 @@ test('Service: Einmal-Lauf als debian, genau der vereinbarte Compose-Aufruf', ()
   assert.deepEqual(s.Service.Type, ['oneshot']);
   assert.deepEqual(s.Service.User, ['debian']);
   assert.deepEqual(s.Service.ExecStart, [
-    '/usr/bin/docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml --profile job run --rm job-scraper',
+    '/usr/bin/docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml --profile job run --rm job-scraper',
   ]);
   // Aufraeumen nur eines gestoppten Rests, nie mit -f
   assert.deepEqual(s.Service.ExecStartPre, ['-/usr/bin/docker rm bot-job-scraper']);

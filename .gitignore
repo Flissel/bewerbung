@@ -23,3 +23,10 @@ container/.env
 # Nutzerdaten des Job-Scrapers (career-ops-Nutzerschicht, Laeufe,
 # Kandidaten) leben nur auf der VM und unter C:\Users\User\career-ops.
 deploy/bot/scraper-daten/
+
+# Bewerbungs-Bot (deploy/bot): Schriften kommen lokal aus der Lebenslauf-
+# Vorlage bzw. dem Windows-Schriftordner (deploy/bot/schriften_holen.py) und
+# gehen nur in den Build-Kontext, nie ins Git. Die echte .env liegt auf der VM
+# (~/bewerbung-bot/bot.env); deploy/bot/.env laese Compose ohne --env-file.
+deploy/bot/zentrale/fonts/
+deploy/bot/.env

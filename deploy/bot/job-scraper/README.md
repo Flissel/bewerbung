@@ -79,7 +79,7 @@ Stellen wieder als neu ausgeben.
 
 Abgebrochenen Lauf nachholen (die Meldung im Protokoll nennt den Stempel):
 
-    docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml \
+    docker compose -p bewerbung-bot -f ~/bewerbung-bot/repo/deploy/bot/docker-compose.yml \
       --profile job run --rm -T job-scraper --nachholen 20261010T040312Z
 
 Offene Läufe: Jeder Lauf meldet zu Beginn jede Quittung ohne Kandidatenliste
@@ -107,20 +107,23 @@ Betriebshinweise:
 
 Tests im fertigen Abbild:
 
-    docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml \
+    docker compose -p bewerbung-bot -f ~/bewerbung-bot/repo/deploy/bot/docker-compose.yml \
       --profile job run --rm -T --entrypoint node job-scraper \
       --test /bot/test/kandidaten.test.mjs /bot/test/lauf.test.mjs
 
 ## Ändern und neu ausrollen
 
 1. Lokal: `node --test test/kandidaten.test.mjs test/lauf.test.mjs test/betrieb.test.mjs test/hochladen.test.mjs`
-2. Claim in `00_Meta/002_Koordination_Live.md` (secondbrain). Erneutes
-   Ausrollen: erst den alten Build-Ordner löschen
-   (`rm -rf ~/bewerbung-bot/job-scraper` — nur dieser, nie `scraper-daten`),
-   denn `scp -r` führt zusammen, und gelöschte Dateien blieben im
-   Build-Kontext. Dann `docker-compose.yml` und `job-scraper/` per `scp` nach
-   `~/bewerbung-bot/`.
-3. `docker compose -p bewerbung-bot -f ~/bewerbung-bot/docker-compose.yml --profile job build job-scraper`
+2. Claim in `00_Meta/002_Koordination_Live.md` (secondbrain). Seit
+   Meilenstein 3 gibt es auf der VM genau eine Compose-Datei für das Projekt
+   `bewerbung-bot`: die im Repo-Checkout `~/bewerbung-bot/repo/deploy/bot/`
+   (dort auch die Zentrale). Erneutes Ausrollen ersetzt den ganzen Checkout
+   durch ein frisches `git archive` (`rm -rf ~/bewerbung-bot/repo`, dann neu
+   entpacken — Ablauf wie in Task 21 des M3-Plans), damit gelöschte Dateien
+   nicht im Build-Kontext bleiben. `scraper-daten` liegt daneben und wird nie
+   angefasst; die Schriften der Zentrale (`deploy/bot/zentrale/fonts/`, nicht
+   im Git) für deren nächsten Bau wieder mitbringen.
+3. `docker compose -p bewerbung-bot -f ~/bewerbung-bot/repo/deploy/bot/docker-compose.yml --profile job build job-scraper`
    — der Bau führt die Tests im Abbild aus.
 
 career-ops-Version anheben: im `Dockerfile` `CAREER_OPS_TAG` und
