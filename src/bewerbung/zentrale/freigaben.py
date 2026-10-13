@@ -42,6 +42,11 @@ class ApprovalError(ValueError):
     pass
 
 
+class NeuerEntwurfFehlt(ApprovalError):
+    """"Ueberarbeiten" ohne Entwurf fuer die naechste Fassung: die Verarbeitung
+    endete in `blockiert` (entwurf_fehlt). Die Freigabe bleibt unverbraucht."""
+
+
 def current_binding_exists_sql(
     application_id_sql: str,
     run_id_sql: str,
@@ -222,6 +227,14 @@ def consume_approval(
         )
         if cursor.rowcount != 1:
             raise ApprovalError("Approval is no longer consumable")
+        if decision == "revise":
+            # In derselben Schreibtransaktion wie der Verbrauch: Fehlt der
+            # Entwurf, rollt `with` die Freigabe zurueck. Hier statt in einer
+            # Route, damit JSON-Route, Link-Route und jeder kuenftige Weg sie teilen.
+            from bewerbung.zentrale.entwuerfe import neuer_entwurf_liegt_vor
+
+            if not neuer_entwurf_liegt_vor(repository, binding.application_id):
+                raise NeuerEntwurfFehlt("Revision requires a new draft for the next version")
         command = repository._enqueue_command(
             binding.application_id,
             binding.run_id,

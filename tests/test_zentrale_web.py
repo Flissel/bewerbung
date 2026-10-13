@@ -205,27 +205,12 @@ def test_dashboard_renders_queue_and_detail_with_only_allowed_actions(
 
 
 def _entwurf_ablegen(database: Path, application_id: str = "app-new") -> None:
-    """Ein angenommener Entwurf fuer die naechste Fassung (wie entwurf_einreichen
-    ihn ablegt), ohne dessen Start-Kommando."""
-    from bot_hilfen import BRIEF, TEXT_GUT
-    from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_sha256
+    """Ein angenommener Entwurf fuer die naechste Fassung, ohne Start-Kommando."""
+    from bot_hilfen import entwurf_ablegen
 
     repository = ZentraleRepository.open(database)
     try:
-        application = repository.get_application(application_id)
-        assert application is not None
-        repository.append_event(
-            application_id,
-            application.run_id,
-            EINGEREICHT,
-            "test",
-            {
-                "basis_version": application.artifact_version,
-                "entwurf_sha256": entwurf_sha256(TEXT_GUT, BRIEF),
-                "anschreiben": TEXT_GUT,
-                "brief": BRIEF.als_dict(),
-            },
-        )
+        entwurf_ablegen(repository, application_id)
     finally:
         repository.connection.close()
 

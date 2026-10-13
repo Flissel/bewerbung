@@ -164,6 +164,44 @@ def test_ueberarbeiten_ohne_neuen_entwurf_wird_nicht_verbraucht(tmp_path: Path) 
     ) == [("documents.revise",)]
 
 
+def test_json_route_ueberarbeiten_ohne_neuen_entwurf_wird_nicht_verbraucht(
+    tmp_path: Path,
+) -> None:
+    """I2: Die JSON-Route (Dialog im Dashboard) umging die Pruefung der
+    Link-Route — "Ueberarbeiten" ohne Entwurf schickte die Bewerbung nach
+    `blockiert`."""
+    client, datenbank, application_id, ergebnis, _profil = _bereit(tmp_path)
+    ueberarbeiten = umschlag(ergebnis, "revise")
+    nutzlast = {
+        "token": ueberarbeiten.token,
+        "stage": "documents",
+        "artifact_version": ueberarbeiten.artifact_version,
+        "binding_sha256": ueberarbeiten.binding_sha256,
+        "decision": "revise",
+    }
+    pfad = f"/api/applications/{application_id}/approvals/{ueberarbeiten.approval_id}/decision"
+
+    ohne_entwurf = client.post(pfad, json=nutzlast)
+
+    assert ohne_entwurf.status_code == 409
+    assert ohne_entwurf.json()["detail"] == "„Überarbeiten“ braucht zuerst einen neuen Entwurf."
+    assert _lesen(
+        datenbank,
+        "SELECT consumed_at, decision FROM approvals WHERE approval_id = ?",
+        (ueberarbeiten.approval_id,),
+    ) == [(None, None)]
+    assert _lesen(datenbank, "SELECT COUNT(*) FROM commands WHERE consumed_at IS NULL") == [(0,)]
+    assert _lesen(
+        datenbank, "SELECT status FROM applications WHERE application_id = ?", (application_id,)
+    ) == [("wartet_auf_unterlagenfreigabe",)]
+    _neuer_entwurf(datenbank, application_id)
+
+    mit_entwurf = client.post(pfad, json=nutzlast)
+
+    assert mit_entwurf.status_code == 202
+    assert mit_entwurf.json()["command_type"] == "documents.revise"
+
+
 def test_pdf_vorschau_nur_mit_gueltigem_unverbrauchtem_token(tmp_path: Path) -> None:
     client, datenbank, application_id, ergebnis, _profil = _bereit(tmp_path)
     freigeben = umschlag(ergebnis, "approve")

@@ -281,3 +281,28 @@ def umgebungsvariablen(umgebung) -> dict[str, str]:
         "BENACHRICHTIGUNG_SMTP_USER": umgebung.smtp_benutzer,
         "BENACHRICHTIGUNG_SMTP_PASSWORT": umgebung.smtp_passwort,
     }
+
+
+# --- Finale Fix-Runde M3 -------------------------------------------------------------
+
+
+def entwurf_ablegen(repository: ZentraleRepository, application_id: str) -> None:
+    """Ein angenommener Entwurf fuer die naechste Fassung, wie entwurf_einreichen
+    ihn ablegt (Ereignis `entwurf.eingereicht`), aber ohne Pruefung und ohne
+    Start-Kommando."""
+    from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_sha256
+
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None
+    repository.append_event(
+        application_id,
+        bewerbung.run_id,
+        EINGEREICHT,
+        "test",
+        {
+            "basis_version": bewerbung.artifact_version,
+            "entwurf_sha256": entwurf_sha256(TEXT_GUT, BRIEF),
+            "anschreiben": TEXT_GUT,
+            "brief": BRIEF.als_dict(),
+        },
+    )

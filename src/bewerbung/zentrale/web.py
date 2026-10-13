@@ -24,6 +24,7 @@ from .entwuerfe import neuer_entwurf_liegt_vor
 from .freigaben import (
     ApprovalBinding,
     ApprovalError,
+    NeuerEntwurfFehlt,
     approval_binding_by_id,
     approval_token_matches,
     consume_approval,
@@ -74,6 +75,7 @@ _PDF_ANZEIGE = 'inline; filename="Anschreiben.pdf"'
 _SICHERE_METHODEN = frozenset({"GET", "HEAD", "OPTIONS"})
 _EIGENE_FETCH_SITES = frozenset({"same-origin", "none"})
 _KEIN_ENTWURF = "Ohne eingereichten Entwurf startet keine Verarbeitung."
+_ENTWURF_FEHLT = "„Überarbeiten“ braucht zuerst einen neuen Entwurf."
 
 
 def _fremde_herkunft(headers: Headers) -> bool:
@@ -334,6 +336,10 @@ def create_app(
                 binding,
                 body.decision,
             )
+        except NeuerEntwurfFehlt as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=_ENTWURF_FEHLT
+            ) from error
         except ApprovalError as error:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -415,20 +421,16 @@ def create_app(
         binding = approval_binding_by_id(repository, approval_id)
         if binding is None or not approval_token_matches(repository, approval_id, token):
             return freigabe_seite(request, status.HTTP_409_CONFLICT, fehler=_LINK_UNGUELTIG)
-        if binding.decision == "revise" and not neuer_entwurf_liegt_vor(
-            repository, binding.application_id
-        ):
-            return freigabe_seite(
-                request,
-                status.HTTP_409_CONFLICT,
-                fehler=(
-                    "„Überarbeiten“ braucht zuerst einen neuen Entwurf. "
-                    "Der Link bleibt gültig."
-                ),
-            )
         kontext = freigabe_kontext(repository, approval_id, binding)
         try:
             consume_approval(repository, approval_id, token, binding, binding.decision)
+        except NeuerEntwurfFehlt:
+            # Die Pruefung sitzt in consume_approval (fuer alle Wege); der Link bleibt gueltig.
+            return freigabe_seite(
+                request,
+                status.HTTP_409_CONFLICT,
+                fehler=f"{_ENTWURF_FEHLT} Der Link bleibt gültig.",
+            )
         except ApprovalError:
             return freigabe_seite(request, status.HTTP_409_CONFLICT, fehler=_LINK_UNGUELTIG)
         return freigabe_seite(request, status.HTTP_200_OK, erledigt=True, **kontext)

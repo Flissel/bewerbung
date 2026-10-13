@@ -4,10 +4,12 @@ from pathlib import Path
 
 import pytest
 
+from bot_hilfen import entwurf_ablegen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import (
     ApprovalBinding,
     ApprovalError,
+    NeuerEntwurfFehlt,
     consume_approval,
     issue_approval,
 )
@@ -129,6 +131,31 @@ def test_token_for_approve_cannot_be_consumed_as_revise(tmp_path: Path) -> None:
 
     assert_approval_is_unchanged(repository, approval_id)
     assert repository.list_events("app-1") == events_before
+
+
+def test_revise_without_new_draft_is_refused_inside_consume(tmp_path: Path) -> None:
+    """I2: Die Pruefung "Ueberarbeiten braucht einen neuen Entwurf" sitzt in
+    consume_approval, nicht nur in der Link-Route."""
+    repository = ready_repository(tmp_path)
+    binding = ApprovalBinding(
+        "app-1", "run-1", "documents", 0, "documents-sha256", "revise"
+    )
+    approval_id, token = issue_approval(repository, binding)
+    events_before = repository.list_events("app-1")
+
+    with pytest.raises(NeuerEntwurfFehlt):
+        consume_approval(repository, approval_id, token, binding, "revise")
+
+    assert_approval_is_unchanged(repository, approval_id)
+    assert repository.list_events("app-1") == events_before
+    assert repository.connection.in_transaction is False
+    application = repository.get_application("app-1")
+    assert application.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+
+    entwurf_ablegen(repository, "app-1")
+    command = consume_approval(repository, approval_id, token, binding, "revise")
+
+    assert command.command_type == "documents.revise"
 
 
 def test_issuance_rejects_decision_not_allowed_for_stage(tmp_path: Path) -> None:
@@ -256,6 +283,9 @@ def test_document_decisions_enqueue_exact_bound_command(
     tmp_path: Path, decision: str, command_type: str
 ) -> None:
     repository = ready_repository(tmp_path)
+    if decision == "revise":
+        # I2: "Ueberarbeiten" braucht den Entwurf der naechsten Fassung.
+        entwurf_ablegen(repository, "app-1")
     binding = ApprovalBinding(
         "app-1", "run-1", "documents", 0, "documents-sha256", decision
     )

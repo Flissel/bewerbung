@@ -12,6 +12,7 @@ from typing import Literal
 
 import pytest
 
+from bot_hilfen import entwurf_ablegen
 from bewerbung.control.contracts import (
     ExecutionReceiptV1,
     PortalBindingV1,
@@ -451,6 +452,8 @@ def test_blocked_processing_has_no_approval_and_revision_increments_once(
     revision_repository = make_repository(tmp_path / "revision.sqlite3")
     processing = Processing(revision_repository, ("pruefbereit", "pruefbereit"))
     documents = start_ready(revision_repository, processing)
+    # I2 (finale Fix-Runde): "Ueberarbeiten" braucht den Entwurf der naechsten Fassung.
+    entwurf_ablegen(revision_repository, "app-1")
     consume(revision_repository, documents, "documents", "revise")
 
     revised = tick(make_runtime(revision_repository, processing))
