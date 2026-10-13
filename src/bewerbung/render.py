@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -92,8 +95,8 @@ def docx_to_pdf(docx_path: Path, pdf_path: Path) -> Path:
         raise RenderError(
             f"Eingabedatei existiert nicht, Word wurde nicht gestartet: {docx_path.name}"
         )
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
     if word_available():
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
         _mit_word(docx_path, pdf_path)
     else:
         soffice = libreoffice_binary()
@@ -101,6 +104,7 @@ def docx_to_pdf(docx_path: Path, pdf_path: Path) -> Path:
             raise RenderError(
                 f"Weder Word ({WORD_EXE}) noch LibreOffice (soffice) gefunden"
             )
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
         _mit_libreoffice(soffice, docx_path, pdf_path)
     _leere_endseiten_entfernen(pdf_path)
     return pdf_path
@@ -150,6 +154,19 @@ def _mit_word(docx_path: Path, pdf_path: Path) -> None:
         )
 
 
+def _libreoffice_beenden(proc: subprocess.Popen) -> None:
+    # soffice ist unter Linux nur ein Starter, der soffice.bin startet. Ein kill()
+    # allein auf den Starter liesse soffice.bin als Waise weiterlaufen, der dann
+    # in das bereits geloeschte Profil schreibt. Darum unter POSIX die ganze
+    # Prozessgruppe beenden (jeder Aufruf hat eine eigene Sitzung, siehe unten).
+    if os.name == "nt":
+        proc.kill()
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
 def _mit_libreoffice(soffice: str, docx_path: Path, pdf_path: Path) -> None:
     # Eigenes, wegwerfbares Benutzerprofil je Aufruf: LibreOffice sperrt sein
     # Profil. Zwei Umwandlungen mit demselben Profil (Tick-Schleife und eine
@@ -160,27 +177,33 @@ def _mit_libreoffice(soffice: str, docx_path: Path, pdf_path: Path) -> None:
         ausgabe = arbeitsordner / "ausgabe"
         ausgabe.mkdir()
         profil = arbeitsordner / "profil"
+        # POSIX: eigene Sitzung je Aufruf, damit der Abbruch die Prozessgruppe trifft.
+        sitzung = {} if os.name == "nt" else {"start_new_session": True}
+        proc = subprocess.Popen(
+            [
+                soffice,
+                f"-env:UserInstallation={profil.as_uri()}",
+                "--headless",
+                "--norestore",
+                "--nolockcheck",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(ausgabe),
+                str(docx_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "HOME": arbeit},
+            **sitzung,
+        )
         try:
-            completed = subprocess.run(
-                [
-                    soffice,
-                    f"-env:UserInstallation={profil.as_uri()}",
-                    "--headless",
-                    "--norestore",
-                    "--nolockcheck",
-                    "--convert-to",
-                    "pdf",
-                    "--outdir",
-                    str(ausgabe),
-                    str(docx_path),
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=LIBREOFFICE_TIMEOUT_S,
-            )
+            stdout, stderr = proc.communicate(timeout=LIBREOFFICE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
+            _libreoffice_beenden(proc)
             raise RenderError(
                 f"LibreOffice-Konvertierung nach {LIBREOFFICE_TIMEOUT_S} s "
                 f"abgebrochen ({docx_path.name})"
@@ -188,8 +211,10 @@ def _mit_libreoffice(soffice: str, docx_path: Path, pdf_path: Path) -> None:
         ergebnis = ausgabe / f"{docx_path.stem}.pdf"
         # soffice meldet eine gescheiterte Umwandlung oft mit Exit 0 —
         # massgeblich ist allein, ob das PDF entstanden ist.
-        if completed.returncode != 0 or not ergebnis.exists():
-            meldung = (completed.stderr or completed.stdout or "").strip()
+        if proc.returncode != 0 or not ergebnis.exists():
+            meldung = "\n".join(
+                teil.strip() for teil in (stderr, stdout) if teil and teil.strip()
+            )[:2000]
             raise RenderError(
                 f"LibreOffice-Konvertierung fehlgeschlagen ({docx_path.name}): "
                 f"{meldung or 'keine Fehlerausgabe'}"
