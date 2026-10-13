@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -652,13 +653,27 @@ def test_health_and_assets_are_local(tmp_path: Path) -> None:
     assert health.json() == {"status": "ok", "schema_version": 5}
     assert dashboard.status_code == 200
     assert stylesheet.status_code == 200
-    assert 'href="http://testserver/static/app.css"' in dashboard.text
+    # M1: root-relativ - hinter tailscale serve (https) waere eine absolute
+    # http://-Adresse aus url_for gemischter Inhalt und bliebe ungeladen.
+    assert 'href="/static/app.css"' in dashboard.text
+    assert re.search(r'(?:href|src)="http://', dashboard.text) is None
     assert '<script src="' not in dashboard.text
     assert 'href="https://' not in dashboard.text
     assert 'src="https://' not in dashboard.text
     assert "@import" not in stylesheet.text
     assert "http://" not in stylesheet.text
     assert "https://" not in stylesheet.text
+
+
+def test_link_page_uses_root_relative_stylesheet(tmp_path: Path) -> None:
+    client, _, approval_id, token = prepared_client(tmp_path)
+
+    page = client.get(f"/freigabe/{approval_id}", params={"t": token})
+    invalid = client.get(f"/freigabe/{approval_id}", params={"t": "x" * 43})
+
+    for response in (page, invalid):
+        assert 'href="/static/app.css"' in response.text
+        assert "http://" not in response.text
 
 
 def test_health_rejects_missing_database_without_creating_or_leaking_it(
