@@ -69,3 +69,28 @@ def neue_bewerbung(repository: ZentraleRepository, **werte: object) -> str:
     ergebnis = nimm_auf(repository, kandidat(**werte))
     assert ergebnis.application_id is not None, ergebnis
     return ergebnis.application_id
+
+
+# --- Entwuerfe (Task 7) ------------------------------------------------------------
+
+from bewerbung.anschreiben import Brief  # noqa: E402
+
+KORPUS = frozenset({"python", "automatisierung", "agenten", "12", "erika", "muster"})
+# Zahl + Stamm des Folgeworts, wie fakten.zahl_kontexte sie liefert: "12 Agenten" ist belegt.
+ZAHL_KONTEXTE = frozenset({("12", "agent")})
+VERBOTEN = ("leidenschaftlich", " CTO")
+BRIEF = Brief(
+    empfaenger=("Beispiel GmbH", "Musterstraße 1", "80331 München"),
+    datum="München, 09.10.2026",
+    betreff="Bewerbung als Automation Engineer (m/w/d)",
+    anrede="Sehr geehrte Damen und Herren,",
+    gruss="Mit freundlichen Grüßen",
+)
+TEXT_GUT = (
+    "Mit Python habe ich 12 Agenten für die Automatisierung gebaut.\n\n"
+    "> **Python** im Alltag\n"
+    "> Automatisierung mit Augenmaß\n\n"
+    "Ich freue mich auf ein Gespräch."
+)
+TEXT_ZWEI = TEXT_GUT.replace("Gespräch", "Kennenlernen")
+TEXT_ERFUNDEN = "Mit Python habe ich 400 Agenten gebaut."
