@@ -335,6 +335,86 @@ def _endliche_schwelle(text: str) -> float:
     return wert
 
 
+def cmd_entwurf_einreichen(args) -> int:
+    import json as _json
+
+    from . import fakten
+    from .anschreiben import AnschreibenFehler, Brief
+    from .pruefung import profilverzeichnis_aus_umgebung
+    from .zentrale.datenbank import ControlPreconditionError, ZentraleRepository
+    from .zentrale.entwuerfe import entwurf_einreichen
+
+    profil_verzeichnis = (
+        Path(args.profil_verzeichnis)
+        if args.profil_verzeichnis
+        else profilverzeichnis_aus_umgebung()
+    )
+    # Eingaben zuerst: ein unbrauchbares brief.json oder Profil ist ein Fehler des
+    # Aufrufers. Es legt keine Datenbank an und zaehlt nicht als abgelehnter Entwurf
+    # (die Zentrale zaehlt Ablehnungen je Fassung, drei loesen die Frage an den Nutzer aus).
+    try:
+        text = Path(args.anschreiben).read_text(encoding="utf-8")
+        brief_text = Path(args.brief).read_text(encoding="utf-8")
+        try:
+            brief_daten = _json.loads(brief_text)
+        except _json.JSONDecodeError as fehler:
+            raise ValueError(
+                f"{Path(args.brief).name}: kein gueltiges JSON "
+                f"(Zeile {fehler.lineno}, Spalte {fehler.colno})"
+            ) from None
+        brief = Brief.aus_dict(brief_daten)
+        korpus = fakten.korpus(profil_verzeichnis)
+        zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
+        verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
+    except (OSError, ValueError, AnschreibenFehler, profil.ProfileError) as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(Path(args.database))
+    try:
+        # Kein `except TypeError`: Ein Programmierfehler (etwa ein fehlendes
+        # zahl_kontexte) soll als Traceback sichtbar werden, nicht als Meldung.
+        quittung = entwurf_einreichen(
+            repository,
+            args.application_id,
+            text,
+            brief,
+            korpus=korpus,
+            zahl_kontexte=zahl_kontexte,
+            verboten=verboten,
+            actor="cli",
+        )
+    except KeyError:
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except (ControlPreconditionError, ValueError) as fehler:
+        print(f"FEHLER  Entwurf nicht angenommen: {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+    if quittung.angenommen:
+        weiter = (
+            "Verarbeitung eingereiht"
+            if quittung.verarbeitung_eingereiht
+            else "liegt für 'Überarbeiten' bereit"
+        )
+        print(f"Entwurf angenommen ({quittung.entwurf_sha256[:19]}…); {weiter}.")
+        if quittung.befund is not None and quittung.befund.sichten:
+            print("Bitte sichten: " + ", ".join(c.text for c in quittung.befund.sichten))
+        return 0
+    print(f"Entwurf abgewiesen ({quittung.grund}):", file=sys.stderr)
+    # Die Meldungen tragen alle Gruende (Zeichen, Briefdaten, Laenge, Befund) -
+    # auch dort, wo der Befund fehlt oder ok ist. Befundzeilen, die dort nicht
+    # stehen, kommen dazu; doppelt wird keine Zeile ausgegeben.
+    zeilen = list(quittung.meldungen)
+    if quittung.befund is not None:
+        zeilen += [zeile for zeile in quittung.befund.zeilen() if zeile not in zeilen]
+    for zeile in zeilen:
+        print(f"  - {zeile}", file=sys.stderr)
+    if quittung.grund == "frage_an_nutzer":
+        print("  Dreimal nicht bestanden — jetzt entscheidet der Nutzer.", file=sys.stderr)
+    return 1
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -459,6 +539,24 @@ def main(argv: list[str] | None = None) -> int:
     aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=4.0)
     aufnehmen.add_argument("--database", default=_standard_datenbank())
 
+    einreichen = subparsers.add_parser(
+        "entwurf-einreichen",
+        help="Anschreiben-Entwurf fuer eine Bewerbung einreichen (vertritt bis Meilenstein 4 den Agenten)",
+    )
+    einreichen.add_argument("application_id")
+    einreichen.add_argument("anschreiben", help="anschreiben.txt mit Markup")
+    einreichen.add_argument("--brief", required=True, help="brief.json")
+    einreichen.add_argument("--database", default=_standard_datenbank())
+    # Ohne Angabe loest cmd_entwurf_einreichen den Ordner ueber
+    # pruefung.profilverzeichnis_aus_umgebung auf (BEWERBUNG_PROFILE, sonst profil/);
+    # erst dort, damit nicht jeder Aufruf von `bewerbung` docx und pypdf importiert.
+    einreichen.add_argument(
+        "--profil-verzeichnis",
+        dest="profil_verzeichnis",
+        default=None,
+        help="Ordner mit master.yaml (Vorgabe: Ordner von BEWERBUNG_PROFILE, sonst profil/ im Repo)",
+    )
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -480,6 +578,8 @@ def main(argv: list[str] | None = None) -> int:
         return ergebnis
     if args.command == "stelle-aufnehmen":
         return cmd_stelle_aufnehmen(args)
+    if args.command == "entwurf-einreichen":
+        return cmd_entwurf_einreichen(args)
     return 2
 
 

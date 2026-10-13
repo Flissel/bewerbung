@@ -16,7 +16,9 @@ from bot_hilfen import (
     ZAHL_KONTEXTE,
     neue_bewerbung,
 )
+from bewerbung import cli, fakten, profil
 from bewerbung.anschreiben import Brief
+from bewerbung.zentrale import entwuerfe
 from bewerbung.zentrale.datenbank import ControlPreconditionError, ZentraleRepository
 from bewerbung.zentrale.entwuerfe import (
     ABGELEHNT,
@@ -595,3 +597,326 @@ def test_start_ansteht_nur_solange_das_kommando_nicht_verbraucht_ist(tmp_path: P
     repository.connection.execute("UPDATE commands SET consumed_at = '2026-10-13T00:00:00+00:00'")
     repository.connection.commit()
     assert not repository._start_ansteht(application_id, run_id)
+
+
+# --- Task 8: bewerbung entwurf-einreichen --------------------------------------------
+
+
+def _cli_bewerbung(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path, Path]:
+    """Datenbank mit einer neuen Bewerbung und ein brief.json; die Profilfunktionen
+    liefern die Test-Werte (kein Profil auf der Platte)."""
+    datenbank = tmp_path / "zentrale.sqlite3"
+    repository = ZentraleRepository.open(datenbank)
+    application_id = neue_bewerbung(repository)
+    repository.connection.close()
+    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
+    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
+    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
+    return application_id, datenbank, brief
+
+
+def _cli_einreichen(
+    tmp_path: Path,
+    application_id: str,
+    datenbank: Path,
+    brief: Path,
+    text: str,
+    *,
+    profil_verzeichnis: Path | None = None,
+) -> int:
+    anschreiben = tmp_path / "anschreiben.txt"
+    anschreiben.write_text(text, encoding="utf-8")
+    argumente = [
+        "entwurf-einreichen",
+        application_id,
+        str(anschreiben),
+        "--brief",
+        str(brief),
+        "--database",
+        str(datenbank),
+    ]
+    if profil_verzeichnis is not None:
+        argumente += ["--profil-verzeichnis", str(profil_verzeichnis)]
+    return cli.main(argumente)
+
+
+def _ereignistypen(datenbank: Path, application_id: str) -> list[str]:
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        return [e.event_type for e in repository.list_events(application_id)]
+    finally:
+        repository.connection.close()
+
+
+def test_kommando_entwurf_einreichen(tmp_path: Path, monkeypatch, capsys) -> None:
+    datenbank = tmp_path / "zentrale.sqlite3"
+    repository = ZentraleRepository.open(datenbank)
+    application_id = neue_bewerbung(repository)
+    repository.connection.close()
+    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
+    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
+    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
+    gut = tmp_path / "gut.txt"
+    gut.write_text(TEXT_GUT, encoding="utf-8")
+    erfunden = tmp_path / "erfunden.txt"
+    erfunden.write_text(TEXT_ERFUNDEN, encoding="utf-8")
+    optionen = [
+        "--brief", str(brief),
+        "--database", str(datenbank),
+        "--profil-verzeichnis", str(tmp_path),
+    ]
+
+    abgewiesen = cli.main(["entwurf-einreichen", application_id, str(erfunden), *optionen])
+    fehler = capsys.readouterr().err
+    angenommen = cli.main(["entwurf-einreichen", application_id, str(gut), *optionen])
+    ausgabe = capsys.readouterr().out
+
+    assert (abgewiesen, angenommen) == (1, 0)
+    assert "unbelegt (zahl): 400" in fehler
+    # Befundzeilen stehen schon in den Meldungen: jede Zeile genau einmal.
+    assert fehler.count("unbelegt (zahl): 400") == 1
+    assert "Entwurf angenommen" in ausgabe and "Verarbeitung eingereiht" in ausgabe
+    assert "Bitte sichten: Alltag, Augenmaß, Gespräch" in ausgabe
+
+
+def test_kommando_nennt_auch_zeichen_und_laengengruende(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Diese Ablehnungen haben keinen Befund oder einen mit ok=True; angenommen
+    entscheidet die Quittung, und ihre Meldungen stehen auf stderr."""
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    zeichen = _cli_einreichen(
+        tmp_path, application_id, datenbank, brief, "Mit Vec​tor habe ich gearbeitet."
+    )
+    zeichen_ausgabe = capsys.readouterr()
+    zu_lang = _cli_einreichen(
+        tmp_path, application_id, datenbank, brief, _text_mit_woertern(MAX_WOERTER + 1)
+    )
+    lang_ausgabe = capsys.readouterr()
+
+    assert (zeichen, zu_lang) == (1, 1)
+    assert "unzulaessiges Zeichen" in zeichen_ausgabe.err and "U+200B" in zeichen_ausgabe.err
+    assert "Entwurf abgewiesen (pruefung_nicht_bestanden)" in lang_ausgabe.err
+    assert "anschreiben_zu_lang: 451 Woerter > 450" in lang_ausgabe.err
+    assert zeichen_ausgabe.out == "" and lang_ausgabe.out == ""
+    typen = _ereignistypen(datenbank, application_id)
+    assert typen.count(ABGELEHNT) == 2 and EINGEREICHT not in typen
+
+
+def test_kommando_dritte_ablehnung_und_danach_die_frage_an_den_nutzer(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    codes = [
+        _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_ERFUNDEN)
+        for _ in range(3)
+    ]
+    dritte = capsys.readouterr().err.rsplit("Entwurf abgewiesen", 1)[1]
+    vierter = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+    vierte = capsys.readouterr().err
+
+    assert codes == [1, 1, 1] and vierter == 1
+    assert "(frage_an_nutzer)" in dritte and "unbelegt (zahl): 400" in dritte
+    assert "jetzt entscheidet der Nutzer" in dritte
+    assert "Entwurf abgewiesen (frage_an_nutzer)" in vierte
+    assert "jetzt entscheidet der Nutzer" in vierte
+
+
+def test_kommando_wartet_auf_unterlagenfreigabe_meldet_bereitliegen(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+    repository = ZentraleRepository.open(datenbank)
+    _wartet_auf_freigabe(repository, application_id, 1)
+    repository.connection.close()
+
+    code = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+    ausgabe = capsys.readouterr().out
+
+    assert code == 0
+    assert "Entwurf angenommen" in ausgabe
+    assert "liegt für 'Überarbeiten' bereit" in ausgabe
+    assert "Verarbeitung eingereiht" not in ausgabe
+
+
+def test_kommando_ersatzentwurf_vor_dem_start_meldet_verarbeitung_eingereiht(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Der zweite Entwurf reiht kein neues Kommando ein (command_id None), wird aber
+    vom anstehenden Start verarbeitet."""
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+    erste = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+    capsys.readouterr()
+
+    zweite = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_ZWEI)
+
+    assert (erste, zweite) == (0, 0)
+    assert "Verarbeitung eingereiht" in capsys.readouterr().out
+
+
+def test_kommando_prueft_zahlen_mit_ihrem_folgewort(tmp_path: Path, monkeypatch, capsys) -> None:
+    """"12" steht im Korpus, aber nur als "12 Agenten": Die Kommandozeile reicht
+    zahl_kontexte des Profils durch, sonst wuerde "12 Jahre" angenommen."""
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    code = _cli_einreichen(
+        tmp_path, application_id, datenbank, brief, "Mit Python habe ich 12 Jahre gearbeitet."
+    )
+
+    assert code == 1
+    assert "im Profil nur mit anderem Wort" in capsys.readouterr().err
+
+
+def test_kommando_verschluckt_keinen_programmierfehler_als_meldung(
+    tmp_path: Path, monkeypatch
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise TypeError("zahl_kontexte ist Pflicht")
+
+    monkeypatch.setattr(entwuerfe, "entwurf_einreichen", kaputt)
+
+    with pytest.raises(TypeError, match="zahl_kontexte"):
+        _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+
+
+@pytest.mark.parametrize(
+    "inhalt",
+    [
+        "{kaputt",
+        "[]",
+        '{"empfaenger": ["Beispiel GmbH"], "datum": "München, 09.10.2026", "anrede": "Hallo,"}',
+        json.dumps({**BRIEF.als_dict(), "betreff": "Zeile eins\nBcc: x@example.org"}),
+        json.dumps({**BRIEF.als_dict(), "datum": "irgendwann"}),
+    ],
+    ids=["kein_json", "keine_liste", "feld_fehlt", "zeilenumbruch", "datum"],
+)
+def test_defekter_brief_ist_ein_fehler_des_aufrufers_und_zaehlt_nicht(
+    tmp_path: Path, monkeypatch, capsys, inhalt: str
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+    brief.write_text(inhalt, encoding="utf-8")
+
+    code = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+    ausgabe = capsys.readouterr()
+
+    assert code == 1
+    assert ausgabe.err.startswith("FEHLER  ") and "Traceback" not in ausgabe.err
+    assert ausgabe.out == ""
+    typen = _ereignistypen(datenbank, application_id)
+    assert ABGELEHNT not in typen and EINGEREICHT not in typen
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        assert repository.list_pending_commands() == []
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize("fehlt", ["brief", "anschreiben"])
+def test_fehlende_eingabedatei_legt_keine_datenbank_an(
+    tmp_path: Path, monkeypatch, capsys, fehlt: str
+) -> None:
+    monkeypatch.setattr(fakten, "korpus", lambda _verzeichnis: set(KORPUS))
+    monkeypatch.setattr(fakten, "zahl_kontexte", lambda _verzeichnis: set(ZAHL_KONTEXTE))
+    monkeypatch.setattr(fakten, "verbotene_formulierungen", lambda _verzeichnis: VERBOTEN)
+    brief = tmp_path / "brief.json"
+    if fehlt != "brief":
+        brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
+    anschreiben = tmp_path / "anschreiben.txt"
+    if fehlt != "anschreiben":
+        anschreiben.write_text(TEXT_GUT, encoding="utf-8")
+    datenbank = tmp_path / "neu" / "zentrale.sqlite3"
+
+    code = cli.main(
+        [
+            "entwurf-einreichen",
+            "bw-egal",
+            str(anschreiben),
+            "--brief",
+            str(brief),
+            "--database",
+            str(datenbank),
+            "--profil-verzeichnis",
+            str(tmp_path),
+        ]
+    )
+
+    assert code == 1
+    assert capsys.readouterr().err.startswith("FEHLER  ")
+    assert not datenbank.exists()
+
+
+def test_profilfehler_ist_ein_fehler_ohne_traceback(tmp_path: Path, monkeypatch, capsys) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    def kaputt(_verzeichnis: Path) -> set[str]:
+        raise profil.ProfileError("master.yaml: unlesbar")
+
+    monkeypatch.setattr(fakten, "zahl_kontexte", kaputt)
+
+    code = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+
+    assert code == 1
+    assert "FEHLER  master.yaml: unlesbar" in capsys.readouterr().err
+    assert ABGELEHNT not in _ereignistypen(datenbank, application_id)
+
+
+def test_kommando_unbekannte_bewerbung_und_falscher_zustand(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    unbekannt = _cli_einreichen(tmp_path, "bw-unbekannt", datenbank, brief, TEXT_GUT)
+    unbekannt_fehler = capsys.readouterr().err
+    repository = ZentraleRepository.open(datenbank)
+    repository.transition_status(
+        application_id, ApplicationStatus.NEU, ApplicationStatus.ARCHIVIERT, "test", "archiviert"
+    )
+    repository.connection.close()
+    falsch = _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_GUT)
+    falsch_fehler = capsys.readouterr().err
+
+    assert (unbekannt, falsch) == (1, 1)
+    assert "FEHLER  Bewerbung unbekannt: bw-unbekannt" in unbekannt_fehler
+    assert "FEHLER  Entwurf nicht angenommen: " in falsch_fehler
+
+
+def test_kommando_leerer_text_ist_ein_fehler_ohne_ereignis(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+
+    code = _cli_einreichen(tmp_path, application_id, datenbank, brief, "  \n")
+
+    assert code == 1
+    assert "FEHLER  Entwurf nicht angenommen: Anschreiben ist leer" in capsys.readouterr().err
+    assert ABGELEHNT not in _ereignistypen(datenbank, application_id)
+
+
+def test_profilverzeichnis_kommt_aus_der_umgebung_wenn_der_schalter_fehlt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    application_id, datenbank, brief = _cli_bewerbung(tmp_path, monkeypatch)
+    gesehen: list[Path] = []
+
+    def merke(verzeichnis: Path) -> set[str]:
+        gesehen.append(verzeichnis)
+        return set(KORPUS)
+
+    monkeypatch.setattr(fakten, "korpus", merke)
+    monkeypatch.setenv("BEWERBUNG_PROFILE", str(tmp_path / "volume" / "master.yaml"))
+
+    _cli_einreichen(tmp_path, application_id, datenbank, brief, TEXT_ERFUNDEN)
+    _cli_einreichen(
+        tmp_path, application_id, datenbank, brief, TEXT_ERFUNDEN, profil_verzeichnis=tmp_path / "x"
+    )
+
+    # Der Schalter gewinnt; ohne ihn gilt der Ordner von BEWERBUNG_PROFILE.
+    assert gesehen == [tmp_path / "volume", tmp_path / "x"]
