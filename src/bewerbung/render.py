@@ -167,6 +167,26 @@ def _libreoffice_beenden(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+# LibreOffice bekommt nur, was es zum Rendern braucht - nie die Umgebung der
+# Tick-Schleife mit ihren Geheimnissen. Unter Windows (Entwicklungsrechner ohne
+# Word) startet ohne SYSTEMROOT & Co. ueberhaupt kein Prozess.
+_LO_UMGEBUNG = frozenset({"PATH", "LANG", "TZ"})
+_LO_UMGEBUNG_WINDOWS = frozenset({"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT"})
+_LO_UMGEBUNG_PRAEFIXE = ("LC_", "SAL_")
+
+
+def _libreoffice_umgebung(home: str) -> dict[str, str]:
+    """PATH, LANG, LC_*, TZ, SAL_* (falls gesetzt) und HOME = Arbeitsordner des Aufrufs."""
+    erlaubt = _LO_UMGEBUNG | (_LO_UMGEBUNG_WINDOWS if os.name == "nt" else frozenset())
+    umgebung = {
+        name: wert
+        for name, wert in os.environ.items()
+        if name in erlaubt or name.startswith(_LO_UMGEBUNG_PRAEFIXE)
+    }
+    umgebung["HOME"] = home
+    return umgebung
+
+
 def _mit_libreoffice(soffice: str, docx_path: Path, pdf_path: Path) -> None:
     # Eigenes, wegwerfbares Benutzerprofil je Aufruf: LibreOffice sperrt sein
     # Profil. Zwei Umwandlungen mit demselben Profil (Tick-Schleife und eine
@@ -197,7 +217,7 @@ def _mit_libreoffice(soffice: str, docx_path: Path, pdf_path: Path) -> None:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env={**os.environ, "HOME": arbeit},
+            env=_libreoffice_umgebung(arbeit),
             **sitzung,
         )
         try:

@@ -482,8 +482,9 @@ def cmd_zentrale_tick(args) -> int:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return 2
     finally:
-        # Ab hier lebt das Passwort nur in `umgebung`: Kindprozesse erben
-        # os.environ (render startet LibreOffice mit {**os.environ, ...}).
+        # Ab hier lebt das Passwort nur in `umgebung`. LibreOffice bekommt
+        # ohnehin nur eine Positivliste (render._libreoffice_umgebung); jeder
+        # andere Kindprozess erbte os.environ.
         os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
     try:
         return schleife(umgebung, einmal=args.einmal)

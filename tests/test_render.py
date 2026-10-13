@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -210,6 +211,45 @@ def test_ohne_word_wandelt_libreoffice_headless_mit_eigenem_profil(tmp_path, mon
     # HOME zeigt auf das wegwerfbare Arbeitsverzeichnis des Aufrufs, nie auf das echte Profil.
     assert Path(captured["kwargs"]["env"]["HOME"]).name.startswith("bewerbung-lo-")
     assert pdf_path.read_bytes() == b"%PDF-fake"
+
+
+def test_libreoffice_erbt_nur_eine_erlaubte_umgebung(tmp_path, monkeypatch):
+    """M2: LibreOffice bekam {**os.environ}: jedes Geheimnis der Tick-Schleife
+    (heute nur entfernt, weil cli.py das Passwort vorher herausnimmt) laege im
+    Kindprozess."""
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"irrelevant")
+    captured: dict = {}
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(render.subprocess, "Popen", _fake_soffice(captured))
+    monkeypatch.setenv("BENACHRICHTIGUNG_SMTP_PASSWORT", "app-passwort-geheim")
+    monkeypatch.setenv("IRGENDEIN_API_TOKEN", "token-geheim")
+    monkeypatch.setenv("HOME", "/home/echt")
+    monkeypatch.setenv("LANG", "de_DE.UTF-8")
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    monkeypatch.setenv("SAL_USE_VCLPLUGIN", "svp")
+
+    docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    env = captured["kwargs"]["env"]
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in env
+    assert "IRGENDEIN_API_TOKEN" not in env
+    assert not {"app-passwort-geheim", "token-geheim"} & set(env.values())
+    assert env["PATH"] == os.environ["PATH"]
+    assert (env["LANG"], env["LC_ALL"], env["TZ"], env["SAL_USE_VCLPLUGIN"]) == (
+        "de_DE.UTF-8",
+        "de_DE.UTF-8",
+        "Europe/Berlin",
+        "svp",
+    )
+    assert Path(env["HOME"]).name.startswith("bewerbung-lo-")
+    # Unter Windows startet ohne SYSTEMROOT & Co. kein Prozess; sonst nichts.
+    erlaubt = {"PATH", "HOME", "LANG", "TZ"} | (
+        {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT"} if os.name == "nt" else set()
+    )
+    assert {n for n in env if not n.startswith(("LC_", "SAL_"))} <= erlaubt
 
 
 def test_libreoffice_ohne_pdf_ist_ein_fehler_auch_bei_exit_null(tmp_path, monkeypatch):
