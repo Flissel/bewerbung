@@ -90,6 +90,14 @@ class Benachrichtiger:
         # Google zeigt App-Passwoerter in Vierergruppen mit Leerzeichen an;
         # beim Einfuegen bleiben die oft stehen.
         self._passwort = "".join(passwort.split())
+        # smtplib kodiert die Anmeldung als ASCII; ein verirrtes Zeichen (etwa ein
+        # Zero-Width-Space aus der Zwischenablage) wuerde dort als UnicodeEncodeError
+        # mit dem Zeichen im Text und ausserhalb von BenachrichtigungsFehler auftauchen.
+        if not self._passwort.isascii():
+            raise ValueError(
+                "BENACHRICHTIGUNG_SMTP_PASSWORT enthaelt Zeichen ausserhalb von ASCII — "
+                "bitte das App-Passwort neu und ohne Sonderzeichen eintragen"
+            )
 
     @property
     def empfaenger(self) -> str:

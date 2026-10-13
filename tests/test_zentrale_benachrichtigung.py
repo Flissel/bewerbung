@@ -156,3 +156,37 @@ def test_passwort_bleibt_auch_in_traceback_log_und_ausgabe_verborgen(
     )
     for geheimnis in (PASSWORT, kodiert, plain_auth):
         assert geheimnis not in sichtbar
+
+
+def test_passwort_mit_nicht_ascii_zeichen_wird_ohne_den_wert_abgelehnt(tmp_path: Path) -> None:
+    unsichtbar = "\u200b"
+    bereinigt = "geheim-apppasswort"
+
+    with pytest.raises(ValueError, match="BENACHRICHTIGUNG_SMTP_PASSWORT") as fehler:
+        Benachrichtiger(
+            profil_anlegen(tmp_path / "profil"),
+            benutzer="bot@example.org",
+            passwort=f"geheim-app{unsichtbar}passwort",
+        )
+
+    sichtbar = str(fehler.value) + repr(fehler.value)
+    assert "ASCII" in sichtbar
+    assert unsichtbar not in sichtbar
+    assert "u200b" not in sichtbar.lower()
+    assert bereinigt not in sichtbar
+    assert "geheim" not in sichtbar
+
+
+def test_passwort_in_vierergruppen_mit_geschuetztem_leerzeichen_wird_zusammengezogen(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+
+    Benachrichtiger(
+        profil_anlegen(tmp_path / "profil"),
+        benutzer="bot@example.org",
+        passwort="abcd efgh\u00a0ijkl",
+    ).senden("Freigabe", "Text\n")
+
+    (instanz,) = smtp.instanzen
+    assert instanz.login_daten == ("bot@example.org", "abcdefghijkl")
