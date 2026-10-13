@@ -424,9 +424,18 @@ def cmd_zentrale_tick(args) -> int:
 
     try:
         umgebung = Betriebsumgebung.aus_umgebung(os.environ)
-        return schleife(umgebung, einmal=args.einmal)
     except ValueError as fehler:
         # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        # Ab hier lebt das Passwort nur in `umgebung`: Kindprozesse erben
+        # os.environ (render startet LibreOffice mit {**os.environ, ...}).
+        os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+    try:
+        return schleife(umgebung, einmal=args.einmal)
+    except ValueError as fehler:
+        # Benachrichtiger und Basis-URL melden ebenfalls nur Namen, nie Werte.
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return 2
 

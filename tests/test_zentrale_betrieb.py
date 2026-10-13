@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,17 +19,20 @@ from bot_hilfen import (
     betriebsumgebung,
     gesendete_nachrichten,
     neue_bewerbung,
+    pdf_attrappe,
     smtp_attrappe,
     umgebungsvariablen,
+    umschlag,
     werkstatt_attrappe,
 )
 from bewerbung import cli, render
+from bewerbung.control.runtime import TickResult
 from bewerbung.zentrale import betrieb
 from bewerbung.zentrale import werkstatt as werkstatt_modul
 from bewerbung.zentrale.betrieb import baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
-from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
+from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 _FREIGABE_LINK = re.compile(
@@ -143,8 +148,9 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
 
     assert cli.main(["zentrale-tick", "--einmal"]) == 0
 
-    ausgabe = capsys.readouterr().out
-    assert json.loads(ausgabe.strip().splitlines()[-1]) == {
+    erfasst = capsys.readouterr()
+    ausgabe = erfasst.out + erfasst.err
+    assert json.loads(erfasst.out.strip().splitlines()[-1]) == {
         "code": "awaiting_documents_approval",
         "fehlgeschlagen": 0,
         "nachgestellt": 0,
@@ -157,6 +163,7 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
     assert token not in ausgabe
     assert "freigabe/" not in ausgabe
     assert "app-passwort-geheim" not in ausgabe
+    assert "app-passwort-geheim" not in repr(umgebung)
 
 
 def test_ohne_benachrichtigungs_passwort_startet_keine_schleife(
@@ -292,6 +299,169 @@ def test_tick_bericht_zaehlt_fehlende_unterlagen_unter_der_artefaktwurzel(
     assert gesendete_nachrichten(smtp) == []
 
 
+def test_gescheiterte_zustellung_wird_in_einem_spaeteren_tick_mit_neuem_token_nachgestellt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Bruch: tick_und_zustellen ruft die Nachzustellung nicht — nach einem
+    SMTP-Fehler wartet die Bewerbung fuer immer auf eine Freigabe, deren
+    Tokens niemand erreicht."""
+    smtp = smtp_attrappe(monkeypatch)
+    smtp.fehler_beim_login = OSError("Mailserver nicht erreichbar")
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _eingereicht(repository)
+    runtime = baue_runtime(
+        umgebung,
+        repository,
+        verarbeitung=werkstatt_attrappe(repository, umgebung.artefakte, umgebung.profil),
+    )
+    ticks: list[TickResult] = []
+    echter_tick = runtime.tick
+
+    async def mitschneiden(worker_id: str) -> TickResult:
+        ergebnis = await echter_tick(worker_id)
+        ticks.append(ergebnis)
+        return ergebnis
+
+    runtime.tick = mitschneiden  # type: ignore[method-assign]
+    benachrichtiger = umgebung.benachrichtiger()
+
+    def ticken(jetzt: datetime | None) -> betrieb.TickBericht:
+        return asyncio.run(
+            tick_und_zustellen(
+                runtime,
+                repository,
+                benachrichtiger,
+                basis_url=umgebung.basis_url,
+                artifact_root=umgebung.artefakte,
+                jetzt=jetzt,
+            )
+        )
+
+    erster = ticken(None)
+
+    assert (erster.code, erster.zugestellt, erster.nachgestellt, erster.fehlgeschlagen) == (
+        "awaiting_documents_approval",
+        0,
+        0,
+        1,
+    )
+    assert gesendete_nachrichten(smtp) == []
+    smtp.fehler_beim_login = None
+
+    # NACHZUSTELLEN_NACH ist 15 Minuten.
+    zweiter = ticken(datetime.now(timezone.utc) + timedelta(minutes=16))
+
+    assert zweiter == betrieb.TickBericht(
+        code="idle",
+        processed=0,
+        zugestellt=0,
+        nachgestellt=1,
+        fehlgeschlagen=0,
+        unterlage_fehlt=0,
+    )
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == ["erika@example.org"]
+    neue_id, neuer_token = _FREIGABE_LINK.search(_text(nachricht)).groups()
+    alt = umschlag(ticks[0], "approve")
+    assert neue_id != alt.approval_id
+    assert neuer_token != alt.token
+    with pytest.raises(ApprovalError):
+        consume_approval(
+            repository,
+            alt.approval_id,
+            alt.token,
+            ApprovalBinding(
+                alt.application_id,
+                alt.run_id,
+                alt.stage,
+                alt.artifact_version,
+                alt.binding_sha256,
+                alt.decision,
+            ),
+            "approve",
+        )
+    zeile = repository.connection.execute(
+        """
+        SELECT application_id, run_id, stage, artifact_version, binding_sha256,
+               approved_decision
+        FROM approvals WHERE approval_id = ?
+        """,
+        (neue_id,),
+    ).fetchone()
+    befehl = consume_approval(
+        repository, neue_id, neuer_token, ApprovalBinding(*tuple(zeile)), "approve"
+    )
+    assert befehl.command_type == "documents.approve"
+
+
+@pytest.mark.parametrize(
+    ("verzug", "code"),
+    [
+        (betrieb.LEASE_SEKUNDEN - 1, "awaiting_documents_approval"),
+        (betrieb.LEASE_SEKUNDEN + 1, "lease_lost"),
+    ],
+)
+def test_baue_runtime_claimt_mit_der_lease_der_tick_schleife(
+    tmp_path: Path, monkeypatch, verzug: int, code: str
+) -> None:
+    """Verdrahtung: die Runtime aus baue_runtime claimt mit LEASE_SEKUNDEN.
+    Ein Rendern knapp darunter wird veroeffentlicht, eins knapp darueber
+    verliert die Lease."""
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _eingereicht(repository)
+    uhr = [datetime.now(timezone.utc)]
+
+    def langsam(text: str, brief, absender, ausgabe: Path) -> Path:
+        uhr[0] += timedelta(seconds=verzug)
+        return pdf_attrappe(text, brief, absender, ausgabe)
+
+    runtime = baue_runtime(
+        umgebung,
+        repository,
+        verarbeitung=werkstatt_attrappe(
+            repository, umgebung.artefakte, umgebung.profil, pdf_bauen=langsam
+        ),
+        clock=lambda: uhr[0],
+    )
+
+    assert asyncio.run(runtime.tick(betrieb.WORKER_ID)).code == code
+
+
+def test_passwort_verlaesst_die_prozessumgebung_vor_dem_rendern(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Bruch: LibreOffice (render startet es mit {**os.environ, ...}) erbt das
+    Benachrichtigungs-Passwort. Der Benachrichtiger meldet sich trotzdem an."""
+    smtp = smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _eingereicht(repository)
+    repository.connection.close()
+    _umgebung_setzen(monkeypatch, umgebung)
+    beim_rendern: list[str | None] = []
+
+    def rendern(text: str, brief, absender, ausgabe: Path) -> Path:
+        beim_rendern.append(os.environ.get("BENACHRICHTIGUNG_SMTP_PASSWORT"))
+        return pdf_attrappe(text, brief, absender, ausgabe)
+
+    monkeypatch.setattr(
+        betrieb,
+        "werkstatt",
+        lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil, pdf_bauen=rendern),
+    )
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 0
+
+    assert beim_rendern == [None]
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in os.environ
+    (instanz,) = smtp.instanzen
+    assert instanz.login_daten == ("bot@example.org", "app-passwort-geheim")
+    assert len(gesendete_nachrichten(smtp)) == 1
+
+
 def test_schleife_meldet_fehler_nur_mit_typ(tmp_path: Path, monkeypatch) -> None:
     """Bruch: eine Ausnahme mit Token oder Rumpf im Text landet in der
     Ausgabe der Tick-Schleife (Containerlog)."""
@@ -310,6 +480,57 @@ def test_schleife_meldet_fehler_nur_mit_typ(tmp_path: Path, monkeypatch) -> None
     assert "geheimer-token" not in ausgabe.getvalue()
 
 
+class _SchleifeEntgleist(BaseException):
+    """Bricht eine entgleiste Schleife im Test sofort ab; `except Exception`
+    der Schleife faengt sie nicht."""
+
+
+_ARBEIT = betrieb.TickBericht("awaiting_documents_approval", 1, 1, 0, 0, 0)
+_LEERLAUF = betrieb.TickBericht("idle", 0, 0, 0, 0, 0)
+
+
+def _schleife_vorbereiten(
+    monkeypatch, ablauf: list[object], *, sigterm_im_schritt: int | None = None
+) -> tuple[list[object], list[float]]:
+    """Ersetzt Tick, SIGTERM-Registrierung und Schlafen der Schleife.
+
+    ablauf: je Tick ein TickBericht oder eine Ausnahme. SIGTERM kommt im
+    letzten Tick oder, mit sigterm_im_schritt, im n-ten Pausenschritt. Ein
+    Tick zu viel oder mehr als 100 Pausenschritte enden mit
+    _SchleifeEntgleist — eine Regression laesst den Test nie haengen."""
+    handler: dict[int, object] = {}
+    monkeypatch.setattr(
+        betrieb.signal, "signal", lambda nummer, funktion: handler.setdefault(nummer, funktion)
+    )
+    aufrufe: list[object] = []
+    schritte: list[float] = []
+
+    def sigterm() -> None:
+        handler[betrieb.signal.SIGTERM](betrieb.signal.SIGTERM, None)  # type: ignore[operator]
+
+    async def tick(*_werte: object, **_optionen: object) -> object:
+        if len(aufrufe) >= len(ablauf):
+            raise _SchleifeEntgleist("mehr Ticks als vorgesehen")
+        eintrag = ablauf[len(aufrufe)]
+        aufrufe.append(eintrag)
+        if sigterm_im_schritt is None and len(aufrufe) == len(ablauf):
+            sigterm()
+        if isinstance(eintrag, BaseException):
+            raise eintrag
+        return eintrag
+
+    def schlafen(sekunden: float) -> None:
+        schritte.append(sekunden)
+        if len(schritte) == sigterm_im_schritt:
+            sigterm()
+        if len(schritte) > 100:
+            raise _SchleifeEntgleist("die Pause endet nicht")
+
+    monkeypatch.setattr(betrieb, "tick_und_zustellen", tick)
+    monkeypatch.setattr(betrieb, "_schlafen", schlafen)
+    return aufrufe, schritte
+
+
 def test_schleife_tickt_nach_arbeit_sofort_weiter_und_endet_auf_sigterm(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -317,33 +538,54 @@ def test_schleife_tickt_nach_arbeit_sofort_weiter_und_endet_auf_sigterm(
     SIGTERM (docker stop) beendet die Schleife nach dem laufenden Tick mit 0."""
     smtp_attrappe(monkeypatch)
     umgebung = betriebsumgebung(tmp_path)
-    handler: dict[int, object] = {}
-    monkeypatch.setattr(
-        betrieb.signal, "signal", lambda nummer, funktion: handler.setdefault(nummer, funktion)
-    )
-    berichte = [
-        betrieb.TickBericht("awaiting_documents_approval", 1, 1, 0, 0, 0),
-        betrieb.TickBericht("idle", 0, 0, 0, 0, 0),
-    ]
-    aufrufe: list[int] = []
-
-    async def tick(*_werte: object, **_optionen: object) -> betrieb.TickBericht:
-        aufrufe.append(len(aufrufe))
-        if len(aufrufe) == 2:
-            handler[betrieb.signal.SIGTERM](betrieb.signal.SIGTERM, None)  # type: ignore[operator]
-        return berichte[len(aufrufe) - 1]
-
-    monkeypatch.setattr(betrieb, "tick_und_zustellen", tick)
+    aufrufe, schritte = _schleife_vorbereiten(monkeypatch, [_ARBEIT, _LEERLAUF])
     ausgabe = io.StringIO()
 
-    # pause_s=600: eine Pause nach dem ersten Tick liesse den Test haengen.
-    assert betrieb.schleife(umgebung, pause_s=600, ausgabe=ausgabe) == 0
+    assert betrieb.schleife(umgebung, pause_s=30, ausgabe=ausgabe) == 0
 
     assert len(aufrufe) == 2
+    assert schritte == []
     assert [json.loads(z)["code"] for z in ausgabe.getvalue().splitlines()] == [
         "awaiting_documents_approval",
         "idle",
     ]
+
+
+def test_schleife_uebersteht_eine_ausnahme_im_dauerbetrieb(tmp_path: Path, monkeypatch) -> None:
+    """Bruch: eine Ausnahme in einem Tick beendet den Dienst (oder nennt ihren
+    Text); danach wartet die Schleife die Pause ab und tickt weiter."""
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    aufrufe, schritte = _schleife_vorbereiten(
+        monkeypatch, [RuntimeError("/freigabe/abc?t=geheimer-token"), _LEERLAUF]
+    )
+    ausgabe = io.StringIO()
+
+    assert betrieb.schleife(umgebung, pause_s=2.5, ausgabe=ausgabe) == 0
+
+    assert len(aufrufe) == 2
+    zeilen = [json.loads(z) for z in ausgabe.getvalue().splitlines()]
+    assert zeilen[0] == {"art": "RuntimeError", "code": "fehler"}
+    assert zeilen[1]["code"] == "idle"
+    assert schritte == [1.0, 1.0, 0.5]
+    assert "geheimer-token" not in ausgabe.getvalue()
+
+
+def test_sigterm_in_der_pause_endet_nach_dem_laufenden_schritt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Die Pause schlaeft in Schritten von hoechstens einer Sekunde und
+    prueft dazwischen den SIGTERM-Merker; der Handler nimmt keine Sperre."""
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    aufrufe, schritte = _schleife_vorbereiten(
+        monkeypatch, [_LEERLAUF, _LEERLAUF], sigterm_im_schritt=3
+    )
+
+    assert betrieb.schleife(umgebung, pause_s=30, ausgabe=io.StringIO()) == 0
+
+    assert len(aufrufe) == 1
+    assert schritte == [1.0, 1.0, 1.0]
 
 
 def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, capsys) -> None:

@@ -25,7 +25,7 @@ import asyncio
 import json
 import signal
 import sys
-import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,6 +52,7 @@ WORKER_ID = "bewerbung-zentrale-tick"
 # erst nach dem Abschluss des Kommandos und zaehlt nicht gegen die Lease.
 LEASE_SEKUNDEN = 900
 PAUSE_SEKUNDEN = 30.0
+_PAUSENSCHRITT_S = 1.0
 _GESPERRTES_PORTAL = "https://versand-gesperrt.invalid/meilenstein-5"
 
 
@@ -134,9 +135,10 @@ def baue_runtime(
     clock: Callable[[], datetime] | None = None,
 ) -> ControlRuntime:
     gesperrt = GesperrterVersand()
+    port = verarbeitung if verarbeitung is not None else werkstatt(umgebung, repository)
     return ControlRuntime(
         repository=repository,
-        processing_service=verarbeitung or werkstatt(umgebung, repository),  # type: ignore[arg-type]
+        processing_service=port,  # type: ignore[arg-type]
         portal_port=gesperrt,
         send_port=gesperrt,
         clock=clock or (lambda: datetime.now(timezone.utc)),
@@ -217,6 +219,35 @@ async def tick_und_zustellen(
     )
 
 
+class _Halt:
+    """SIGTERM-Merker (docker stop). Der Handler setzt nur ein Attribut: Er
+    laeuft im Hauptthread zwischen zwei Bytecodes, auch mitten in der
+    Buchfuehrung von threading.Event.wait — Event.set() naehme dort eine
+    Sperre, die der Hauptthread gerade haelt, und verklemmte sich mit sich
+    selbst."""
+
+    def __init__(self) -> None:
+        self.gesetzt = False
+
+    def setzen(self, _nummer: int, _rahmen: object) -> None:
+        self.gesetzt = True
+
+
+def _schlafen(sekunden: float) -> None:
+    time.sleep(sekunden)
+
+
+def _pausieren(halt: _Halt, pause_s: float) -> None:
+    """Wartet pause_s in Schritten von hoechstens _PAUSENSCHRITT_S und endet
+    nach SIGTERM spaetestens mit dem laufenden Schritt (time.sleep schlaeft
+    nach dem Handler weiter, PEP 475)."""
+    rest = pause_s
+    while rest > 0 and not halt.gesetzt:
+        schritt = min(_PAUSENSCHRITT_S, rest)
+        _schlafen(schritt)
+        rest -= schritt
+
+
 def schleife(
     umgebung: Betriebsumgebung,
     *,
@@ -230,9 +261,9 @@ def schleife(
     repository = ZentraleRepository.open(umgebung.datenbank)
     try:
         runtime = baue_runtime(umgebung, repository)
-        halt = threading.Event()
+        halt = _Halt()
         if not einmal:
-            signal.signal(signal.SIGTERM, lambda _nummer, _rahmen: halt.set())
+            signal.signal(signal.SIGTERM, halt.setzen)
         while True:
             bericht: TickBericht | None
             try:
@@ -252,11 +283,11 @@ def schleife(
             ziel.flush()
             if einmal:
                 return 0 if bericht is not None else 1
-            if halt.is_set():
+            if halt.gesetzt:
                 return 0
             if bericht is None or bericht.processed == 0:
-                halt.wait(pause_s)
-                if halt.is_set():
+                _pausieren(halt, pause_s)
+                if halt.gesetzt:
                     return 0
     finally:
         repository.connection.close()

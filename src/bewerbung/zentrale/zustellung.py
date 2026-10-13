@@ -418,7 +418,8 @@ def zustellen_mit_bilanz(
         ereignis, angaben = _paket_zustellen(
             repository, paket, benachrichtiger, basis_url=basis, artifact_root=artifact_root
         )
-        anzahl[ereignis] += 1
+        if ereignis in anzahl:  # ein kuenftiger Ausgang zaehlt nicht, bricht aber nichts ab
+            anzahl[ereignis] += 1
         _festhalten(repository, paket, ereignis, angaben)
     return Zustellbilanz(
         zugestellt=anzahl[ZUGESTELLT],

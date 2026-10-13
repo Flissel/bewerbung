@@ -34,11 +34,13 @@ from bewerbung.zentrale.zustellung import (
     FEHLGESCHLAGEN,
     UNTERLAGE_FEHLT,
     ZUGESTELLT,
+    Zustellbilanz,
     basis_url_pruefen,
     nachricht,
     nachzustellende_freigaben,
     pakete,
     zustellen,
+    zustellen_mit_bilanz,
 )
 
 BASIS = "https://zentrale.example.test:8444"
@@ -198,10 +200,14 @@ def _letzter_fehlschlag(repository: ZentraleRepository, application_id: str) -> 
     )
 
 
-def _zweite_bewerbung(repository: ZentraleRepository, tmp_path: Path):
-    zweite = neue_bewerbung(
-        repository, url="https://jobs.example.test/stelle/2", firma="Zweite AG"
-    )
+def _zweite_bewerbung(
+    repository: ZentraleRepository,
+    tmp_path: Path,
+    *,
+    url: str = "https://jobs.example.test/stelle/2",
+    firma: str = "Zweite AG",
+):
+    zweite = neue_bewerbung(repository, url=url, firma=firma)
     quittung = entwurf_einreichen(
         repository,
         zweite,
@@ -332,6 +338,67 @@ def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
     assert "Zweite AG" in gesendet["Subject"]
     assert _ereignisse(repository, erste) == [UNTERLAGE_FEHLT]
     assert _ereignisse(repository, zweite) == [ZUGESTELLT]
+
+
+def test_bilanz_zaehlt_jeden_ausgang_eines_aufrufs(tmp_path: Path, monkeypatch) -> None:
+    """Die Tick-Ausgabe macht haengende Zustellungen sichtbar: je Paket genau
+    ein Ausgang, alle drei in einem Aufruf."""
+    smtp, repository, erste, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    zweite, zweites = _zweite_bewerbung(repository, tmp_path)
+    dritte, drittes = _zweite_bewerbung(
+        repository, tmp_path, url="https://jobs.example.test/stelle/3", firma="Dritte KG"
+    )
+    verfaelscht, _hash = repository.document_artifact(erste, "anschreiben-pdf", 1)
+    Path(verfaelscht).write_bytes(b"%PDF-1.4 verfaelscht")
+    fehlt, _hash = repository.document_artifact(zweite, "anschreiben-pdf", 1)
+    Path(fehlt).unlink()
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        (*ergebnis.approvals, *zweites.approvals, *drittes.approvals),
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+    )
+
+    assert bilanz == Zustellbilanz(zugestellt=1, fehlgeschlagen=1, unterlage_fehlt=1)
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    assert "Dritte KG" in gesendet["Subject"]
+    assert _ereignisse(repository, erste) == [UNTERLAGE_FEHLT]
+    assert _ereignisse(repository, zweite) == [FEHLGESCHLAGEN]
+    assert _ereignisse(repository, dritte) == [ZUGESTELLT]
+
+
+def test_bilanz_uebergeht_einen_unbekannten_ausgang(tmp_path: Path, monkeypatch) -> None:
+    """Ein kuenftiger Ausgang ohne eigenen Zaehler bricht die Zustellung der
+    uebrigen Pakete nicht mit KeyError ab."""
+    smtp, repository, _erste, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    _zweite, zweites = _zweite_bewerbung(repository, tmp_path)
+    from bewerbung.zentrale import zustellung
+
+    echt = zustellung._paket_zustellen
+    ausgaenge: list[str] = []
+
+    def mal_unbekannt(repository_, paket, *werte, **optionen):
+        if not ausgaenge:
+            ausgaenge.append("benachrichtigung.kuenftig")
+            return "benachrichtigung.kuenftig", {"grund": "neu"}
+        ausgaenge.append(ZUGESTELLT)
+        return echt(repository_, paket, *werte, **optionen)
+
+    monkeypatch.setattr(zustellung, "_paket_zustellen", mal_unbekannt)
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        (*ergebnis.approvals, *zweites.approvals),
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+    )
+
+    assert ausgaenge == ["benachrichtigung.kuenftig", ZUGESTELLT]
+    assert bilanz == Zustellbilanz(zugestellt=1, fehlgeschlagen=0, unterlage_fehlt=0)
+    assert len(gesendete_nachrichten(smtp)) == 1
 
 
 def test_absturz_zwischen_tick_und_mail_wird_erst_nach_der_schonfrist_nachgestellt(
