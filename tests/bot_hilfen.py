@@ -209,3 +209,48 @@ def bis_zur_unterlagenfreigabe(
 
 def umschlag(ergebnis: TickResult, decision: str) -> ApprovalEnvelope:
     return next(e for e in ergebnis.approvals if e.decision == decision)
+
+
+# --- Benachrichtigung (Task 11) ---------------------------------------------------
+
+
+class FakeSMTP:
+    """Attrappe fuer smtplib.SMTP_SSL — kein Netz, nichts verlaesst den Test."""
+
+    instanzen: list["FakeSMTP"] = []
+    fehler_beim_login: BaseException | None = None
+
+    def __init__(
+        self, host: str, port: int, timeout: float | None = None, context: object = None
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.context = context
+        self.login_daten: tuple[str, str] | None = None
+        self.gesendet: list[tuple[object, str | None, list[str]]] = []
+        FakeSMTP.instanzen.append(self)
+
+    def login(self, benutzer: str, passwort: str) -> None:
+        if FakeSMTP.fehler_beim_login is not None:
+            raise FakeSMTP.fehler_beim_login
+        self.login_daten = (benutzer, passwort)
+
+    def send_message(self, nachricht, from_addr=None, to_addrs=None) -> None:
+        self.gesendet.append((nachricht, from_addr, list(to_addrs or [])))
+
+    def quit(self) -> None:
+        return None
+
+
+def smtp_attrappe(monkeypatch) -> type[FakeSMTP]:
+    from bewerbung.zentrale import benachrichtigung
+
+    FakeSMTP.instanzen = []
+    FakeSMTP.fehler_beim_login = None
+    monkeypatch.setattr(benachrichtigung.smtplib, "SMTP_SSL", FakeSMTP)
+    return FakeSMTP
+
+
+def gesendete_nachrichten(smtp: type[FakeSMTP]) -> list[tuple[object, str | None, list[str]]]:
+    return [eintrag for instanz in smtp.instanzen for eintrag in instanz.gesendet]

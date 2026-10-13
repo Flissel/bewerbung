@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import base64
+import logging
+import smtplib
+import ssl
+import traceback
+from email.message import EmailMessage
+from pathlib import Path
+
+import pytest
+
+from bot_hilfen import PROFIL_YAML, gesendete_nachrichten, profil_anlegen, smtp_attrappe
+from bewerbung.zentrale.benachrichtigung import (
+    Anhang,
+    Benachrichtiger,
+    BenachrichtigungsFehler,
+    EmpfaengerGesperrt,
+)
+
+PASSWORT = "app-passwort-geheim"
+
+
+def _benachrichtiger(tmp_path: Path) -> Benachrichtiger:
+    return Benachrichtiger(
+        profil_anlegen(tmp_path / "profil"), benutzer="bot@example.org", passwort=PASSWORT
+    )
+
+
+def test_mail_geht_nur_an_die_eigene_adresse_ueber_implizites_tls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+
+    _benachrichtiger(tmp_path).senden(
+        "Freigabe Unterlagen: Beispiel GmbH",
+        "Grüße\n",
+        (Anhang("Anschreiben.pdf", b"%PDF-1.4 x"),),
+    )
+
+    (instanz,) = smtp.instanzen
+    assert (instanz.host, instanz.port) == ("smtp.gmail.com", 465)
+    assert isinstance(instanz.context, ssl.SSLContext)
+    assert instanz.login_daten == ("bot@example.org", PASSWORT)
+    ((nachricht, von, an),) = instanz.gesendet
+    assert (von, an) == ("bot@example.org", ["erika@example.org"])
+    assert nachricht["To"] == "erika@example.org"
+    assert nachricht.get_body(preferencelist=("plain",)).get_content() == "Grüße\n"
+    anhang = next(nachricht.iter_attachments())
+    assert (anhang.get_filename(), anhang.get_content()) == ("Anschreiben.pdf", b"%PDF-1.4 x")
+
+
+def test_kopfzeilen_injektion_im_betreff_erzeugt_keinen_weiteren_empfaenger(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+
+    _benachrichtiger(tmp_path).senden("Freigabe\r\nBcc: fremd@example.org", "Text\n")
+
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == ["erika@example.org"]
+    assert nachricht.get_all("Bcc") is None
+    assert nachricht["Subject"] == "Freigabe Bcc: fremd@example.org"
+
+
+def test_fremder_empfaenger_wird_vor_dem_verbindungsaufbau_verweigert(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    benachrichtiger = _benachrichtiger(tmp_path)
+
+    def mit_kopie(betreff, text, anhaenge=()):
+        nachricht = EmailMessage()
+        nachricht["From"] = "bot@example.org"
+        nachricht["To"] = "erika@example.org"
+        nachricht["Cc"] = "fremd@example.org"
+        nachricht["Subject"] = betreff
+        nachricht.set_content(text)
+        return nachricht
+
+    monkeypatch.setattr(benachrichtiger, "nachricht_bauen", mit_kopie)
+
+    with pytest.raises(EmpfaengerGesperrt):
+        benachrichtiger.senden("Freigabe", "Text\n")
+    assert smtp.instanzen == []
+
+
+def test_passwort_erscheint_in_keinem_fehlertext(tmp_path: Path, monkeypatch) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    kodiert = base64.b64encode(PASSWORT.encode("utf-8"))
+    smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(
+        535, b"5.7.8 rejected " + PASSWORT.encode("utf-8") + b" " + kodiert
+    )
+    benachrichtiger = _benachrichtiger(tmp_path)
+
+    with pytest.raises(BenachrichtigungsFehler) as fehler:
+        benachrichtiger.senden("Freigabe", "Text\n")
+
+    meldung = str(fehler.value)
+    assert "535" in meldung
+    assert PASSWORT not in meldung
+    assert kodiert.decode("ascii") not in meldung
+    assert PASSWORT not in repr(benachrichtiger)
+
+
+def test_profil_ohne_einzelne_adresse_wird_abgelehnt(tmp_path: Path) -> None:
+    verzeichnis = tmp_path / "profil"
+    verzeichnis.mkdir()
+    (verzeichnis / "master.yaml").write_text(
+        PROFIL_YAML.replace("erika@example.org", "erika@example.org, fremd@example.org"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="kontakt.email"):
+        Benachrichtiger(verzeichnis / "master.yaml", benutzer="bot@example.org", passwort=PASSWORT)
+    with pytest.raises(ValueError, match="BENACHRICHTIGUNG_SMTP_PASSWORT"):
+        Benachrichtiger(profil_anlegen(tmp_path / "gut"), benutzer="bot@example.org", passwort=" ")
+
+
+@pytest.mark.parametrize(
+    "ausloeser",
+    [
+        smtplib.SMTPAuthenticationError(535, ("rejected " + PASSWORT).encode("utf-8")),
+        smtplib.SMTPResponseException(554, ("denied " + PASSWORT).encode("utf-8")),
+        smtplib.SMTPServerDisconnected(f"connection lost after {PASSWORT}"),
+        ssl.SSLError(1, f"[SSL] {PASSWORT}"),
+        TimeoutError(PASSWORT),
+        OSError(101, f"unreachable {PASSWORT}"),
+    ],
+    ids=["anmeldung", "antwort", "getrennt", "tls", "zeitlimit", "netz"],
+)
+def test_passwort_bleibt_auch_in_traceback_log_und_ausgabe_verborgen(
+    tmp_path: Path, monkeypatch, caplog, capsys, ausloeser: BaseException
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    smtp.fehler_beim_login = ausloeser
+    benachrichtiger = _benachrichtiger(tmp_path)
+    kodiert = base64.b64encode(PASSWORT.encode("utf-8")).decode("ascii")
+    plain_auth = base64.b64encode(f"\0bot@example.org\0{PASSWORT}".encode("utf-8")).decode("ascii")
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(BenachrichtigungsFehler) as fehler:
+            benachrichtiger.senden("Freigabe", "Text\n")
+
+    ausgabe = capsys.readouterr()
+    sichtbar = "\n".join(
+        [
+            str(fehler.value),
+            repr(fehler.value),
+            "".join(traceback.format_exception(fehler.value)),
+            caplog.text,
+            ausgabe.out,
+            ausgabe.err,
+            repr(benachrichtiger),
+        ]
+    )
+    for geheimnis in (PASSWORT, kodiert, plain_auth):
+        assert geheimnis not in sichtbar
