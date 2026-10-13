@@ -269,6 +269,7 @@ def betriebsumgebung(tmp_path: Path):
         basis_url="https://zentrale.example.test:8444",
         smtp_benutzer="bot@example.org",
         smtp_passwort="app-passwort-geheim",
+        herzschlag=tmp_path / "herzschlag",
     )
 
 
@@ -280,6 +281,7 @@ def umgebungsvariablen(umgebung) -> dict[str, str]:
         "BEWERBUNG_BASIS_URL": umgebung.basis_url,
         "BENACHRICHTIGUNG_SMTP_USER": umgebung.smtp_benutzer,
         "BENACHRICHTIGUNG_SMTP_PASSWORT": umgebung.smtp_passwort,
+        "BEWERBUNG_HERZSCHLAG": str(umgebung.herzschlag),
     }
 
 

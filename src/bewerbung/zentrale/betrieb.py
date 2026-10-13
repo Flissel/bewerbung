@@ -17,6 +17,8 @@ Variablennamen, nie Werte.
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt) — nie Tokens,
 Links oder Mailrumpf. Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
+Danach schreibt die Schleife den Herzschlag fuer den Healthcheck
+(herzschlag.py: Zeitpunkt und Fehler in Folge).
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from typing import TextIO
 from bewerbung import fakten
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime
+from bewerbung.zentrale import herzschlag as _herzschlag
 from bewerbung.zentrale import zustellung
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -64,6 +67,7 @@ class Betriebsumgebung:
     basis_url: str
     smtp_benutzer: str
     smtp_passwort: str = field(repr=False)
+    herzschlag: Path = _herzschlag.PFAD
 
     @classmethod
     def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
@@ -81,6 +85,7 @@ class Betriebsumgebung:
             basis_url=zustellung.basis_url_pruefen(wert("BEWERBUNG_BASIS_URL")),
             smtp_benutzer=wert("BENACHRICHTIGUNG_SMTP_USER"),
             smtp_passwort=wert("BENACHRICHTIGUNG_SMTP_PASSWORT"),
+            herzschlag=_herzschlag.pfad_aus(environ),
         )
 
     def benachrichtiger(self) -> Benachrichtiger:
@@ -264,6 +269,7 @@ def schleife(
         halt = _Halt()
         if not einmal:
             signal.signal(signal.SIGTERM, halt.setzen)
+        fehler_in_folge = 0
         while True:
             bericht: TickBericht | None
             try:
@@ -277,10 +283,14 @@ def schleife(
                     )
                 )
                 ziel.write(bericht.als_json() + "\n")
+                fehler_in_folge = 0
             except Exception as fehler:  # noqa: BLE001 - die Schleife meldet nur die Art
                 bericht = None
+                fehler_in_folge += 1
                 ziel.write(json.dumps({"code": "fehler", "art": type(fehler).__name__}) + "\n")
             ziel.flush()
+            # Healthcheck von zentrale-tick (herzschlag.py): nach jedem Tick.
+            _herzschlag.schreiben(umgebung.herzschlag, fehler_in_folge=fehler_in_folge)
             if einmal:
                 return 0 if bericht is not None else 1
             if halt.gesetzt:

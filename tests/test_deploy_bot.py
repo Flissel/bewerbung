@@ -344,3 +344,21 @@ def test_pull_skript_ist_reines_ascii() -> None:
     # Windows PowerShell 5.1 liest eine Datei ohne BOM als ANSI; darum nur ASCII.
     holen = (BOT / "sicherung_holen.ps1").read_bytes()
     assert all(byte < 128 for byte in holen)
+
+
+def test_tick_meldet_seine_gesundheit_ueber_den_herzschlag() -> None:
+    """M3: Ohne Healthcheck bleibt ein haengender oder dauernd scheiternder
+    Tick unsichtbar; die Schleife schreibt dazu nach jedem Tick einen
+    Herzschlag unter /tmp (zentrale/herzschlag.py)."""
+    tick = _compose()["services"]["zentrale-tick"]
+    pruefung = tick["healthcheck"]
+
+    assert pruefung["test"] == ["CMD", "python", "-m", "bewerbung.zentrale.herzschlag"]
+    assert pruefung["retries"] >= 1
+    for schluessel in ("interval", "timeout", "start_period"):
+        assert re.fullmatch(r"\d+s", pruefung[schluessel]), schluessel
+    # Der erste Herzschlag kommt nach dem ersten Tick - mit LibreOffice-Erststart
+    # (render.LIBREOFFICE_TIMEOUT_S = 180 s) und Zustellung.
+    assert int(pruefung["start_period"][:-1]) >= 240
+    # Schleife und Pruefung nutzen denselben Standardpfad unter /tmp (tmpfs).
+    assert "BEWERBUNG_HERZSCHLAG" not in tick["environment"]

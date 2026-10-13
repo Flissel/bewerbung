@@ -628,3 +628,132 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
     review = json.loads(Path(pfad).read_text(encoding="utf-8"))["review"]
     assert review["verdict"] == "blocked"
     assert any("12" in claim for claim in review["unsupported_claims"])
+
+
+# --- M3 (finale Fix-Runde): Herzschlag fuer den Healthcheck von zentrale-tick --------
+
+
+def test_schleife_schreibt_nach_jedem_tick_einen_herzschlag_mit_fehlern_in_folge(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Bruch: ein haengender oder dauernd scheiternder Tick bleibt unsichtbar —
+    der Container laeuft, Compose meldet nichts."""
+    from bewerbung.zentrale import herzschlag
+
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    geschrieben: list[int] = []
+    echt = herzschlag.schreiben
+
+    def mitschreiben(pfad: Path, *, fehler_in_folge: int, jetzt: float | None = None) -> None:
+        geschrieben.append(fehler_in_folge)
+        echt(pfad, fehler_in_folge=fehler_in_folge, jetzt=jetzt)
+
+    monkeypatch.setattr(herzschlag, "schreiben", mitschreiben)
+    aufrufe, _schritte = _schleife_vorbereiten(
+        monkeypatch,
+        [RuntimeError("/freigabe/abc?t=geheimer-token"), RuntimeError("x"), _ARBEIT, _LEERLAUF],
+    )
+    ausgabe = io.StringIO()
+
+    assert betrieb.schleife(umgebung, pause_s=1, ausgabe=ausgabe) == 0
+
+    assert len(aufrufe) == 4
+    assert geschrieben == [1, 2, 0, 0]
+    inhalt = json.loads(umgebung.herzschlag.read_text(encoding="utf-8"))
+    assert set(inhalt) == {"fehler_in_folge", "zeit"}
+    assert inhalt["fehler_in_folge"] == 0
+    assert herzschlag.gesund(umgebung.herzschlag)
+    # Die Tick-Ausgabe bleibt, wie sie war.
+    assert [json.loads(z) for z in ausgabe.getvalue().splitlines()] == [
+        {"art": "RuntimeError", "code": "fehler"},
+        {"art": "RuntimeError", "code": "fehler"},
+        json.loads(_ARBEIT.als_json()),
+        json.loads(_LEERLAUF.als_json()),
+    ]
+    assert "geheimer-token" not in umgebung.herzschlag.read_text(encoding="utf-8")
+
+
+def test_dauernd_scheiternde_ticks_machen_den_herzschlag_ungesund(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bewerbung.zentrale import herzschlag
+
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    _schleife_vorbereiten(
+        monkeypatch, [RuntimeError("kaputt")] * herzschlag.MAX_FEHLER_IN_FOLGE
+    )
+
+    assert betrieb.schleife(umgebung, pause_s=1, ausgabe=io.StringIO()) == 0
+
+    inhalt = json.loads(umgebung.herzschlag.read_text(encoding="utf-8"))
+    assert inhalt["fehler_in_folge"] == herzschlag.MAX_FEHLER_IN_FOLGE
+    assert not herzschlag.gesund(umgebung.herzschlag)
+
+
+def test_tick_cli_einmal_schreibt_den_herzschlag_an_den_konfigurierten_ort(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bewerbung.zentrale import herzschlag
+
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    _umgebung_setzen(monkeypatch, umgebung)
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 0
+
+    assert herzschlag.gesund(umgebung.herzschlag)
+    assert herzschlag.pfad_aus(os.environ) == umgebung.herzschlag
+
+
+def test_herzschlag_alter_fehlerzahl_und_kaputte_dateien() -> None:
+    import tempfile
+
+    from bewerbung.zentrale import herzschlag
+
+    with tempfile.TemporaryDirectory() as ordner:
+        pfad = Path(ordner) / "herzschlag"
+        assert not herzschlag.gesund(pfad)  # noch kein Tick
+
+        herzschlag.schreiben(pfad, fehler_in_folge=0, jetzt=1_000.0)
+        assert herzschlag.gesund(pfad, jetzt=1_000.0 + herzschlag.HOECHSTALTER_S - 1)
+        assert not herzschlag.gesund(pfad, jetzt=1_000.0 + herzschlag.HOECHSTALTER_S)
+
+        herzschlag.schreiben(
+            pfad, fehler_in_folge=herzschlag.MAX_FEHLER_IN_FOLGE - 1, jetzt=1_000.0
+        )
+        assert herzschlag.gesund(pfad, jetzt=1_001.0)
+        herzschlag.schreiben(pfad, fehler_in_folge=herzschlag.MAX_FEHLER_IN_FOLGE, jetzt=1_000.0)
+        assert not herzschlag.gesund(pfad, jetzt=1_001.0)
+        assert sorted(p.name for p in Path(ordner).iterdir()) == ["herzschlag"]
+
+        for kaputt in ("", "{", "[]", '{"zeit": "gestern", "fehler_in_folge": 0}', '{"zeit": 1}'):
+            pfad.write_text(kaputt, encoding="utf-8")
+            assert not herzschlag.gesund(pfad, jetzt=1_001.0), kaputt
+
+        # Ein Schreibfehler haelt die Schleife nicht an.
+        herzschlag.schreiben(Path(ordner) / "fehlt" / "herzschlag", fehler_in_folge=0)
+
+
+def test_healthcheck_kommando_liest_den_pfad_aus_der_umgebung(tmp_path: Path, monkeypatch) -> None:
+    from bewerbung.zentrale import herzschlag
+
+    pfad = tmp_path / "herzschlag"
+    monkeypatch.setenv("BEWERBUNG_HERZSCHLAG", str(pfad))
+    assert herzschlag.main() == 1
+
+    herzschlag.schreiben(pfad, fehler_in_folge=0)
+
+    assert herzschlag.main() == 0
+    monkeypatch.delenv("BEWERBUNG_HERZSCHLAG")
+    assert herzschlag.pfad_aus(os.environ) == Path("/tmp/bewerbung-zentrale-tick.herzschlag")
+
+
+def test_herzschlag_grenze_deckt_pause_und_libreoffice() -> None:
+    from bewerbung.zentrale import herzschlag
+
+    # ~3 x Pause + LibreOffice-Zeitlimit; ein langsamer Tick ist kein Haenger.
+    assert herzschlag.HOECHSTALTER_S >= 3 * betrieb.PAUSE_SEKUNDEN + render.LIBREOFFICE_TIMEOUT_S
+    # ... und weit unter der Lease: ein haengender Tick faellt vor ihrem Ende auf.
+    assert herzschlag.HOECHSTALTER_S < betrieb.LEASE_SEKUNDEN

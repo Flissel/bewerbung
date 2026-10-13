@@ -166,6 +166,17 @@ services:
     # mitten in die Umwandlung, und das Kommando wartete auf das Ende der
     # Lease (900 s).
     stop_grace_period: 240s
+    # Nach jedem Tick schreibt die Schleife einen Herzschlag nach /tmp
+    # (zentrale/herzschlag.py). Ungesund, wenn er aelter als 300 s ist
+    # (3 x Pause + LibreOffice-Zeitlimit + SMTP) oder 5 Ticks in Folge
+    # scheiterten. start_period: der erste Herzschlag kommt erst nach dem
+    # ersten Tick, womoeglich mit LibreOffice-Erststart.
+    healthcheck:
+      test: ["CMD", "python", "-m", "bewerbung.zentrale.herzschlag"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
 
 volumes:
   zentrale-daten:
