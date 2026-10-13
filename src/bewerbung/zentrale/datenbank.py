@@ -2670,19 +2670,7 @@ class ZentraleRepository:
                 raise ControlPreconditionError(
                     "processing start application is not new"
                 )
-            pending = self.connection.execute(
-                """
-                SELECT 1
-                FROM commands
-                WHERE application_id = ?
-                  AND run_id = ?
-                  AND command_type = 'processing.start'
-                  AND consumed_at IS NULL
-                LIMIT 1
-                """,
-                (application_id, application["run_id"]),
-            ).fetchone()
-            if pending is not None:
+            if self._start_ansteht(application_id, application["run_id"]):
                 raise ControlPreconditionError(
                     "processing start command is already pending"
                 )
@@ -2698,6 +2686,25 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
+
+    def _start_ansteht(self, application_id: str, run_id: str) -> bool:
+        """Whether an unconsumed processing.start command exists for the run —
+        the one definition of "a start is pending"."""
+        return (
+            self.connection.execute(
+                """
+                SELECT 1
+                FROM commands
+                WHERE application_id = ?
+                  AND run_id = ?
+                  AND command_type = 'processing.start'
+                  AND consumed_at IS NULL
+                LIMIT 1
+                """,
+                (application_id, run_id),
+            ).fetchone()
+            is not None
+        )
 
     def list_pending_commands(self) -> list[CommandRecord]:
         rows = self.connection.execute(

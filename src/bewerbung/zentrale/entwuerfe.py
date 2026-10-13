@@ -18,12 +18,17 @@ Was die Vorpruefung abdeckt:
     Behauptungen (Hausnummer und PLZ waeren sonst unbelegte Zahlen).
   - Verbotene Formulierungen zusaetzlich ueber den Adressblock (Empfaenger und
     Datum): sie stehen im Brief, und der Brief geht so raus.
+  - Wortgrenze: Die Werkstatt (Task 10) blockiert Briefe ueber MAX_WOERTER
+    Woerter, gezaehlt auf dem ganzen `brieftext()`. Die Annahme weist sie vorher
+    ab ("anschreiben_zu_lang: n Woerter > 450"), damit `blockiert` echten
+    Fehlern vorbehalten bleibt und der Einreicher kuerzen kann.
 
 Ein durchgefallener Entwurf aendert keinen Zustand: Der Einreicher bekommt den
 Befund (`EntwurfQuittung.meldungen`) und darf neu einreichen. Jede Ablehnung —
 Zeichen, Briefdaten, Faktencheck, verbotene Formulierung — zaehlt. Nach drei
 Ablehnungen fuer dieselbe Fassung geht eine Frage an den Nutzer, weitere
-Entwuerfe werden nicht mehr geprueft.
+Entwuerfe werden nicht mehr geprueft. Eine Annahme setzt diesen Zaehler nicht
+zurueck; er gilt je Fassung (`basis_version`).
 """
 
 from __future__ import annotations
@@ -49,6 +54,9 @@ FRAGE_AN_NUTZER = "entwurf.frage_an_nutzer"
 MAX_ABLEHNUNGEN = 3
 # DraftBundleV1.cover_letter fasst 20 000 Zeichen; der Briefkopf kommt dazu.
 MAX_ZEICHEN = 15_000
+# Obergrenze fuer den ganzen Brief (`Entwurf.brieftext()`, an Leerraum getrennt).
+# Die Werkstatt importiert sie von hier.
+MAX_WOERTER = 450
 Grund = Literal["angenommen", "pruefung_nicht_bestanden", "frage_an_nutzer"]
 _ANNEHMEND = (ApplicationStatus.NEU, ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE)
 
@@ -93,9 +101,16 @@ class EntwurfQuittung:
     befund: Befund | None = None
     command_id: str | None = None
     # Was der Einreicher beheben muss, als deutsche Zeilen: die Befundzeilen
-    # (unbelegt, verbotene Formulierung) oder die Meldung der Zeichen-/
-    # Briefdatenpruefung. Leer bei Annahme und bei der Frage an den Nutzer.
+    # (unbelegt, verbotene Formulierung), die Meldung der Zeichen-/
+    # Briefdatenpruefung oder "anschreiben_zu_lang: n Woerter > 450". Leer bei
+    # Annahme und bei der Frage an den Nutzer.
     meldungen: tuple[str, ...] = ()
+    # True, wenn der angenommene Entwurf von einem eingereihten `processing.start`
+    # verarbeitet wird (Bewerbung in `neu`) — gleich ob dieser Aufruf es eingereiht
+    # hat (command_id gesetzt) oder schon eines ansteht (Ersatz-Entwurf,
+    # command_id None). False bei Ablehnung und in `wartet_auf_unterlagenfreigabe`:
+    # dort liegt der Entwurf bereit, bis der Nutzer "Ueberarbeiten" waehlt.
+    verarbeitung_eingereiht: bool = False
 
 
 def entwurf_sha256(anschreiben: str, brief: Brief) -> str:
@@ -112,7 +127,9 @@ def entwurf_sha256(anschreiben: str, brief: Brief) -> str:
 
 def _ereignisse(
     repository: ZentraleRepository, application_id: str, event_type: str
-) -> list[dict[str, object]]:
+) -> list[dict[str, object] | None]:
+    """Nutzlasten der Ereignisse, neueste zuerst. Eine unlesbare Zeile bleibt als
+    None an ihrer Stelle, damit der Aufrufer sie nicht ueberspringt."""
     zeilen = repository.connection.execute(
         """
         SELECT payload_json FROM events
@@ -121,14 +138,13 @@ def _ereignisse(
         """,
         (application_id, event_type),
     ).fetchall()
-    gelesen: list[dict[str, object]] = []
+    gelesen: list[dict[str, object] | None] = []
     for zeile in zeilen:
         try:
             nutzlast = json.loads(zeile["payload_json"])
         except ValueError:
-            continue
-        if isinstance(nutzlast, dict):
-            gelesen.append(nutzlast)
+            nutzlast = None
+        gelesen.append(nutzlast if isinstance(nutzlast, dict) else None)
     return gelesen
 
 
@@ -197,7 +213,10 @@ def entwurf_einreichen(
     fakten.zahl_kontexte, fakten.verbotene_formulierungen — dasselbe
     Profilverzeichnis). zahl_kontexte ist Pflicht und darf nicht None sein:
     sonst prueften Zahlen nur noch gegen den Korpus ("20 Jahre" waere mit
-    "20 Spaces" belegt)."""
+    "20 Spaces" belegt).
+
+    Jede Ablehnung zaehlt je Fassung (basis_version) gegen MAX_ABLEHNUNGEN; eine
+    Annahme setzt diesen Zaehler nicht zurueck."""
     if not isinstance(anschreiben, str) or not anschreiben.strip():
         raise ValueError("Anschreiben ist leer")
     if len(anschreiben) > MAX_ZEICHEN:
@@ -232,7 +251,7 @@ def entwurf_einreichen(
         ablehnungen = sum(
             1
             for nutzlast in _ereignisse(repository, application_id, ABGELEHNT)
-            if nutzlast.get("basis_version") == basis
+            if nutzlast is not None and nutzlast.get("basis_version") == basis
         )
         if ablehnungen >= MAX_ABLEHNUNGEN:
             verbindung.commit()
@@ -273,7 +292,11 @@ def entwurf_einreichen(
         )
         if im_adressblock:
             befund = replace(befund, verboten=(*befund.verboten, *im_adressblock))
-        if not befund.ok:
+        zeilen = befund.zeilen()
+        woerter = len(Entwurf(application_id, basis, text, geprueft, kennung).brieftext().split())
+        if woerter > MAX_WOERTER:
+            zeilen = (*zeilen, f"anschreiben_zu_lang: {woerter} Woerter > {MAX_WOERTER}")
+        if zeilen:
             quittung = _lehne_ab(
                 repository,
                 application_id,
@@ -282,7 +305,7 @@ def entwurf_einreichen(
                 basis=basis,
                 bisherige=ablehnungen,
                 kennung=kennung,
-                zeilen=befund.zeilen(),
+                zeilen=zeilen,
                 befund=befund,
                 jetzt=jetzt,
             )
@@ -308,21 +331,19 @@ def entwurf_einreichen(
             # Transaktion und wirft, wenn schon ein Start ansteht. Entwurf und
             # Kommando muessen gemeinsam oder gar nicht entstehen, und ein zweiter
             # Entwurf vor dem Start ersetzt nur den ersten.
-            offen = verbindung.execute(
-                """
-                SELECT 1 FROM commands
-                WHERE application_id = ? AND run_id = ?
-                  AND command_type = 'processing.start' AND consumed_at IS NULL
-                LIMIT 1
-                """,
-                (application_id, run_id),
-            ).fetchone()
-            if offen is None:
+            if not repository._start_ansteht(application_id, run_id):
                 command_id = repository._enqueue_command(
                     application_id, run_id, "processing.start", {}, actor
                 ).command_id
         verbindung.commit()
-        return EntwurfQuittung(True, "angenommen", kennung, befund, command_id)
+        return EntwurfQuittung(
+            True,
+            "angenommen",
+            kennung,
+            befund,
+            command_id,
+            verarbeitung_eingereiht=status is ApplicationStatus.NEU,
+        )
     except BaseException:
         verbindung.rollback()
         raise
@@ -332,7 +353,12 @@ def entwurf_fuer_version(
     repository: ZentraleRepository, application_id: str, artifact_version: int
 ) -> Entwurf | None:
     for nutzlast in _ereignisse(repository, application_id, EINGEREICHT):
-        if nutzlast.get("basis_version") != artifact_version - 1:
+        basis = None if nutzlast is None else nutzlast.get("basis_version")
+        if nutzlast is None or not isinstance(basis, int):
+            # Eine unlesbare Zeile kann der neueste Entwurf dieser Fassung sein.
+            # Sie zu uebergehen hiesse, auf einen aelteren Entwurf zurueckzugreifen.
+            return None
+        if basis != artifact_version - 1:
             continue
         # Nur der neueste Entwurf dieser Fassung zaehlt. Stimmt sein Hash nicht
         # (nachtraeglich veraendert), gibt es keinen gueltigen Entwurf — kein

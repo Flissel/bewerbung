@@ -22,7 +22,9 @@ from bewerbung.zentrale.entwuerfe import (
     ABGELEHNT,
     EINGEREICHT,
     FRAGE_AN_NUTZER,
+    MAX_WOERTER,
     MAX_ZEICHEN,
+    Entwurf,
     entwurf_einreichen,
     entwurf_fuer_version,
     neuer_entwurf_liegt_vor,
@@ -60,7 +62,7 @@ def test_entwurf_in_neu_wird_gespeichert_und_startet_die_verarbeitung(tmp_path: 
     quittung = _einreichen(repository, application_id)
 
     assert (quittung.angenommen, quittung.grund) == (True, "angenommen")
-    assert quittung.command_id is not None
+    assert quittung.command_id is not None and quittung.verarbeitung_eingereiht
     assert [c.command_type for c in repository.list_pending_commands()] == ["processing.start"]
     entwurf = entwurf_fuer_version(repository, application_id, 1)
     assert entwurf is not None
@@ -81,7 +83,9 @@ def test_zweiter_entwurf_vor_dem_start_ersetzt_ohne_zweites_kommando(tmp_path: P
 
     zweite = _einreichen(repository, application_id, TEXT_ZWEI)
 
+    # Kein zweites Kommando, aber der Entwurf wird von dem anstehenden Start verarbeitet.
     assert zweite.angenommen and zweite.command_id is None
+    assert zweite.verarbeitung_eingereiht
     assert len(repository.list_pending_commands()) == 1
     assert entwurf_fuer_version(repository, application_id, 1).anschreiben == TEXT_ZWEI
 
@@ -95,6 +99,7 @@ def test_erfundene_zahl_wird_abgewiesen_ohne_kommando(tmp_path: Path) -> None:
     assert (quittung.angenommen, quittung.grund) == (False, "pruefung_nicht_bestanden")
     assert [c.text for c in quittung.befund.muss] == ["400"]
     assert quittung.meldungen == ("unbelegt (zahl): 400",)
+    assert not quittung.verarbeitung_eingereiht
     assert repository.list_pending_commands() == []
     assert entwurf_fuer_version(repository, application_id, 1) is None
     assert _abgelehnt(repository, application_id)[0]["befund"] == ["unbelegt (zahl): 400"]
@@ -192,8 +197,8 @@ def test_zahl_kontexte_none_schaltet_die_regel_nicht_still_ab(tmp_path: Path) ->
 @pytest.mark.parametrize(
     "text",
     [
-        "Mit Vec​tor habe ich gearbeitet.",  # Nullbreitenleerzeichen
-        "Mit Python habe ich gearbeitet.",  # Zeilentrenner
+        "Mit Vec\u200btor habe ich gearbeitet.",  # Nullbreitenleerzeichen
+        "Mit Python\u2028habe ich gearbeitet.",  # Zeilentrenner
         "Mit Python\x00habe ich gearbeitet.",  # Steuerzeichen
         "Mit Python\thabe ich gearbeitet.",  # Tabulator
         "Mit Python \ud800 habe ich gearbeitet.",  # einzelnes Surrogat
@@ -225,7 +230,7 @@ def test_zeichenablehnungen_und_pruefungsablehnungen_zaehlen_gemeinsam(tmp_path:
     gruende = [
         _einreichen(repository, application_id, "Mit Python\x00gebaut.").grund,
         _einreichen(repository, application_id, TEXT_ERFUNDEN).grund,
-        _einreichen(repository, application_id, "Mit Python​gebaut.").grund,
+        _einreichen(repository, application_id, "Mit Python\u200bgebaut.").grund,
         _einreichen(repository, application_id, TEXT_GUT).grund,
     ]
 
@@ -361,3 +366,232 @@ def test_erfundene_zahl_im_betreff_faellt_durch(tmp_path: Path) -> None:
     assert not quittung.angenommen
     assert [c.text for c in quittung.befund.muss] == ["400"]
     assert repository.list_pending_commands() == []
+
+
+# --- Fix-Runde 1: Wortgrenze, Atomaritaet, Fassungen, beschaedigte Zeilen -----------
+
+
+def _text_mit_woertern(anzahl: int) -> str:
+    """TEXT_GUT, mit belegten Woertern aufgefuellt, bis der ganze Brief
+    (Entwurf.brieftext(), wie ihn die Werkstatt zaehlt) genau `anzahl` hat."""
+    grundlage = len(Entwurf("x", 0, TEXT_GUT, BRIEF, "").brieftext().split())
+    assert grundlage < anzahl
+    text = TEXT_GUT + "\n\n" + " ".join(["Python"] * (anzahl - grundlage))
+    assert len(Entwurf("x", 0, text, BRIEF, "").brieftext().split()) == anzahl
+    return text
+
+
+def _setze_version(repository: ZentraleRepository, application_id: str, version: int) -> None:
+    repository.connection.execute(
+        "UPDATE applications SET artifact_version = ? WHERE application_id = ?",
+        (version, application_id),
+    )
+    repository.connection.commit()
+
+
+def _wartet_auf_freigabe(
+    repository: ZentraleRepository, application_id: str, version: int
+) -> None:
+    for von, nach in (
+        (ApplicationStatus.NEU, ApplicationStatus.VERARBEITUNG_LAEUFT),
+        (ApplicationStatus.VERARBEITUNG_LAEUFT, ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE),
+    ):
+        repository.transition_status(application_id, von, nach, "test", "Unterlagen bereit")
+    _setze_version(repository, application_id, version)
+
+
+def test_450_woerter_werden_angenommen_451_abgelehnt(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+
+    zu_lang = _einreichen(repository, application_id, _text_mit_woertern(MAX_WOERTER + 1))
+
+    assert (zu_lang.angenommen, zu_lang.grund) == (False, "pruefung_nicht_bestanden")
+    assert zu_lang.meldungen == ("anschreiben_zu_lang: 451 Woerter > 450",)
+    assert zu_lang.befund is not None and zu_lang.befund.ok
+    assert not zu_lang.verarbeitung_eingereiht and zu_lang.command_id is None
+    assert _abgelehnt(repository, application_id)[0]["befund"] == list(zu_lang.meldungen)
+    assert repository.list_pending_commands() == []
+    assert entwurf_fuer_version(repository, application_id, 1) is None
+
+    genau = _einreichen(repository, application_id, _text_mit_woertern(MAX_WOERTER))
+
+    assert (genau.angenommen, genau.grund) == (True, "angenommen")
+    assert genau.command_id is not None
+    assert entwurf_fuer_version(repository, application_id, 1) is not None
+
+
+def test_zu_lange_entwuerfe_zaehlen_gegen_das_limit_von_drei(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+    zu_lang = _text_mit_woertern(MAX_WOERTER + 1)
+
+    gruende = [_einreichen(repository, application_id, zu_lang).grund for _ in range(3)]
+    danach = _einreichen(repository, application_id, _text_mit_woertern(MAX_WOERTER))
+
+    assert gruende == ["pruefung_nicht_bestanden", "pruefung_nicht_bestanden", "frage_an_nutzer"]
+    assert (danach.angenommen, danach.grund) == (False, "frage_an_nutzer")
+    typen = [e.event_type for e in repository.list_events(application_id)]
+    assert (typen.count(ABGELEHNT), typen.count(FRAGE_AN_NUTZER)) == (3, 1)
+    assert EINGEREICHT not in typen
+
+
+def test_zu_langer_entwurf_mit_unbelegter_zahl_meldet_beides(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+    text = _text_mit_woertern(MAX_WOERTER + 1).replace("12 Agenten", "400 Agenten")
+
+    quittung = _einreichen(repository, application_id, text)
+
+    assert not quittung.angenommen
+    assert quittung.meldungen == (
+        "unbelegt (zahl): 400",
+        "anschreiben_zu_lang: 451 Woerter > 450",
+    )
+    assert [c.text for c in quittung.befund.muss] == ["400"]
+    assert len(_abgelehnt(repository, application_id)) == 1
+
+
+def test_fehler_beim_einreihen_hinterlaesst_weder_entwurf_noch_kommando(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("Einreihen fehlgeschlagen")
+
+    with monkeypatch.context() as ausnahme:
+        ausnahme.setattr(repository, "_enqueue_command", kaputt)
+        with pytest.raises(RuntimeError, match="Einreihen fehlgeschlagen"):
+            _einreichen(repository, application_id)
+
+    zeilen = repository.connection.execute(
+        "SELECT event_type FROM events WHERE application_id = ? AND event_type IN (?, ?)",
+        (application_id, EINGEREICHT, "command.queued"),
+    ).fetchall()
+    assert zeilen == []
+    assert repository.connection.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+    assert not repository.connection.in_transaction
+    assert entwurf_fuer_version(repository, application_id, 1) is None
+    # Danach funktioniert die Annahme wie gewohnt.
+    spaeter = _einreichen(repository, application_id)
+    assert spaeter.angenommen and spaeter.command_id is not None
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_entwurf_in_wartet_auf_unterlagenfreigabe_liegt_fuer_die_naechste_fassung_bereit(
+    tmp_path: Path, version: int
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+    _wartet_auf_freigabe(repository, application_id, version)
+    assert not neuer_entwurf_liegt_vor(repository, application_id)
+
+    quittung = _einreichen(repository, application_id)
+
+    assert (quittung.angenommen, quittung.grund) == (True, "angenommen")
+    assert quittung.command_id is None and not quittung.verarbeitung_eingereiht
+    assert repository.list_pending_commands() == []
+    eingereicht = [e.payload for e in repository.list_events(application_id) if e.event_type == EINGEREICHT]
+    assert [nutzlast["basis_version"] for nutzlast in eingereicht] == [version]
+    entwurf = entwurf_fuer_version(repository, application_id, version + 1)
+    assert entwurf is not None and entwurf.basis_version == version
+    assert entwurf.anschreiben == TEXT_GUT
+    assert entwurf_fuer_version(repository, application_id, version) is None
+    assert neuer_entwurf_liegt_vor(repository, application_id)
+    # Ist die Fassung version+1 gebaut, liegt fuer die uebernaechste nichts bereit.
+    _setze_version(repository, application_id, version + 1)
+    assert not neuer_entwurf_liegt_vor(repository, application_id)
+
+
+def test_ablehnungszaehler_gilt_je_fassung(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+    _wartet_auf_freigabe(repository, application_id, 1)
+
+    gruende = [_einreichen(repository, application_id, TEXT_ERFUNDEN).grund for _ in range(3)]
+    gesperrt = _einreichen(repository, application_id, TEXT_GUT)
+    _setze_version(repository, application_id, 2)
+    frisch = _einreichen(repository, application_id, TEXT_ERFUNDEN)
+    angenommen = _einreichen(repository, application_id, TEXT_GUT)
+
+    assert gruende == ["pruefung_nicht_bestanden", "pruefung_nicht_bestanden", "frage_an_nutzer"]
+    assert gesperrt.grund == "frage_an_nutzer"
+    assert frisch.grund == "pruefung_nicht_bestanden"
+    assert angenommen.angenommen
+    assert [nutzlast["basis_version"] for nutzlast in _abgelehnt(repository, application_id)] == [
+        1,
+        1,
+        1,
+        2,
+    ]
+    assert entwurf_fuer_version(repository, application_id, 3) is not None
+    assert entwurf_fuer_version(repository, application_id, 2) is None
+
+
+def test_annahme_setzt_den_ablehnungszaehler_nicht_zurueck(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+
+    ergebnisse = [
+        _einreichen(repository, application_id, TEXT_ERFUNDEN),
+        _einreichen(repository, application_id, TEXT_ERFUNDEN),
+        _einreichen(repository, application_id, TEXT_GUT),
+        _einreichen(repository, application_id, TEXT_ERFUNDEN),
+    ]
+
+    assert [q.grund for q in ergebnisse] == [
+        "pruefung_nicht_bestanden",
+        "pruefung_nicht_bestanden",
+        "angenommen",
+        "frage_an_nutzer",
+    ]
+
+
+@pytest.mark.parametrize("schaden", ["kein_json", "hash", "ohne_basis"])
+def test_beschaedigter_neuester_entwurf_faellt_nicht_auf_einen_aelteren_zurueck(
+    tmp_path: Path, schaden: str
+) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+    _einreichen(repository, application_id, TEXT_GUT)
+    _einreichen(repository, application_id, TEXT_ZWEI)
+    assert entwurf_fuer_version(repository, application_id, 1).anschreiben == TEXT_ZWEI
+    zeilen = repository.connection.execute(
+        "SELECT event_id, payload_json FROM events WHERE event_type = ? ORDER BY event_id",
+        (EINGEREICHT,),
+    ).fetchall()
+    assert len(zeilen) == 2
+    neueste = zeilen[-1]
+    nutzlast = json.loads(neueste["payload_json"])
+    if schaden == "kein_json":
+        neu = "{nicht json"
+    else:
+        if schaden == "hash":
+            nutzlast["anschreiben"] = nutzlast["anschreiben"].replace("Kennenlernen", "Treffen")
+        else:
+            del nutzlast["basis_version"]
+        neu = json.dumps(nutzlast, ensure_ascii=False)
+    repository.connection.execute(
+        "UPDATE events SET payload_json = ? WHERE event_id = ?", (neu, neueste["event_id"])
+    )
+    repository.connection.commit()
+
+    assert entwurf_fuer_version(repository, application_id, 1) is None
+    assert not neuer_entwurf_liegt_vor(repository, application_id)
+
+
+def test_start_ansteht_nur_solange_das_kommando_nicht_verbraucht_ist(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+    run_id = repository.get_application(application_id).run_id
+    assert not repository._start_ansteht(application_id, run_id)
+
+    _einreichen(repository, application_id)
+
+    assert repository._start_ansteht(application_id, run_id)
+    assert not repository._start_ansteht(application_id, "anderer-lauf")
+    repository.connection.execute("UPDATE commands SET consumed_at = '2026-10-13T00:00:00+00:00'")
+    repository.connection.commit()
+    assert not repository._start_ansteht(application_id, run_id)
