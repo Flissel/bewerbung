@@ -47,7 +47,7 @@ def ensure_current_approval(
         created_at = _utc_now()
         stale_approvals = repository.connection.execute(
             """
-            SELECT approval_id, stage, artifact_version
+            SELECT approval_id
             FROM approvals
             WHERE application_id = ?
               AND consumed_at IS NULL
@@ -65,40 +65,13 @@ def ensure_current_approval(
                 binding.binding_sha256,
             ),
         ).fetchall()
-        repository.connection.execute(
-            """
-            UPDATE approvals
-            SET revoked_at = ?, revocation_reason = 'binding_changed'
-            WHERE application_id = ?
-              AND consumed_at IS NULL
-              AND revoked_at IS NULL
-              AND (
-                    run_id IS NOT ?
-                 OR artifact_version IS NOT ?
-                 OR binding_sha256 IS NOT ?
-              )
-            """,
-            (
-                created_at,
-                binding.application_id,
-                binding.run_id,
-                binding.artifact_version,
-                binding.binding_sha256,
-            ),
-        )
         for approval in stale_approvals:
-            repository._insert_event(
-                binding.application_id,
-                binding.run_id,
-                "approval.revoked",
-                "control-plane",
-                {
-                    "approval_id": approval["approval_id"],
-                    "stage": approval["stage"],
-                    "artifact_version": approval["artifact_version"],
-                    "reason": "binding_changed",
-                },
-                created_at,
+            revoke_live_approval(
+                repository,
+                approval["approval_id"],
+                run_id=binding.run_id,
+                reason="binding_changed",
+                revoked_at=created_at,
             )
         existing = repository.connection.execute(
             """
@@ -127,56 +100,129 @@ def ensure_current_approval(
             repository.connection.commit()
             return _envelope_from_row(existing, token=None)
 
-        approval_id = secrets.token_urlsafe(32)
-        token = secrets.token_urlsafe(32)
-        repository.connection.execute(
-            """
-            INSERT INTO approvals (
-                approval_id, application_id, run_id, stage, artifact_version,
-                binding_sha256, token_sha256, created_at, approved_decision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                approval_id,
-                binding.application_id,
-                binding.run_id,
-                binding.stage,
-                binding.artifact_version,
-                binding.binding_sha256,
-                _token_digest(token),
-                created_at,
-                binding.decision,
-            ),
-        )
-        repository._insert_event(
-            binding.application_id,
-            binding.run_id,
-            "approval.issued",
-            "control-plane",
-            {
-                "approval_id": approval_id,
-                "stage": binding.stage,
-                "artifact_version": binding.artifact_version,
-                "binding_sha256": binding.binding_sha256,
-                "decision": binding.decision,
-            },
-            created_at,
-        )
+        envelope = issue_live_approval(repository, binding, created_at=created_at)
         repository.connection.commit()
-        return ApprovalEnvelope(
-            approval_id=approval_id,
-            application_id=binding.application_id,
-            run_id=binding.run_id,
-            stage=binding.stage,
-            artifact_version=binding.artifact_version,
-            binding_sha256=binding.binding_sha256,
-            decision=binding.decision,
-            created_at=created_at,
-            token=token,
-        )
+        return envelope
     except BaseException:
         repository.connection.rollback()
         raise
+
+
+def issue_live_approval(
+    repository: ZentraleRepository, binding: ApprovalBinding, *, created_at: str
+) -> ApprovalEnvelope:
+    """Insert one live approval and its ``approval.issued`` event.
+
+    Transaction-free: the caller holds ``BEGIN IMMEDIATE`` and commits or rolls
+    back. Checks the decision against the stage and that ``binding`` is the
+    current persisted binding. Only ``token_sha256`` is stored; the plaintext
+    token exists solely in the returned envelope.
+    """
+
+    _require_caller_transaction(repository)
+    _require_allowed_decision(binding)
+    _require_current_binding(repository, binding)
+    approval_id = secrets.token_urlsafe(32)
+    token = secrets.token_urlsafe(32)
+    repository.connection.execute(
+        """
+        INSERT INTO approvals (
+            approval_id, application_id, run_id, stage, artifact_version,
+            binding_sha256, token_sha256, created_at, approved_decision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            approval_id,
+            binding.application_id,
+            binding.run_id,
+            binding.stage,
+            binding.artifact_version,
+            binding.binding_sha256,
+            _token_digest(token),
+            created_at,
+            binding.decision,
+        ),
+    )
+    repository._insert_event(
+        binding.application_id,
+        binding.run_id,
+        "approval.issued",
+        "control-plane",
+        {
+            "approval_id": approval_id,
+            "stage": binding.stage,
+            "artifact_version": binding.artifact_version,
+            "binding_sha256": binding.binding_sha256,
+            "decision": binding.decision,
+        },
+        created_at,
+    )
+    return ApprovalEnvelope(
+        approval_id=approval_id,
+        application_id=binding.application_id,
+        run_id=binding.run_id,
+        stage=binding.stage,
+        artifact_version=binding.artifact_version,
+        binding_sha256=binding.binding_sha256,
+        decision=binding.decision,
+        created_at=created_at,
+        token=token,
+    )
+
+
+def revoke_live_approval(
+    repository: ZentraleRepository,
+    approval_id: str,
+    *,
+    run_id: str,
+    reason: str,
+    revoked_at: str,
+) -> bool:
+    """Revoke one live approval and record its ``approval.revoked`` event.
+
+    Transaction-free like ``issue_live_approval``. Returns False (no event)
+    when the approval is already consumed, revoked or unknown. ``run_id`` is
+    the run the event is filed under (the caller's current run).
+    """
+
+    _require_caller_transaction(repository)
+    row = repository.connection.execute(
+        """
+        SELECT application_id, stage, artifact_version
+        FROM approvals
+        WHERE approval_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
+        """,
+        (approval_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    repository.connection.execute(
+        """
+        UPDATE approvals
+        SET revoked_at = ?, revocation_reason = ?
+        WHERE approval_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
+        """,
+        (revoked_at, reason, approval_id),
+    )
+    repository._insert_event(
+        row["application_id"],
+        run_id,
+        "approval.revoked",
+        "control-plane",
+        {
+            "approval_id": approval_id,
+            "stage": row["stage"],
+            "artifact_version": row["artifact_version"],
+            "reason": reason,
+        },
+        revoked_at,
+    )
+    return True
+
+
+def _require_caller_transaction(repository: ZentraleRepository) -> None:
+    if not repository.connection.in_transaction:
+        raise RuntimeError("approval row changes require the caller's transaction")
 
 
 def _require_allowed_decision(binding: ApprovalBinding) -> None:

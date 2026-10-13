@@ -4,6 +4,7 @@ import logging
 import re
 import shutil
 import smtplib
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from bot_hilfen import (
     umschlag,
     werkstatt_runtime,
 )
+from bewerbung.control.approvals import ensure_current_approval
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -32,7 +34,6 @@ from bewerbung.zentrale.zustellung import (
     FEHLGESCHLAGEN,
     UNTERLAGE_FEHLT,
     ZUGESTELLT,
-    UnterlageFehlt,
     basis_url_pruefen,
     nachricht,
     nachzustellende_freigaben,
@@ -178,55 +179,26 @@ def test_veraenderte_unterlage_wird_nicht_verschickt_und_nicht_endlos_nachgestel
     assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
 
 
-@pytest.mark.parametrize(
-    ("bruch", "grund"),
-    [
-        ("ausserhalb", "Anschreiben-PDF liegt ausserhalb des Artefaktverzeichnisses"),
-        ("fehlt", "Anschreiben-PDF fehlt"),
-    ],
-)
-def test_anschreiben_ausserhalb_der_wurzel_oder_ohne_datei_wird_nicht_verschickt(
-    tmp_path: Path, monkeypatch, bruch: str, grund: str
-) -> None:
-    """Ruling 1: Pfad strikt aufloesen und unter dem Artefaktverzeichnis
-    verlangen — eine Kopie mit denselben Bytes ausserhalb zaehlt nicht."""
-    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
-    pdf_pfad, _hash = repository.document_artifact(application_id, "anschreiben-pdf", 1)
-    if bruch == "ausserhalb":
-        draussen = tmp_path / "anderswo" / "Anschreiben.pdf"
-        draussen.parent.mkdir()
-        shutil.copyfile(pdf_pfad, draussen)
-        with repository.connection:
-            repository.connection.execute(
-                "UPDATE artifacts SET path = ? WHERE application_id = ? AND kind = 'anschreiben-pdf'",
-                (str(draussen), application_id),
-            )
-    else:
-        Path(pdf_pfad).unlink()
+# --- Hilfen fuer die Tests der Pruefrunde -------------------------------------------
 
-    assert (
-        zustellen(
-            repository,
-            ergebnis.approvals,
-            benachrichtiger,
-            basis_url=BASIS,
-            artifact_root=tmp_path / "applications",
-        )
-        == 0
+
+def _ereignisse(repository: ZentraleRepository, application_id: str) -> list[str]:
+    return [
+        e.event_type
+        for e in repository.list_events(application_id)
+        if e.event_type.startswith("benachrichtigung.")
+    ]
+
+
+def _letzter_fehlschlag(repository: ZentraleRepository, application_id: str) -> datetime:
+    return max(
+        datetime.fromisoformat(e.created_at)
+        for e in repository.list_events(application_id)
+        if e.event_type == FEHLGESCHLAGEN
     )
 
-    assert smtp.instanzen == []
-    (fehlt,) = [e for e in repository.list_events(application_id) if e.event_type == UNTERLAGE_FEHLT]
-    assert fehlt.payload["grund"] == grund
-    assert set(fehlt.payload["approval_ids"]) == {e.approval_id for e in ergebnis.approvals}
-    spaeter = datetime.now(timezone.utc) + timedelta(days=1)
-    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
 
-
-def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
-    tmp_path: Path, monkeypatch
-) -> None:
-    smtp, repository, erste, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+def _zweite_bewerbung(repository: ZentraleRepository, tmp_path: Path):
     zweite = neue_bewerbung(
         repository, url="https://jobs.example.test/stelle/2", firma="Zweite AG"
     )
@@ -244,8 +216,106 @@ def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
         werkstatt_runtime(repository, tmp_path / "applications", tmp_path / "profil" / "master.yaml")
     )
     assert zweites.code == "awaiting_documents_approval", zweites
+    return zweite, zweites
+
+
+def _geheimnisfrei(tokens: list[str], *texte: str) -> None:
+    for token in tokens:
+        for text in texte:
+            assert token not in text
+
+
+def test_anschreiben_ausserhalb_der_wurzel_wird_nicht_verschickt_und_nicht_nachgestellt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ruling 1: Pfad strikt aufloesen und unter dem Artefaktverzeichnis
+    verlangen — eine Kopie mit denselben Bytes ausserhalb zaehlt nicht."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    pdf_pfad, _hash = repository.document_artifact(application_id, "anschreiben-pdf", 1)
+    draussen = tmp_path / "anderswo" / "Anschreiben.pdf"
+    draussen.parent.mkdir()
+    shutil.copyfile(pdf_pfad, draussen)
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE artifacts SET path = ? WHERE application_id = ? AND kind = 'anschreiben-pdf'",
+            (str(draussen), application_id),
+        )
+
+    assert (
+        zustellen(
+            repository,
+            ergebnis.approvals,
+            benachrichtiger,
+            basis_url=BASIS,
+            artifact_root=tmp_path / "applications",
+        )
+        == 0
+    )
+
+    assert smtp.instanzen == []
+    (fehlt,) = [e for e in repository.list_events(application_id) if e.event_type == UNTERLAGE_FEHLT]
+    assert fehlt.payload["grund"] == "Anschreiben-PDF liegt ausserhalb des Artefaktverzeichnisses"
+    assert set(fehlt.payload["approval_ids"]) == {e.approval_id for e in ergebnis.approvals}
+    spaeter = datetime.now(timezone.utc) + timedelta(days=1)
+    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
+
+
+@pytest.mark.parametrize(
+    ("bruch", "grund"),
+    [
+        ("pdf-fehlt", "Anschreiben-PDF fehlt"),
+        ("pdf-unlesbar", "Anschreiben-PDF ist nicht lesbar"),
+        ("ergebnis-fehlt", "Verarbeitungsergebnis fehlt"),
+        ("wurzel-fehlt", "Artefaktverzeichnis fehlt"),
+    ],
+)
+def test_fehlende_oder_unlesbare_datei_gilt_als_voruebergehend_und_wird_nachgestellt(
+    tmp_path: Path, monkeypatch, bruch: str, grund: str
+) -> None:
+    """(c): Eine fehlende oder unlesbare Datei (Volume nicht eingehaengt) ist
+    kein Mangel der Unterlage — Fehlschlag, nach der Wartezeit neue Tokens.
+    Nur Hash-Abweichung und Pfad ausserhalb bleiben endgueltig."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    wurzel = tmp_path / "applications"
+    pdf_pfad, _hash = repository.document_artifact(application_id, "anschreiben-pdf", 1)
+    if bruch == "pdf-fehlt":
+        Path(pdf_pfad).unlink()
+    elif bruch == "pdf-unlesbar":
+        Path(pdf_pfad).unlink()
+        Path(pdf_pfad).mkdir()
+    elif bruch == "ergebnis-fehlt":
+        (ergebnis_pfad,) = repository.connection.execute(
+            "SELECT path FROM artifacts WHERE application_id = ? AND kind = 'processing-result'",
+            (application_id,),
+        ).fetchone()
+        Path(ergebnis_pfad).unlink()
+    else:
+        wurzel = tmp_path / "nicht-eingehaengt"
+
+    assert (
+        zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel)
+        == 0
+    )
+
+    assert smtp.instanzen == []
+    assert _ereignisse(repository, application_id) == [FEHLGESCHLAGEN]
+    (gescheitert,) = [
+        e for e in repository.list_events(application_id) if e.event_type == FEHLGESCHLAGEN
+    ]
+    assert gescheitert.payload["grund"] == grund
+    letzter = _letzter_fehlschlag(repository, application_id)
+    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=14)) == ()
+    neu = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=15))
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+
+
+def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp, repository, erste, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    zweite, zweites = _zweite_bewerbung(repository, tmp_path)
     pdf_pfad, _hash = repository.document_artifact(erste, "anschreiben-pdf", 1)
-    Path(pdf_pfad).unlink()
+    Path(pdf_pfad).write_bytes(b"%PDF-1.4 verfaelscht")
 
     assert (
         zustellen(
@@ -260,57 +330,145 @@ def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
 
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     assert "Zweite AG" in gesendet["Subject"]
-    assert [e.event_type for e in repository.list_events(erste) if e.event_type.startswith("benachrichtigung.")] == [
-        UNTERLAGE_FEHLT
-    ]
-    assert [e.event_type for e in repository.list_events(zweite) if e.event_type.startswith("benachrichtigung.")] == [
-        ZUGESTELLT
-    ]
+    assert _ereignisse(repository, erste) == [UNTERLAGE_FEHLT]
+    assert _ereignisse(repository, zweite) == [ZUGESTELLT]
 
 
-def test_fehlendes_artefaktverzeichnis_gilt_als_voruebergehend_und_wird_nachgestellt(
+def test_absturz_zwischen_tick_und_mail_wird_erst_nach_der_schonfrist_nachgestellt(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Ein nicht eingehaengtes Verzeichnis ist kein Mangel der Unterlage: kein
-    Absturz, Fehlschlag mit Grund, nach 15 Minuten neue Tokens."""
+    """(d): Der Tick hat die Freigaben committet, der Prozess stirbt vor der
+    Mail — kein Zustellereignis. Ein paralleler Tick koennte genau diese
+    Freigaben noch zustellen; neu ausgestellt wird erst nach der Schonfrist."""
     smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    wurzel = tmp_path / "applications"
+    ausgestellt = min(datetime.fromisoformat(e.created_at) for e in ergebnis.approvals)
 
-    assert (
-        zustellen(
-            repository,
-            ergebnis.approvals,
-            benachrichtiger,
-            basis_url=BASIS,
-            artifact_root=tmp_path / "nicht-eingehaengt",
+    assert nachzustellende_freigaben(repository, jetzt=ausgestellt + timedelta(minutes=14)) == ()
+    neu = nachzustellende_freigaben(repository, jetzt=ausgestellt + timedelta(minutes=15))
+
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+    assert not {e.approval_id for e in neu} & {e.approval_id for e in ergebnis.approvals}
+    alt = umschlag(ergebnis, "approve")
+    with pytest.raises(ApprovalError):
+        consume_approval(repository, alt.approval_id, alt.token, _bindung(alt), "approve")
+    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    frisch = next(e for e in neu if e.decision == "approve")
+    text = gesendet.get_body(preferencelist=("plain",)).get_content()
+    assert _links(text)["Freigeben"] == f"{BASIS}/freigabe/{frisch.approval_id}?t={frisch.token}"
+    assert nachzustellende_freigaben(repository, jetzt=ausgestellt + timedelta(days=1)) == ()
+
+
+def _zur_versandfreigabe(repository: ZentraleRepository, ergebnis) -> tuple:
+    """Simuliert das Ende der Portal-Phase (nicht Teil dieser Task): Die
+    Bewerbung wartet auf die Absendefreigabe derselben Fassung und Bindung."""
+    vorlage = umschlag(ergebnis, "approve")
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET status = 'wartet_auf_absendefreigabe' WHERE application_id = ?",
+            (vorlage.application_id,),
         )
-        == 0
+    return tuple(
+        ensure_current_approval(
+            repository,
+            ApprovalBinding(
+                vorlage.application_id,
+                vorlage.run_id,
+                "send",
+                vorlage.artifact_version,
+                vorlage.binding_sha256,
+                entscheidung,
+            ),
+        )
+        for entscheidung in ("approve", "reject")
     )
 
-    assert smtp.instanzen == []
-    (gescheitert,) = [
-        e for e in repository.list_events(application_id) if e.event_type == FEHLGESCHLAGEN
-    ]
-    assert gescheitert.payload["grund"] == "Freigabe-Nachricht nicht gebaut (FileNotFoundError)"
-    spaeter = datetime.now(timezone.utc) + timedelta(minutes=16)
-    assert {e.decision for e in nachzustellende_freigaben(repository, jetzt=spaeter)} == {
-        "approve",
-        "revise",
-        "reject",
+
+def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    wurzel = tmp_path / "applications"
+    smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
+    # Ein Fehlschlag der Unterlagen-Stufe zaehlt nicht fuer die Versand-Stufe.
+    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    versand = _zur_versandfreigabe(repository, ergebnis)
+    assert zustellen(repository, versand, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    smtp.fehler_beim_login = None
+
+    neu = nachzustellende_freigaben(
+        repository, jetzt=_letzter_fehlschlag(repository, application_id) + timedelta(minutes=15)
+    )
+
+    assert [(e.stage, e.decision) for e in neu] == [("send", "approve"), ("send", "reject")]
+    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    assert gesendet["Subject"].startswith("Freigabe Versand: Beispiel GmbH")
+    text = gesendet.get_body(preferencelist=("plain",)).get_content()
+    assert _links(text) == {
+        "Freigeben": f"{BASIS}/freigabe/{neu[0].approval_id}?t={neu[0].token}",
+        "Ablehnen": f"{BASIS}/freigabe/{neu[1].approval_id}?t={neu[1].token}",
     }
+    assert list(gesendet.iter_attachments()) == []
+    assert "Anhang:" not in text
+    gruende = {
+        z[0]
+        for z in repository.connection.execute(
+            "SELECT revocation_reason FROM approvals WHERE stage = 'send' AND revoked_at IS NOT NULL"
+        )
+    }
+    assert gruende == {"neu_zugestellt"}
 
 
-def _geheimnisfrei(tokens: list[str], *texte: str) -> None:
-    for token in tokens:
-        for text in texte:
-            assert token not in text
+def test_nachzustellung_verlangt_eine_kanonische_bindung(tmp_path: Path, monkeypatch) -> None:
+    """Dieselbe Formpruefung wie im Tick: ohne `sha256:<64 hex>` keine neuen Freigaben."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE artifacts SET sha256 = 'documents-sha256' "
+            "WHERE application_id = ? AND kind = 'approval-binding'",
+            (application_id,),
+        )
+
+    spaeter = datetime.now(timezone.utc) + timedelta(days=1)
+    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
 
 
-def test_firmenname_mit_einzelnem_surrogat_stellt_nicht_zu_und_verraet_kein_token(
+def test_wiederholte_fehlschlaege_verdoppeln_die_wartezeit_bis_16_stunden(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """(a): Nach dem n-ten Fehlschlag seit der letzten Zustellung wartet die
+    Nachzustellung 15 min * 2**min(n-1, 6) — 15 min bis 16 h."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
+    umschlaege = ergebnis.approvals
+
+    for fehlschlag, minuten in enumerate((15, 30, 60, 120, 240, 480, 960, 960), start=1):
+        assert (
+            zustellen(
+                repository,
+                umschlaege,
+                benachrichtiger,
+                basis_url=BASIS,
+                artifact_root=tmp_path / "applications",
+            )
+            == 0
+        )
+        letzter = _letzter_fehlschlag(repository, application_id)
+        frueh = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=minuten - 1))
+        assert frueh == (), fehlschlag
+        umschlaege = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=minuten))
+        assert len(umschlaege) == 3, fehlschlag
+
+
+def test_firmenname_mit_einzelnem_surrogat_wird_ersetzt_und_verraet_kein_token(
     tmp_path: Path, monkeypatch, capsys, caplog
 ) -> None:
-    """Ruling 2: Ein einzelnes Surrogat im Firmennamen liesse nachricht_bauen
-    mit einem UnicodeEncodeError scheitern, dessen .object den ganzen Rumpf
-    samt Freigabe-Links traegt. Die Zentrale weist den Wert vorher ab."""
+    """Ruling 2 / (b): Ein einzelnes Surrogat im Firmennamen liesse
+    nachricht_bauen mit einem UnicodeEncodeError scheitern, dessen .object den
+    ganzen Rumpf samt Freigabe-Links traegt. Die Zentrale ersetzt es durch
+    U+FFFD; die Mail geht raus, der Token steht nur in ihr."""
     caplog.set_level(logging.DEBUG)
     smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
     # SQLite speichert U+D800 als Bytes ED A0 80; mit "surrogatepass" liest die
@@ -324,9 +482,11 @@ def test_firmenname_mit_einzelnem_surrogat_stellt_nicht_zu_und_verraet_kein_toke
         )
     tokens = [e.token for e in ergebnis.approvals]
     (paket,) = pakete(ergebnis.approvals)
+    betreff, _text, _anhaenge = nachricht(
+        repository, paket, basis_url=BASIS, artifact_root=tmp_path / "applications"
+    )
+    assert betreff.startswith("Freigabe Unterlagen: Beispiel \ufffd GmbH")
 
-    with pytest.raises(UnterlageFehlt) as abgewiesen:
-        nachricht(repository, paket, basis_url=BASIS, artifact_root=tmp_path / "applications")
     gesendet = zustellen(
         repository,
         ergebnis.approvals,
@@ -335,27 +495,16 @@ def test_firmenname_mit_einzelnem_surrogat_stellt_nicht_zu_und_verraet_kein_toke
         artifact_root=tmp_path / "applications",
     )
 
-    assert gesendet == 0
-    assert smtp.instanzen == []
-    fehler = abgewiesen.value
-    assert str(fehler) == "Firma enthaelt ein nicht darstellbares Zeichen (U+D800)"
-    assert fehler.__cause__ is None and fehler.__context__ is None
-    (fehlt,) = [e for e in repository.list_events(application_id) if e.event_type == UNTERLAGE_FEHLT]
-    assert fehlt.payload["grund"] == str(fehler)
+    assert gesendet == 1
+    ((mail, _von, _an),) = gesendete_nachrichten(smtp)
+    assert "Beispiel \ufffd GmbH" in mail["Subject"]
+    text = mail.get_body(preferencelist=("plain",)).get_content()
+    assert "Firma:      Beispiel \ufffd GmbH\n" in text
+    assert all(token in text for token in tokens)
+    assert _ereignisse(repository, application_id) == [ZUGESTELLT]
     ausgabe = capsys.readouterr()
     protokoll = "".join(z[0] for z in repository.connection.execute("SELECT payload_json FROM events"))
-    _geheimnisfrei(
-        tokens,
-        protokoll,
-        str(fehler),
-        repr(fehler),
-        repr(fehler.args),
-        ausgabe.out,
-        ausgabe.err,
-        caplog.text,
-    )
-    spaeter = datetime.now(timezone.utc) + timedelta(days=1)
-    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
+    _geheimnisfrei(tokens, protokoll, ausgabe.out, ausgabe.err, caplog.text)
 
 
 def test_ausnahme_beim_bauen_der_mail_wird_ohne_token_und_rumpf_gemeldet(
@@ -401,6 +550,51 @@ def test_ausnahme_beim_bauen_der_mail_wird_ohne_token_und_rumpf_gemeldet(
     _geheimnisfrei(tokens, protokoll, ausgabe.out, ausgabe.err, caplog.text)
 
 
+def test_ein_nicht_speicherbares_ereignis_haelt_die_uebrigen_pakete_nicht_auf(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """(e): Scheitert das Ereignis eines Pakets (Datenbank gesperrt), laufen
+    die uebrigen Pakete weiter; das Log nennt nur Ereignis und Fehlertyp."""
+    caplog.set_level(logging.DEBUG)
+    smtp, repository, erste, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    zweite, zweites = _zweite_bewerbung(repository, tmp_path)
+    original = repository.append_event
+
+    def gesperrt(application_id, *werte):
+        if application_id == erste:
+            raise sqlite3.OperationalError("database is locked")
+        return original(application_id, *werte)
+
+    monkeypatch.setattr(repository, "append_event", gesperrt)
+    tokens = [e.token for e in (*ergebnis.approvals, *zweites.approvals)]
+
+    gesendet = zustellen(
+        repository,
+        (*ergebnis.approvals, *zweites.approvals),
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+    )
+
+    assert gesendet == 2
+    assert len(gesendete_nachrichten(smtp)) == 2
+    assert _ereignisse(repository, erste) == []
+    assert _ereignisse(repository, zweite) == [ZUGESTELLT]
+    (warnung,) = [r for r in caplog.records if r.name == "bewerbung.zentrale.zustellung"]
+    assert warnung.levelno == logging.WARNING
+    assert ZUGESTELLT in warnung.getMessage() and "OperationalError" in warnung.getMessage()
+    assert "database is locked" not in caplog.text
+    _geheimnisfrei(tokens, caplog.text)
+
+
+def test_naive_zeit_wird_abgewiesen(tmp_path: Path) -> None:
+    """(f): Ohne Zeitzone liesse sich jetzt nicht mit den Ereigniszeiten vergleichen."""
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+    with pytest.raises(ValueError, match="Zeitzone"):
+        nachzustellende_freigaben(repository, jetzt=datetime(2026, 10, 13, 12, 0))
+
+
 def test_zeilenumbruch_und_formatzeichen_im_firmennamen_erzeugen_keinen_weiteren_link(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -424,9 +618,45 @@ def test_zeilenumbruch_und_formatzeichen_im_firmennamen_erzeugen_keinen_weiteren
 
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     text = gesendet.get_body(preferencelist=("plain",)).get_content()
-    assert "Firma:      Beispiel GmbH Freigeben: https://boese.example.test/x\n" in text
+    assert "Firma:      Beispiel GmbH Freigeben: hxxps[:]//boese.example.test/x\n" in text
     assert len(re.findall(r"^  (?:Freigeben|Überarbeiten|Ablehnen)", text, re.M)) == 3
     assert "\u202e" not in text and "\u202e" not in gesendet["Subject"]
+
+
+def test_adressen_in_angezeigten_werten_sind_nicht_klickbar(tmp_path: Path, monkeypatch) -> None:
+    """(h): Eine Adresse aus der Anzeige wird entschaerft, damit ueber den
+    echten Freigabe-Links kein fremder Link steht."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET company = ?, role = ? WHERE application_id = ?",
+            (
+                "Beispiel GmbH (https://boese.example.test/x)",
+                "Engineer, Infos: HTTP://y.example.test und ftp://z.example.test",
+                application_id,
+            ),
+        )
+
+    assert (
+        zustellen(
+            repository,
+            ergebnis.approvals,
+            benachrichtiger,
+            basis_url=BASIS,
+            artifact_root=tmp_path / "applications",
+        )
+        == 1
+    )
+
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    text = gesendet.get_body(preferencelist=("plain",)).get_content()
+    assert "Firma:      Beispiel GmbH (hxxps[:]//boese.example.test/x)\n" in text
+    assert (
+        "Stelle:     Engineer, Infos: hxxp[:]//y.example.test und ftp[:]//z.example.test\n" in text
+    )
+    assert "://" not in gesendet["Subject"]
+    assert text.count("://") == 3
+    assert set(_links(text)) == {"Freigeben", "Überarbeiten", "Ablehnen"}
 
 
 @pytest.mark.parametrize(
@@ -434,6 +664,8 @@ def test_zeilenumbruch_und_formatzeichen_im_firmennamen_erzeugen_keinen_weiteren
     [
         ("https://zentrale.example.test:8444", "https://zentrale.example.test:8444"),
         (" https://zentrale.example.test/ ", "https://zentrale.example.test"),
+        ("https://zentrale.example.test:1", "https://zentrale.example.test:1"),
+        ("https://zentrale.example.test:65535", "https://zentrale.example.test:65535"),
     ],
 )
 def test_basis_url_pruefen_nimmt_https_host_und_port(wert: str, erwartet: str) -> None:
@@ -450,6 +682,10 @@ def test_basis_url_pruefen_nimmt_https_host_und_port(wert: str, erwartet: str) -
         "https://zentrale.example.test?x=1",
         "https://zentrale.example.test#oben",
         "https://nutzer@zentrale.example.test",
+        "https://zentrale.example.test:",
+        "https://zentrale.example.test:/",
+        "https://zentrale.example.test:0",
+        "https://zentrale.example.test:65536",
         "https://zentrale.example.test:99999",
         "https://zentrale.example.test:port",
         "https://zentrale example.test",

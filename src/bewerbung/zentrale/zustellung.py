@@ -15,29 +15,43 @@ Fehlertexten heraus:
     gescrapten Anzeige, Hinweise der Pflichtpruefung) werden vor dem Bauen
     der Mail bereinigt. Ein einzelnes Surrogat liesse nachricht_bauen mit
     einem UnicodeEncodeError scheitern, dessen Objekt den ganzen Rumpf samt
-    Links traegt — solche Werte werden abgewiesen, bevor ein Token im Text
-    steht. Steuer- und Formatzeichen werden zu Leerraum bzw. entfernt und
-    jeder Wert auf eine Zeile gebracht: Ein Zeilenumbruch im Firmennamen
-    ergaebe sonst im Rumpf eine Zeile, die wie ein weiterer Link aussieht.
+    Links traegt — es wird zu U+FFFD. Steuer- und Formatzeichen werden zu
+    Leerraum bzw. entfernt und jeder Wert auf eine Zeile gebracht (ein
+    Zeilenumbruch im Firmennamen ergaebe sonst eine Zeile, die wie ein
+    weiterer Link aussieht); Adressen werden entschaerft ("hxxps[:]//"),
+    damit ueber den echten Links kein fremder klickbarer Link steht.
   - Jede Ausnahme aus dem Senden wird zu einem Grund ohne Token und Rumpf
     (BenachrichtigungsFehler: sein Text, Tokens geschwaerzt; alles andere:
     nur der Typname). Keine Ausnahme verlaesst `zustellen` mit dem Rumpf.
 
-Nachzustellung: Geht eine Mail nicht raus (SMTP-Fehler) oder stirbt der
-Prozess zwischen Tick und Mail, sind die Tokens verloren. Dann widerruft die
-Zentrale die nicht zugestellten Freigaben dieser Stufe und stellt dieselbe
-Bindung mit neuen Tokens aus — fruehestens 15 Minuten nach einem
-Fehlschlag, nie neben einer bereits verbrauchten Freigabe und nie, solange
-ein Kommando der Bewerbung offen ist. Eine Unterlage, die fehlt, ausserhalb
-des Artefaktverzeichnisses liegt oder nicht zum Beleg passt, und ein nicht
-darstellbarer Wert werden gemeldet (`benachrichtigung.unterlage_fehlt`) und
-nicht endlos neu versucht; die Zustellung der uebrigen Bewerbungen laeuft
-weiter.
+Ausgang je Paket (Bewerbung + Stufe), jedes Paket fuer sich — eine kaputte
+Bewerbung haelt die anderen nicht auf, auch kein gescheitertes Ereignis
+(das wird nur mit Typname geloggt):
+  - `benachrichtigung.zugestellt`: Mail ist raus.
+  - `benachrichtigung.fehlgeschlagen` (voruebergehend): SMTP-Fehler, Datei
+    oder Artefaktverzeichnis fehlt oder ist nicht lesbar, unerwarteter Fehler
+    beim Bauen. Wird nachgestellt.
+  - `benachrichtigung.unterlage_fehlt` (endgueltig): Unterlage weicht vom
+    Beleg ab, liegt ausserhalb des Artefaktverzeichnisses oder ist nicht an
+    die Fassung gebunden. Diese Stufe und Fassung wird nicht neu versucht.
+
+Nachzustellung: Geht eine Mail nicht raus oder stirbt der Prozess zwischen
+Tick und Mail, sind die Tokens verloren. Dann widerruft die Zentrale die
+lebenden Freigaben dieser Stufe und stellt dieselbe Bindung mit neuen Tokens
+aus (dieselben Helfer wie control.approvals.ensure_current_approval) — nie
+neben einer verbrauchten Freigabe, nie solange ein Kommando der Bewerbung
+offen ist, nie nach `unterlage_fehlt` fuer diese Fassung, und erst:
+  - nach dem n-ten Fehlschlag seit der letzten Zustellung dieser Stufe
+    `nach * 2**min(n-1, 6)` nach dem juengsten (15 min bis 16 h);
+  - fuer Freigaben ohne jedes Zustellereignis (Absturz) `nach` nach ihrer
+    Ausstellung — ein paralleler Tick koennte sie gerade noch zustellen.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import re
 import secrets
 import unicodedata
 from collections.abc import Iterable
@@ -47,29 +61,30 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from bewerbung.control.approvals import ApprovalEnvelope
+from bewerbung.control.approvals import (
+    ApprovalEnvelope,
+    issue_live_approval,
+    revoke_live_approval,
+)
 from bewerbung.zentrale.benachrichtigung import (
     Anhang,
     Benachrichtiger,
     BenachrichtigungsFehler,
 )
-from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
-from bewerbung.zentrale.freigaben import _token_digest
-from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.datenbank import ZentraleRepository, _control_sha256, _utc_now
+from bewerbung.zentrale.freigaben import _COMMAND_TYPES, _REQUIRED_STATUS, ApprovalBinding
 from bewerbung.zentrale.werkstatt import ANSCHREIBEN_PDF
 
 ZUGESTELLT = "benachrichtigung.zugestellt"
 FEHLGESCHLAGEN = "benachrichtigung.fehlgeschlagen"
 UNTERLAGE_FEHLT = "benachrichtigung.unterlage_fehlt"
 NACHZUSTELLEN_NACH = timedelta(minutes=15)
+_MAX_VERDOPPLUNGEN = 6
+# Entscheidungen und Wartezustand je Stufe kommen aus freigaben — eine Quelle.
 _ENTSCHEIDUNGEN: dict[str, tuple[str, ...]] = {
-    "documents": ("approve", "revise", "reject"),
-    "send": ("approve", "reject"),
+    stufe: tuple(entscheidungen) for stufe, entscheidungen in _COMMAND_TYPES.items()
 }
-_STATUS = {
-    "documents": ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
-    "send": ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE,
-}
+_STATUS = dict(_REQUIRED_STATUS)
 _BESCHRIFTUNG = {
     "approve": "Freigeben",
     "revise": "Überarbeiten (erst neuen Entwurf einreichen)",
@@ -80,11 +95,20 @@ _KANAL = {"email": "E-Mail", "portal": "Portal"}
 # Steuerzeichen und Zeilen-/Absatztrenner werden Leerraum, Formatzeichen
 # (Nullbreitenleerzeichen, Bidi-Steuerung, weiches Trennzeichen) fallen weg.
 _ALS_LEERRAUM = frozenset({"Cc", "Zl", "Zp"})
+_ERSATZZEICHEN = "\ufffd"
+_HTTP_ADRESSE = re.compile(r"\bhttp(s?)://", re.IGNORECASE)
+_LOG = logging.getLogger(__name__)
 
 
 class UnterlageFehlt(Exception):
-    """Eine Unterlage fehlt, weicht von ihrem Beleg ab oder ein Wert ist nicht
-    darstellbar — nicht zustellen, nicht endlos neu versuchen."""
+    """Endgueltig: Die Unterlage weicht vom Beleg ab, liegt ausserhalb des
+    Artefaktverzeichnisses oder ist nicht gebunden — nicht zustellen, diese
+    Stufe und Fassung nicht neu versuchen."""
+
+
+class UnterlageNichtErreichbar(Exception):
+    """Voruebergehend: Datei oder Artefaktverzeichnis fehlt oder ist nicht
+    lesbar (etwa ein nicht eingehaengtes Volume) — Fehlschlag, Nachzustellung."""
 
 
 @dataclass(frozen=True)
@@ -100,11 +124,11 @@ def basis_url_pruefen(wert: str) -> str:
     adresse = (wert or "").strip()
     teile = urlsplit(adresse)
     try:
-        teile.port  # wirft ValueError bei "host:port" ohne gueltige Zahl
+        port = teile.port  # ValueError bei "host:abc" oder ausserhalb 0..65535
     except ValueError:
         port_gueltig = False
     else:
-        port_gueltig = True
+        port_gueltig = port is None or 1 <= port <= 65535
     if (
         not port_gueltig
         or not adresse.isascii()
@@ -112,6 +136,7 @@ def basis_url_pruefen(wert: str) -> str:
         or any(zeichen.isspace() for zeichen in adresse)
         or teile.scheme != "https"
         or not teile.hostname
+        or teile.netloc.endswith(":")
         or teile.username
         or teile.password
         or teile.query
@@ -142,22 +167,20 @@ def pakete(envelopes: Iterable[ApprovalEnvelope]) -> tuple[Freigabepaket, ...]:
     )
 
 
-def _anzeigetext(wert: object, feld: str) -> str:
+def _anzeigetext(wert: object) -> str:
     """Ein Wert aus Datenbank oder Verarbeitungsergebnis fuer Betreff und Rumpf:
-    einzeilig, ohne Steuer- und Formatzeichen. Ein einzelnes Surrogat ist kein
-    Text, den eine Mail tragen kann — abgewiesen, die Meldung nennt nur Feld
-    und Codepunkt."""
+    einzeilig, ohne Steuer- und Formatzeichen, einzelne Surrogate als U+FFFD,
+    Adressen entschaerft ("https://x" -> "hxxps[:]//x")."""
     teile: list[str] = []
     for zeichen in "" if wert is None else str(wert):
         kategorie = unicodedata.category(zeichen)
         if kategorie == "Cs":
-            raise UnterlageFehlt(
-                f"{feld} enthaelt ein nicht darstellbares Zeichen (U+{ord(zeichen):04X})"
-            )
-        if kategorie == "Cf":
-            continue
-        teile.append(" " if kategorie in _ALS_LEERRAUM else zeichen)
-    return " ".join("".join(teile).split())
+            teile.append(_ERSATZZEICHEN)
+        elif kategorie != "Cf":
+            teile.append(" " if kategorie in _ALS_LEERRAUM else zeichen)
+    text = " ".join("".join(teile).split())
+    text = _HTTP_ADRESSE.sub(lambda treffer: f"hxxp{treffer.group(1)}[:]//", text)
+    return text.replace("://", "[:]//")
 
 
 def _beleg_lesen(pfad: object, digest: object, wurzel: Path, was: str) -> bytes:
@@ -165,8 +188,10 @@ def _beleg_lesen(pfad: object, digest: object, wurzel: Path, was: str) -> bytes:
     Artefaktverzeichnis liegt und ihre Bytes zum Hash der Datenbank passen."""
     try:
         datei = Path(str(pfad)).resolve(strict=True)
-    except (OSError, ValueError):
-        raise UnterlageFehlt(f"{was} fehlt") from None
+    except ValueError:  # NUL im gespeicherten Pfad
+        raise UnterlageFehlt(f"{was}: gespeicherter Pfad ist ungueltig") from None
+    except OSError:
+        raise UnterlageNichtErreichbar(f"{was} fehlt") from None
     try:
         datei.relative_to(wurzel)
     except ValueError:
@@ -174,7 +199,7 @@ def _beleg_lesen(pfad: object, digest: object, wurzel: Path, was: str) -> bytes:
     try:
         inhalt = datei.read_bytes()
     except OSError:
-        raise UnterlageFehlt(f"{was} ist nicht lesbar") from None
+        raise UnterlageNichtErreichbar(f"{was} ist nicht lesbar") from None
     if not secrets.compare_digest(sha256(inhalt).hexdigest(), str(digest)):
         raise UnterlageFehlt(f"{was} weicht vom Beleg ab")
     return inhalt
@@ -185,7 +210,7 @@ def _anschreiben(repository: ZentraleRepository, paket: Freigabepaket, wurzel: P
         paket.application_id, ANSCHREIBEN_PDF, paket.artifact_version
     )
     if beleg is None:
-        raise UnterlageFehlt("Anschreiben-PDF fehlt")
+        raise UnterlageFehlt("Anschreiben-PDF ist nicht an die Fassung gebunden")
     pfad, digest = beleg
     return Anhang("Anschreiben.pdf", _beleg_lesen(pfad, digest, wurzel, "Anschreiben-PDF"))
 
@@ -221,10 +246,13 @@ def nachricht(
     basis_url: str,
     artifact_root: Path,
 ) -> tuple[str, str, tuple[Anhang, ...]]:
-    """Betreff, Rumpf und Anhaenge der Freigabe-Mail. Alle Pruefungen (Belege,
-    Zeichen) laufen, bevor ein Token in den Text kommt: Eine UnterlageFehlt
-    traegt nie einen Token."""
-    wurzel = Path(artifact_root).resolve(strict=True)
+    """Betreff, Rumpf und Anhaenge der Freigabe-Mail. Alle Pruefungen laufen,
+    bevor ein Token in den Text kommt: UnterlageFehlt und
+    UnterlageNichtErreichbar tragen nie einen Token."""
+    try:
+        wurzel = Path(artifact_root).resolve(strict=True)
+    except (OSError, ValueError):
+        raise UnterlageNichtErreichbar("Artefaktverzeichnis fehlt") from None
     kopf = repository.connection.execute(
         """
         SELECT a.company, a.role, a.channel, r.fit, r.reason
@@ -236,15 +264,13 @@ def nachricht(
     ).fetchone()
     if kopf is None:
         raise UnterlageFehlt("Bewerbung fehlt")
-    firma = _anzeigetext(kopf["company"], "Firma")
-    rolle = _anzeigetext(kopf["role"], "Stelle")
-    kanal = _anzeigetext(_KANAL.get(kopf["channel"], kopf["channel"]), "Versandweg")
-    bewertung = _anzeigetext(kopf["reason"], "Bewertung")
+    firma = _anzeigetext(kopf["company"])
+    rolle = _anzeigetext(kopf["role"])
+    kanal = _anzeigetext(_KANAL.get(kopf["channel"], kopf["channel"]))
+    bewertung = _anzeigetext(kopf["reason"])
     hinweise = tuple(
         text
-        for text in (
-            _anzeigetext(hinweis, "Hinweis") for hinweis in _pruefhinweise(repository, paket, wurzel)
-        )
+        for text in (_anzeigetext(h) for h in _pruefhinweise(repository, paket, wurzel))
         if text
     )
     anhaenge = (_anschreiben(repository, paket, wurzel),) if paket.stage == "documents" else ()
@@ -307,6 +333,63 @@ def _senden(
     return None
 
 
+def _paket_zustellen(
+    repository: ZentraleRepository,
+    paket: Freigabepaket,
+    benachrichtiger: Benachrichtiger,
+    *,
+    basis_url: str,
+    artifact_root: Path,
+) -> tuple[str, dict[str, object]]:
+    """Ereignistyp und Angaben fuer genau ein Paket; wirft nie (ausser
+    BaseException wie KeyboardInterrupt)."""
+    try:
+        betreff, text, anhaenge = nachricht(
+            repository, paket, basis_url=basis_url, artifact_root=artifact_root
+        )
+    except UnterlageFehlt as fehler:
+        return UNTERLAGE_FEHLT, {"grund": _ohne_token(str(fehler), paket)}
+    except UnterlageNichtErreichbar as fehler:
+        return FEHLGESCHLAGEN, {"grund": _ohne_token(str(fehler), paket)}
+    except Exception as fehler:  # noqa: BLE001 - etwa ein nicht dekodierbarer Datenbankwert
+        return FEHLGESCHLAGEN, {"grund": f"Freigabe-Nachricht nicht gebaut ({type(fehler).__name__})"}
+    grund = _senden(benachrichtiger, paket, betreff, text, anhaenge)
+    if grund is not None:
+        return FEHLGESCHLAGEN, {"grund": grund}
+    return ZUGESTELLT, {"empfaenger": "eigene Adresse"}
+
+
+def _festhalten(
+    repository: ZentraleRepository,
+    paket: Freigabepaket,
+    ereignis: str,
+    angaben: dict[str, object],
+) -> None:
+    """Schreibt das Zustellereignis; scheitert das (Datenbank gesperrt), wird
+    nur Ereignis, Bewerbung und Fehlertyp geloggt und das naechste Paket folgt.
+    Ohne Ereignis gilt die Freigabe als nie zugestellt (Schonfrist, dann neu)."""
+    nutzlast: dict[str, object] = {
+        "approval_ids": [umschlag.approval_id for umschlag in paket.envelopes],
+        "stage": paket.stage,
+        "artifact_version": paket.artifact_version,
+        **angaben,
+    }
+    try:
+        repository.append_event(
+            paket.application_id, paket.run_id, ereignis, "control-plane", nutzlast
+        )
+    except Exception as fehler:  # noqa: BLE001 - die uebrigen Pakete gehen vor
+        art = type(fehler).__name__
+    else:
+        return
+    _LOG.warning(
+        "Zustellungsereignis %s fuer %s nicht gespeichert (%s)",
+        ereignis,
+        paket.application_id,
+        art,
+    )
+
+
 def zustellen(
     repository: ZentraleRepository,
     envelopes: Iterable[ApprovalEnvelope],
@@ -316,59 +399,78 @@ def zustellen(
     artifact_root: Path,
 ) -> int:
     """Stellt je Bewerbung und Stufe eine Mail zu; liefert die Anzahl
-    versendeter Mails. Eine kaputte Bewerbung haelt die anderen nicht auf."""
+    versendeter Mails. Jedes Paket fuer sich: Weder eine kaputte Unterlage
+    noch ein nicht speicherbares Ereignis haelt die anderen auf. Nur eine
+    ungueltige basis_url bricht vorher ab (ValueError, ohne Token)."""
     basis = basis_url_pruefen(basis_url)
     gesendet = 0
     for paket in pakete(envelopes):
-        nutzlast: dict[str, object] = {
-            "approval_ids": [umschlag.approval_id for umschlag in paket.envelopes],
-            "stage": paket.stage,
-            "artifact_version": paket.artifact_version,
-        }
-        fehlt: str | None = None
-        gescheitert: str | None = None
-        try:
-            betreff, text, anhaenge = nachricht(
-                repository, paket, basis_url=basis, artifact_root=artifact_root
-            )
-        except UnterlageFehlt as fehler:
-            fehlt = _ohne_token(str(fehler), paket)
-        except Exception as fehler:  # noqa: BLE001 - z.B. Artefaktverzeichnis nicht eingehaengt
-            gescheitert = f"Freigabe-Nachricht nicht gebaut ({type(fehler).__name__})"
-        else:
-            gescheitert = _senden(benachrichtiger, paket, betreff, text, anhaenge)
-        if fehlt is not None:
-            ereignis, grund = UNTERLAGE_FEHLT, {"grund": fehlt}
-        elif gescheitert is not None:
-            ereignis, grund = FEHLGESCHLAGEN, {"grund": gescheitert}
-        else:
-            ereignis, grund = ZUGESTELLT, {"empfaenger": "eigene Adresse"}
-            gesendet += 1
-        repository.append_event(
-            paket.application_id,
-            paket.run_id,
-            ereignis,
-            "control-plane",
-            {**nutzlast, **grund},
+        ereignis, angaben = _paket_zustellen(
+            repository, paket, benachrichtiger, basis_url=basis, artifact_root=artifact_root
         )
+        if ereignis == ZUGESTELLT:
+            gesendet += 1
+        _festhalten(repository, paket, ereignis, angaben)
     return gesendet
 
 
-def _nutzlasten(
-    repository: ZentraleRepository, application_id: str, event_type: str
-) -> list[tuple[dict[str, object], str]]:
-    gelesen: list[tuple[dict[str, object], str]] = []
+def _zeitpunkt(wert: object) -> datetime | None:
+    try:
+        zeit = datetime.fromisoformat(str(wert))
+    except ValueError:
+        return None
+    return zeit if zeit.utcoffset() is not None else None
+
+
+def _approval_ids(nutzlast: dict[str, object]) -> set[str]:
+    werte = nutzlast.get("approval_ids")
+    return {str(wert) for wert in werte} if isinstance(werte, list) else set()
+
+
+def _zustellereignisse(
+    repository: ZentraleRepository, application_id: str
+) -> list[tuple[str, dict[str, object], datetime | None]]:
+    """Zustellereignisse der Bewerbung in Schreibreihenfolge."""
+    gelesen: list[tuple[str, dict[str, object], datetime | None]] = []
     for zeile in repository.connection.execute(
-        "SELECT payload_json, created_at FROM events WHERE application_id = ? AND event_type = ?",
-        (application_id, event_type),
+        """
+        SELECT event_type, payload_json, created_at FROM events
+        WHERE application_id = ? AND event_type IN (?, ?, ?)
+        ORDER BY event_id
+        """,
+        (application_id, ZUGESTELLT, FEHLGESCHLAGEN, UNTERLAGE_FEHLT),
     ):
         try:
             nutzlast = json.loads(zeile["payload_json"])
         except ValueError:
             continue
         if isinstance(nutzlast, dict):
-            gelesen.append((nutzlast, zeile["created_at"]))
+            gelesen.append((zeile["event_type"], nutzlast, _zeitpunkt(zeile["created_at"])))
     return gelesen
+
+
+def _wartezeit_um(
+    ereignisse: list[tuple[str, dict[str, object], datetime | None]],
+    stage: str,
+    *,
+    jetzt: datetime,
+    nach: timedelta,
+) -> bool:
+    """(a) Nach n Fehlschlaegen seit der letzten Zustellung dieser Stufe:
+    `nach * 2**min(n-1, 6)` ab dem juengsten Fehlschlag."""
+    fehlschlaege = 0
+    letzter: datetime | None = None
+    for typ, nutzlast, zeit in ereignisse:
+        if nutzlast.get("stage") != stage:
+            continue
+        if typ == ZUGESTELLT:
+            fehlschlaege, letzter = 0, None
+        elif typ == FEHLGESCHLAGEN:
+            fehlschlaege += 1
+            letzter = zeit or letzter
+    if fehlschlaege == 0 or letzter is None:
+        return True
+    return jetzt >= letzter + nach * 2 ** min(fehlschlaege - 1, _MAX_VERDOPPLUNGEN)
 
 
 def nachzustellende_freigaben(
@@ -377,6 +479,8 @@ def nachzustellende_freigaben(
     jetzt: datetime,
     nach: timedelta = NACHZUSTELLEN_NACH,
 ) -> tuple[ApprovalEnvelope, ...]:
+    if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
+        raise ValueError("jetzt braucht eine Zeitzone")
     kandidaten = repository.connection.execute(
         "SELECT application_id FROM applications WHERE status IN (?, ?) ORDER BY application_id",
         (_STATUS["documents"].value, _STATUS["send"].value),
@@ -399,147 +503,120 @@ def _neu_ausstellen(
         raise RuntimeError("Nachzustellung braucht eine freie Verbindung")
     try:
         verbindung.execute("BEGIN IMMEDIATE")
-        bewerbung = verbindung.execute(
-            "SELECT run_id, status, artifact_version FROM applications WHERE application_id = ?",
-            (application_id,),
-        ).fetchone()
-        stage = next(
-            (s for s, status in _STATUS.items() if bewerbung is not None and bewerbung["status"] == status),
-            None,
+        umschlaege = _neu_ausstellen_in_transaktion(
+            repository, application_id, jetzt=jetzt, nach=nach
         )
-        if stage is None:
-            verbindung.commit()
-            return []
-        run_id = bewerbung["run_id"]
-        version = bewerbung["artifact_version"]
-        bindung = verbindung.execute(
-            """
-            SELECT sha256 FROM artifacts
-            WHERE application_id = ? AND kind = 'approval-binding' AND version = ?
-            """,
-            (application_id, version),
-        ).fetchone()
-        offenes_kommando = verbindung.execute(
-            "SELECT 1 FROM commands WHERE application_id = ? AND consumed_at IS NULL LIMIT 1",
-            (application_id,),
-        ).fetchone()
-        verbraucht = verbindung.execute(
-            """
-            SELECT 1 FROM approvals
-            WHERE application_id = ? AND run_id = ? AND stage = ? AND artifact_version = ?
-              AND consumed_at IS NOT NULL
-            LIMIT 1
-            """,
-            (application_id, run_id, stage, version),
-        ).fetchone()
-        if bindung is None or offenes_kommando is not None or verbraucht is not None:
-            verbindung.commit()
-            return []
-        lebend = verbindung.execute(
-            """
-            SELECT approval_id, approved_decision FROM approvals
-            WHERE application_id = ? AND run_id = ? AND stage = ? AND artifact_version = ?
-              AND binding_sha256 = ? AND consumed_at IS NULL AND revoked_at IS NULL
-            """,
-            (application_id, run_id, stage, version, bindung["sha256"]),
-        ).fetchall()
-        zugestellt = {
-            str(approval_id)
-            for nutzlast, _zeit in _nutzlasten(repository, application_id, ZUGESTELLT)
-            for approval_id in nutzlast.get("approval_ids") or []
-        }
-        if {z["approved_decision"] for z in lebend if z["approval_id"] in zugestellt} == set(
-            _ENTSCHEIDUNGEN[stage]
-        ):
-            verbindung.commit()
-            return []
-        grenze = jetzt - nach
-        kuerzlich_gescheitert = any(
-            datetime.fromisoformat(zeit) >= grenze
-            for _nutzlast, zeit in _nutzlasten(repository, application_id, FEHLGESCHLAGEN)
-        )
-        unterlage_fehlt = any(
-            nutzlast.get("stage") == stage and nutzlast.get("artifact_version") == version
-            for nutzlast, _zeit in _nutzlasten(repository, application_id, UNTERLAGE_FEHLT)
-        )
-        if kuerzlich_gescheitert or unterlage_fehlt:
-            verbindung.commit()
-            return []
-
-        zeitpunkt = _utc_now()
-        for zeile in lebend:
-            verbindung.execute(
-                """
-                UPDATE approvals SET revoked_at = ?, revocation_reason = 'neu_zugestellt'
-                WHERE approval_id = ? AND consumed_at IS NULL AND revoked_at IS NULL
-                """,
-                (zeitpunkt, zeile["approval_id"]),
-            )
-            repository._insert_event(
-                application_id,
-                run_id,
-                "approval.revoked",
-                "control-plane",
-                {
-                    "approval_id": zeile["approval_id"],
-                    "stage": stage,
-                    "artifact_version": version,
-                    "reason": "neu_zugestellt",
-                },
-                zeitpunkt,
-            )
-        umschlaege: list[ApprovalEnvelope] = []
-        for decision in _ENTSCHEIDUNGEN[stage]:
-            approval_id = secrets.token_urlsafe(32)
-            token = secrets.token_urlsafe(32)
-            verbindung.execute(
-                """
-                INSERT INTO approvals (
-                    approval_id, application_id, run_id, stage, artifact_version,
-                    binding_sha256, token_sha256, created_at, approved_decision
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    approval_id,
-                    application_id,
-                    run_id,
-                    stage,
-                    version,
-                    bindung["sha256"],
-                    _token_digest(token),
-                    zeitpunkt,
-                    decision,
-                ),
-            )
-            repository._insert_event(
-                application_id,
-                run_id,
-                "approval.issued",
-                "control-plane",
-                {
-                    "approval_id": approval_id,
-                    "stage": stage,
-                    "artifact_version": version,
-                    "binding_sha256": bindung["sha256"],
-                    "decision": decision,
-                },
-                zeitpunkt,
-            )
-            umschlaege.append(
-                ApprovalEnvelope(
-                    approval_id=approval_id,
-                    application_id=application_id,
-                    run_id=run_id,
-                    stage=stage,
-                    artifact_version=version,
-                    binding_sha256=bindung["sha256"],
-                    decision=decision,  # type: ignore[arg-type]
-                    created_at=zeitpunkt,
-                    token=token,
-                )
-            )
         verbindung.commit()
         return umschlaege
     except BaseException:
         verbindung.rollback()
         raise
+
+
+def _neu_ausstellen_in_transaktion(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    jetzt: datetime,
+    nach: timedelta,
+) -> list[ApprovalEnvelope]:
+    verbindung = repository.connection
+    bewerbung = verbindung.execute(
+        "SELECT run_id, status, artifact_version FROM applications WHERE application_id = ?",
+        (application_id,),
+    ).fetchone()
+    stage = next(
+        (
+            s
+            for s, status in _STATUS.items()
+            if bewerbung is not None and bewerbung["status"] == status.value
+        ),
+        None,
+    )
+    if stage is None:
+        return []
+    run_id = bewerbung["run_id"]
+    version = bewerbung["artifact_version"]
+    bindung = verbindung.execute(
+        """
+        SELECT sha256 FROM artifacts
+        WHERE application_id = ? AND kind = 'approval-binding' AND version = ?
+        """,
+        (application_id, version),
+    ).fetchone()
+    if bindung is None:
+        return []
+    try:
+        # Dieselbe Formpruefung wie bei der Ausstellung im Tick.
+        binding_sha256 = _control_sha256(bindung["sha256"])
+    except ValueError:
+        return []
+    offenes_kommando = verbindung.execute(
+        "SELECT 1 FROM commands WHERE application_id = ? AND consumed_at IS NULL LIMIT 1",
+        (application_id,),
+    ).fetchone()
+    verbraucht = verbindung.execute(
+        """
+        SELECT 1 FROM approvals
+        WHERE application_id = ? AND run_id = ? AND stage = ? AND artifact_version = ?
+          AND consumed_at IS NOT NULL
+        LIMIT 1
+        """,
+        (application_id, run_id, stage, version),
+    ).fetchone()
+    if offenes_kommando is not None or verbraucht is not None:
+        return []
+    lebend = verbindung.execute(
+        """
+        SELECT approval_id, approved_decision, created_at FROM approvals
+        WHERE application_id = ? AND run_id = ? AND stage = ? AND artifact_version = ?
+          AND binding_sha256 = ? AND consumed_at IS NULL AND revoked_at IS NULL
+        """,
+        (application_id, run_id, stage, version, binding_sha256),
+    ).fetchall()
+    ereignisse = _zustellereignisse(repository, application_id)
+    zugestellt = {
+        approval_id
+        for typ, nutzlast, _zeit in ereignisse
+        if typ == ZUGESTELLT
+        for approval_id in _approval_ids(nutzlast)
+    }
+    if {z["approved_decision"] for z in lebend if z["approval_id"] in zugestellt} == set(
+        _ENTSCHEIDUNGEN[stage]
+    ):
+        return []
+    if any(
+        typ == UNTERLAGE_FEHLT
+        and nutzlast.get("stage") == stage
+        and nutzlast.get("artifact_version") == version
+        for typ, nutzlast, _zeit in ereignisse
+    ):
+        return []
+    if not _wartezeit_um(ereignisse, stage, jetzt=jetzt, nach=nach):
+        return []
+    versucht = {
+        approval_id for _typ, nutzlast, _zeit in ereignisse for approval_id in _approval_ids(nutzlast)
+    }
+    if lebend and not any(z["approval_id"] in versucht for z in lebend):
+        # (d) Nie versucht: vielleicht stellt ein paralleler Tick sie gerade zu.
+        ausgestellt = [t for t in (_zeitpunkt(z["created_at"]) for z in lebend) if t is not None]
+        if ausgestellt and min(ausgestellt) > jetzt - nach:
+            return []
+
+    zeitpunkt = _utc_now()
+    for zeile in lebend:
+        revoke_live_approval(
+            repository,
+            zeile["approval_id"],
+            run_id=run_id,
+            reason="neu_zugestellt",
+            revoked_at=zeitpunkt,
+        )
+    return [
+        issue_live_approval(
+            repository,
+            ApprovalBinding(application_id, run_id, stage, version, binding_sha256, decision),  # type: ignore[arg-type]
+            created_at=zeitpunkt,
+        )
+        for decision in _ENTSCHEIDUNGEN[stage]
+    ]
