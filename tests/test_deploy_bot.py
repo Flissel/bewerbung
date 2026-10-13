@@ -43,10 +43,15 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
         # aus dem Dockerfile (nie root).
         assert "profiles" not in dienst
         assert "user" not in dienst
+        # read_only-Wurzel: /tmp ist der einzige beschreibbare Ort neben /daten
+        # (LibreOffice-Profil und HOME je Aufruf, render.py).
+        assert "/tmp" in [str(eintrag).split(":")[0] for eintrag in dienst["tmpfs"]]
         for port in dienst.get("ports", []):
             assert str(port).startswith("127.0.0.1:")
     assert dienste["zentrale-ui"]["ports"] == ["127.0.0.1:18765:8765"]
     assert "ports" not in dienste["zentrale-tick"]
+    # Das Image entsteht nur lokal (build bei zentrale-ui), nie aus einer Registry.
+    assert dienste["zentrale-tick"]["pull_policy"] == "never"
     assert dienste["zentrale-ui"]["networks"] == ["bewerbung-ui"]
     assert dienste["zentrale-tick"]["networks"] == ["bewerbung-tick"]
     assert compose["networks"] == {
@@ -71,8 +76,26 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
     tick = dienste["zentrale-tick"]
     ui = dienste["zentrale-ui"]
 
-    assert "/home/debian/bewerbung-bot/profil:/profil:ro" in tick["volumes"]
-    assert "/home/debian/bewerbung-bot/vorlagen:/vorlagen:ro" in tick["volumes"]
+    # Langform: nur lesend, und ein fehlender Ordner auf der VM laesst den Start
+    # scheitern, statt dass Docker ihn leer und root-eigen anlegt.
+    assert tick["volumes"] == [
+        "zentrale-daten:/daten",
+        {
+            "type": "bind",
+            "source": "/home/debian/bewerbung-bot/profil",
+            "target": "/profil",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        },
+        {
+            "type": "bind",
+            "source": "/home/debian/bewerbung-bot/vorlagen",
+            "target": "/vorlagen",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        },
+    ]
+    assert ui["volumes"] == ["zentrale-daten:/daten"]
     for name in (
         "BEWERBUNG_BASIS_URL",
         "BENACHRICHTIGUNG_SMTP_USER",
@@ -107,6 +130,10 @@ def test_image_baut_libreoffice_mit_systemweiten_schriften_und_ohne_root() -> No
     assert 'fc-list : family | grep -q "Montserrat"' in datei
     assert 'fc-list : family | grep -q "Source Sans"' in datei
     assert "--extra ui" in datei and "--extra processing" not in datei
+    # Genau die Fassungen aus uv.lock, ohne pytest & Co.
+    sync = [zeile for zeile in datei.splitlines() if "uv sync" in zeile]
+    assert len(sync) == 1
+    assert "--frozen" in sync[0].split() and "--no-dev" in sync[0].split()
     assert "ARG UID=1000" in datei and "ARG GID=1000" in datei
     assert "USER ${UID}:${GID}" in datei
     assert "HOME=/tmp" in datei
@@ -133,10 +160,17 @@ def test_pii_und_schriften_bleiben_ausserhalb_von_git_und_build_kontext() -> Non
     assert [z for z in zeilen if z.startswith("BENACHRICHTIGUNG_SMTP_PASSWORT=")] == [
         "BENACHRICHTIGUNG_SMTP_PASSWORT="
     ]
-    # Platzhalter statt des echten Tailnet-Namens: das Repo liegt auf GitHub.
-    assert [z for z in zeilen if z.startswith("BEWERBUNG_BASIS_URL=")] == [
-        "BEWERBUNG_BASIS_URL=https://<rechner>.<tailnet>.ts.net:8444"
-    ]
+    # Leer: ein vergessener Wert endet in "Umgebungsvariable fehlt" (Exit 2),
+    # nicht in Freigabe-Links ins Leere.
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_BASIS_URL=")] == ["BEWERBUNG_BASIS_URL="]
+    # Der Platzhalter steht nur in einem Kommentar; ein echter Tailnet-Name
+    # steht nirgends (das Repo liegt auf GitHub).
+    platzhalter = "https://<rechner>.<tailnet>.ts.net:8444"
+    assert [z.lstrip("# ").strip() for z in zeilen if platzhalter in z] == [platzhalter]
+    assert all(z.lstrip().startswith("#") for z in zeilen if platzhalter in z)
+    assert re.findall(r"\S+\.ts\.net", beispiel) == [platzhalter.removesuffix(":8444")]
+    compose = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert ".ts.net" not in compose
 
 
 def test_betriebsdateien_haben_lf_zeilenenden() -> None:

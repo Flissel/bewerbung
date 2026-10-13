@@ -120,6 +120,9 @@ class Freigabepaket:
     envelopes: tuple[ApprovalEnvelope, ...]
 
 
+_RECHNERNAME = re.compile(r"[a-z0-9.-]+")
+
+
 def basis_url_pruefen(wert: str) -> str:
     adresse = (wert or "").strip()
     teile = urlsplit(adresse)
@@ -144,6 +147,14 @@ def basis_url_pruefen(wert: str) -> str:
         or teile.path not in ("", "/")
     ):
         raise ValueError("BEWERBUNG_BASIS_URL muss die Form https://host[:port] haben")
+    # urlsplit nimmt jeden Rechnernamen hin, auch einen nicht ersetzten
+    # Platzhalter wie "<rechner>.<tailnet>.ts.net". Erlaubt sind nur die
+    # Zeichen nach RFC 1123 (hostname ist bereits kleingeschrieben).
+    if _RECHNERNAME.fullmatch(teile.hostname or "") is None:
+        raise ValueError(
+            "BEWERBUNG_BASIS_URL: Rechnername darf nur Buchstaben, Ziffern, "
+            "Punkt und Bindestrich enthalten (Platzhalter nicht ersetzt?)"
+        )
     return adresse.rstrip("/")
 
 

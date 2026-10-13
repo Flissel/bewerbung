@@ -7,7 +7,7 @@
 # nie angefasst.
 #
 # Immer mit festem Projektnamen und Pfad aufrufen:
-#   docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml ...
+#   docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml ...
 #
 #   Bauen:  ... --profile job build job-scraper
 #   Lauf:   ... --profile job run --rm job-scraper      (macht bewerbung-scraper.timer)
@@ -71,8 +71,7 @@ services:
   # die Freigabe-Routen bleiben aus dem Bot-Container unerreichbar.
   #
   # Ab Meilenstein 3 liegt diese Datei im Repo-Checkout auf der VM:
-  # /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml. Dieser Pfad
-  # gilt auch fuer die Aufrufe im Kopf oben und fuer bewerbung-scraper.service.
+  # /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml.
   # Werte und Geheimnisse stehen nur in ~/bewerbung-bot/bot.env (Vorlage:
   # .env.beispiel):
   #
@@ -142,8 +141,20 @@ services:
       BENACHRICHTIGUNG_SMTP_PASSWORT: ${BENACHRICHTIGUNG_SMTP_PASSWORT:-}
     volumes:
       - zentrale-daten:/daten
-      - /home/debian/bewerbung-bot/profil:/profil:ro
-      - /home/debian/bewerbung-bot/vorlagen:/vorlagen:ro
+      # Nur lesend. create_host_path: false - fehlt ein Ordner, scheitert der
+      # Start, statt dass Docker ihn leer und root-eigen anlegt.
+      - type: bind
+        source: /home/debian/bewerbung-bot/profil
+        target: /profil
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/debian/bewerbung-bot/vorlagen
+        target: /vorlagen
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [bewerbung-tick]
     read_only: true
     tmpfs: ["/tmp:size=512m"]

@@ -763,3 +763,27 @@ def test_basis_url_pruefen_nimmt_https_host_und_port(wert: str, erwartet: str) -
 def test_basis_url_pruefen_weist_alles_andere_ab(wert: str) -> None:
     with pytest.raises(ValueError, match="BEWERBUNG_BASIS_URL"):
         basis_url_pruefen(wert)
+
+
+def test_basis_url_pruefen_nimmt_grossbuchstaben_im_rechnernamen() -> None:
+    assert basis_url_pruefen("https://Zentrale.Example.TEST:8444") == (
+        "https://Zentrale.Example.TEST:8444"
+    )
+
+
+@pytest.mark.parametrize(
+    "wert",
+    [
+        # Platzhalter aus deploy/bot/.env.beispiel: wer ihn uebernimmt, bekaeme
+        # sonst Freigabe-Links ins Leere statt eines Abbruchs.
+        "https://<rechner>.<tailnet>.ts.net:8444",
+        "https://zentrale_1.example.test",
+        "https://zentrale!.example.test",
+    ],
+)
+def test_basis_url_pruefen_weist_rechnernamen_ausserhalb_rfc_1123_ab(wert: str) -> None:
+    with pytest.raises(ValueError, match="BEWERBUNG_BASIS_URL") as fehler:
+        basis_url_pruefen(wert)
+    # Die Meldung nennt nur den Variablennamen, nie den Wert.
+    assert wert not in str(fehler.value)
+    assert "<" not in str(fehler.value) and "example" not in str(fehler.value)
