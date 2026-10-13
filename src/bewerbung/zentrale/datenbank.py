@@ -374,6 +374,10 @@ class ZentraleRepository:
         ``remove_artifact_evidence``.
         """
 
+        if kind in _DOCUMENT_ARTIFACT_KINDS:
+            raise ValueError(
+                "document artifacts are bound only through record_document_artifact"
+            )
         if self.connection.in_transaction:
             raise RuntimeError("artifact publication requires no active transaction")
         try:
@@ -634,10 +638,19 @@ class ZentraleRepository:
         attachment, preview and the later dispatcher check files against it.
         """
 
+        if not isinstance(permit, ProcessingPublicationPermit):
+            raise ControlPreconditionError(
+                "document artifact requires a processing publication permit"
+            )
         if kind not in _DOCUMENT_ARTIFACT_KINDS:
             raise ValueError("document artifact kind is not allowed")
         if not isinstance(path, str) or not path:
             raise ValueError("document artifact path is required")
+        # String-level only (no filesystem access): readers resolve the path
+        # again under the artifact root, but a relative or ".." path must not
+        # even be recorded.
+        if not Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("document artifact path must be absolute without '..'")
         if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise ValueError("document artifact digest is invalid")
         if self.connection.in_transaction:
@@ -652,6 +665,13 @@ class ZentraleRepository:
                 run_id=permit.run_id,
                 expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
                 version=permit.artifact_version,
+            )
+            self._require_processing_call_started_event(
+                registered.claim.application_id,
+                registered.claim.run_id,
+                permit.artifact_version,
+                registered.claim.command_id,
+                permit.input_sha256,
             )
             existing = self.connection.execute(
                 """
