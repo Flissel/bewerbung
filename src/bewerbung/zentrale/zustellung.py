@@ -390,6 +390,43 @@ def _festhalten(
     )
 
 
+@dataclass(frozen=True)
+class Zustellbilanz:
+    """Ausgang je Paket, nur Anzahlen (fuer die Tick-Ausgabe): zugestellt,
+    voruebergehend fehlgeschlagen, Unterlage endgueltig nicht zustellbar."""
+
+    zugestellt: int
+    fehlgeschlagen: int
+    unterlage_fehlt: int
+
+
+def zustellen_mit_bilanz(
+    repository: ZentraleRepository,
+    envelopes: Iterable[ApprovalEnvelope],
+    benachrichtiger: Benachrichtiger,
+    *,
+    basis_url: str,
+    artifact_root: Path,
+) -> Zustellbilanz:
+    """Stellt je Bewerbung und Stufe eine Mail zu und zaehlt den Ausgang je
+    Paket. Jedes Paket fuer sich: Weder eine kaputte Unterlage noch ein nicht
+    speicherbares Ereignis haelt die anderen auf. Nur eine ungueltige
+    basis_url bricht vorher ab (ValueError, ohne Token)."""
+    basis = basis_url_pruefen(basis_url)
+    anzahl = {ZUGESTELLT: 0, FEHLGESCHLAGEN: 0, UNTERLAGE_FEHLT: 0}
+    for paket in pakete(envelopes):
+        ereignis, angaben = _paket_zustellen(
+            repository, paket, benachrichtiger, basis_url=basis, artifact_root=artifact_root
+        )
+        anzahl[ereignis] += 1
+        _festhalten(repository, paket, ereignis, angaben)
+    return Zustellbilanz(
+        zugestellt=anzahl[ZUGESTELLT],
+        fehlgeschlagen=anzahl[FEHLGESCHLAGEN],
+        unterlage_fehlt=anzahl[UNTERLAGE_FEHLT],
+    )
+
+
 def zustellen(
     repository: ZentraleRepository,
     envelopes: Iterable[ApprovalEnvelope],
@@ -398,20 +435,14 @@ def zustellen(
     basis_url: str,
     artifact_root: Path,
 ) -> int:
-    """Stellt je Bewerbung und Stufe eine Mail zu; liefert die Anzahl
-    versendeter Mails. Jedes Paket fuer sich: Weder eine kaputte Unterlage
-    noch ein nicht speicherbares Ereignis haelt die anderen auf. Nur eine
-    ungueltige basis_url bricht vorher ab (ValueError, ohne Token)."""
-    basis = basis_url_pruefen(basis_url)
-    gesendet = 0
-    for paket in pakete(envelopes):
-        ereignis, angaben = _paket_zustellen(
-            repository, paket, benachrichtiger, basis_url=basis, artifact_root=artifact_root
-        )
-        if ereignis == ZUGESTELLT:
-            gesendet += 1
-        _festhalten(repository, paket, ereignis, angaben)
-    return gesendet
+    """Wie zustellen_mit_bilanz; liefert nur die Anzahl versendeter Mails."""
+    return zustellen_mit_bilanz(
+        repository,
+        envelopes,
+        benachrichtiger,
+        basis_url=basis_url,
+        artifact_root=artifact_root,
+    ).zugestellt
 
 
 def _zeitpunkt(wert: object) -> datetime | None:

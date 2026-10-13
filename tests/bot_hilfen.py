@@ -254,3 +254,30 @@ def smtp_attrappe(monkeypatch) -> type[FakeSMTP]:
 
 def gesendete_nachrichten(smtp: type[FakeSMTP]) -> list[tuple[object, str | None, list[str]]]:
     return [eintrag for instanz in smtp.instanzen for eintrag in instanz.gesendet]
+
+
+# --- Betrieb (Task 13) --------------------------------------------------------------
+
+
+def betriebsumgebung(tmp_path: Path):
+    from bewerbung.zentrale.betrieb import Betriebsumgebung
+
+    return Betriebsumgebung(
+        datenbank=tmp_path / "zentrale.sqlite3",
+        artefakte=tmp_path / "applications",
+        profil=profil_anlegen(tmp_path / "profil"),
+        basis_url="https://zentrale.example.test:8444",
+        smtp_benutzer="bot@example.org",
+        smtp_passwort="app-passwort-geheim",
+    )
+
+
+def umgebungsvariablen(umgebung) -> dict[str, str]:
+    return {
+        "BEWERBUNG_DATABASE": str(umgebung.datenbank),
+        "BEWERBUNG_ARTIFACTS": str(umgebung.artefakte),
+        "BEWERBUNG_PROFILE": str(umgebung.profil),
+        "BEWERBUNG_BASIS_URL": umgebung.basis_url,
+        "BENACHRICHTIGUNG_SMTP_USER": umgebung.smtp_benutzer,
+        "BENACHRICHTIGUNG_SMTP_PASSWORT": umgebung.smtp_passwort,
+    }

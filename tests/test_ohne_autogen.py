@@ -29,6 +29,8 @@ print("ok")
         "bewerbung.control.runtime",
         "bewerbung.processing.publish",
         "bewerbung.processing.validation",
+        "bewerbung.zentrale.werkstatt",
+        "bewerbung.zentrale.betrieb",
     ],
 )
 def test_tick_pfad_braucht_kein_autogen(modul: str) -> None:

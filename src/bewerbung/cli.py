@@ -419,6 +419,18 @@ def cmd_entwurf_einreichen(args) -> int:
     return 1
 
 
+def cmd_zentrale_tick(args) -> int:
+    from .zentrale.betrieb import Betriebsumgebung, schleife
+
+    try:
+        umgebung = Betriebsumgebung.aus_umgebung(os.environ)
+        return schleife(umgebung, einmal=args.einmal)
+    except ValueError as fehler:
+        # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -561,6 +573,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Ordner mit master.yaml (Vorgabe: Ordner von BEWERBUNG_PROFILE, sonst profil/ im Repo)",
     )
 
+    zentrale_tick = subparsers.add_parser(
+        "zentrale-tick",
+        help="Tick-Schleife der Zentrale: Kommandos abarbeiten, Freigaben zustellen",
+    )
+    zentrale_tick.add_argument("--einmal", action="store_true")
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -584,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stelle_aufnehmen(args)
     if args.command == "entwurf-einreichen":
         return cmd_entwurf_einreichen(args)
+    if args.command == "zentrale-tick":
+        return cmd_zentrale_tick(args)
     return 2
 
 
