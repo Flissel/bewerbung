@@ -147,3 +147,29 @@ def test_nicht_utf8_formulierungsdatei_ist_ein_profile_error(tmp_path: Path):
     (ordner / "stil" / "verbotene_formulierungen.txt").write_bytes("Gr\xfc\xdfe\n".encode("cp1252"))
     with pytest.raises(profil.ProfileError, match="verbotene_formulierungen.txt"):
         fakten.verbotene_formulierungen(ordner)
+
+
+# --- M3 Task 4: Zahl + Folgewort -----------------------------------------
+
+
+def test_zahl_kontexte_kommen_aus_denselben_quellen_wie_der_korpus(tmp_path: Path):
+    """Bestaetigtes Projekt belegt "67.077 — Dokumente"; der Quellen-Abschnitt
+    und die Adresse (Kontaktfeld) belegen nichts - genau wie im Korpus."""
+    ordner = _profil(tmp_path, PROJEKT.replace("- Quellenmarker", "- 99 Messpunkte"))
+    kontexte = fakten.zahl_kontexte(ordner)
+    korpus = fakten.korpus(ordner)
+
+    assert ("67.077", "dokum") in kontexte
+    assert not any(zahl in {"99", "80331"} for zahl, _stamm in kontexte)
+    assert {zahl for zahl, _stamm in kontexte} <= korpus
+
+
+def test_unbestaetigtes_projekt_liefert_keine_zahl_kontexte(tmp_path: Path):
+    ordner = _profil(tmp_path, PROJEKT.replace("bestaetigt: true", "bestaetigt: false"))
+    assert ("67.077", "dokum") not in fakten.zahl_kontexte(ordner)
+
+
+def test_zahl_kontexte_aus_master_yaml(tmp_path: Path):
+    master = dict(MASTER, projekte=[{"name": "VibeMind", "ergebnis": "42 Agenten im Betrieb"}])
+    (tmp_path / "master.yaml").write_text(yaml.safe_dump(master, allow_unicode=True), encoding="utf-8")
+    assert fakten.zahl_kontexte(tmp_path) == {("42", "agent")}

@@ -1,4 +1,4 @@
-from bewerbung.verify import extract_claims, uncovered
+from bewerbung.verify import extract_claims, uncovered, zahlen_mit_kontext
 
 CORPUS = {
     "python", "typescript", "bmw", "2013", "2016", "la_fungus_search",
@@ -201,3 +201,52 @@ def test_known_limitation_a_calendar_valid_but_fabricated_day_month_with_a_cover
     aussieht - das ist eine Grenze der Datengrundlage, kein Regex-Bug."""
     findings = uncovered("Am 31.12.1996 habe ich begonnen.", {"1996"}, set())
     assert [f.text for f in findings] == []
+
+
+# --- M3 Task 4: ISO-Daten, Uhrzeiten, Zahl mit Folgewort -------------------
+#
+# M1-Ruling: Monat und Tag aus "2024-06" / "2026-08-05" sowie Stunde und
+# Minute aus "12:34" sind keine Zahlenbehauptungen - sonst landen sie ueber
+# korpus_aus_werten im Korpus und belegen "12 Jahre Erfahrung". Die
+# Jahreszahl bleibt eine Behauptung, wie beim deutschen Datum.
+
+
+def test_month_and_day_of_an_iso_date_are_not_numbers():
+    kinds = {(c.kind, c.text) for c in extract_claims("Seit 2024-06, Abgabe am 2026-08-05.")}
+    assert ("jahr", "2024") in kinds and ("jahr", "2026") in kinds
+    assert [text for kind, text in kinds if kind == "zahl"] == []
+
+
+def test_hours_and_minutes_of_a_time_are_not_numbers():
+    kinds = {(c.kind, c.text) for c in extract_claims("Termin um 9:30 oder 12:34 Uhr.")}
+    assert [text for kind, text in kinds if kind == "zahl"] == []
+
+
+def test_an_invalid_iso_month_or_time_still_reports_the_number():
+    kinds = {(c.kind, c.text) for c in extract_claims("Stand 2025-13, Quote 25:61.")}
+    assert {("zahl", "13"), ("zahl", "25"), ("zahl", "61")} <= kinds
+    assert ("jahr", "2025") in kinds
+
+
+def test_zahlen_mit_kontext_reads_the_word_after_each_number():
+    assert zahlen_mit_kontext(
+        "Ich habe 42 Agenten, 20 — Spaces, 400+ Nutzer, 35 % weniger und 12."
+    ) == [("42", "agent"), ("20", "space"), ("400", "nutze"), ("35", "wenig"), ("12", None)]
+
+
+def test_zahlen_mit_kontext_keeps_short_words_whole_and_folds_case():
+    assert zahlen_mit_kontext("3,5 ms und 7 GRÖSSEN") == [("3,5", "ms"), ("7", "gröss")]
+
+
+def test_zahlen_mit_kontext_sees_exactly_the_numbers_extract_claims_reports():
+    text = "Seit 2024 mit 12 Agenten, am 05.08.2026 um 12:34, Stand 2025-12."
+    zahlen = [zahl for zahl, _stamm in zahlen_mit_kontext(text)]
+    assert zahlen == [c.text for c in extract_claims(text) if c.kind == "zahl"] == ["12"]
+
+
+def test_a_line_break_ends_the_context_of_a_number():
+    assert zahlen_mit_kontext("Agenten: 42\nNächste Zeile") == [("42", None)]
+
+
+def test_the_same_number_is_reported_once_per_occurrence():
+    assert zahlen_mit_kontext("12 Agenten und 12 Jahre") == [("12", "agent"), ("12", "jahre")]

@@ -67,10 +67,16 @@ def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
     Behauptung, die verify.extract_claims aus dem Wert zieht, alles
     kleingeschrieben.
 
-    Das Letzte deckt Zahlen so, wie die Prüfung sie liest: "1,234" und
-    "12:34" zerfallen beim Wörter-Zerlegen in "1", "234", "12", "34", die
-    Prüfung fragt aber nach "1,234". Ohne diese Behauptungen im Korpus
-    meldete sie eine belegte Zahl als unbelegt."""
+    Das Letzte deckt Zahlen so, wie die Prüfung sie liest: "1,234" zerfällt
+    beim Wörter-Zerlegen in "1" und "234", die Prüfung fragt aber nach
+    "1,234". Ohne diese Behauptungen im Korpus meldete sie eine belegte Zahl
+    als unbelegt.
+
+    Monat und Tag eines Datums ("2025-12", "2026-08-05", "05.08.2026") sowie
+    Stunde und Minute einer Uhrzeit ("12:34") sind keine Behauptungen
+    (verify.extract_claims unterdrückt sie) und landen deshalb auch nicht
+    einzeln im Korpus — sonst belegte "2025-12" ein erfundenes "12 Jahre
+    Erfahrung". Die Jahreszahl bleibt drin."""
     corpus: set[str] = set()
     for raw in werte:
         text = str(raw).strip()
@@ -87,18 +93,25 @@ def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
     return corpus
 
 
+def fact_werte(data: dict) -> list[str]:
+    """Alle Werte des Profils als Zeichenketten — die Quelle von fact_corpus
+    (und von fakten.zahl_kontexte). Kontaktfelder ausser 'name' werden vorher
+    herausgefiltert, siehe _CONTACT_EXCLUDED_FROM_CORPUS."""
+    kontakt = {
+        key: value
+        for key, value in (data.get("kontakt") or {}).items()
+        if key not in _CONTACT_EXCLUDED_FROM_CORPUS
+    }
+    return _walk(dict(data, kontakt=kontakt))
+
+
 def fact_corpus(data: dict) -> set[str]:
     """Alle im Profil belegten Zeichenketten, kleingeschrieben, plus alle
     darin vorkommenden Jahreszahlen. Grundlage der Beleg-Prüfung.
 
     Kontaktfelder ausser 'name' werden vorher herausgefiltert, siehe
     _CONTACT_EXCLUDED_FROM_CORPUS."""
-    kontakt = {
-        key: value
-        for key, value in (data.get("kontakt") or {}).items()
-        if key not in _CONTACT_EXCLUDED_FROM_CORPUS
-    }
-    return korpus_aus_werten(_walk(dict(data, kontakt=kontakt)))
+    return korpus_aus_werten(fact_werte(data))
 
 
 def load_snapshot(path: Path) -> tuple[dict, bytes]:

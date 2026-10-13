@@ -18,6 +18,20 @@ _TERM = re.compile(r"\b[A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9_.+#-]{2,}\b")
 # auf dem eine erfundene Zahl unsichtbar wird ("42.99.1996" muss "42.99"
 # weiter als unbelegte Zahl melden).
 _DATE = re.compile(r"\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}\b")
+# ISO-Datum JJJJ-MM(-TT) und Uhrzeit HH:MM, gleiche Regel wie beim deutschen
+# Datum: Monat, Tag, Stunde und Minute sind keine Zahlenbehauptungen, die
+# Jahreszahl bleibt eine (M1-Ruling, umgesetzt in M3 Task 4). Ohne das zog
+# korpus_aus_werten die "12" aus "2025-12" in den Korpus, und die belegte
+# dann ein erfundenes "12 Jahre Erfahrung". Wie bei _DATE nur gueltige
+# Kalender- und Uhrzeitwerte, damit "2025-13" oder "25:61" sichtbar bleiben.
+_ISO_DATE = re.compile(r"\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?\b")
+_TIME = re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b")
+# Das Wort hinter einer Zahl: Leerzeichen (ohne Zeilenumbruch), Plus,
+# Prozentzeichen und Striche duerfen dazwischen stehen ("400+ Nutzer",
+# "35 % weniger", "20 — Spaces"); jedes andere Zeichen (Satzzeichen,
+# Zeilenumbruch, Ziffer) beendet den Kontext.
+_FOLGEWORT = re.compile(r"(?:[^\S\r\n]|[+%\-–—])*([^\W\d_]+)")
+_STAMM_LAENGE = 5
 
 # Groß geschriebene Wörter ohne Faktengehalt: Anrede, Grußformel, Pronomen,
 # Satzanfänge, Bewerbungsvokabular. Alles andere in Großschreibung gilt als
@@ -71,6 +85,12 @@ _STOPWORDS = {
 }
 
 
+def ist_stoppwort(wort: str) -> bool:
+    """Oeffentliche Sicht auf die Stoppwortliste — die Pflichtpruefung
+    (bewerbung.pruefung) braucht sie fuer Bindestrich-Komposita."""
+    return wort.casefold() in _STOPWORDS
+
+
 @dataclass(frozen=True)
 class Claim:
     text: str
@@ -87,25 +107,49 @@ def extract_claims(text: str) -> list[Claim]:
             seen.add(key)
             claims.append(Claim(value, kind))
 
-    date_spans = [match.span() for match in _DATE.finditer(text)]
-
-    def _inside_a_date(start: int, end: int) -> bool:
-        return any(date_start <= start and end <= date_end for date_start, date_end in date_spans)
-
     for match in _YEAR.finditer(text):
         add(match.group(0), "jahr")
-    for match in _NUMBER.finditer(text):
-        value = match.group(0)
-        if _YEAR.fullmatch(value):
-            continue
-        if _inside_a_date(match.start(), match.end()):
-            continue
-        add(value, "zahl")
+    for match in _zahl_treffer(text):
+        add(match.group(0), "zahl")
     for match in _TERM.finditer(text):
         value = match.group(0)
         if value.casefold() not in _STOPWORDS:
             add(value, "begriff")
     return claims
+
+
+def _zahl_treffer(text: str) -> list[re.Match[str]]:
+    """Jede Fundstelle einer Zahl der Art "zahl" — ohne Jahreszahlen und ohne
+    Ziffern innerhalb eines deutschen Datums, eines ISO-Datums oder einer
+    Uhrzeit. extract_claims und zahlen_mit_kontext lesen beide hieraus, damit
+    sie dieselben Zahlen sehen."""
+    date_spans = [
+        match.span() for pattern in (_DATE, _ISO_DATE, _TIME) for match in pattern.finditer(text)
+    ]
+
+    def _inside_a_date(start: int, end: int) -> bool:
+        return any(date_start <= start and end <= date_end for date_start, date_end in date_spans)
+
+    return [
+        match
+        for match in _NUMBER.finditer(text)
+        if not _YEAR.fullmatch(match.group(0)) and not _inside_a_date(match.start(), match.end())
+    ]
+
+
+def zahlen_mit_kontext(text: str) -> list[tuple[str, str | None]]:
+    """Jede Fundstelle einer "zahl"-Behauptung (in Textreihenfolge, ohne
+    Zusammenfassen) mit dem Stamm des Worts direkt dahinter: die ersten fuenf
+    Buchstaben, casefold ("42 Agenten" -> ("42", "agent")). None, wenn kein Wort
+    folgt (Satzende, Zeilenende, Ziffer). Grundlage der Zahl+Folgewort-Regel der
+    Pflichtpruefung — auf der Entwurfsseite (bewerbung.pruefung) wie auf der
+    Profilseite (fakten.zahl_kontexte)."""
+    paare: list[tuple[str, str | None]] = []
+    for match in _zahl_treffer(text):
+        folgewort = _FOLGEWORT.match(text, match.end())
+        stamm = folgewort.group(1).casefold()[:_STAMM_LAENGE] if folgewort else None
+        paare.append((match.group(0), stamm))
+    return paare
 
 
 def _is_covered(value: str, allowed: set[str]) -> bool:
