@@ -79,12 +79,22 @@ class Benachrichtiger:
     def __init__(self, profil_pfad: Path, *, benutzer: str, passwort: str) -> None:
         try:
             eigene = profil.load(Path(profil_pfad))["kontakt"]["email"]
-        except (OSError, KeyError, TypeError, profil.ProfileError):
+        except (OSError, KeyError, TypeError, AttributeError, profil.ProfileError):
+            # AttributeError: profil.validate ruft .get auf Abschnitten auf, die in
+            # einem YAML-gueltigen, aber schief gebauten Profil Listen oder Texte sind.
             raise ValueError(
                 "Profil fuer den Benachrichtiger nicht lesbar (kontakt.email)"
             ) from None
         self._empfaenger = _adresse(eigene, "kontakt.email")
         self._benutzer = _adresse(benutzer, "BENACHRICHTIGUNG_SMTP_USER")
+        # smtplib baut "\0Benutzer\0Passwort" und kodiert es als ASCII. Scheitert das
+        # (Zero-Width-Space, BOM, Umlaut im Benutzer), steht der ganze String samt
+        # Passwort in repr und args des UnicodeEncodeError.
+        if not self._benutzer.isascii():
+            raise ValueError(
+                "BENACHRICHTIGUNG_SMTP_USER enthaelt Zeichen ausserhalb von ASCII — "
+                "bitte die Gmail-Adresse neu und ohne Sonderzeichen eintragen"
+            )
         if not isinstance(passwort, str) or not passwort.strip():
             raise ValueError("BENACHRICHTIGUNG_SMTP_PASSWORT fehlt")
         # Google zeigt App-Passwoerter in Vierergruppen mit Leerzeichen an;
@@ -160,6 +170,11 @@ class Benachrichtiger:
             raise BenachrichtigungsFehler(
                 self._ohne_geheimnis(f"TLS-Fehler zum Mailserver: {fehler}")
             ) from None
+        except UnicodeError:
+            # Tiefenverteidigung zu den ASCII-Pruefungen im Konstruktor: Das Objekt des
+            # UnicodeEncodeError aus smtplib enthaelt "\0Benutzer\0Passwort" — weder
+            # Text noch Ausloeser duerfen nach aussen.
+            raise BenachrichtigungsFehler("Anmeldedaten nicht ASCII-kodierbar") from None
         except (OSError, smtplib.SMTPException) as fehler:
             raise BenachrichtigungsFehler(
                 self._ohne_geheimnis(

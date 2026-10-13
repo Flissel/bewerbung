@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import smtplib
 import ssl
 import traceback
@@ -41,6 +42,9 @@ def test_mail_geht_nur_an_die_eigene_adresse_ueber_implizites_tls(
     (instanz,) = smtp.instanzen
     assert (instanz.host, instanz.port) == ("smtp.gmail.com", 465)
     assert isinstance(instanz.context, ssl.SSLContext)
+    assert instanz.context.verify_mode == ssl.CERT_REQUIRED
+    assert instanz.context.check_hostname is True
+    assert instanz.timeout == 30.0
     assert instanz.login_daten == ("bot@example.org", PASSWORT)
     ((nachricht, von, an),) = instanz.gesendet
     assert (von, an) == ("bot@example.org", ["erika@example.org"])
@@ -190,3 +194,150 @@ def test_passwort_in_vierergruppen_mit_geschuetztem_leerzeichen_wird_zusammengez
 
     (instanz,) = smtp.instanzen
     assert instanz.login_daten == ("bot@example.org", "abcdefghijkl")
+
+
+@pytest.mark.parametrize(
+    "benutzer",
+    ["bot@example.org\u200b", "bot\ufeff@example.org", "b\u00f6t@example.org"],
+    ids=["zero-width-space", "bom", "umlaut"],
+)
+def test_benutzer_mit_nicht_ascii_zeichen_wird_ohne_den_wert_abgelehnt(
+    tmp_path: Path, benutzer: str
+) -> None:
+    with pytest.raises(ValueError, match="BENACHRICHTIGUNG_SMTP_USER") as fehler:
+        Benachrichtiger(profil_anlegen(tmp_path / "profil"), benutzer=benutzer, passwort=PASSWORT)
+
+    sichtbar = str(fehler.value) + repr(fehler.value) + repr(fehler.value.args)
+    fremdes_zeichen = next(zeichen for zeichen in benutzer if not zeichen.isascii())
+    assert "ASCII" in sichtbar
+    assert benutzer not in sichtbar
+    assert fremdes_zeichen not in sichtbar
+    assert "example.org" not in sichtbar
+    assert PASSWORT not in sichtbar
+
+
+def test_nicht_kodierbare_anmeldedaten_werden_zum_fehler_ohne_das_passwort(
+    tmp_path: Path, monkeypatch, caplog, capsys
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    zeichen = "\u200b"
+    # So meldet smtplib "\0Benutzer\0Passwort".encode("ascii"): Das Passwort steckt in
+    # repr und args des Ausloesers — er darf nicht unverpackt nach aussen gelangen.
+    ausloeser = UnicodeEncodeError(
+        "ascii", f"\0bot@example.org{zeichen}\0{PASSWORT}", 16, 17, "ordinal not in range(128)"
+    )
+    assert PASSWORT in repr(ausloeser)
+    smtp.fehler_beim_login = ausloeser
+    benachrichtiger = _benachrichtiger(tmp_path)
+    kodiert = base64.b64encode(PASSWORT.encode("utf-8")).decode("ascii")
+    plain_auth = base64.b64encode(f"\0bot@example.org\0{PASSWORT}".encode("utf-8")).decode("ascii")
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(BenachrichtigungsFehler) as fehler:
+            benachrichtiger.senden("Freigabe", "Text\n")
+
+    ausgabe = capsys.readouterr()
+    assert str(fehler.value) == "Anmeldedaten nicht ASCII-kodierbar"
+    assert fehler.value.__cause__ is None
+    assert fehler.value.__suppress_context__ is True
+    sichtbar = "\n".join(
+        [
+            str(fehler.value),
+            repr(fehler.value),
+            repr(fehler.value.args),
+            "".join(traceback.format_exception(fehler.value)),
+            caplog.text,
+            ausgabe.out,
+            ausgabe.err,
+        ]
+    )
+    for geheimnis in (PASSWORT, kodiert, plain_auth, zeichen):
+        assert geheimnis not in sichtbar
+
+
+@pytest.mark.parametrize(
+    ("muster", "ersatz"),
+    [
+        (r"(?s)kontakt:.*?(?=position:)", "kontakt: [x]\n"),
+        (r"(?s)stationen:.*?(?=projekte:)", "stationen: [x]\n"),
+        (r"(?s)projekte:.*?(?=skills:)", "projekte: [x]\n"),
+    ],
+    ids=["kontakt", "stationen", "projekte"],
+)
+def test_schief_aufgebautes_profil_wird_zum_value_error(
+    tmp_path: Path, muster: str, ersatz: str
+) -> None:
+    yaml_text = re.sub(muster, ersatz, PROFIL_YAML)
+    assert yaml_text != PROFIL_YAML
+    verzeichnis = tmp_path / "profil"
+    verzeichnis.mkdir()
+    (verzeichnis / "master.yaml").write_text(yaml_text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="kontakt.email"):
+        Benachrichtiger(verzeichnis / "master.yaml", benutzer="bot@example.org", passwort=PASSWORT)
+
+
+def _mit_bcc(nachricht: EmailMessage) -> None:
+    nachricht["Bcc"] = "fremd@example.org"
+
+
+def _mit_resent_to(nachricht: EmailMessage) -> None:
+    nachricht["Resent-To"] = "fremd@example.org"
+
+
+def _mit_zweitem_to(nachricht: EmailMessage) -> None:
+    # EmailMessage verweigert ein zweites "To" ueber die Schreibweise nachricht["To"] = ...
+    # und add_header; ein von woanders gebautes Objekt kann es trotzdem enthalten.
+    nachricht._headers.append(("To", "fremd@example.org"))  # type: ignore[attr-defined]
+
+
+def _mit_doppelter_eigener_adresse(nachricht: EmailMessage) -> None:
+    nachricht._headers.append(("To", "erika@example.org"))  # type: ignore[attr-defined]
+
+
+def _mit_ausgetauschtem_to(nachricht: EmailMessage) -> None:
+    del nachricht["To"]
+    nachricht["To"] = "fremd@example.org"
+
+
+@pytest.mark.parametrize(
+    "verfaelschung",
+    [_mit_bcc, _mit_resent_to, _mit_zweitem_to, _mit_doppelter_eigener_adresse, _mit_ausgetauschtem_to],
+    ids=["bcc", "resent-to", "zweites-to", "doppeltes-eigenes-to", "ausgetauschtes-to"],
+)
+def test_jede_abweichung_vom_einzigen_empfaenger_wird_vor_dem_verbindungsaufbau_gesperrt(
+    tmp_path: Path, monkeypatch, verfaelschung
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    benachrichtiger = _benachrichtiger(tmp_path)
+    echt = benachrichtiger.nachricht_bauen
+
+    def verfaelscht(betreff, text, anhaenge=()):
+        nachricht = echt(betreff, text, anhaenge)
+        verfaelschung(nachricht)
+        return nachricht
+
+    monkeypatch.setattr(benachrichtiger, "nachricht_bauen", verfaelscht)
+
+    with pytest.raises(EmpfaengerGesperrt):
+        benachrichtiger.senden("Freigabe", "Text\n")
+    assert smtp.instanzen == []
+
+
+def test_kopfzeilen_injektion_im_dateinamen_bleibt_eine_zeile_und_fuegt_keinen_empfaenger_hinzu(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+
+    _benachrichtiger(tmp_path).senden(
+        "Freigabe", "Text\n", (Anhang("Anschreiben.pdf\r\nBcc: x@y.example", b"%PDF-1.4 x"),)
+    )
+
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    anhang = next(nachricht.iter_attachments())
+    roh = nachricht.as_bytes()
+    assert an == ["erika@example.org"]
+    assert nachricht.get_all("Bcc") is None
+    assert anhang.get_all("Bcc") is None
+    assert anhang.get_filename() == "Anschreiben.pdf Bcc: x@y.example"
+    assert not any(zeile.lower().startswith(b"bcc") for zeile in roh.splitlines())
