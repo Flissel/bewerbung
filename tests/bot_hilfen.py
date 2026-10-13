@@ -94,3 +94,118 @@ TEXT_GUT = (
 )
 TEXT_ZWEI = TEXT_GUT.replace("Gespräch", "Kennenlernen")
 TEXT_ERFUNDEN = "Mit Python habe ich 400 Agenten gebaut."
+
+
+# --- Werkstatt (Task 10) -----------------------------------------------------------
+
+import asyncio  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+from pypdf import PdfWriter  # noqa: E402
+
+from bewerbung.anschreiben import Absender  # noqa: E402
+from bewerbung.control.approvals import ApprovalEnvelope  # noqa: E402
+from bewerbung.control.contracts import ExecutionReceiptV1  # noqa: E402
+from bewerbung.control.runtime import ControlRuntime, TickResult  # noqa: E402
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen  # noqa: E402
+from bewerbung.zentrale.werkstatt import (  # noqa: E402
+    KorpusQuelle,
+    PdfBauer,
+    WerkstattVerarbeitung,
+    eingabe_anbieter,
+)
+
+
+def einseitiges_pdf(pfad: Path) -> Path:
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    with pfad.open("wb") as handle:
+        writer.write(handle)
+    return pfad
+
+
+def pdf_attrappe(_text: str, _brief: Brief, _absender: Absender, ausgabe: Path) -> Path:
+    return einseitiges_pdf(Path(ausgabe))
+
+
+def _test_korpus(_verzeichnis: Path) -> set[str]:
+    return set(KORPUS)
+
+
+class _Gesperrt:
+    def prepare(self, _bindung: object) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+    def send_once(self, _bindung: object, _schluessel: str) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+
+def _kein_portal(*_werte: object) -> object:
+    raise ValueError("kein Portal in diesem Test")
+
+
+def werkstatt_attrappe(
+    repository: ZentraleRepository,
+    artefakte: Path,
+    profil_pfad: Path,
+    *,
+    verboten: tuple[str, ...] = VERBOTEN,
+    zahl_kontexte: frozenset[tuple[str, str]] = ZAHL_KONTEXTE,
+    korpus: KorpusQuelle = _test_korpus,
+    pdf_bauen: PdfBauer = pdf_attrappe,
+) -> WerkstattVerarbeitung:
+    # Ruling 1 (Task 10): die Werkstatt prueft wie die Annahme — mit Korpus,
+    # Zahl-Kontexten und verbotenen Formulierungen aus dem Profilverzeichnis.
+    return WerkstattVerarbeitung(
+        repository=repository,
+        output_root=artefakte,
+        profil_verzeichnis=profil_pfad.parent,
+        korpus=korpus,
+        zahl_kontexte=lambda _verzeichnis: set(zahl_kontexte),
+        verboten=lambda _verzeichnis: tuple(verboten),
+        pdf_bauen=pdf_bauen,
+    )
+
+
+def werkstatt_runtime(
+    repository: ZentraleRepository, artefakte: Path, profil_pfad: Path, **optionen: object
+) -> ControlRuntime:
+    gesperrt = _Gesperrt()
+    return ControlRuntime(
+        repository=repository,
+        processing_service=werkstatt_attrappe(repository, artefakte, profil_pfad, **optionen),  # type: ignore[arg-type]
+        portal_port=gesperrt,
+        send_port=gesperrt,
+        clock=lambda: datetime.now(timezone.utc),
+        lease_seconds=600,
+        processing_input_provider=eingabe_anbieter(repository, profil_pfad),
+        portal_binding_provider=_kein_portal,  # type: ignore[arg-type]
+    )
+
+
+def tick(runtime: ControlRuntime) -> TickResult:
+    return asyncio.run(runtime.tick("test-worker"))
+
+
+def bis_zur_unterlagenfreigabe(
+    repository: ZentraleRepository, artefakte: Path, profil_pfad: Path
+) -> tuple[str, TickResult]:
+    application_id = neue_bewerbung(repository)
+    quittung = entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    )
+    assert quittung.angenommen, quittung
+    ergebnis = tick(werkstatt_runtime(repository, artefakte, profil_pfad))
+    assert ergebnis.code == "awaiting_documents_approval", ergebnis
+    return application_id, ergebnis
+
+
+def umschlag(ergebnis: TickResult, decision: str) -> ApprovalEnvelope:
+    return next(e for e in ergebnis.approvals if e.decision == decision)

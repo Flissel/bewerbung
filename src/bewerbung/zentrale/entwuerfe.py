@@ -23,6 +23,10 @@ Was die Vorpruefung abdeckt:
     ab ("anschreiben_zu_lang: n Woerter > 450"), damit `blockiert` echten
     Fehlern vorbehalten bleibt und der Einreicher kuerzen kann.
 
+Faktencheck, Adressblock und Wortgrenze stecken in `pflichtpruefung`; die
+Werkstatt wiederholt vor dem Rendern genau diese Funktion gegen das Profil von
+dann, damit Annahme und Wiederholung nicht auseinanderlaufen.
+
 Ein durchgefallener Entwurf aendert keinen Zustand: Der Einreicher bekommt den
 Befund (`EntwurfQuittung.meldungen`) und darf neu einreichen. Jede Ablehnung —
 Zeichen, Briefdaten, Faktencheck, verbotene Formulierung — zaehlt. Nach drei
@@ -71,6 +75,70 @@ def pruefgegenstand(anschreiben: str, brief: Brief) -> str:
     return f"{brief.betreff}\n\n{brief.anrede}\n\n{anschreiben}\n\n{brief.gruss}"
 
 
+def brieftext(anschreiben: str, brief: Brief) -> str:
+    """Der vollstaendige Brief als Text — so steht er im Manifest und ist
+    damit Teil der Freigabe-Bindung. Die Wortgrenze zaehlt auf diesem Text."""
+    kopf = "\n".join([*brief.empfaenger, "", brief.datum, "", brief.betreff, "", brief.anrede])
+    return f"{kopf}\n\n{anschreiben.strip()}\n\n{brief.gruss}\n"
+
+
+@dataclass(frozen=True)
+class Pflichtbefund:
+    """Ergebnis von `pflichtpruefung`: der Faktencheck-Befund (verbotene
+    Formulierungen im Adressblock eingeschlossen), die Wortzahl des ganzen
+    Briefs und die Zeilen, die vor einer Annahme behoben sein muessen."""
+
+    befund: Befund
+    woerter: int
+    zeilen: tuple[str, ...]
+
+
+def pflichtpruefung(
+    anschreiben: str,
+    brief: Brief,
+    anzeige: str,
+    *,
+    korpus: set[str],
+    zahl_kontexte: set[tuple[str, str]],
+    verboten: Iterable[str],
+) -> Pflichtbefund:
+    """Die eine Pflichtpruefung fuer Annahme und Werkstatt (Spec §5.3).
+
+    Beide rufen genau diese Funktion, damit die Pruefung bei der Einreichung
+    und die Wiederholung vor dem Rendern nicht auseinanderlaufen:
+      - Faktencheck (`pruefe_entwurf`) ueber Betreff, Anrede, Text und Gruss,
+        mit Zahl+Folgewort-Regel (zahl_kontexte ist Pflicht, nie None);
+      - verbotene Formulierungen zusaetzlich im Adressblock (Empfaenger, Datum);
+      - Wortgrenze MAX_WOERTER auf dem ganzen `brieftext`.
+
+    korpus, zahl_kontexte und verboten kommen aus demselben Profilverzeichnis
+    (fakten.korpus, fakten.zahl_kontexte, fakten.verbotene_formulierungen)."""
+    if zahl_kontexte is None:
+        raise TypeError("zahl_kontexte ist Pflicht (fakten.zahl_kontexte des Profils)")
+    verbotene = tuple(verboten)
+    befund = pruefe_entwurf(
+        pruefgegenstand(anschreiben, brief),
+        anzeige,
+        korpus,
+        verbotene,
+        zahl_kontexte=zahl_kontexte,
+    )
+    # Empfaenger und Datum sind keine Behauptungen (keine Zahlenpruefung),
+    # stehen aber im Brief: verbotene Formulierungen dort blockieren wie im Text.
+    im_adressblock = tuple(
+        phrase
+        for phrase in verbotene_treffer(brief.adressblock(), verbotene)
+        if phrase not in befund.verboten
+    )
+    if im_adressblock:
+        befund = replace(befund, verboten=(*befund.verboten, *im_adressblock))
+    zeilen = befund.zeilen()
+    woerter = len(brieftext(anschreiben, brief).split())
+    if woerter > MAX_WOERTER:
+        zeilen = (*zeilen, f"anschreiben_zu_lang: {woerter} Woerter > {MAX_WOERTER}")
+    return Pflichtbefund(befund, woerter, zeilen)
+
+
 @dataclass(frozen=True)
 class Entwurf:
     application_id: str
@@ -82,10 +150,7 @@ class Entwurf:
     def brieftext(self) -> str:
         """Der vollstaendige Brief als Text — so steht er im Manifest und ist
         damit Teil der Freigabe-Bindung."""
-        kopf = "\n".join(
-            [*self.brief.empfaenger, "", self.brief.datum, "", self.brief.betreff, "", self.brief.anrede]
-        )
-        return f"{kopf}\n\n{self.anschreiben.strip()}\n\n{self.brief.gruss}\n"
+        return brieftext(self.anschreiben, self.brief)
 
     def pruefgegenstand(self) -> str:
         return pruefgegenstand(self.anschreiben, self.brief)
@@ -276,26 +341,15 @@ def entwurf_einreichen(
             verbindung.commit()
             return quittung
 
-        befund = pruefe_entwurf(
-            pruefgegenstand(text, geprueft),
+        pflicht = pflichtpruefung(
+            text,
+            geprueft,
             bewerbung["description"] or "",
-            korpus,
-            verbotene,
+            korpus=korpus,
             zahl_kontexte=zahl_kontexte,
+            verboten=verbotene,
         )
-        # Empfaenger und Datum sind keine Behauptungen (keine Zahlenpruefung),
-        # stehen aber im Brief: verbotene Formulierungen dort blockieren wie im Text.
-        im_adressblock = tuple(
-            phrase
-            for phrase in verbotene_treffer(geprueft.adressblock(), verbotene)
-            if phrase not in befund.verboten
-        )
-        if im_adressblock:
-            befund = replace(befund, verboten=(*befund.verboten, *im_adressblock))
-        zeilen = befund.zeilen()
-        woerter = len(Entwurf(application_id, basis, text, geprueft, kennung).brieftext().split())
-        if woerter > MAX_WOERTER:
-            zeilen = (*zeilen, f"anschreiben_zu_lang: {woerter} Woerter > {MAX_WOERTER}")
+        befund, zeilen = pflicht.befund, pflicht.zeilen
         if zeilen:
             quittung = _lehne_ab(
                 repository,
