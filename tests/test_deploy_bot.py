@@ -373,8 +373,11 @@ def test_sicherung_archiviert_die_artefakte_der_zentrale_als_strom() -> None:
     skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
     befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
 
+    # Ohne die Bauordner der Werkstatt (.anschreiben-*): sie entstehen und
+    # verschwinden waehrend eines Ticks.
     assert (
-        'docker exec bewerbung-zentrale-tick tar -C /daten -czf - applications > "$art_teil"'
+        "docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' "
+        '-C /daten -czf - applications > "$art_teil"'
         in befehle
     )
     assert 'ziel_art="sicherung/artefakte-$stempel.tar.gz"' in befehle
@@ -386,6 +389,24 @@ def test_sicherung_archiviert_die_artefakte_der_zentrale_als_strom() -> None:
     # Der falsche Kommentar ("PDFs lassen sich neu bauen") ist weg.
     assert "bleiben aussen vor" not in skript
     assert "lassen sich aus den" not in skript
+
+
+def test_artefakt_archiv_versucht_es_nach_tar_exit_1_genau_einmal_neu() -> None:
+    """Re-Review: Schreibt ein Tick waehrend des Archivs (neue Fassung,
+    Anschreiben.pdf, processing.json), endet GNU tar mit Exit 1 ("file changed
+    as we read it"). Dann ein zweiter Versuch, erst danach scheitert die Stufe;
+    jeder andere Exit-Code scheitert sofort."""
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sichere_db.sh")
+    funktion = skript[skript.index("sichere_artefakte() {"):skript.index("sichere_scraper_daten() {")]
+    zeilen = [z for z in befehle if z in funktion]
+
+    assert "for versuch in 1 2; do" in zeilen
+    assert any(z.endswith('> "$art_teil" || rc=$?') and "tar --exclude=" in z for z in zeilen)
+    assert 'if [ "$rc" -eq 1 ] && [ "$versuch" -eq 1 ]; then' in zeilen
+    assert sum("docker exec bewerbung-zentrale-tick tar" in z for z in zeilen) == 1
+    # Der falsche Kommentar ("fuegt hoechstens einen Ordner hinzu") ist weg.
+    assert "hoechstens einen Ordner" not in skript
 
 
 def test_sicherung_stempelt_mit_sekunden() -> None:

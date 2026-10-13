@@ -137,11 +137,26 @@ PY
 
 sichere_artefakte() {
   # Als Strom aus dem Tick-Container: /daten liegt im benannten Volume. Kein
-  # `docker cp` - derselbe Weg wie bei der Datenbank. Die Werkstatt legt jede
-  # Fassung in einen eigenen Ordner und ersetzt Anschreiben.pdf atomar; ein
-  # Tick waehrend des Archivs fuegt hoechstens einen Ordner hinzu.
-  docker exec bewerbung-zentrale-tick tar -C /daten -czf - applications > "$art_teil" \
-    || fehler "tar im Tick-Container scheiterte - Archiv der Artefakte nicht angelegt"
+  # `docker cp` - derselbe Weg wie bei der Datenbank.
+  #
+  # Ein Tick kann waehrend des Archivs schreiben: Die Werkstatt baut das PDF in
+  # einem Bauordner .anschreiben-* im Fassungsordner (er verschwindet danach;
+  # ausgeschlossen), ersetzt Anschreiben.pdf per rename, die Veroeffentlichung
+  # schreibt processing.json, und eine neue Fassung legt neue Ordner an. GNU
+  # tar meldet das mit Exit 1 ("file changed as we read it"). Dann genau ein
+  # zweiter Versuch; scheitert auch er oder endet tar anders, scheitert die Stufe.
+  for versuch in 1 2; do
+    rc=0
+    docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' -C /daten -czf - applications > "$art_teil" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      break
+    fi
+    if [ "$rc" -eq 1 ] && [ "$versuch" -eq 1 ]; then
+      echo "Hinweis: die Artefakte aenderten sich waehrend des Archivs (tar Exit 1) - zweiter Versuch"
+      continue
+    fi
+    fehler "tar im Tick-Container endete mit Exit $rc (Versuch $versuch) - Archiv der Artefakte nicht angelegt"
+  done
 
   # Erst zu Ende lesen (gzip -t, tar -tzf), dann ablegen.
   liste_art=$(gzip -t "$art_teil" && tar -tzf "$art_teil") \
