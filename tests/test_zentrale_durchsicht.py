@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import zipfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -41,11 +42,13 @@ from bewerbung import cli, render
 from bewerbung.anschreiben import klartext
 from bewerbung.control.runtime import ControlRuntime
 from bewerbung.zentrale import betrieb, durchsicht
+from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger, BenachrichtigungsFehler
 from bewerbung.zentrale.betrieb import Betriebsumgebung, baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
+from bewerbung.zentrale.modelle import ApplicationStatus
 
 PRUEFER = "pruefer@example.org"
 EIGENE = "erika@example.org"
@@ -299,7 +302,9 @@ def test_zip_enthaelt_genau_die_fuenf_dateien_mit_dem_richtigen_inhalt(
         "https://jobs.example.test/stelle/1",
         "E-Mail",
         "4,2 / 5",
-        "Score 4,2/5 · Bericht reports/001-beispiel.md",
+        # Nur der Dateiname des Berichts, kein lokaler Pfad (Fix-Runde 1).
+        "Score 4,2/5 · Bericht 001-beispiel.md",
+        "Prüfhinweise:\n  - Bitte sichten: Alltag, Augenmaß, Gespräch\n",
         "Fassung:",
         "wartet_auf_unterlagenfreigabe",
         "UTC",
@@ -308,6 +313,7 @@ def test_zip_enthaelt_genau_die_fuenf_dateien_mit_dem_richtigen_inhalt(
     ):
         assert teil in steckbrief, teil
     assert re.search(r"^Fassung:\s+1$", steckbrief, re.M)
+    assert "reports/" not in steckbrief
 
     text = _text(mail)
     for teil in (
@@ -497,6 +503,194 @@ def test_auch_ohne_lebenslauf_zu_gross_ist_ein_fehlschlag(tmp_path: Path, monkey
     assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
         ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "zu_gross"})
     ]
+
+    # Fix-Runde 1: zu_gross ist fuer diese Fassung endgueltig — kein neuer
+    # automatischer Versuch, auch wenn es inzwischen passen wuerde.
+    monkeypatch.setattr(durchsicht, "MAX_ZIP_BYTES", 20 * 1024 * 1024)
+    spaeter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=3))
+    assert (spaeter.durchsicht, spaeter.durchsicht_fehlgeschlagen) == (0, 0)
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    # Der Betreiberbefehl bleibt der Weg von Hand.
+    assert durchsicht.manuell_senden(
+        aufbau.repository,
+        aufbau.benachrichtiger,
+        aufbau.application_id,
+        artifact_root=aufbau.umgebung.artefakte,
+    ) == (1, None)
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id)[-1] == (
+        "durchsicht.zugestellt",
+        {"artifact_version": 1, "manuell": True},
+    )
+
+
+# --- Fix-Runde 1: archiviert, endgueltige Gruende, Steckbrief ------------------------
+
+
+def _ohne_durchsicht(aufbau: Aufbau) -> Benachrichtiger:
+    return replace(aufbau.umgebung, durchsicht_an=None).benachrichtiger()
+
+
+def _immer_kaputt(betreff, text, anhaenge=()):
+    raise BenachrichtigungsFehler("Mailserver nicht erreichbar")
+
+
+@pytest.mark.parametrize("weg", ["spaeter_eingeschaltet", "waehrend_der_wiederholung"])
+def test_archivierte_bewerbung_bekommt_keine_durchsicht(
+    tmp_path: Path, monkeypatch, weg: str
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    if weg == "spaeter_eingeschaltet":
+        # Die Freigabe-Mail ging raus, als die Durchsicht noch aus war.
+        assert _ticken(aufbau, benachrichtiger=_ohne_durchsicht(aufbau)).zugestellt == 1
+    else:
+        with monkeypatch.context() as kurz:
+            kurz.setattr(aufbau.benachrichtiger, "durchsicht_senden", _immer_kaputt)
+            assert _ticken(aufbau).durchsicht_fehlgeschlagen == 1
+    vorher = _durchsicht_ereignisse(aufbau.repository, aufbau.application_id)
+    gerendert = len(aufbau.gerendert)
+    archivieren(aufbau.repository, aufbau.application_id, "Stelle passt nicht")
+
+    bericht = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=2))
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (0, 0)
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == vorher
+    assert len(aufbau.gerendert) == gerendert
+
+
+def test_blockierte_bewerbung_bleibt_in_der_durchsicht(tmp_path: Path, monkeypatch) -> None:
+    """Die Durchsicht bewertet den Entwurf; nach der Unterlagen-Freigabe endet
+    die Bewerbung bis Meilenstein 5 in `blockiert` und wird trotzdem gesichtet."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    with monkeypatch.context() as kurz:
+        kurz.setattr(aufbau.benachrichtiger, "durchsicht_senden", _immer_kaputt)
+        assert _ticken(aufbau).durchsicht_fehlgeschlagen == 1
+    (freigabe,) = _mails_an(aufbau.smtp, EIGENE)
+    entscheidungen = {
+        art: (approval_id, token)
+        for art, approval_id, token in _ENTSCHEIDUNG.findall(_text(freigabe))
+    }
+    _verbrauchen(aufbau.repository, *entscheidungen["Freigeben"], "approve")
+
+    bericht = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(hours=1))
+
+    assert bericht.code == "blocked"
+    assert aufbau.repository.get_application(aufbau.application_id).status is (
+        ApplicationStatus.BLOCKIERT
+    )
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0)
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+
+
+@pytest.mark.parametrize("eingriff", ["veraendert", "verschoben"])
+def test_veraenderte_oder_verschobene_unterlage_ist_fuer_die_fassung_endgueltig(
+    tmp_path: Path, monkeypatch, eingriff: str
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau, benachrichtiger=_ohne_durchsicht(aufbau))
+    pfad, _digest = aufbau.repository.document_artifact(
+        aufbau.application_id, "anschreiben-pdf", 1
+    )
+    if eingriff == "veraendert":
+        Path(pfad).write_bytes(Path(pfad).read_bytes() + b"% veraendert")
+    else:
+        # Liegt jetzt ausserhalb der Artefaktwurzel (Pfad in der Datenbank mit).
+        ziel = tmp_path / "anderswo" / "Anschreiben.pdf"
+        ziel.parent.mkdir()
+        shutil.move(pfad, ziel)
+        with aufbau.repository.connection:
+            aufbau.repository.connection.execute(
+                "UPDATE artifacts SET path = ? "
+                "WHERE application_id = ? AND kind = 'anschreiben-pdf'",
+                (str(ziel), aufbau.application_id),
+            )
+
+    bericht = _ticken(aufbau)
+    spaeter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=3))
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (0, 1)
+    assert (spaeter.durchsicht, spaeter.durchsicht_fehlgeschlagen) == (0, 0)
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "unterlage_fehlt"})
+    ]
+
+
+def test_fehlende_unterlage_ist_voruebergehend_und_wird_nachgeholt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Gegenstueck: eine fehlende Datei (Volume nicht eingehaengt) ist kein
+    endgueltiger Grund; nach der Wartezeit geht die Durchsicht raus."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau, benachrichtiger=_ohne_durchsicht(aufbau))
+    pfad, _digest = aufbau.repository.document_artifact(
+        aufbau.application_id, "anschreiben-pdf", 1
+    )
+    beiseite = tmp_path / "beiseite.pdf"
+    shutil.move(pfad, beiseite)
+
+    assert _ticken(aufbau).durchsicht_fehlgeschlagen == 1
+    shutil.move(beiseite, pfad)
+    letzter = _zuletzt(aufbau.repository, "durchsicht.fehlgeschlagen")
+    bericht = _ticken(aufbau, letzter + timedelta(minutes=15))
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0)
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        (
+            "durchsicht.fehlgeschlagen",
+            {"artifact_version": 1, "grund": "unterlage_nicht_erreichbar"},
+        ),
+        ("durchsicht.zugestellt", {"artifact_version": 1}),
+    ]
+
+
+def test_pruefhinweise_heissen_nicht_lesbar_wenn_das_ergebnis_vom_beleg_abweicht(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau, benachrichtiger=_ohne_durchsicht(aufbau))
+    (ergebnis,) = aufbau.repository.connection.execute(
+        "SELECT path FROM artifacts WHERE application_id = ? AND kind = 'processing-result'",
+        (aufbau.application_id,),
+    ).fetchone()
+    Path(ergebnis).write_bytes(Path(ergebnis).read_bytes() + b" ")
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    steckbrief = _zip(mail)[1]["Steckbrief.txt"].decode("utf-8")
+    assert "Prüfhinweise:\n  nicht lesbar\n" in steckbrief
+    assert "Bitte sichten" not in steckbrief
+
+
+@pytest.mark.parametrize(
+    "pfad",
+    [
+        r"C:\Users\User\career-ops\reports\007-beispiel-2026-10-01.md",
+        "/home/debian/career-ops/reports/007-beispiel-2026-10-01.md",
+    ],
+    ids=["windows", "posix"],
+)
+def test_steckbrief_nennt_vom_bericht_nur_den_dateinamen(
+    tmp_path: Path, monkeypatch, pfad: str
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    with aufbau.repository.connection:
+        aufbau.repository.connection.execute(
+            "UPDATE rankings SET reason = ? WHERE job_id = "
+            "(SELECT job_id FROM applications WHERE application_id = ?)",
+            (f"Score 4,2/5 · Bericht {pfad} · größte Lücke: Go", aufbau.application_id),
+        )
+
+    _ticken(aufbau)
+
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    steckbrief = _zip(mail)[1]["Steckbrief.txt"].decode("utf-8")
+    assert "Score 4,2/5 · Bericht 007-beispiel-2026-10-01.md · größte Lücke: Go" in steckbrief
+    for teil in ("career-ops", "Users", "/home", "reports"):
+        assert teil not in steckbrief
 
 
 # --- Bereinigung ---------------------------------------------------------------------

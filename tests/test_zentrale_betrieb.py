@@ -757,8 +757,12 @@ def test_healthcheck_kommando_liest_den_pfad_aus_der_umgebung(tmp_path: Path, mo
 def test_herzschlag_grenze_deckt_pause_und_libreoffice() -> None:
     from bewerbung.zentrale import herzschlag
 
-    # ~3 x Pause + LibreOffice-Zeitlimit; ein langsamer Tick ist kein Haenger.
-    assert herzschlag.HOECHSTALTER_S >= 3 * betrieb.PAUSE_SEKUNDEN + render.LIBREOFFICE_TIMEOUT_S
+    # 3 x Pause + 2 x LibreOffice-Zeitlimit (Anschreiben und Lebenslauf fuer die
+    # Durchsicht, Task 24) + Zustellung; ein langsamer Tick ist kein Haenger.
+    assert herzschlag.HOECHSTALTER_S >= (
+        3 * betrieb.PAUSE_SEKUNDEN + 2 * render.LIBREOFFICE_TIMEOUT_S + 60
+    )
+    assert herzschlag.HOECHSTALTER_S == 510
     # ... und weit unter der Lease: ein haengender Tick faellt vor ihrem Ende auf.
     assert herzschlag.HOECHSTALTER_S < betrieb.LEASE_SEKUNDEN
 

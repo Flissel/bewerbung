@@ -23,6 +23,11 @@ geprueft wie kontakt.email, dazu nur druckbares ASCII). Er traegt nur das
 Durchsicht-Paket ohne Freigabe-Links; dieselbe Pruefung vor dem
 Verbindungsaufbau, dieselbe Geheimnisfilterung. Ohne konfigurierte Adresse
 sperrt er, bevor eine Verbindung entsteht. Keine Meldung nennt die Adresse.
+Tiefenverteidigung: `_zustellen` verbindet sich nur fuer eine der beiden
+Adressen und prueft die Kopfzeilen dafuer erneut; `durchsicht_senden`
+verweigert jede Nachricht, deren Betreff, Text oder Textdatei im ZIP
+"/freigabe/" enthaelt (InhaltGesperrt) — ein Freigabe-Link dort waere ein
+Fehler im Aufrufer.
 
 Eigenes Gmail-App-Passwort nur fuer Benachrichtigungen — getrennt vom
 spaeteren Versand-Passwort in bewerbung-dispatch und einzeln widerrufbar.
@@ -31,9 +36,11 @@ spaeteren Versand-Passwort in bewerbung-dispatch und einzeln widerrufbar.
 from __future__ import annotations
 
 import base64
+import io
 import re
 import smtplib
 import ssl
+import zipfile
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from pathlib import Path
@@ -49,6 +56,8 @@ _FREMDE_EMPFAENGER = ("Cc", "Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc")
 DURCHSICHT_VARIABLE = "BENACHRICHTIGUNG_DURCHSICHT_AN"
 # Anhaenge sind entweder das Anschreiben (PDF) oder das Durchsicht-Paket (ZIP).
 _UNTERTYPEN = frozenset({"pdf", "zip"})
+# Stolperdraht: so beginnt jeder Freigabe-Link (zustellung.nachricht).
+_FREIGABE_PFAD = "/freigabe/"
 
 
 class BenachrichtigungsFehler(RuntimeError):
@@ -58,6 +67,10 @@ class BenachrichtigungsFehler(RuntimeError):
 class EmpfaengerGesperrt(BenachrichtigungsFehler):
     """Eine Nachricht haette jemand anderen als den Nutzer (Freigabe) bzw. die
     Pruefadresse (Durchsicht) erreicht."""
+
+
+class InhaltGesperrt(BenachrichtigungsFehler):
+    """Eine Durchsicht-Nachricht truege einen Freigabe-Link."""
 
 
 @dataclass(frozen=True)
@@ -95,6 +108,29 @@ def durchsicht_adresse(wert: object) -> str | None:
             f"{DURCHSICHT_VARIABLE} enthaelt Zeichen ausserhalb von druckbarem ASCII"
         )
     return adresse
+
+
+def _ohne_freigabe_link(betreff: str, text: str, anhaenge: tuple[Anhang, ...]) -> None:
+    """Stolperdraht fuer die Durchsicht: Betreff, Text und jede Textdatei in
+    einem ZIP-Anhang duerfen "/freigabe/" nicht enthalten. Ein ZIP, das sich
+    nicht lesen laesst, ist nicht pruefbar und wird ebenfalls verweigert."""
+    meldung = "Durchsicht-Nachricht traegt einen Freigabe-Link"
+    if _FREIGABE_PFAD in str(betreff) or _FREIGABE_PFAD in str(text):
+        raise InhaltGesperrt(meldung)
+    for anhang in anhaenge:
+        if anhang.untertyp != "zip":
+            continue
+        try:
+            with zipfile.ZipFile(io.BytesIO(anhang.inhalt)) as archiv:
+                texte = [
+                    archiv.read(eintrag)
+                    for eintrag in archiv.namelist()
+                    if eintrag.lower().endswith(".txt")
+                ]
+        except Exception:  # noqa: BLE001 - nicht pruefbar heisst gesperrt
+            raise InhaltGesperrt("Durchsicht-Anhang ist kein lesbares ZIP") from None
+        if any(_FREIGABE_PFAD.encode("ascii") in inhalt for inhalt in texte):
+            raise InhaltGesperrt(meldung)
 
 
 def _maskiert(adresse: str) -> str:
@@ -205,6 +241,7 @@ class Benachrichtiger:
         """Durchsicht-Nachricht: nur an BENACHRICHTIGUNG_DURCHSICHT_AN, getrennt
         von `senden`. Ohne eingerichtete Adresse gesperrt, vor jeder Verbindung."""
         an = self._durchsicht_adresse()
+        _ohne_freigabe_link(betreff, text, anhaenge)
         nachricht = self.durchsicht_bauen(betreff, text, anhaenge)
         self._pruefe_empfaenger(
             nachricht,
@@ -221,8 +258,24 @@ class Benachrichtiger:
         return self._durchsicht
 
     def _zustellen(self, nachricht: EmailMessage, an: str) -> None:
-        """Verbindung, Anmeldung und Versand an genau `an` (geprueft vom
-        Aufrufer). Fehlertexte ohne Geheimnis und ohne Ausloeser (from None)."""
+        """Verbindung, Anmeldung und Versand an genau `an`. Fehlertexte ohne
+        Geheimnis und ohne Ausloeser (from None).
+
+        Tiefenverteidigung zu den Pruefungen in senden/durchsicht_senden: `an`
+        muss kontakt.email oder die eingerichtete Pruefadresse sein, und die
+        Kopfzeilen werden fuer genau diese Adresse noch einmal geprueft — vor
+        dem Verbindungsaufbau."""
+        erlaubt = {self._empfaenger}
+        if self._durchsicht is not None:
+            erlaubt.add(self._durchsicht)
+        if an not in erlaubt:
+            raise EmpfaengerGesperrt(
+                "Benachrichtigungen gehen nur an kontakt.email oder die Adresse aus "
+                f"{DURCHSICHT_VARIABLE}"
+            )
+        self._pruefe_empfaenger(
+            nachricht, an, "Kopfzeilen der Nachricht passen nicht zum Empfaenger"
+        )
         verbindung: smtplib.SMTP_SSL | None = None
         try:
             verbindung = smtplib.SMTP_SSL(

@@ -3,10 +3,11 @@
 
 Fuer jede Fassung eines Anschreibens, deren Unterlagen-Freigabe-Mail an den
 Nutzer zugestellt wurde (Ereignis `benachrichtigung.zugestellt`, Stufe
-`documents`), schickt die Zentrale genau einmal eine Mail "Zur Durchsicht"
-an die fest konfigurierte Pruefadresse (BENACHRICHTIGUNG_DURCHSICHT_AN,
-Benachrichtiger.durchsicht_senden). Sie traegt ein ZIP mit allem, was die
-Zentrale zur Bewerbung hat:
+`documents`), schickt die Zentrale eine Mail "Zur Durchsicht" an die fest
+konfigurierte Pruefadresse (BENACHRICHTIGUNG_DURCHSICHT_AN,
+Benachrichtiger.durchsicht_senden). Archivierte Bewerbungen bekommen keine
+(blockierte schon: die Durchsicht bewertet den Entwurf, nicht den Versand).
+Sie traegt ein ZIP mit allem, was die Zentrale zur Bewerbung hat:
 
   Anschreiben.pdf     die an die Fassung gebundenen Bytes (Pfad unter der
                       Artefaktwurzel, sha256 wie in der Datenbank)
@@ -25,6 +26,15 @@ Ereignisse `durchsicht.zugestellt` / `durchsicht.fehlgeschlagen` mit
 `unterlage_fehlt`, ...) oder Typname — nie Text, Token oder Adresse.
 Fehlgeschlagen: in spaeteren Ticks erneut, mit derselben Wartezeit wie die
 Nachzustellung (15 min bis 16 h), solange keine neuere Fassung existiert.
+Endgueltig fuer diese Fassung (kein automatischer neuer Versuch) sind
+`unterlage_fehlt` (Anschreiben-PDF weicht vom Beleg ab, liegt ausserhalb der
+Artefaktwurzel oder ist nicht gebunden) und `zu_gross`; von Hand bleibt
+`bewerbung durchsicht-senden`.
+
+Zustellung mindestens einmal, nicht hoechstens einmal: Die Mail geht vor dem
+Ereignis raus. Scheitert danach das Schreiben von `durchsicht.zugestellt`
+(Datenbank gesperrt, Prozess beendet), gilt die Fassung als nicht
+zugestellt, und ein spaeterer Tick schickt die Durchsicht ein weiteres Mal.
 
 Ohne Pruefadresse (Variable leer) tut dieses Modul nichts.
 """
@@ -41,19 +51,26 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 from bewerbung import anschreiben, render
 from bewerbung.zentrale import entwuerfe, zustellung
 from bewerbung.zentrale.benachrichtigung import Anhang, Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.modelle import ApplicationStatus
 
 ZUGESTELLT = "durchsicht.zugestellt"
 FEHLGESCHLAGEN = "durchsicht.fehlgeschlagen"
 # Groesser geht die Mail nicht raus; zuerst faellt der Lebenslauf weg.
 MAX_ZIP_BYTES = 20 * 1024 * 1024
 ZU_GROSS = "zu_gross"
+UNTERLAGE_FEHLT = "unterlage_fehlt"
+# Gruende, nach denen diese Fassung nicht automatisch neu versucht wird.
+ENDGUELTIG = frozenset({UNTERLAGE_FEHLT, ZU_GROSS})
+_ARCHIVIERT = ApplicationStatus.ARCHIVIERT.value
+# "Bericht <pfad>" in der Begruendung des Rankings (aufnahme._begruendung).
+_BERICHT = re.compile(r"Bericht (.+?)(?= · |$)")
 NUR_FELIX = "Freigeben kann nur Felix über seine eigene Freigabe-Mail."
 LEBENSLAUF_PDF = "Lebenslauf.pdf"
 _DATEIEN = {
@@ -220,6 +237,17 @@ class _Angaben:
     status: str
 
 
+def _ohne_berichtspfad(bewertung: str) -> str:
+    """Aus "Bericht <pfad>" wird "Bericht <dateiname>": kein lokaler Pfad
+    (Windows oder POSIX) geht an die Pruefadresse."""
+
+    def nur_name(treffer: re.Match[str]) -> str:
+        pfad = treffer.group(1)
+        return f"Bericht {PureWindowsPath(pfad).name or pfad}"
+
+    return _BERICHT.sub(nur_name, bewertung)
+
+
 def _angaben(application_id: str, kopf) -> _Angaben:
     fit = kopf["fit"]
     score = (
@@ -235,7 +263,7 @@ def _angaben(application_id: str, kopf) -> _Angaben:
         link=_anzeige_link(kopf["url"]),
         kanal=zustellung._anzeigetext(zustellung._KANAL.get(kopf["channel"], kopf["channel"])),
         score=score,
-        bewertung=zustellung._anzeigetext(kopf["reason"]) or "–",
+        bewertung=_ohne_berichtspfad(zustellung._anzeigetext(kopf["reason"])) or "–",
         status=zustellung._anzeigetext(kopf["status"]),
     )
 
@@ -364,7 +392,7 @@ def durchsicht_bauen(
     try:
         pdf = zustellung._anschreiben(repository, application_id, artifact_version, wurzel)
     except zustellung.UnterlageFehlt:
-        raise DurchsichtFehler("unterlage_fehlt") from None
+        raise DurchsichtFehler(UNTERLAGE_FEHLT) from None
     except zustellung.UnterlageNichtErreichbar:
         raise DurchsichtFehler("unterlage_nicht_erreichbar") from None
     hinweise: tuple[str, ...] | None
@@ -489,6 +517,7 @@ class _Stand:
     version: int
     angefragt: bool = False
     erledigt: bool = False
+    endgueltig: bool = False
     fehlschlaege: int = 0
     letzter: datetime | None = None
 
@@ -507,10 +536,11 @@ def faellige_durchsichten(
     jetzt: datetime,
     nach: timedelta = zustellung.NACHZUSTELLEN_NACH,
 ) -> tuple[tuple[str, str, int], ...]:
-    """(application_id, run_id, Fassung) jeder Bewerbung, deren aktuelle
-    Fassung per Freigabe-Mail (Stufe documents) zugestellt wurde, noch keine
-    zugestellte Durchsicht hat und deren Wartezeit nach Fehlschlaegen um ist.
-    Aeltere Fassungen zaehlen nicht: eine neuere beendet die Wiederholung."""
+    """(application_id, run_id, Fassung) jeder nicht archivierten Bewerbung,
+    deren aktuelle Fassung per Freigabe-Mail (Stufe documents) zugestellt
+    wurde, noch keine zugestellte Durchsicht hat, nicht endgueltig gescheitert
+    ist (ENDGUELTIG) und deren Wartezeit nach Fehlschlaegen um ist. Aeltere
+    Fassungen zaehlen nicht: eine neuere beendet die Wiederholung."""
     if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
         raise ValueError("jetzt braucht eine Zeitzone")
     zeilen = repository.connection.execute(
@@ -519,10 +549,10 @@ def faellige_durchsichten(
                a.run_id, a.artifact_version AS aktuell
         FROM events AS e
         JOIN applications AS a ON a.application_id = e.application_id
-        WHERE e.event_type IN (?, ?, ?)
+        WHERE e.event_type IN (?, ?, ?) AND a.status <> ?
         ORDER BY e.event_id
         """,
-        (zustellung.ZUGESTELLT, ZUGESTELLT, FEHLGESCHLAGEN),
+        (zustellung.ZUGESTELLT, ZUGESTELLT, FEHLGESCHLAGEN, _ARCHIVIERT),
     ).fetchall()
     stand: dict[str, _Stand] = {}
     for zeile in zeilen:
@@ -537,6 +567,10 @@ def faellige_durchsichten(
         elif typ == ZUGESTELLT:
             eintrag.erledigt = True
         else:
+            grund = nutzlast.get("grund")
+            eintrag.endgueltig = eintrag.endgueltig or (
+                isinstance(grund, str) and grund in ENDGUELTIG
+            )
             eintrag.fehlschlaege += 1
             eintrag.letzter = zustellung._zeitpunkt(zeile["created_at"]) or eintrag.letzter
     return tuple(
@@ -544,6 +578,7 @@ def faellige_durchsichten(
         for application_id, eintrag in stand.items()
         if eintrag.angefragt
         and not eintrag.erledigt
+        and not eintrag.endgueltig
         and zustellung.naechster_versuch_faellig(
             eintrag.fehlschlaege, eintrag.letzter, jetzt=jetzt, nach=nach
         )
@@ -559,7 +594,8 @@ def durchsichten_zustellen(
     nach: timedelta = zustellung.NACHZUSTELLEN_NACH,
     lebenslauf_vorlage: Path | None = None,
 ) -> Durchsichtbilanz:
-    """Im Tick nach der Zustellung: jede faellige Durchsicht genau einmal.
+    """Im Tick nach der Zustellung: jede faellige Durchsicht ein Versuch
+    (Zustellung mindestens einmal, siehe Modultext).
     Ohne Pruefadresse nichts (keine Mail, kein Ereignis)."""
     if not benachrichtiger.durchsicht_eingerichtet:
         return Durchsichtbilanz()

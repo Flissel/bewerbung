@@ -15,8 +15,9 @@ erreicht. Zugangsdaten kommen nur aus der Umgebung; Meldungen nennen nur
 Variablennamen, nie Werte.
 
 Durchsicht (Task 24): Ist BENACHRICHTIGUNG_DURCHSICHT_AN gesetzt, geht nach
-der Zustellung je zugestellter Unterlagen-Fassung genau einmal ein ZIP an
-diese Pruefadresse (durchsicht.py) — ohne Freigabe-Links. Leer = aus.
+der Zustellung je zugestellter Unterlagen-Fassung ein ZIP an diese
+Pruefadresse (durchsicht.py, mindestens einmal) — ohne Freigabe-Links.
+Leer = aus.
 
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht

@@ -27,10 +27,13 @@ from pathlib import Path
 PFAD = Path("/tmp/bewerbung-zentrale-tick.herzschlag")
 # Nur fuer Tests und Laeufe ausserhalb des Containers; Compose setzt sie nicht.
 UMGEBUNGSVARIABLE = "BEWERBUNG_HERZSCHLAG"
-# 3 x Pause (betrieb.PAUSE_SEKUNDEN = 30 s) + LibreOffice-Zeitlimit
-# (render.LIBREOFFICE_TIMEOUT_S = 180 s) + Zustellung (SMTP-Zeitlimit 30 s):
-# ein langsamer Tick mit Umwandlung und Mail ist noch kein Haenger.
-HOECHSTALTER_S = 300
+# 3 x Pause (betrieb.PAUSE_SEKUNDEN = 30 s) + 2 x LibreOffice-Zeitlimit
+# (render.LIBREOFFICE_TIMEOUT_S = 180 s: Anschreiben des Kommandos und
+# Lebenslauf fuer die Durchsicht) + 60 s fuer die Zustellung (SMTP-Zeitlimit
+# 30 s je Mail): ein langsamer Tick mit zwei Umwandlungen und Mails ist noch
+# kein Haenger. Bleibt unter der Lease (betrieb.LEASE_SEKUNDEN = 900 s).
+# Als Zahl, nicht berechnet: der Healthcheck importiert nichts Schweres.
+HOECHSTALTER_S = 510
 MAX_FEHLER_IN_FOLGE = 5
 
 
