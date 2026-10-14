@@ -25,9 +25,11 @@ Verbindungsaufbau, dieselbe Geheimnisfilterung. Ohne konfigurierte Adresse
 sperrt er, bevor eine Verbindung entsteht. Keine Meldung nennt die Adresse.
 Tiefenverteidigung: `_zustellen` verbindet sich nur fuer eine der beiden
 Adressen und prueft die Kopfzeilen dafuer erneut; `durchsicht_senden`
-verweigert jede Nachricht, deren Betreff, Text oder Textdatei im ZIP
-"/freigabe/" enthaelt (InhaltGesperrt) — ein Freigabe-Link dort waere ein
-Fehler im Aufrufer.
+verweigert jede Nachricht, deren Betreff, Text oder Textdatei im ZIP die Form
+eines Freigabe-Links hat — "/freigabe/", ein Pfad und ein Token-Parameter
+"?t=" bzw. "&t=" (InhaltGesperrt). Ein solcher Link dort waere ein Fehler im
+Aufrufer. Ein blosser Pfad "/freigabe/..." ohne Token-Parameter (etwa in einer
+Anzeigen-URL von Dritten) sperrt nicht.
 
 Eigenes Gmail-App-Passwort nur fuer Benachrichtigungen — getrennt vom
 spaeteren Versand-Passwort in bewerbung-dispatch und einzeln widerrufbar.
@@ -56,8 +58,13 @@ _FREMDE_EMPFAENGER = ("Cc", "Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc")
 DURCHSICHT_VARIABLE = "BENACHRICHTIGUNG_DURCHSICHT_AN"
 # Anhaenge sind entweder das Anschreiben (PDF) oder das Durchsicht-Paket (ZIP).
 _UNTERTYPEN = frozenset({"pdf", "zip"})
-# Stolperdraht: so beginnt jeder Freigabe-Link (zustellung.nachricht).
-_FREIGABE_PFAD = "/freigabe/"
+# Stolperdraht: die Form der echten Freigabe-Links. zustellung.nachricht baut
+# `{basis}/freigabe/{approval_id}?t={token}`, freigabe.html
+# `/freigabe/{id}/anschreiben.pdf?t={token}`. Gesperrt ist "/freigabe/", dann
+# ein Pfad ohne Leerraum und ohne "#", dann direkt ein "?t=" oder "&t=" (auch
+# nach weiteren Parametern: `?x=1&t=`). Ein Pfad "/freigabe/..." allein genuegt
+# nicht: Stellenanzeigen Dritter duerfen ihn enthalten.
+_FREIGABE_LINK = re.compile(r"/freigabe/[^\s#]*?[?&]t=")
 
 
 class BenachrichtigungsFehler(RuntimeError):
@@ -70,7 +77,9 @@ class EmpfaengerGesperrt(BenachrichtigungsFehler):
 
 
 class InhaltGesperrt(BenachrichtigungsFehler):
-    """Eine Durchsicht-Nachricht truege einen Freigabe-Link."""
+    """Eine Durchsicht-Nachricht truege einen Freigabe-Link (oder ihr ZIP
+    liesse sich nicht pruefen). Fuer diese Fassung endgueltig: durchsicht.py
+    haelt sie als Code INHALT_GESPERRT fest."""
 
 
 @dataclass(frozen=True)
@@ -112,10 +121,12 @@ def durchsicht_adresse(wert: object) -> str | None:
 
 def _ohne_freigabe_link(betreff: str, text: str, anhaenge: tuple[Anhang, ...]) -> None:
     """Stolperdraht fuer die Durchsicht: Betreff, Text und jede Textdatei in
-    einem ZIP-Anhang duerfen "/freigabe/" nicht enthalten. Ein ZIP, das sich
-    nicht lesen laesst, ist nicht pruefbar und wird ebenfalls verweigert."""
+    einem ZIP-Anhang (auch die Stellenanzeige) duerfen nichts in der Form eines
+    Freigabe-Links enthalten (_FREIGABE_LINK). Ein ZIP, das sich nicht lesen
+    laesst, ist nicht pruefbar und wird ebenfalls verweigert. Die Meldung nennt
+    nie den gefundenen Text."""
     meldung = "Durchsicht-Nachricht traegt einen Freigabe-Link"
-    if _FREIGABE_PFAD in str(betreff) or _FREIGABE_PFAD in str(text):
+    if _FREIGABE_LINK.search(str(betreff)) or _FREIGABE_LINK.search(str(text)):
         raise InhaltGesperrt(meldung)
     for anhang in anhaenge:
         if anhang.untertyp != "zip":
@@ -129,7 +140,7 @@ def _ohne_freigabe_link(betreff: str, text: str, anhaenge: tuple[Anhang, ...]) -
                 ]
         except Exception:  # noqa: BLE001 - nicht pruefbar heisst gesperrt
             raise InhaltGesperrt("Durchsicht-Anhang ist kein lesbares ZIP") from None
-        if any(_FREIGABE_PFAD.encode("ascii") in inhalt for inhalt in texte):
+        if any(_FREIGABE_LINK.search(inhalt.decode("utf-8", "replace")) for inhalt in texte):
             raise InhaltGesperrt(meldung)
 
 

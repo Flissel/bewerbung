@@ -28,8 +28,11 @@ Fehlgeschlagen: in spaeteren Ticks erneut, mit derselben Wartezeit wie die
 Nachzustellung (15 min bis 16 h), solange keine neuere Fassung existiert.
 Endgueltig fuer diese Fassung (kein automatischer neuer Versuch) sind
 `unterlage_fehlt` (Anschreiben-PDF weicht vom Beleg ab, liegt ausserhalb der
-Artefaktwurzel oder ist nicht gebunden) und `zu_gross`; von Hand bleibt
-`bewerbung durchsicht-senden`.
+Artefaktwurzel oder ist nicht gebunden), `zu_gross` und `inhalt_gesperrt`
+(Betreff, Text oder eine Textdatei im ZIP — auch die fremde Stellenanzeige —
+hat die Form eines Freigabe-Links, siehe benachrichtigung.InhaltGesperrt);
+von Hand bleibt `bewerbung durchsicht-senden`. Der Befehl prueft dasselbe und
+verweigert eine gesperrte Fassung ebenfalls.
 
 Zustellung mindestens einmal, nicht hoechstens einmal: Die Mail geht vor dem
 Ereignis raus. Scheitert danach das Schreiben von `durchsicht.zugestellt`
@@ -56,7 +59,7 @@ from urllib.parse import urlsplit
 
 from bewerbung import anschreiben, render
 from bewerbung.zentrale import entwuerfe, zustellung
-from bewerbung.zentrale.benachrichtigung import Anhang, Benachrichtiger
+from bewerbung.zentrale.benachrichtigung import Anhang, Benachrichtiger, InhaltGesperrt
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -66,8 +69,12 @@ FEHLGESCHLAGEN = "durchsicht.fehlgeschlagen"
 MAX_ZIP_BYTES = 20 * 1024 * 1024
 ZU_GROSS = "zu_gross"
 UNTERLAGE_FEHLT = "unterlage_fehlt"
+# Die Mail truege einen Freigabe-Link (benachrichtigung.InhaltGesperrt). Der
+# Inhalt der Fassung aendert sich nicht von allein: ein Wiederholen und jedes
+# neue Rendern des Lebenslaufs waeren umsonst.
+INHALT_GESPERRT = "inhalt_gesperrt"
 # Gruende, nach denen diese Fassung nicht automatisch neu versucht wird.
-ENDGUELTIG = frozenset({UNTERLAGE_FEHLT, ZU_GROSS})
+ENDGUELTIG = frozenset({UNTERLAGE_FEHLT, ZU_GROSS, INHALT_GESPERRT})
 _ARCHIVIERT = ApplicationStatus.ARCHIVIERT.value
 # "Bericht <pfad>" in der Begruendung des Rankings (aufnahme._begruendung).
 _BERICHT = re.compile(r"Bericht (.+?)(?= · |$)")
@@ -478,6 +485,10 @@ def _eine_zustellen(
         }
     try:
         benachrichtiger.durchsicht_senden(paket.betreff, paket.text, (paket.anhang,))
+    except InhaltGesperrt:
+        # Fester Code statt Typname (und endgueltig, siehe ENDGUELTIG); der Text
+        # der Ausnahme bliebe ohnehin aussen vor.
+        return FEHLGESCHLAGEN, {"artifact_version": artifact_version, "grund": INHALT_GESPERRT}
     except Exception as fehler:  # noqa: BLE001 - nur der Typname, nie Text oder Adresse
         return FEHLGESCHLAGEN, {
             "artifact_version": artifact_version,

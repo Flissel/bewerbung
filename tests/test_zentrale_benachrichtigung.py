@@ -636,20 +636,40 @@ def test_zustellen_prueft_die_kopfzeilen_fuer_den_empfaenger_erneut(
     assert smtp.instanzen == []
 
 
-@pytest.mark.parametrize(
-    ("betreff", "text", "anhang"),
-    [
-        ("Zur Durchsicht", "Link: https://h.example/freigabe/abc?t=x\n", None),
-        ("Zur Durchsicht /freigabe/abc", "Text\n", None),
-        (
-            "Zur Durchsicht",
-            "Text\n",
-            _zip_bytes({"Steckbrief.txt": "Freigeben: https://h.example/freigabe/a?t=b\n"}),
-        ),
-        ("Zur Durchsicht", "Text\n", b"PK kein zip"),
-    ],
-    ids=["text", "betreff", "textdatei-im-zip", "unlesbares-zip"],
-)
+# Die echten Link-Formen: zustellung.nachricht baut `/freigabe/<id>?t=<token>`,
+# freigabe.html `/freigabe/<id>/anschreiben.pdf?t=<token>`; dazu ein weiterer
+# Parameter vor `t`.
+ECHTE_LINKS = [
+    "https://h.example/freigabe/abc?t=xyz",
+    "https://h.example/freigabe/abc/anschreiben.pdf?t=xyz",
+    "https://h.example/freigabe/abc?x=1&t=xyz",
+]
+
+
+def _verweigerte_faelle() -> list:
+    faelle = []
+    for nr, link in enumerate(ECHTE_LINKS):
+        faelle += [
+            pytest.param("Zur Durchsicht", f"Link: {link}\n", None, id=f"text-{nr}"),
+            pytest.param(f"Zur Durchsicht {link}", "Text\n", None, id=f"betreff-{nr}"),
+            pytest.param(
+                "Zur Durchsicht",
+                "Text\n",
+                _zip_bytes({"Steckbrief.txt": f"Freigeben: {link}\n"}),
+                id=f"textdatei-im-zip-{nr}",
+            ),
+            pytest.param(
+                "Zur Durchsicht",
+                "Text\n",
+                _zip_bytes({"Stellenanzeige.txt": f"Hier bewerben\n{link}\n"}),
+                id=f"stellenanzeige-im-zip-{nr}",
+            ),
+        ]
+    faelle.append(pytest.param("Zur Durchsicht", "Text\n", b"PK kein zip", id="unlesbares-zip"))
+    return faelle
+
+
+@pytest.mark.parametrize(("betreff", "text", "anhang"), _verweigerte_faelle())
 def test_durchsicht_mit_freigabe_link_wird_vor_dem_verbindungsaufbau_verweigert(
     tmp_path: Path, monkeypatch, betreff: str, text: str, anhang: bytes | None
 ) -> None:
@@ -661,3 +681,38 @@ def test_durchsicht_mit_freigabe_link_wird_vor_dem_verbindungsaufbau_verweigert(
 
     assert smtp.instanzen == []
     assert "?t=" not in str(fehler.value) and "abc" not in str(fehler.value)
+
+
+# Fremder Anzeigentext darf "/freigabe/" enthalten, solange es kein Link mit
+# Token-Parameter ist.
+HARMLOSE_PFADE = [
+    "https://firma.example/karriere/freigabe/formular",
+    "https://firma.example/freigabe/",
+    "https://firma.example/freigabe/abc?x=1",
+    "https://firma.example/freigabe/formular und danach ?t=nichts",
+    "https://firma.example/freigabe/formular#t=abschnitt",
+]
+
+
+@pytest.mark.parametrize("pfad", HARMLOSE_PFADE)
+def test_durchsicht_mit_freigabe_pfad_ohne_token_parameter_wird_unveraendert_zugestellt(
+    tmp_path: Path, monkeypatch, pfad: str
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    paket = _zip_bytes(
+        {
+            "Steckbrief.txt": f"Anzeige: {pfad}\n",
+            "Stellenanzeige.txt": f"Jetzt bewerben: {pfad}\n",
+        }
+    )
+
+    _mit_durchsicht(tmp_path).durchsicht_senden(
+        f"Zur Durchsicht {pfad}",
+        f"Anzeige: {pfad}\n",
+        (Anhang("Bewerbung.zip", paket, untertyp="zip"),),
+    )
+
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == [PRUEFER]
+    assert pfad in nachricht["Subject"]
+    assert next(nachricht.iter_attachments()).get_content() == paket

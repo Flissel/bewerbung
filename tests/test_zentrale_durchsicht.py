@@ -81,8 +81,8 @@ class Aufbau:
     gerendert: list[Path]
 
 
-def _eingereicht(repository: ZentraleRepository) -> str:
-    application_id = neue_bewerbung(repository)
+def _eingereicht(repository: ZentraleRepository, **stelle: object) -> str:
+    application_id = neue_bewerbung(repository, **stelle)
     assert entwurf_einreichen(
         repository,
         application_id,
@@ -122,12 +122,13 @@ def _aufbauen(
     *,
     durchsicht_an: str | None = PRUEFER,
     lebenslauf: bytes | BaseException = LEBENSLAUF,
+    stelle: dict[str, object] | None = None,
 ) -> Aufbau:
     smtp = smtp_attrappe(monkeypatch)
     vorlage, gerendert = _lebenslauf_attrappe(monkeypatch, tmp_path, lebenslauf)
     umgebung = replace(betriebsumgebung(tmp_path), durchsicht_an=durchsicht_an)
     repository = ZentraleRepository.open(umgebung.datenbank)
-    application_id = _eingereicht(repository)
+    application_id = _eingereicht(repository, **(stelle or {}))
     runtime = baue_runtime(
         umgebung,
         repository,
@@ -798,8 +799,14 @@ def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
 # --- Betreiberbefehl -----------------------------------------------------------------
 
 
-def _fuer_cli(tmp_path: Path, monkeypatch, *, durchsicht_an: str | None = PRUEFER) -> Aufbau:
-    aufbau = _aufbauen(tmp_path, monkeypatch)
+def _fuer_cli(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    durchsicht_an: str | None = PRUEFER,
+    stelle: dict[str, object] | None = None,
+) -> Aufbau:
+    aufbau = _aufbauen(tmp_path, monkeypatch, stelle=stelle)
     _ticken(aufbau)
     aufbau.repository.connection.close()
     variablen = umgebungsvariablen(replace(aufbau.umgebung, durchsicht_an=durchsicht_an))
@@ -906,3 +913,93 @@ def test_betreiberbefehl_meldet_fehlschlag_mit_exit_1_ohne_ereignis(
     assert "@" not in erfasst.out + erfasst.err
     assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
     assert _ereignisse_neu(aufbau) == [("durchsicht.zugestellt", {"artifact_version": 1})]
+
+
+# --- Fix-Runde 2: Sperre nur fuer echte Freigabe-Links, endgueltig je Fassung --------
+
+# Der Anzeigentext stammt von Dritten: ein Pfad "/freigabe/..." ohne Token-Parameter
+# ist harmlos, ein Link mit "?t=" hat die Form eines Freigabe-Links.
+ANZEIGE_MIT_FREIGABE_PFAD = ANZEIGE + "\nHier bewerben: https://firma.example/karriere/freigabe/formular"
+ANZEIGE_MIT_ECHTEM_LINK = ANZEIGE + "\nUnser Portal: https://firma.example/freigabe/abc123?t=geheim456"
+FREMDE_STELLENDATEN = ("abc123", "geheim456", "firma.example")
+
+
+def test_freigabe_pfad_in_anzeige_url_und_betreff_sperrt_die_durchsicht_nicht(
+    tmp_path: Path, monkeypatch
+) -> None:
+    stelle_url = "https://jobs.example.test/freigabe/stelle/1"
+    aufbau = _aufbauen(
+        tmp_path,
+        monkeypatch,
+        stelle={
+            "url": stelle_url,
+            "rolle": "Leitung /freigabe/ Prozesse (m/w/d)",
+            "anzeigentext": ANZEIGE_MIT_FREIGABE_PFAD,
+        },
+    )
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.zugestellt, bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    assert "/freigabe/" in mail["Subject"]
+    assert stelle_url in _text(mail)
+    _name, dateien = _zip(mail)
+    assert tuple(dateien) == DATEIEN
+    # Der Anzeigentext kommt unveraendert ins ZIP.
+    assert dateien["Stellenanzeige.txt"].decode("utf-8") == ANZEIGE_MIT_FREIGABE_PFAD
+    assert stelle_url in dateien["Steckbrief.txt"].decode("utf-8")
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.zugestellt", {"artifact_version": 1})
+    ]
+
+
+def test_echter_freigabe_link_im_anzeigentext_sperrt_die_fassung_endgueltig(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch, stelle={"anzeigentext": ANZEIGE_MIT_ECHTEM_LINK})
+
+    erster = _ticken(aufbau)
+    letzter = _zuletzt(aufbau.repository, "durchsicht.fehlgeschlagen")
+    # Die laengste Wartezeit der Nachholung sind 16 Stunden; danach nichts mehr.
+    nach_17_stunden = _ticken(aufbau, letzter + timedelta(hours=17))
+    nach_3_tagen = _ticken(aufbau, letzter + timedelta(days=3))
+
+    assert (erster.zugestellt, erster.durchsicht, erster.durchsicht_fehlgeschlagen) == (1, 0, 1)
+    for spaeter in (nach_17_stunden, nach_3_tagen):
+        assert (spaeter.durchsicht, spaeter.durchsicht_fehlgeschlagen) == (0, 0)
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    # Ein Code, kein Typname; kein Text, kein Token, keine Adresse.
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "inhalt_gesperrt"})
+    ]
+    # Der Lebenslauf wurde nur beim ersten Versuch gerendert.
+    assert aufbau.gerendert == [aufbau.vorlage]
+    protokoll = "".join(
+        z[0] for z in aufbau.repository.connection.execute("SELECT payload_json FROM events")
+    )
+    assert PRUEFER not in protokoll
+    for teil in FREMDE_STELLENDATEN:
+        assert teil not in protokoll
+
+
+def test_betreiberbefehl_bleibt_fuer_die_gesperrte_fassung_verweigert(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _fuer_cli(tmp_path, monkeypatch, stelle={"anzeigentext": ANZEIGE_MIT_ECHTEM_LINK})
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    vorher = len(FakeSMTP.instanzen)
+
+    assert cli.main(["durchsicht-senden", aufbau.application_id]) == 1
+
+    erfasst = capsys.readouterr()
+    assert "nicht zugestellt" in erfasst.err and "inhalt_gesperrt" in erfasst.err
+    meldung = erfasst.out + erfasst.err
+    for teil in (*FREMDE_STELLENDATEN, "freigabe", "?t=", "@"):
+        assert teil not in meldung
+    # Vor dem Verbindungsaufbau verweigert; kein neues zugestellt-Ereignis.
+    assert len(FakeSMTP.instanzen) == vorher
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    assert _ereignisse_neu(aufbau) == [
+        ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "inhalt_gesperrt"})
+    ]
