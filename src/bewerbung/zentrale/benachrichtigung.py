@@ -63,8 +63,10 @@ _UNTERTYPEN = frozenset({"pdf", "zip"})
 # `/freigabe/{id}/anschreiben.pdf?t={token}`. Gesperrt ist "/freigabe/", dann
 # ein Pfad ohne Leerraum und ohne "#", dann direkt ein "?t=" oder "&t=" (auch
 # nach weiteren Parametern: `?x=1&t=`). Ein Pfad "/freigabe/..." allein genuegt
-# nicht: Stellenanzeigen Dritter duerfen ihn enthalten.
-_FREIGABE_LINK = re.compile(r"/freigabe/[^\s#]*?[?&]t=")
+# nicht: Stellenanzeigen Dritter duerfen ihn enthalten. Der Pfad ist auf 300
+# Zeichen begrenzt (echte Links: rund 60), damit fremder Anzeigentext ohne
+# Leerraum die Suche nicht quadratisch macht.
+_FREIGABE_LINK = re.compile(r"/freigabe/[^\s#]{0,300}?[?&]t=")
 
 
 class BenachrichtigungsFehler(RuntimeError):

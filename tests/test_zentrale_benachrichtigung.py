@@ -683,6 +683,22 @@ def test_durchsicht_mit_freigabe_link_wird_vor_dem_verbindungsaufbau_verweigert(
     assert "?t=" not in str(fehler.value) and "abc" not in str(fehler.value)
 
 
+def test_stolperdraht_bleibt_bei_langem_anzeigentext_ohne_leerraum_schnell() -> None:
+    # 200 KB "/freigabe/" ohne Leerraum: ohne Begrenzung ~40 s, begrenzt linear.
+    import time
+
+    from bewerbung.zentrale import benachrichtigung
+
+    text = "/freigabe/" * 20_000
+    start = time.monotonic()
+    treffer = benachrichtigung._FREIGABE_LINK.search(text)
+    dauer = time.monotonic() - start
+
+    assert treffer is None
+    assert dauer < 5
+    assert benachrichtigung._FREIGABE_LINK.search(text + "?t=x") is not None
+
+
 # Fremder Anzeigentext darf "/freigabe/" enthalten, solange es kein Link mit
 # Token-Parameter ist.
 HARMLOSE_PFADE = [
