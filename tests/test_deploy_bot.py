@@ -100,6 +100,7 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         "BEWERBUNG_BASIS_URL",
         "BENACHRICHTIGUNG_SMTP_USER",
         "BENACHRICHTIGUNG_SMTP_PASSWORT",
+        "BENACHRICHTIGUNG_DURCHSICHT_AN",
     ):
         # Leer statt Pflicht: fehlt der Wert, beendet sich zentrale-tick mit
         # Exit 2 (Betriebsumgebung.aus_umgebung). ${VAR:?} braeche dagegen jeden
@@ -476,3 +477,26 @@ def test_windows_abholung_meldet_veraltete_sicherungen() -> None:
     rumpf = holen[holen.index("\ntry {"):]
     assert rumpf.index("$probleme += @(Get-Veraltet)") < rumpf.index("if ($probleme.Count)")
     assert "Veraltet: neueste" in holen
+
+
+def test_durchsicht_adresse_ist_leer_und_steht_nirgends_im_repo() -> None:
+    """Task 24: Die Pruefadresse steht nur in ~/bewerbung-bot/bot.env auf der
+    VM. Im Repo bleibt der Wert leer (= Durchsicht aus), und nur zentrale-tick
+    bekommt die Variable."""
+    dienste = _compose()["services"]
+    assert dienste["zentrale-tick"]["environment"]["BENACHRICHTIGUNG_DURCHSICHT_AN"] == (
+        "${BENACHRICHTIGUNG_DURCHSICHT_AN:-}"
+    )
+    assert "BENACHRICHTIGUNG_DURCHSICHT_AN" not in dienste["zentrale-ui"]["environment"]
+    beispiel = (BOT / ".env.beispiel").read_text(encoding="utf-8")
+    zeilen = beispiel.splitlines()
+    assert [z for z in zeilen if z.startswith("BENACHRICHTIGUNG_DURCHSICHT_AN")] == [
+        "BENACHRICHTIGUNG_DURCHSICHT_AN="
+    ]
+    # Ein Kommentar erklaert die Variable, nennt aber keine Adresse.
+    index = zeilen.index("BENACHRICHTIGUNG_DURCHSICHT_AN=")
+    assert zeilen[index - 1].startswith("#")
+    kommentar = "\n".join(zeilen[max(0, index - 8) : index])
+    assert "Durchsicht" in kommentar
+    for text in (beispiel, (BOT / "docker-compose.yml").read_text(encoding="utf-8")):
+        assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", text) is None

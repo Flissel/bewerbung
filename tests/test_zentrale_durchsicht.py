@@ -1,0 +1,714 @@
+"""Task 24: Durchsicht-Mail mit vollstaendigem ZIP an eine zweite feste Adresse.
+
+Fuer jede Fassung, deren Unterlagen-Freigabe-Mail an den Nutzer zugestellt
+wurde, geht genau einmal eine Mail "Zur Durchsicht" an
+BENACHRICHTIGUNG_DURCHSICHT_AN — mit allem, was die Zentrale zur Bewerbung
+hat, aber ohne Freigabe-Links und ohne Tokens.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import re
+import zipfile
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from bot_hilfen import (
+    ANZEIGE,
+    BRIEF,
+    KORPUS,
+    TEXT_GUT,
+    VERBOTEN,
+    ZAHL_KONTEXTE,
+    FakeSMTP,
+    betriebsumgebung,
+    entwurf_ablegen,
+    gesendete_nachrichten,
+    neue_bewerbung,
+    smtp_attrappe,
+    umgebungsvariablen,
+    werkstatt_attrappe,
+)
+from bewerbung import cli, render
+from bewerbung.anschreiben import klartext
+from bewerbung.control.runtime import ControlRuntime
+from bewerbung.zentrale import betrieb, durchsicht
+from bewerbung.zentrale.benachrichtigung import Benachrichtiger, BenachrichtigungsFehler
+from bewerbung.zentrale.betrieb import Betriebsumgebung, baue_runtime, tick_und_zustellen
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
+
+PRUEFER = "pruefer@example.org"
+EIGENE = "erika@example.org"
+LEBENSLAUF = b"%PDF-1.4 Lebenslauf der Testperson"
+DATEIEN = (
+    "Anschreiben.pdf",
+    "Lebenslauf.pdf",
+    "Stellenanzeige.txt",
+    "Anschreiben.txt",
+    "Steckbrief.txt",
+)
+NUR_FELIX = "Freigeben kann nur Felix über seine eigene Freigabe-Mail."
+_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
+_ENTSCHEIDUNG = re.compile(
+    r"^  (Freigeben|Überarbeiten|Ablehnen)[^:\n]*: "
+    r"\S+/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)$",
+    re.M,
+)
+
+
+@dataclass
+class Aufbau:
+    umgebung: Betriebsumgebung
+    repository: ZentraleRepository
+    runtime: ControlRuntime
+    benachrichtiger: Benachrichtiger
+    smtp: type[FakeSMTP]
+    application_id: str
+    vorlage: Path
+    gerendert: list[Path]
+
+
+def _eingereicht(repository: ZentraleRepository) -> str:
+    application_id = neue_bewerbung(repository)
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    return application_id
+
+
+def _lebenslauf_attrappe(
+    monkeypatch, tmp_path: Path, lebenslauf: bytes | BaseException = LEBENSLAUF
+) -> tuple[Path, list[Path]]:
+    """Vorlage im Testordner, render.docx_to_pdf ersetzt: kein Word, kein LibreOffice."""
+    vorlage = tmp_path / "vorlagen" / "lebenslauf_de.docx"
+    vorlage.parent.mkdir(parents=True, exist_ok=True)
+    vorlage.write_bytes(b"docx-attrappe")
+    monkeypatch.setenv("BEWERBUNG_LEBENSLAUF_VORLAGE", str(vorlage))
+    gerendert: list[Path] = []
+
+    def rendern(docx_path: Path, pdf_path: Path) -> Path:
+        gerendert.append(Path(docx_path))
+        if isinstance(lebenslauf, BaseException):
+            raise lebenslauf
+        Path(pdf_path).write_bytes(lebenslauf)
+        return Path(pdf_path)
+
+    monkeypatch.setattr(render, "docx_to_pdf", rendern)
+    return vorlage, gerendert
+
+
+def _aufbauen(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    durchsicht_an: str | None = PRUEFER,
+    lebenslauf: bytes | BaseException = LEBENSLAUF,
+) -> Aufbau:
+    smtp = smtp_attrappe(monkeypatch)
+    vorlage, gerendert = _lebenslauf_attrappe(monkeypatch, tmp_path, lebenslauf)
+    umgebung = replace(betriebsumgebung(tmp_path), durchsicht_an=durchsicht_an)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    application_id = _eingereicht(repository)
+    runtime = baue_runtime(
+        umgebung,
+        repository,
+        verarbeitung=werkstatt_attrappe(repository, umgebung.artefakte, umgebung.profil),
+    )
+    return Aufbau(
+        umgebung,
+        repository,
+        runtime,
+        umgebung.benachrichtiger(),
+        smtp,
+        application_id,
+        vorlage,
+        gerendert,
+    )
+
+
+def _ticken(
+    aufbau: Aufbau,
+    jetzt: datetime | None = None,
+    benachrichtiger: Benachrichtiger | None = None,
+) -> betrieb.TickBericht:
+    return asyncio.run(
+        tick_und_zustellen(
+            aufbau.runtime,
+            aufbau.repository,
+            benachrichtiger or aufbau.benachrichtiger,
+            basis_url=aufbau.umgebung.basis_url,
+            artifact_root=aufbau.umgebung.artefakte,
+            jetzt=jetzt,
+        )
+    )
+
+
+def _mails_an(smtp: type[FakeSMTP], adresse: str) -> list:
+    return [nachricht for nachricht, _von, an in gesendete_nachrichten(smtp) if an == [adresse]]
+
+
+def _text(nachricht) -> str:
+    return nachricht.get_body(preferencelist=("plain",)).get_content()
+
+
+def _zip(nachricht) -> tuple[str, dict[str, bytes]]:
+    (anhang,) = list(nachricht.iter_attachments())
+    assert anhang.get_content_type() == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(anhang.get_content())) as archiv:
+        return anhang.get_filename(), {name: archiv.read(name) for name in archiv.namelist()}
+
+
+def _durchsicht_ereignisse(
+    repository: ZentraleRepository, application_id: str
+) -> list[tuple[str, dict[str, object]]]:
+    return [
+        (e.event_type, e.payload)
+        for e in repository.list_events(application_id)
+        if e.event_type.startswith("durchsicht.")
+    ]
+
+
+def _zuletzt(repository: ZentraleRepository, event_type: str) -> datetime:
+    (wert,) = repository.connection.execute(
+        "SELECT created_at FROM events WHERE event_type = ? ORDER BY event_id DESC LIMIT 1",
+        (event_type,),
+    ).fetchone()
+    return datetime.fromisoformat(wert)
+
+
+def _verbrauchen(repository: ZentraleRepository, approval_id: str, token: str, entscheidung: str):
+    zeile = repository.connection.execute(
+        """
+        SELECT application_id, run_id, stage, artifact_version, binding_sha256,
+               approved_decision
+        FROM approvals WHERE approval_id = ?
+        """,
+        (approval_id,),
+    ).fetchone()
+    return consume_approval(
+        repository, approval_id, token, ApprovalBinding(*tuple(zeile)), entscheidung
+    )
+
+
+# --- Funktion aus -------------------------------------------------------------------
+
+
+def test_ohne_durchsicht_adresse_keine_mail_und_keine_ereignisse(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch, durchsicht_an=None)
+
+    bericht = _ticken(aufbau)
+    spaeter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=2))
+
+    assert (bericht.zugestellt, bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0, 0)
+    assert (spaeter.durchsicht, spaeter.durchsicht_fehlgeschlagen) == (0, 0)
+    assert [an for _n, _v, an in gesendete_nachrichten(aufbau.smtp)] == [[EIGENE]]
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == []
+    assert aufbau.gerendert == []
+    assert not aufbau.benachrichtiger.durchsicht_eingerichtet
+
+
+# --- Ausloeser und Empfaenger --------------------------------------------------------
+
+
+def test_genau_eine_durchsicht_je_zugestellter_fassung_und_nur_an_die_pruefadresse(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+
+    erster = _ticken(aufbau)
+    zweiter = _ticken(aufbau)
+    dritter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=3))
+
+    assert (erster.zugestellt, erster.durchsicht, erster.durchsicht_fehlgeschlagen) == (1, 1, 0)
+    assert (zweiter.durchsicht, dritter.durchsicht) == (0, 0)
+    assert (zweiter.durchsicht_fehlgeschlagen, dritter.durchsicht_fehlgeschlagen) == (0, 0)
+    gesendet = gesendete_nachrichten(aufbau.smtp)
+    assert [an for _n, _v, an in gesendet] == [[EIGENE], [PRUEFER]]
+    (freigabe, _von, _an), (pruefung, von, _an2) = gesendet
+    # Die Freigabe-Mail bleibt bei kontakt.email, ohne Kopie und ohne ZIP.
+    assert freigabe.get_all("To") == [EIGENE]
+    assert [a.get_filename() for a in freigabe.iter_attachments()] == ["Anschreiben.pdf"]
+    # Die Durchsicht geht nur an die Pruefadresse, ohne Kopie.
+    assert von == "bot@example.org"
+    assert pruefung.get_all("To") == [PRUEFER]
+    for kopf in ("Cc", "Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc"):
+        assert freigabe.get_all(kopf) is None and pruefung.get_all(kopf) is None
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.zugestellt", {"artifact_version": 1})
+    ]
+    assert aufbau.gerendert == [aufbau.vorlage]
+    assert json.loads(erster.als_json())["durchsicht"] == 1
+    assert json.loads(erster.als_json())["durchsicht_fehlgeschlagen"] == 0
+
+
+def test_zip_enthaelt_genau_die_fuenf_dateien_mit_dem_richtigen_inhalt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+
+    _ticken(aufbau)
+
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    name, dateien = _zip(mail)
+    assert name == "Bewerbung_Beispiel-GmbH_Fassung1.zip"
+    assert tuple(dateien) == DATEIEN
+    pfad, digest = aufbau.repository.document_artifact(
+        aufbau.application_id, "anschreiben-pdf", 1
+    )
+    assert dateien["Anschreiben.pdf"] == Path(pfad).read_bytes()
+    assert sha256(dateien["Anschreiben.pdf"]).hexdigest() == digest
+    assert dateien["Lebenslauf.pdf"] == LEBENSLAUF
+    (beschreibung,) = aufbau.repository.connection.execute(
+        "SELECT j.description FROM jobs AS j JOIN applications AS a ON a.job_id = j.job_id "
+        "WHERE a.application_id = ?",
+        (aufbau.application_id,),
+    ).fetchone()
+    assert beschreibung == ANZEIGE
+    assert dateien["Stellenanzeige.txt"].decode("utf-8") == beschreibung
+
+    brief = dateien["Anschreiben.txt"].decode("utf-8")
+    for teil in (BRIEF.betreff, BRIEF.anrede, klartext(TEXT_GUT), BRIEF.gruss, BRIEF.datum):
+        assert teil in brief
+    for zeile in BRIEF.empfaenger:
+        assert zeile in brief
+    assert "**" not in brief and "> " not in brief
+
+    steckbrief = dateien["Steckbrief.txt"].decode("utf-8")
+    for teil in (
+        "Beispiel GmbH",
+        "Automation Engineer (m/w/d)",
+        "München",
+        "https://jobs.example.test/stelle/1",
+        "E-Mail",
+        "4,2 / 5",
+        "Score 4,2/5 · Bericht reports/001-beispiel.md",
+        "Fassung:",
+        "wartet_auf_unterlagenfreigabe",
+        "UTC",
+        "Berlin",
+        NUR_FELIX,
+    ):
+        assert teil in steckbrief, teil
+    assert re.search(r"^Fassung:\s+1$", steckbrief, re.M)
+
+    text = _text(mail)
+    for teil in (
+        "Beispiel GmbH",
+        "Automation Engineer (m/w/d)",
+        "Fassung 1",
+        "https://jobs.example.test/stelle/1",
+        *DATEIEN,
+    ):
+        assert teil in text, teil
+    assert mail["Subject"].startswith("Zur Durchsicht: Beispiel GmbH")
+
+
+def test_lebenslauf_scheitert_mail_geht_trotzdem_ohne_lebenslauf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(
+        tmp_path, monkeypatch, lebenslauf=render.RenderError("LibreOffice hing an /tmp/x")
+    )
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    _name, dateien = _zip(mail)
+    assert tuple(dateien) == tuple(d for d in DATEIEN if d != "Lebenslauf.pdf")
+    steckbrief = dateien["Steckbrief.txt"].decode("utf-8")
+    assert "Lebenslauf.pdf fehlt" in steckbrief
+    assert "RenderError" in steckbrief
+    assert "LibreOffice hing" not in steckbrief
+    assert "Lebenslauf.pdf fehlt" in _text(mail)
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.zugestellt", {"artifact_version": 1, "ohne_lebenslauf": "RenderError"})
+    ]
+
+
+# --- Global Constraint 2: kein Token, kein Freigabe-Link -----------------------------
+
+
+def test_durchsicht_traegt_weder_link_noch_token_obwohl_derselbe_tick_links_zustellte(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+
+    _ticken(aufbau)
+
+    (freigabe,) = _mails_an(aufbau.smtp, EIGENE)
+    tokens = [token for _id, token in _LINK.findall(_text(freigabe))]
+    assert len(tokens) == 3
+    (pruefung,) = _mails_an(aufbau.smtp, PRUEFER)
+    _name, dateien = _zip(pruefung)
+    stuecke = [
+        pruefung.as_bytes(),
+        _text(pruefung).encode("utf-8"),
+        str(pruefung["Subject"]).encode("utf-8"),
+        *dateien.values(),
+    ]
+    for stueck in stuecke:
+        assert b"/freigabe/" not in stueck
+        assert b"?t=" not in stueck
+        assert b"zentrale.example.test" not in stueck
+        for token in tokens:
+            assert token.encode("ascii") not in stueck
+    protokoll = "".join(
+        z[0] for z in aufbau.repository.connection.execute("SELECT payload_json FROM events")
+    )
+    assert PRUEFER not in protokoll
+    for token in tokens:
+        assert token not in protokoll
+
+
+# --- Fehlschlag und Wiederholung -----------------------------------------------------
+
+
+def test_gescheiterte_durchsicht_wird_mit_wartezeit_wie_die_nachzustellung_nachgeholt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    echt = aufbau.benachrichtiger.durchsicht_senden
+    versuche: list[str] = []
+
+    def wackelig(betreff, text, anhaenge=()):
+        versuche.append(betreff)
+        if len(versuche) <= 2:
+            raise BenachrichtigungsFehler(f"Mailserver antwortet mit 550: {PRUEFER} unbekannt")
+        echt(betreff, text, anhaenge)
+
+    monkeypatch.setattr(aufbau.benachrichtiger, "durchsicht_senden", wackelig)
+
+    erster = _ticken(aufbau)
+
+    assert (erster.zugestellt, erster.durchsicht, erster.durchsicht_fehlgeschlagen) == (1, 0, 1)
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "BenachrichtigungsFehler"})
+    ]
+    letzter = _zuletzt(aufbau.repository, "durchsicht.fehlgeschlagen")
+    # Erster Fehlschlag: 15 Minuten Wartezeit (zustellung.NACHZUSTELLEN_NACH).
+    frueh = _ticken(aufbau, letzter + timedelta(minutes=14))
+    assert (frueh.durchsicht, frueh.durchsicht_fehlgeschlagen, len(versuche)) == (0, 0, 1)
+    zweiter = _ticken(aufbau, letzter + timedelta(minutes=15))
+    assert (zweiter.durchsicht, zweiter.durchsicht_fehlgeschlagen, len(versuche)) == (0, 1, 2)
+    letzter = _zuletzt(aufbau.repository, "durchsicht.fehlgeschlagen")
+    # Zweiter Fehlschlag: doppelte Wartezeit.
+    frueh = _ticken(aufbau, letzter + timedelta(minutes=29))
+    assert (frueh.durchsicht, frueh.durchsicht_fehlgeschlagen, len(versuche)) == (0, 0, 2)
+    dritter = _ticken(aufbau, letzter + timedelta(minutes=30))
+    assert (dritter.durchsicht, dritter.durchsicht_fehlgeschlagen, len(versuche)) == (1, 0, 3)
+    danach = _ticken(aufbau, letzter + timedelta(days=2))
+    assert (danach.durchsicht, len(versuche)) == (0, 3)
+
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+    assert [typ for typ, _ in _durchsicht_ereignisse(aufbau.repository, aufbau.application_id)] == [
+        "durchsicht.fehlgeschlagen",
+        "durchsicht.fehlgeschlagen",
+        "durchsicht.zugestellt",
+    ]
+    protokoll = "".join(
+        z[0] for z in aufbau.repository.connection.execute("SELECT payload_json FROM events")
+    )
+    assert PRUEFER not in protokoll
+    assert "550" not in protokoll
+
+
+def test_neuere_fassung_beendet_die_wiederholung_der_alten(tmp_path: Path, monkeypatch) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    echt = aufbau.benachrichtiger.durchsicht_senden
+    kaputt = [True]
+
+    def wackelig(betreff, text, anhaenge=()):
+        if kaputt[0]:
+            raise BenachrichtigungsFehler("Mailserver nicht erreichbar")
+        echt(betreff, text, anhaenge)
+
+    monkeypatch.setattr(aufbau.benachrichtiger, "durchsicht_senden", wackelig)
+    assert _ticken(aufbau).durchsicht_fehlgeschlagen == 1
+    (freigabe,) = _mails_an(aufbau.smtp, EIGENE)
+    entscheidungen = {
+        art: (approval_id, token)
+        for art, approval_id, token in _ENTSCHEIDUNG.findall(_text(freigabe))
+    }
+    entwurf_ablegen(aufbau.repository, aufbau.application_id)
+    _verbrauchen(aufbau.repository, *entscheidungen["Überarbeiten"], "revise")
+    kaputt[0] = False
+
+    bericht = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=1))
+
+    assert bericht.code == "awaiting_documents_approval"
+    assert (bericht.zugestellt, bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    assert _zip(mail)[0] == "Bewerbung_Beispiel-GmbH_Fassung2.zip"
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "BenachrichtigungsFehler"}),
+        ("durchsicht.zugestellt", {"artifact_version": 2}),
+    ]
+    assert _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=5)).durchsicht == 0
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+
+
+# --- Groesse ---------------------------------------------------------------------------
+
+
+def test_zu_grosses_zip_geht_ohne_lebenslauf_raus(tmp_path: Path, monkeypatch) -> None:
+    assert durchsicht.MAX_ZIP_BYTES == 20 * 1024 * 1024
+    aufbau = _aufbauen(tmp_path, monkeypatch, lebenslauf=os.urandom(64_000))
+    monkeypatch.setattr(durchsicht, "MAX_ZIP_BYTES", 32_000)
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    _name, dateien = _zip(mail)
+    assert "Lebenslauf.pdf" not in dateien
+    assert "zu_gross" in dateien["Steckbrief.txt"].decode("utf-8")
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.zugestellt", {"artifact_version": 1, "ohne_lebenslauf": "zu_gross"})
+    ]
+
+
+def test_auch_ohne_lebenslauf_zu_gross_ist_ein_fehlschlag(tmp_path: Path, monkeypatch) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    monkeypatch.setattr(durchsicht, "MAX_ZIP_BYTES", 100)
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.zugestellt, bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0, 1)
+    assert _mails_an(aufbau.smtp, PRUEFER) == []
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id) == [
+        ("durchsicht.fehlgeschlagen", {"artifact_version": 1, "grund": "zu_gross"})
+    ]
+
+
+# --- Bereinigung ---------------------------------------------------------------------
+
+
+def test_texte_aus_datenbank_und_anzeige_werden_bereinigt(tmp_path: Path, monkeypatch) -> None:
+    """Ein einzelnes Surrogat liesse die Mail mit UnicodeEncodeError scheitern;
+    Steuerzeichen haben in Steckbrief und Anzeige nichts verloren. Die
+    Zeilenstruktur der Anzeige bleibt."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    # Erst ohne Durchsicht: die Freigabe-Mail geht wie immer raus.
+    _ticken(aufbau, benachrichtiger=replace(aufbau.umgebung, durchsicht_an=None).benachrichtiger())
+    verbindung = aufbau.repository.connection
+    verbindung.text_factory = lambda roh: roh.decode("utf-8", "surrogatepass")
+    with verbindung:
+        verbindung.execute(
+            "UPDATE applications SET company = 'Beispiel ' || char(55296) || char(7) || ' GmbH' "
+            "WHERE application_id = ?",
+            (aufbau.application_id,),
+        )
+        verbindung.execute(
+            "UPDATE jobs SET description = 'Zeile eins' || char(13) || char(10) || 'Zeile '"
+            " || char(7) || 'zwei ' || char(55296) || char(8203) WHERE job_id = "
+            "(SELECT job_id FROM applications WHERE application_id = ?)",
+            (aufbau.application_id,),
+        )
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    assert "Beispiel � GmbH" in mail["Subject"]
+    name, dateien = _zip(mail)
+    assert name == "Bewerbung_Beispiel-GmbH_Fassung1.zip"
+    assert "Firma:" in dateien["Steckbrief.txt"].decode("utf-8")
+    assert "Beispiel � GmbH" in dateien["Steckbrief.txt"].decode("utf-8")
+    assert dateien["Stellenanzeige.txt"].decode("utf-8") == "Zeile eins\nZeile zwei �"
+
+
+@pytest.mark.parametrize(
+    ("firma", "fassung", "name"),
+    [
+        ("Beispiel GmbH", 1, "Bewerbung_Beispiel-GmbH_Fassung1.zip"),
+        ("Müller & Söhne GmbH", 2, "Bewerbung_Mueller-Soehne-GmbH_Fassung2.zip"),
+        ("Straße\r\nBcc: x@y.example", 3, "Bewerbung_Strasse-Bcc-x-y-example_Fassung3.zip"),
+        ("", 1, "Bewerbung_Firma_Fassung1.zip"),
+        ("日本", 1, "Bewerbung_Firma_Fassung1.zip"),
+        ("A" * 80, 1, "Bewerbung_" + "A" * 40 + "_Fassung1.zip"),
+    ],
+)
+def test_zip_name_ist_bereinigtes_ascii(firma: str, fassung: int, name: str) -> None:
+    assert durchsicht.zip_name(firma, fassung) == name
+
+
+@pytest.mark.parametrize(
+    ("utc", "berlin"),
+    [
+        (datetime(2026, 10, 14, 8, 0, tzinfo=timezone.utc), "14.10.2026 10:00"),
+        (datetime(2026, 10, 25, 0, 59, tzinfo=timezone.utc), "25.10.2026 02:59"),
+        (datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc), "25.10.2026 02:00"),
+        (datetime(2026, 3, 29, 0, 59, tzinfo=timezone.utc), "29.03.2026 01:59"),
+        (datetime(2026, 3, 29, 1, 0, tzinfo=timezone.utc), "29.03.2026 03:00"),
+        (datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc), "01.01.2027 00:30"),
+    ],
+)
+def test_berliner_zeit_ohne_zonendatenbank(utc: datetime, berlin: str) -> None:
+    assert durchsicht.berliner_zeit(utc).strftime("%d.%m.%Y %H:%M") == berlin
+
+
+# --- Tick-Ausgabe --------------------------------------------------------------------
+
+
+def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    _lebenslauf_attrappe(monkeypatch, tmp_path)
+    umgebung = replace(betriebsumgebung(tmp_path), durchsicht_an=PRUEFER)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _eingereicht(repository)
+    repository.connection.close()
+    for name, wert in umgebungsvariablen(umgebung).items():
+        monkeypatch.setenv(name, wert)
+    monkeypatch.setattr(
+        betrieb, "werkstatt", lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil)
+    )
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 0
+
+    erfasst = capsys.readouterr()
+    assert json.loads(erfasst.out.strip().splitlines()[-1]) == {
+        "code": "awaiting_documents_approval",
+        "durchsicht": 1,
+        "durchsicht_fehlgeschlagen": 0,
+        "fehlgeschlagen": 0,
+        "nachgestellt": 0,
+        "processed": 1,
+        "unterlage_fehlt": 0,
+        "zugestellt": 1,
+    }
+    assert "@" not in erfasst.out + erfasst.err
+    assert len(_mails_an(smtp, PRUEFER)) == 1
+
+
+# --- Betreiberbefehl -----------------------------------------------------------------
+
+
+def _fuer_cli(tmp_path: Path, monkeypatch, *, durchsicht_an: str | None = PRUEFER) -> Aufbau:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau)
+    aufbau.repository.connection.close()
+    variablen = umgebungsvariablen(replace(aufbau.umgebung, durchsicht_an=durchsicht_an))
+    for name, wert in variablen.items():
+        monkeypatch.setenv(name, wert)
+    return aufbau
+
+
+def _ereignisse_neu(aufbau: Aufbau) -> list[tuple[str, dict[str, object]]]:
+    repository = ZentraleRepository.open(aufbau.umgebung.datenbank)
+    try:
+        return _durchsicht_ereignisse(repository, aufbau.application_id)
+    finally:
+        repository.connection.close()
+
+
+def test_betreiberbefehl_sendet_die_aktuelle_fassung_erneut(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _fuer_cli(tmp_path, monkeypatch)
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+
+    assert cli.main(["durchsicht-senden", aufbau.application_id]) == 0
+    # Wie zentrale-tick nimmt der Befehl das Passwort aus der Prozessumgebung.
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in os.environ
+    monkeypatch.setenv("BENACHRICHTIGUNG_SMTP_PASSWORT", aufbau.umgebung.smtp_passwort)
+    assert cli.main(["durchsicht-senden", aufbau.application_id, "--fassung", "1"]) == 0
+
+    erfasst = capsys.readouterr()
+    assert "Fassung 1" in erfasst.out
+    assert "@" not in erfasst.out + erfasst.err
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in os.environ
+    mails = _mails_an(aufbau.smtp, PRUEFER)
+    assert len(mails) == 3
+    assert tuple(_zip(mails[-1])[1]) == DATEIEN
+    assert _ereignisse_neu(aufbau) == [
+        ("durchsicht.zugestellt", {"artifact_version": 1}),
+        ("durchsicht.zugestellt", {"artifact_version": 1, "manuell": True}),
+        ("durchsicht.zugestellt", {"artifact_version": 1, "manuell": True}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("argumente", "meldung"),
+    [
+        (["unbekannt-1"], "Bewerbung unbekannt"),
+        (["--fassung", "2"], "Fassung 2"),
+        (["--fassung", "0"], "Fassung 0"),
+    ],
+    ids=["unbekannt", "fassung-zu-neu", "fassung-null"],
+)
+def test_betreiberbefehl_meldet_unbekanntes_mit_exit_1(
+    tmp_path: Path, monkeypatch, capsys, argumente: list[str], meldung: str
+) -> None:
+    aufbau = _fuer_cli(tmp_path, monkeypatch)
+    if argumente[0].startswith("--"):
+        argumente = [aufbau.application_id, *argumente]
+
+    assert cli.main(["durchsicht-senden", *argumente]) == 1
+
+    assert meldung in capsys.readouterr().err
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+    assert len(_ereignisse_neu(aufbau)) == 1
+
+
+def test_betreiberbefehl_ohne_eingerichtete_durchsicht_endet_mit_exit_1(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _fuer_cli(tmp_path, monkeypatch, durchsicht_an=None)
+    vorher = len(FakeSMTP.instanzen)
+
+    assert cli.main(["durchsicht-senden", aufbau.application_id]) == 1
+
+    assert "BENACHRICHTIGUNG_DURCHSICHT_AN" in capsys.readouterr().err
+    assert len(FakeSMTP.instanzen) == vorher
+    assert len(_ereignisse_neu(aufbau)) == 1
+
+
+def test_betreiberbefehl_mit_ungueltiger_adresse_endet_mit_exit_2_ohne_wert(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _fuer_cli(tmp_path, monkeypatch)
+    monkeypatch.setenv("BENACHRICHTIGUNG_DURCHSICHT_AN", "pruefer@example.org, fremd@example.org")
+    vorher = len(FakeSMTP.instanzen)
+
+    assert cli.main(["durchsicht-senden", aufbau.application_id]) == 2
+
+    fehler = capsys.readouterr().err
+    assert "BENACHRICHTIGUNG_DURCHSICHT_AN" in fehler
+    assert "@" not in fehler
+    assert len(FakeSMTP.instanzen) == vorher
+
+
+def test_betreiberbefehl_meldet_fehlschlag_mit_exit_1_ohne_ereignis(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _fuer_cli(tmp_path, monkeypatch)
+    aufbau.smtp.fehler_beim_login = OSError(f"unreachable {PRUEFER}")
+
+    assert cli.main(["durchsicht-senden", aufbau.application_id]) == 1
+
+    erfasst = capsys.readouterr()
+    assert "nicht zugestellt" in erfasst.err
+    assert "@" not in erfasst.out + erfasst.err
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+    assert _ereignisse_neu(aufbau) == [("durchsicht.zugestellt", {"artifact_version": 1})]

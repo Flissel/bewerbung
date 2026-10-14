@@ -152,6 +152,8 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
     ausgabe = erfasst.out + erfasst.err
     assert json.loads(erfasst.out.strip().splitlines()[-1]) == {
         "code": "awaiting_documents_approval",
+        "durchsicht": 0,
+        "durchsicht_fehlgeschlagen": 0,
         "fehlgeschlagen": 0,
         "nachgestellt": 0,
         "processed": 1,
@@ -609,6 +611,8 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
 
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {
         "code": "blocked",
+        "durchsicht": 0,
+        "durchsicht_fehlgeschlagen": 0,
         "fehlgeschlagen": 0,
         "nachgestellt": 0,
         "processed": 1,
@@ -757,3 +761,85 @@ def test_herzschlag_grenze_deckt_pause_und_libreoffice() -> None:
     assert herzschlag.HOECHSTALTER_S >= 3 * betrieb.PAUSE_SEKUNDEN + render.LIBREOFFICE_TIMEOUT_S
     # ... und weit unter der Lease: ein haengender Tick faellt vor ihrem Ende auf.
     assert herzschlag.HOECHSTALTER_S < betrieb.LEASE_SEKUNDEN
+
+
+# --- Task 24: Durchsicht-Adresse aus der Umgebung -------------------------------------
+
+
+@pytest.mark.parametrize("leer", [None, "", "   "], ids=["fehlt", "leer", "leerraum"])
+def test_leere_durchsicht_adresse_schaltet_die_durchsicht_ab(
+    tmp_path: Path, leer: str | None
+) -> None:
+    variablen = umgebungsvariablen(betriebsumgebung(tmp_path))
+    variablen.pop("BENACHRICHTIGUNG_DURCHSICHT_AN")
+    if leer is not None:
+        variablen["BENACHRICHTIGUNG_DURCHSICHT_AN"] = leer
+
+    umgebung = betrieb.Betriebsumgebung.aus_umgebung(variablen)
+
+    assert umgebung.durchsicht_an is None
+    assert not umgebung.benachrichtiger().durchsicht_eingerichtet
+
+
+def test_durchsicht_adresse_kommt_aus_der_umgebung_und_steht_in_keinem_repr(
+    tmp_path: Path,
+) -> None:
+    variablen = umgebungsvariablen(betriebsumgebung(tmp_path))
+    variablen["BENACHRICHTIGUNG_DURCHSICHT_AN"] = "  pruefer@example.org "
+
+    umgebung = betrieb.Betriebsumgebung.aus_umgebung(variablen)
+
+    assert umgebung.durchsicht_an == "pruefer@example.org"
+    benachrichtiger = umgebung.benachrichtiger()
+    assert benachrichtiger.durchsicht_eingerichtet
+    assert "pruefer@example.org" not in repr(umgebung) + repr(benachrichtiger)
+
+
+@pytest.mark.parametrize(
+    "wert",
+    [
+        "pruefer@example.org, fremd@example.org",
+        "Pruefer <pruefer@example.org>",
+        "pruefer@example.org\nBcc: fremd@example.org",
+        "prüfer@example.org",
+        "kein-adresse",
+    ],
+    ids=["komma", "anzeigename", "zeilenumbruch", "umlaut", "keine"],
+)
+def test_ungueltige_durchsicht_adresse_endet_mit_exit_2_ohne_wert(
+    tmp_path: Path, monkeypatch, capsys, wert: str
+) -> None:
+    """Bruch: eine Liste oder ein Anzeigename schickte die Unterlagen an mehr
+    als eine Adresse, oder die Meldung nennt die Adresse."""
+    smtp = smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    _umgebung_setzen(monkeypatch, umgebung)
+    monkeypatch.setenv("BENACHRICHTIGUNG_DURCHSICHT_AN", wert)
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 2
+
+    ausgabe = capsys.readouterr()
+    assert "BENACHRICHTIGUNG_DURCHSICHT_AN" in ausgabe.err
+    assert ausgabe.out == ""
+    assert "@" not in ausgabe.err
+    assert "pruefer" not in ausgabe.err.lower() and "prüfer" not in ausgabe.err.lower()
+    assert smtp.instanzen == []
+    assert not umgebung.datenbank.exists()
+
+
+def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
+    bericht = betrieb.TickBericht("idle", 0, 0, 0, 0, 0, durchsicht=2, durchsicht_fehlgeschlagen=1)
+
+    assert json.loads(bericht.als_json()) == {
+        "code": "idle",
+        "durchsicht": 2,
+        "durchsicht_fehlgeschlagen": 1,
+        "fehlgeschlagen": 0,
+        "nachgestellt": 0,
+        "processed": 0,
+        "unterlage_fehlt": 0,
+        "zugestellt": 0,
+    }
+    assert betrieb.TickBericht("idle", 0, 0, 0, 0, 0) == betrieb.TickBericht(
+        "idle", 0, 0, 0, 0, 0, durchsicht=0, durchsicht_fehlgeschlagen=0
+    )

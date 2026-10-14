@@ -139,6 +139,8 @@ services:
       BEWERBUNG_BASIS_URL: ${BEWERBUNG_BASIS_URL:-}
       BENACHRICHTIGUNG_SMTP_USER: ${BENACHRICHTIGUNG_SMTP_USER:-}
       BENACHRICHTIGUNG_SMTP_PASSWORT: ${BENACHRICHTIGUNG_SMTP_PASSWORT:-}
+      # Pruefadresse fuer die Durchsicht-Mail (Task 24); leer = aus.
+      BENACHRICHTIGUNG_DURCHSICHT_AN: ${BENACHRICHTIGUNG_DURCHSICHT_AN:-}
     volumes:
       - zentrale-daten:/daten
       # Nur lesend. create_host_path: false - fehlt ein Ordner, scheitert der

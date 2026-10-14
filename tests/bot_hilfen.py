@@ -282,6 +282,8 @@ def umgebungsvariablen(umgebung) -> dict[str, str]:
         "BENACHRICHTIGUNG_SMTP_USER": umgebung.smtp_benutzer,
         "BENACHRICHTIGUNG_SMTP_PASSWORT": umgebung.smtp_passwort,
         "BEWERBUNG_HERZSCHLAG": str(umgebung.herzschlag),
+        # Task 24: leer = Durchsicht aus (wie Compose ohne Eintrag in bot.env).
+        "BENACHRICHTIGUNG_DURCHSICHT_AN": umgebung.durchsicht_an or "",
     }
 
 

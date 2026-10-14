@@ -14,9 +14,14 @@ keine Schleife. Ein Tick ohne Zustellung erzeugte Tokens, die niemand
 erreicht. Zugangsdaten kommen nur aus der Umgebung; Meldungen nennen nur
 Variablennamen, nie Werte.
 
+Durchsicht (Task 24): Ist BENACHRICHTIGUNG_DURCHSICHT_AN gesetzt, geht nach
+der Zustellung je zugestellter Unterlagen-Fassung genau einmal ein ZIP an
+diese Pruefadresse (durchsicht.py) — ohne Freigabe-Links. Leer = aus.
+
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
-zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt) — nie Tokens,
-Links oder Mailrumpf. Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
+zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
+zugestellt/fehlgeschlagen) — nie Tokens, Links, Adressen oder Mailrumpf.
+Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
 Danach schreibt die Schleife den Herzschlag fuer den Healthcheck
 (herzschlag.py: Zeitpunkt und Fehler in Folge).
 """
@@ -38,9 +43,14 @@ from typing import TextIO
 from bewerbung import fakten
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime
+from bewerbung.zentrale import durchsicht
 from bewerbung.zentrale import herzschlag as _herzschlag
 from bewerbung.zentrale import zustellung
-from bewerbung.zentrale.benachrichtigung import Benachrichtiger
+from bewerbung.zentrale.benachrichtigung import (
+    DURCHSICHT_VARIABLE,
+    Benachrichtiger,
+    durchsicht_adresse,
+)
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.werkstatt import WerkstattVerarbeitung, eingabe_anbieter
 
@@ -68,6 +78,8 @@ class Betriebsumgebung:
     smtp_benutzer: str
     smtp_passwort: str = field(repr=False)
     herzschlag: Path = _herzschlag.PFAD
+    # Pruefadresse fuer die Durchsicht (Task 24); None = aus. Nur in bot.env.
+    durchsicht_an: str | None = field(default=None, repr=False)
 
     @classmethod
     def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
@@ -86,11 +98,17 @@ class Betriebsumgebung:
             smtp_benutzer=wert("BENACHRICHTIGUNG_SMTP_USER"),
             smtp_passwort=wert("BENACHRICHTIGUNG_SMTP_PASSWORT"),
             herzschlag=_herzschlag.pfad_aus(environ),
+            # Optional: leer oder fehlend schaltet die Durchsicht ab; ungueltig ->
+            # ValueError mit dem Variablennamen (Tick-Start endet mit Exit 2).
+            durchsicht_an=durchsicht_adresse(environ.get(DURCHSICHT_VARIABLE)),
         )
 
     def benachrichtiger(self) -> Benachrichtiger:
         return Benachrichtiger(
-            self.profil, benutzer=self.smtp_benutzer, passwort=self.smtp_passwort
+            self.profil,
+            benutzer=self.smtp_benutzer,
+            passwort=self.smtp_passwort,
+            durchsicht_an=self.durchsicht_an,
         )
 
 
@@ -158,7 +176,9 @@ class TickBericht:
     """Was ein Tick nach aussen meldet: Code und Anzahlen, nie Tokens.
 
     fehlgeschlagen (wird nachgestellt) und unterlage_fehlt (endgueltig, diese
-    Fassung wird nicht neu versucht) machen haengende Zustellungen sichtbar."""
+    Fassung wird nicht neu versucht) machen haengende Zustellungen sichtbar.
+    durchsicht / durchsicht_fehlgeschlagen zaehlen die Durchsicht-Mails
+    (Task 24; 0, wenn keine Pruefadresse eingerichtet ist)."""
 
     code: str
     processed: int
@@ -166,6 +186,8 @@ class TickBericht:
     nachgestellt: int
     fehlgeschlagen: int
     unterlage_fehlt: int
+    durchsicht: int = 0
+    durchsicht_fehlgeschlagen: int = 0
 
     def als_json(self) -> str:
         return json.dumps(
@@ -176,6 +198,8 @@ class TickBericht:
                 "nachgestellt": self.nachgestellt,
                 "fehlgeschlagen": self.fehlgeschlagen,
                 "unterlage_fehlt": self.unterlage_fehlt,
+                "durchsicht": self.durchsicht,
+                "durchsicht_fehlgeschlagen": self.durchsicht_fehlgeschlagen,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -192,10 +216,13 @@ async def tick_und_zustellen(
     worker_id: str = WORKER_ID,
     jetzt: datetime | None = None,
 ) -> TickBericht:
-    """Ein Tick, dann Zustellung der neuen Freigaben und Nachzustellung.
+    """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
+    (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
 
     artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
-    Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen."""
+    Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen.
+    Die Durchsicht bekommt keine Freigaben und keine Tokens, nur Repository,
+    Pfad und Zeit — sie liest, was die Zustellung protokolliert hat."""
     ergebnis = await runtime.tick(worker_id)
     neu = zustellung.zustellen_mit_bilanz(
         repository,
@@ -204,15 +231,17 @@ async def tick_und_zustellen(
         basis_url=basis_url,
         artifact_root=artifact_root,
     )
-    nachzustellen = zustellung.nachzustellende_freigaben(
-        repository, jetzt=jetzt or datetime.now(timezone.utc)
-    )
+    zeitpunkt = jetzt or datetime.now(timezone.utc)
+    nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
     nachgeholt = zustellung.zustellen_mit_bilanz(
         repository,
         nachzustellen,
         benachrichtiger,
         basis_url=basis_url,
         artifact_root=artifact_root,
+    )
+    durchgesehen = durchsicht.durchsichten_zustellen(
+        repository, benachrichtiger, artifact_root=artifact_root, jetzt=zeitpunkt
     )
     return TickBericht(
         code=ergebnis.code,
@@ -221,6 +250,8 @@ async def tick_und_zustellen(
         nachgestellt=nachgeholt.zugestellt,
         fehlgeschlagen=neu.fehlgeschlagen + nachgeholt.fehlgeschlagen,
         unterlage_fehlt=neu.unterlage_fehlt + nachgeholt.unterlage_fehlt,
+        durchsicht=durchgesehen.zugestellt,
+        durchsicht_fehlgeschlagen=durchgesehen.fehlgeschlagen,
     )
 
 

@@ -494,6 +494,70 @@ def cmd_zentrale_tick(args) -> int:
         return 2
 
 
+def cmd_durchsicht_senden(args) -> int:
+    """Durchsicht-Mail (Task 24) fuer die aktuelle oder angegebene Fassung
+    (erneut) an BENACHRICHTIGUNG_DURCHSICHT_AN. Liest dieselbe Umgebung wie
+    zentrale-tick; Meldungen nennen nie die Adresse."""
+    from .zentrale import durchsicht
+    from .zentrale.betrieb import Betriebsumgebung
+    from .zentrale.datenbank import ZentraleRepository
+
+    try:
+        umgebung = Betriebsumgebung.aus_umgebung(os.environ)
+    except ValueError as fehler:
+        # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        # Wie bei zentrale-tick: LibreOffice (Lebenslauf) erbt das Passwort nicht.
+        os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+    if umgebung.durchsicht_an is None:
+        print(
+            "FEHLER  Durchsicht ist nicht eingerichtet: BENACHRICHTIGUNG_DURCHSICHT_AN ist leer",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        benachrichtiger = umgebung.benachrichtiger()
+    except ValueError as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    if not umgebung.datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {umgebung.datenbank}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    try:
+        fassung, grund = durchsicht.manuell_senden(
+            repository,
+            benachrichtiger,
+            args.application_id,
+            artifact_root=umgebung.artefakte,
+            fassung=args.fassung,
+        )
+    except KeyError as fehler:
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except durchsicht.DurchsichtNichtMoeglich as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+    if grund is not None:
+        print(
+            f"FEHLER  Durchsicht fuer {args.application_id} (Fassung {fassung}) "
+            f"nicht zugestellt ({grund})",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"Durchsicht fuer {args.application_id} (Fassung {fassung}) "
+        "an die Pruefadresse zugestellt."
+    )
+    return 0
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -657,6 +721,15 @@ def main(argv: list[str] | None = None) -> int:
     reaktivieren.add_argument("application_id")
     reaktivieren.add_argument("--database", default=_standard_datenbank())
 
+    durchsicht_senden = subparsers.add_parser(
+        "durchsicht-senden",
+        help="Durchsicht-Mail mit ZIP (erneut) an BENACHRICHTIGUNG_DURCHSICHT_AN senden",
+    )
+    durchsicht_senden.add_argument("application_id")
+    durchsicht_senden.add_argument(
+        "--fassung", type=int, default=None, help="Vorgabe: die aktuelle Fassung"
+    )
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -686,6 +759,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_bewerbung_archivieren(args)
     if args.command == "bewerbung-reaktivieren":
         return cmd_bewerbung_reaktivieren(args)
+    if args.command == "durchsicht-senden":
+        return cmd_durchsicht_senden(args)
     return 2
 
 

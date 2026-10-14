@@ -1,0 +1,639 @@
+"""Durchsicht: jede zugestellte Fassung geht einmal an eine zweite Person
+(Task 24, Erweiterung vom 14.10.2026).
+
+Fuer jede Fassung eines Anschreibens, deren Unterlagen-Freigabe-Mail an den
+Nutzer zugestellt wurde (Ereignis `benachrichtigung.zugestellt`, Stufe
+`documents`), schickt die Zentrale genau einmal eine Mail "Zur Durchsicht"
+an die fest konfigurierte Pruefadresse (BENACHRICHTIGUNG_DURCHSICHT_AN,
+Benachrichtiger.durchsicht_senden). Sie traegt ein ZIP mit allem, was die
+Zentrale zur Bewerbung hat:
+
+  Anschreiben.pdf     die an die Fassung gebundenen Bytes (Pfad unter der
+                      Artefaktwurzel, sha256 wie in der Datenbank)
+  Lebenslauf.pdf      aus BEWERBUNG_LEBENSLAUF_VORLAGE gerendert; scheitert
+                      das, fehlt die Datei und der Steckbrief nennt den Typ
+  Stellenanzeige.txt  der vollstaendige Anzeigentext (jobs.description)
+  Anschreiben.txt     der eingereichte Entwurf dieser Fassung als Text
+  Steckbrief.txt      Eckdaten, Bewertung, Pruefhinweise, Datum
+
+Keine Freigabe-Links, keine Tokens: Diese Bausteine bekommen nie
+ApprovalEnvelopes oder Tokens, nur Repository, Pfade und Zeiten. Freigeben
+kann weiterhin nur der Nutzer ueber seine eigene Freigabe-Mail.
+
+Ereignisse `durchsicht.zugestellt` / `durchsicht.fehlgeschlagen` mit
+`artifact_version`, ein Grund nur als fester Code (`zu_gross`,
+`unterlage_fehlt`, ...) oder Typname — nie Text, Token oder Adresse.
+Fehlgeschlagen: in spaeteren Ticks erneut, mit derselben Wartezeit wie die
+Nachzustellung (15 min bis 16 h), solange keine neuere Fassung existiert.
+
+Ohne Pruefadresse (Variable leer) tut dieses Modul nichts.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import re
+import tempfile
+import unicodedata
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from bewerbung import anschreiben, render
+from bewerbung.zentrale import entwuerfe, zustellung
+from bewerbung.zentrale.benachrichtigung import Anhang, Benachrichtiger
+from bewerbung.zentrale.datenbank import ZentraleRepository
+
+ZUGESTELLT = "durchsicht.zugestellt"
+FEHLGESCHLAGEN = "durchsicht.fehlgeschlagen"
+# Groesser geht die Mail nicht raus; zuerst faellt der Lebenslauf weg.
+MAX_ZIP_BYTES = 20 * 1024 * 1024
+ZU_GROSS = "zu_gross"
+NUR_FELIX = "Freigeben kann nur Felix über seine eigene Freigabe-Mail."
+LEBENSLAUF_PDF = "Lebenslauf.pdf"
+_DATEIEN = {
+    "Anschreiben.pdf": "das Anschreiben dieser Fassung, wie es zur Freigabe vorliegt",
+    LEBENSLAUF_PDF: "der Lebenslauf",
+    "Stellenanzeige.txt": "der vollständige Anzeigentext",
+    "Anschreiben.txt": "der Brief als Text (Empfänger, Datum, Betreff, Anrede, Text, Gruß)",
+    "Steckbrief.txt": "Eckdaten, Bewertung, Prüfhinweise",
+}
+_ALS_ZEILENUMBRUCH = frozenset({"Zl", "Zp"})
+_UMLAUTE = str.maketrans(
+    {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss"}
+)
+_NICHT_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+_FIRMA_KURZ = 40
+_LOG = logging.getLogger(__name__)
+
+LebenslaufQuelle = Callable[[], tuple[bytes | None, str | None]]
+
+
+class DurchsichtFehler(Exception):
+    """Die Durchsicht wurde nicht gebaut; `grund` ist ein fester Code."""
+
+    def __init__(self, grund: str) -> None:
+        super().__init__(grund)
+        self.grund = grund
+
+
+class DurchsichtNichtMoeglich(Exception):
+    """Fuer den Betreiberbefehl: Fassung oder Einrichtung passen nicht. Der
+    Text nennt Bewerbung und Fassung, nie eine Adresse."""
+
+
+@dataclass(frozen=True)
+class Durchsicht:
+    betreff: str
+    text: str
+    anhang: Anhang
+    # Warum Lebenslauf.pdf fehlt (Typname oder "zu_gross"); None, wenn er beiliegt.
+    ohne_lebenslauf: str | None
+
+
+@dataclass(frozen=True)
+class Durchsichtbilanz:
+    zugestellt: int = 0
+    fehlgeschlagen: int = 0
+
+
+# --- Texte ---------------------------------------------------------------------------
+
+
+def _mehrzeilig(wert: object) -> str:
+    """Mehrzeiliger Text aus Datenbank oder Anzeige fuer die Dateien im ZIP.
+
+    Wie zustellung._anzeigetext: einzelne Surrogate werden U+FFFD,
+    Formatzeichen fallen weg. Anders: Zeilen bleiben ("\\r\\n", "\\r" und
+    Zeilen-/Absatztrenner werden "\\n"), Tabulatoren bleiben, alle anderen
+    Steuerzeichen fallen weg, Adressen bleiben stehen (die Dateien tragen
+    keine Freigabe-Links)."""
+    text = "" if wert is None else str(wert)
+    teile: list[str] = []
+    for zeichen in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if zeichen in "\n\t":
+            teile.append(zeichen)
+            continue
+        kategorie = unicodedata.category(zeichen)
+        if kategorie == "Cs":
+            teile.append(zustellung._ERSATZZEICHEN)
+        elif kategorie in _ALS_ZEILENUMBRUCH:
+            teile.append("\n")
+        elif kategorie not in ("Cc", "Cf"):
+            teile.append(zeichen)
+    return "".join(teile)
+
+
+def _anzeige_link(wert: object) -> str:
+    """Die URL der Anzeige als echter Link, wenn sie eine http(s)-Adresse aus
+    druckbarem ASCII ohne Leerraum ist; sonst entschaerft wie jeder Wert."""
+    text = "" if wert is None else str(wert).strip()
+    try:
+        teile = urlsplit(text)
+    except ValueError:
+        return zustellung._anzeigetext(text) or "–"
+    if (
+        text.isascii()
+        and text.isprintable()
+        and " " not in text
+        and teile.scheme in ("http", "https")
+        and teile.netloc
+    ):
+        return text
+    return zustellung._anzeigetext(text) or "–"
+
+
+def zip_name(firma: object, fassung: int) -> str:
+    """`Bewerbung_<Firma-kurz>_Fassung<N>.zip`, nur ASCII-Buchstaben, Ziffern
+    und Bindestriche — kein Zeilenumbruch, kein Pfad, keine Kopfzeile."""
+    text = unicodedata.normalize("NFKD", ("" if firma is None else str(firma)).translate(_UMLAUTE))
+    ascii_text = text.encode("ascii", "ignore").decode("ascii")
+    kurz = _NICHT_ALNUM.sub("-", ascii_text).strip("-")[:_FIRMA_KURZ].strip("-")
+    return f"Bewerbung_{kurz or 'Firma'}_Fassung{int(fassung)}.zip"
+
+
+def _letzter_sonntag(jahr: int, monat: int) -> datetime:
+    """01:00 UTC am letzten Sonntag im Maerz bzw. Oktober (beide 31 Tage)."""
+    tag = datetime(jahr, monat, 31, 1, 0, tzinfo=timezone.utc)
+    return tag - timedelta(days=(tag.weekday() + 1) % 7)
+
+
+def berliner_zeit(zeit: datetime) -> datetime:
+    """Europe/Berlin ohne Zonendatenbank: Windows hat keine, und tzdata waere
+    eine neue Abhaengigkeit. MEZ (+1), MESZ (+2) vom letzten Sonntag im Maerz
+    01:00 UTC bis zum letzten Sonntag im Oktober 01:00 UTC (EU-Regel)."""
+    utc = zeit.astimezone(timezone.utc)
+    sommer = _letzter_sonntag(utc.year, 3) <= utc < _letzter_sonntag(utc.year, 10)
+    return utc.astimezone(timezone(timedelta(hours=2 if sommer else 1)))
+
+
+# --- Lebenslauf ----------------------------------------------------------------------
+
+
+def lebenslauf_rendern(vorlage: Path) -> bytes:
+    """Rendert die Lebenslauf-Vorlage in ein temporaeres Verzeichnis."""
+    with tempfile.TemporaryDirectory(prefix="durchsicht-") as ordner:
+        ziel = Path(ordner) / LEBENSLAUF_PDF
+        render.docx_to_pdf(Path(vorlage), ziel)
+        return ziel.read_bytes()
+
+
+class _Lebenslauf:
+    """Rendert hoechstens einmal je Durchlauf (Tick oder Befehl); ein Fehler
+    bleibt als Typname stehen und laesst die Mail ohne Lebenslauf gehen."""
+
+    def __init__(self, vorlage: Path) -> None:
+        self._vorlage = vorlage
+        self._ergebnis: tuple[bytes | None, str | None] | None = None
+
+    def holen(self) -> tuple[bytes | None, str | None]:
+        if self._ergebnis is None:
+            try:
+                self._ergebnis = (lebenslauf_rendern(self._vorlage), None)
+            except Exception as fehler:  # noqa: BLE001 - nur der Typname zaehlt
+                art = type(fehler).__name__
+                _LOG.warning("Lebenslauf fuer die Durchsicht nicht gerendert (%s)", art)
+                self._ergebnis = (None, art)
+        return self._ergebnis
+
+
+# --- Paket ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Angaben:
+    """Einzeilige, bereinigte Werte aus Datenbank und Ranking."""
+
+    kennung: str
+    firma: str
+    rolle: str
+    ort: str
+    link: str
+    kanal: str
+    score: str
+    bewertung: str
+    status: str
+
+
+def _angaben(application_id: str, kopf) -> _Angaben:
+    fit = kopf["fit"]
+    score = (
+        "–"
+        if fit is None
+        else f"{fit / 20:.1f}".replace(".", ",") + f" / 5 (Fit {fit} von 100)"
+    )
+    return _Angaben(
+        kennung=zustellung._anzeigetext(application_id),
+        firma=zustellung._anzeigetext(kopf["company"]),
+        rolle=zustellung._anzeigetext(kopf["role"]),
+        ort=zustellung._anzeigetext(kopf["location"]) or "–",
+        link=_anzeige_link(kopf["url"]),
+        kanal=zustellung._anzeigetext(zustellung._KANAL.get(kopf["channel"], kopf["channel"])),
+        score=score,
+        bewertung=zustellung._anzeigetext(kopf["reason"]) or "–",
+        status=zustellung._anzeigetext(kopf["status"]),
+    )
+
+
+def _steckbrief(
+    angaben: _Angaben,
+    fassung: int,
+    hinweise: tuple[str, ...] | None,
+    dateien: list[str],
+    ohne_lebenslauf: str | None,
+    jetzt: datetime,
+) -> str:
+    utc = jetzt.astimezone(timezone.utc)
+    berlin = berliner_zeit(jetzt)
+    zeilen = [
+        "Steckbrief zur Durchsicht",
+        "",
+        f"Firma:          {angaben.firma}",
+        f"Stelle:         {angaben.rolle}",
+        f"Ort:            {angaben.ort}",
+        f"Anzeige:        {angaben.link}",
+        f"Versandweg:     {angaben.kanal}",
+        f"Score:          {angaben.score}",
+        f"Bewertung:      {angaben.bewertung}",
+        f"Fassung:        {fassung}",
+        f"Status:         {angaben.status}",
+        f"Bewerbung:      {angaben.kennung}",
+        f"Datum:          {utc:%d.%m.%Y %H:%M} UTC / {berlin:%d.%m.%Y %H:%M} Berlin",
+        "",
+        "Prüfhinweise:",
+    ]
+    if hinweise is None:
+        zeilen.append("  nicht lesbar")
+    elif not hinweise:
+        zeilen.append("  keine")
+    else:
+        zeilen.extend(f"  - {hinweis}" for hinweis in hinweise)
+    zeilen += ["", "Im ZIP:"]
+    zeilen.extend(f"  - {name}" for name in dateien)
+    if ohne_lebenslauf is not None:
+        zeilen.append(f"  {LEBENSLAUF_PDF} fehlt ({ohne_lebenslauf})")
+    zeilen += ["", NUR_FELIX]
+    return "\n".join(zeilen) + "\n"
+
+
+def _anschreiben_text(entwurf: entwuerfe.Entwurf | None) -> str:
+    if entwurf is None:
+        return (
+            "Der eingereichte Entwurf dieser Fassung ist nicht lesbar; "
+            "maßgeblich ist Anschreiben.pdf.\n"
+        )
+    return _mehrzeilig(
+        entwuerfe.brieftext(anschreiben.klartext(entwurf.anschreiben), entwurf.brief)
+    )
+
+
+def _zip(dateien: dict[str, bytes], jetzt: datetime) -> bytes:
+    zeitstempel = berliner_zeit(jetzt).timetuple()[:6]
+    puffer = io.BytesIO()
+    with zipfile.ZipFile(puffer, "w", compression=zipfile.ZIP_DEFLATED) as archiv:
+        for name, inhalt in dateien.items():
+            eintrag = zipfile.ZipInfo(name, date_time=zeitstempel)
+            eintrag.compress_type = zipfile.ZIP_DEFLATED
+            eintrag.external_attr = 0o644 << 16
+            archiv.writestr(eintrag, inhalt)
+    return puffer.getvalue()
+
+
+def _mailtext(
+    angaben: _Angaben,
+    fassung: int,
+    name: str,
+    dateien: list[str],
+    ohne_lebenslauf: str | None,
+) -> tuple[str, str]:
+    zeilen = [
+        f"Zur Durchsicht: Bewerbung bei {angaben.firma} (Fassung {fassung})",
+        "",
+        f"Firma:    {angaben.firma}",
+        f"Stelle:   {angaben.rolle}",
+        f"Anzeige:  {angaben.link}",
+        "",
+        f"Im Anhang ({name}):",
+    ]
+    zeilen.extend(f"  - {datei}: {_DATEIEN[datei]}" for datei in dateien)
+    if ohne_lebenslauf is not None:
+        zeilen.append(f"  - {LEBENSLAUF_PDF} fehlt diesmal ({ohne_lebenslauf})")
+    zeilen += [
+        "",
+        NUR_FELIX,
+        "",
+        "Diese Nachricht kommt von der Bewerbungszentrale.",
+    ]
+    betreff = f"Zur Durchsicht: {angaben.firma} – {angaben.rolle} (Fassung {fassung})"
+    return betreff, "\n".join(zeilen) + "\n"
+
+
+def durchsicht_bauen(
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    *,
+    artifact_root: Path,
+    lebenslauf: LebenslaufQuelle,
+    jetzt: datetime,
+) -> Durchsicht:
+    """Betreff, Text und ZIP der Durchsicht-Mail einer Fassung. Wirft
+    DurchsichtFehler mit festem Code, wenn sie nicht gebaut werden kann."""
+    try:
+        wurzel = Path(artifact_root).resolve(strict=True)
+    except (OSError, ValueError):
+        raise DurchsichtFehler("unterlage_nicht_erreichbar") from None
+    kopf = repository.connection.execute(
+        """
+        SELECT a.company, a.role, a.channel, a.status, j.location, j.url,
+               j.description, r.fit, r.reason
+        FROM applications AS a
+        LEFT JOIN jobs AS j ON j.job_id = a.job_id
+        LEFT JOIN rankings AS r ON r.job_id = a.job_id
+        WHERE a.application_id = ?
+        """,
+        (application_id,),
+    ).fetchone()
+    if kopf is None:
+        raise DurchsichtFehler("bewerbung_fehlt")
+    try:
+        pdf = zustellung._anschreiben(repository, application_id, artifact_version, wurzel)
+    except zustellung.UnterlageFehlt:
+        raise DurchsichtFehler("unterlage_fehlt") from None
+    except zustellung.UnterlageNichtErreichbar:
+        raise DurchsichtFehler("unterlage_nicht_erreichbar") from None
+    hinweise: tuple[str, ...] | None
+    try:
+        hinweise = tuple(
+            text
+            for text in (
+                zustellung._anzeigetext(hinweis)
+                for hinweis in zustellung._pruefhinweise(
+                    repository, application_id, artifact_version, wurzel
+                )
+            )
+            if text
+        )
+    except Exception:  # noqa: BLE001 - Pruefhinweise nur, sofern lesbar
+        hinweise = None
+    try:
+        entwurf = entwuerfe.entwurf_fuer_version(repository, application_id, artifact_version)
+    except Exception:  # noqa: BLE001 - ein kaputter Entwurf haelt die Durchsicht nicht auf
+        entwurf = None
+    angaben = _angaben(application_id, kopf)
+    anzeige = _mehrzeilig(kopf["description"])
+    feste = {
+        "Stellenanzeige.txt": anzeige if anzeige.strip() else "(Kein Anzeigentext gespeichert.)\n",
+        "Anschreiben.txt": _anschreiben_text(entwurf),
+    }
+
+    def packen(cv: bytes | None, ohne: str | None) -> tuple[bytes, list[str]]:
+        dateien: dict[str, bytes] = {"Anschreiben.pdf": pdf.inhalt}
+        if cv is not None:
+            dateien[LEBENSLAUF_PDF] = cv
+        for name, text in feste.items():
+            dateien[name] = text.encode("utf-8")
+        namen = [*dateien, "Steckbrief.txt"]
+        dateien["Steckbrief.txt"] = _steckbrief(
+            angaben, artifact_version, hinweise, namen, ohne, jetzt
+        ).encode("utf-8")
+        return _zip(dateien, jetzt), namen
+
+    cv, ohne_lebenslauf = lebenslauf()
+    paket, namen = packen(cv, ohne_lebenslauf)
+    if len(paket) > MAX_ZIP_BYTES and cv is not None:
+        ohne_lebenslauf = ZU_GROSS
+        paket, namen = packen(None, ohne_lebenslauf)
+    if len(paket) > MAX_ZIP_BYTES:
+        raise DurchsichtFehler(ZU_GROSS)
+    name = zip_name(angaben.firma, artifact_version)
+    betreff, text = _mailtext(angaben, artifact_version, name, namen, ohne_lebenslauf)
+    return Durchsicht(betreff, text, Anhang(name, paket, untertyp="zip"), ohne_lebenslauf)
+
+
+# --- Zustellung ----------------------------------------------------------------------
+
+
+def _eine_zustellen(
+    repository: ZentraleRepository,
+    benachrichtiger: Benachrichtiger,
+    application_id: str,
+    artifact_version: int,
+    *,
+    artifact_root: Path,
+    lebenslauf: LebenslaufQuelle,
+    jetzt: datetime,
+) -> tuple[str, dict[str, object]]:
+    """Ereignistyp und Angaben fuer genau eine Durchsicht; wirft nie (ausser
+    BaseException). Gruende sind feste Codes oder Typnamen: der Text einer
+    Ausnahme kann die Pruefadresse tragen (Antwort des Mailservers)."""
+    try:
+        paket = durchsicht_bauen(
+            repository,
+            application_id,
+            artifact_version,
+            artifact_root=artifact_root,
+            lebenslauf=lebenslauf,
+            jetzt=jetzt,
+        )
+    except DurchsichtFehler as fehler:
+        return FEHLGESCHLAGEN, {"artifact_version": artifact_version, "grund": fehler.grund}
+    except Exception as fehler:  # noqa: BLE001 - etwa ein nicht dekodierbarer Datenbankwert
+        return FEHLGESCHLAGEN, {
+            "artifact_version": artifact_version,
+            "grund": type(fehler).__name__,
+        }
+    try:
+        benachrichtiger.durchsicht_senden(paket.betreff, paket.text, (paket.anhang,))
+    except Exception as fehler:  # noqa: BLE001 - nur der Typname, nie Text oder Adresse
+        return FEHLGESCHLAGEN, {
+            "artifact_version": artifact_version,
+            "grund": type(fehler).__name__,
+        }
+    angaben: dict[str, object] = {"artifact_version": artifact_version}
+    if paket.ohne_lebenslauf is not None:
+        angaben["ohne_lebenslauf"] = paket.ohne_lebenslauf
+    return ZUGESTELLT, angaben
+
+
+def _festhalten(
+    repository: ZentraleRepository,
+    application_id: str,
+    run_id: str,
+    ereignis: str,
+    angaben: dict[str, object],
+    *,
+    actor: str = "control-plane",
+) -> None:
+    """Wie zustellung._festhalten: scheitert das Ereignis, wird nur die Art
+    geloggt und die naechste Durchsicht folgt."""
+    try:
+        repository.append_event(application_id, run_id, ereignis, actor, angaben)
+    except Exception as fehler:  # noqa: BLE001 - die uebrigen Durchsichten gehen vor
+        art = type(fehler).__name__
+    else:
+        return
+    _LOG.warning(
+        "Durchsicht-Ereignis %s fuer %s nicht gespeichert (%s)", ereignis, application_id, art
+    )
+
+
+@dataclass
+class _Stand:
+    run_id: str
+    version: int
+    angefragt: bool = False
+    erledigt: bool = False
+    fehlschlaege: int = 0
+    letzter: datetime | None = None
+
+
+def _nutzlast(roh: object) -> dict[str, object]:
+    try:
+        nutzlast = json.loads(str(roh))
+    except ValueError:
+        return {}
+    return nutzlast if isinstance(nutzlast, dict) else {}
+
+
+def faellige_durchsichten(
+    repository: ZentraleRepository,
+    *,
+    jetzt: datetime,
+    nach: timedelta = zustellung.NACHZUSTELLEN_NACH,
+) -> tuple[tuple[str, str, int], ...]:
+    """(application_id, run_id, Fassung) jeder Bewerbung, deren aktuelle
+    Fassung per Freigabe-Mail (Stufe documents) zugestellt wurde, noch keine
+    zugestellte Durchsicht hat und deren Wartezeit nach Fehlschlaegen um ist.
+    Aeltere Fassungen zaehlen nicht: eine neuere beendet die Wiederholung."""
+    if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
+        raise ValueError("jetzt braucht eine Zeitzone")
+    zeilen = repository.connection.execute(
+        """
+        SELECT e.application_id, e.event_type, e.payload_json, e.created_at,
+               a.run_id, a.artifact_version AS aktuell
+        FROM events AS e
+        JOIN applications AS a ON a.application_id = e.application_id
+        WHERE e.event_type IN (?, ?, ?)
+        ORDER BY e.event_id
+        """,
+        (zustellung.ZUGESTELLT, ZUGESTELLT, FEHLGESCHLAGEN),
+    ).fetchall()
+    stand: dict[str, _Stand] = {}
+    for zeile in zeilen:
+        nutzlast = _nutzlast(zeile["payload_json"])
+        version = nutzlast.get("artifact_version")
+        if type(version) is not int or version != zeile["aktuell"]:
+            continue
+        eintrag = stand.setdefault(zeile["application_id"], _Stand(zeile["run_id"], version))
+        typ = zeile["event_type"]
+        if typ == zustellung.ZUGESTELLT:
+            eintrag.angefragt = eintrag.angefragt or nutzlast.get("stage") == "documents"
+        elif typ == ZUGESTELLT:
+            eintrag.erledigt = True
+        else:
+            eintrag.fehlschlaege += 1
+            eintrag.letzter = zustellung._zeitpunkt(zeile["created_at"]) or eintrag.letzter
+    return tuple(
+        (application_id, eintrag.run_id, eintrag.version)
+        for application_id, eintrag in stand.items()
+        if eintrag.angefragt
+        and not eintrag.erledigt
+        and zustellung.naechster_versuch_faellig(
+            eintrag.fehlschlaege, eintrag.letzter, jetzt=jetzt, nach=nach
+        )
+    )
+
+
+def durchsichten_zustellen(
+    repository: ZentraleRepository,
+    benachrichtiger: Benachrichtiger,
+    *,
+    artifact_root: Path,
+    jetzt: datetime,
+    nach: timedelta = zustellung.NACHZUSTELLEN_NACH,
+    lebenslauf_vorlage: Path | None = None,
+) -> Durchsichtbilanz:
+    """Im Tick nach der Zustellung: jede faellige Durchsicht genau einmal.
+    Ohne Pruefadresse nichts (keine Mail, kein Ereignis)."""
+    if not benachrichtiger.durchsicht_eingerichtet:
+        return Durchsichtbilanz()
+    faellig = faellige_durchsichten(repository, jetzt=jetzt, nach=nach)
+    if not faellig:
+        return Durchsichtbilanz()
+    lebenslauf = _Lebenslauf(lebenslauf_vorlage or anschreiben.vorlage_pfad())
+    zugestellt = fehlgeschlagen = 0
+    for application_id, run_id, version in faellig:
+        ereignis, angaben = _eine_zustellen(
+            repository,
+            benachrichtiger,
+            application_id,
+            version,
+            artifact_root=artifact_root,
+            lebenslauf=lebenslauf.holen,
+            jetzt=jetzt,
+        )
+        if ereignis == ZUGESTELLT:
+            zugestellt += 1
+        else:
+            fehlgeschlagen += 1
+        _festhalten(repository, application_id, run_id, ereignis, angaben)
+    return Durchsichtbilanz(zugestellt, fehlgeschlagen)
+
+
+def manuell_senden(
+    repository: ZentraleRepository,
+    benachrichtiger: Benachrichtiger,
+    application_id: str,
+    *,
+    artifact_root: Path,
+    fassung: int | None = None,
+    lebenslauf_vorlage: Path | None = None,
+    jetzt: datetime | None = None,
+) -> tuple[int, str | None]:
+    """Betreiberbefehl `bewerbung durchsicht-senden`: sendet (erneut) fuer die
+    aktuelle oder angegebene Fassung, gleich ob schon eine zugestellt wurde.
+    Liefert (Fassung, Grund); Grund None heisst zugestellt — dann steht
+    `durchsicht.zugestellt` mit `manuell: true` im Protokoll. KeyError fuer
+    eine unbekannte Bewerbung."""
+    if not benachrichtiger.durchsicht_eingerichtet:
+        raise DurchsichtNichtMoeglich(
+            "Durchsicht ist nicht eingerichtet: BENACHRICHTIGUNG_DURCHSICHT_AN ist leer"
+        )
+    zeile = repository.connection.execute(
+        "SELECT run_id, artifact_version FROM applications WHERE application_id = ?",
+        (application_id,),
+    ).fetchone()
+    if zeile is None:
+        raise KeyError(application_id)
+    aktuell = zeile["artifact_version"]
+    version = aktuell if fassung is None else fassung
+    if not 1 <= version <= aktuell:
+        raise DurchsichtNichtMoeglich(
+            f"Fassung {version} gibt es fuer {application_id} nicht (aktuell: Fassung {aktuell})"
+        )
+    ereignis, angaben = _eine_zustellen(
+        repository,
+        benachrichtiger,
+        application_id,
+        version,
+        artifact_root=artifact_root,
+        lebenslauf=_Lebenslauf(lebenslauf_vorlage or anschreiben.vorlage_pfad()).holen,
+        jetzt=jetzt or datetime.now(timezone.utc),
+    )
+    if ereignis != ZUGESTELLT:
+        return version, str(angaben.get("grund"))
+    _festhalten(
+        repository,
+        application_id,
+        zeile["run_id"],
+        ZUGESTELLT,
+        {**angaben, "manuell": True},
+        actor="operator",
+    )
+    return version, None

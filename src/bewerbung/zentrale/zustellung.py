@@ -216,10 +216,12 @@ def _beleg_lesen(pfad: object, digest: object, wurzel: Path, was: str) -> bytes:
     return inhalt
 
 
-def _anschreiben(repository: ZentraleRepository, paket: Freigabepaket, wurzel: Path) -> Anhang:
-    beleg = repository.document_artifact(
-        paket.application_id, ANSCHREIBEN_PDF, paket.artifact_version
-    )
+def _anschreiben(
+    repository: ZentraleRepository, application_id: str, artifact_version: int, wurzel: Path
+) -> Anhang:
+    """Die an die Fassung gebundenen Bytes des Anschreiben-PDFs (auch fuer die
+    Durchsicht, durchsicht.py)."""
+    beleg = repository.document_artifact(application_id, ANSCHREIBEN_PDF, artifact_version)
     if beleg is None:
         raise UnterlageFehlt("Anschreiben-PDF ist nicht an die Fassung gebunden")
     pfad, digest = beleg
@@ -227,14 +229,14 @@ def _anschreiben(repository: ZentraleRepository, paket: Freigabepaket, wurzel: P
 
 
 def _pruefhinweise(
-    repository: ZentraleRepository, paket: Freigabepaket, wurzel: Path
+    repository: ZentraleRepository, application_id: str, artifact_version: int, wurzel: Path
 ) -> tuple[str, ...]:
     zeile = repository.connection.execute(
         """
         SELECT path, sha256 FROM artifacts
         WHERE application_id = ? AND kind = 'processing-result' AND version = ?
         """,
-        (paket.application_id, paket.artifact_version),
+        (application_id, artifact_version),
     ).fetchone()
     if zeile is None:
         return ()
@@ -281,10 +283,19 @@ def nachricht(
     bewertung = _anzeigetext(kopf["reason"])
     hinweise = tuple(
         text
-        for text in (_anzeigetext(h) for h in _pruefhinweise(repository, paket, wurzel))
+        for text in (
+            _anzeigetext(h)
+            for h in _pruefhinweise(
+                repository, paket.application_id, paket.artifact_version, wurzel
+            )
+        )
         if text
     )
-    anhaenge = (_anschreiben(repository, paket, wurzel),) if paket.stage == "documents" else ()
+    anhaenge = (
+        (_anschreiben(repository, paket.application_id, paket.artifact_version, wurzel),)
+        if paket.stage == "documents"
+        else ()
+    )
     score = (
         "–"
         if kopf["fit"] is None
@@ -492,6 +503,16 @@ def _zustellereignisse(
     return gelesen
 
 
+def naechster_versuch_faellig(
+    fehlschlaege: int, letzter: datetime | None, *, jetzt: datetime, nach: timedelta
+) -> bool:
+    """Wartezeit nach n Fehlschlaegen: `nach * 2**min(n-1, 6)` ab dem
+    juengsten (15 min bis 16 h). Auch fuer die Durchsicht (durchsicht.py)."""
+    if fehlschlaege == 0 or letzter is None:
+        return True
+    return jetzt >= letzter + nach * 2 ** min(fehlschlaege - 1, _MAX_VERDOPPLUNGEN)
+
+
 def _wartezeit_um(
     ereignisse: list[tuple[str, dict[str, object], datetime | None]],
     stage: str,
@@ -511,9 +532,7 @@ def _wartezeit_um(
         elif typ == FEHLGESCHLAGEN:
             fehlschlaege += 1
             letzter = zeit or letzter
-    if fehlschlaege == 0 or letzter is None:
-        return True
-    return jetzt >= letzter + nach * 2 ** min(fehlschlaege - 1, _MAX_VERDOPPLUNGEN)
+    return naechster_versuch_faellig(fehlschlaege, letzter, jetzt=jetzt, nach=nach)
 
 
 def nachzustellende_freigaben(

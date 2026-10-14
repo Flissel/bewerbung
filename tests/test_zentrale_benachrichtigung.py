@@ -341,3 +341,203 @@ def test_kopfzeilen_injektion_im_dateinamen_bleibt_eine_zeile_und_fuegt_keinen_e
     assert anhang.get_all("Bcc") is None
     assert anhang.get_filename() == "Anschreiben.pdf Bcc: x@y.example"
     assert not any(zeile.lower().startswith(b"bcc") for zeile in roh.splitlines())
+
+
+# --- Task 24: Durchsicht an genau eine zweite, fest konfigurierte Adresse -----------
+
+PRUEFER = "pruefer@example.org"
+
+
+def _mit_durchsicht(tmp_path: Path, durchsicht_an: str | None = PRUEFER) -> Benachrichtiger:
+    return Benachrichtiger(
+        profil_anlegen(tmp_path / "profil"),
+        benutzer="bot@example.org",
+        passwort=PASSWORT,
+        durchsicht_an=durchsicht_an,
+    )
+
+
+def test_durchsicht_geht_nur_an_die_pruefadresse_ueber_implizites_tls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    benachrichtiger = _mit_durchsicht(tmp_path)
+
+    benachrichtiger.durchsicht_senden(
+        "Zur Durchsicht: Beispiel GmbH",
+        "Grüße\n",
+        (Anhang("Bewerbung.zip", b"PK\x03\x04 zip", untertyp="zip"),),
+    )
+
+    assert benachrichtiger.durchsicht_eingerichtet
+    (instanz,) = smtp.instanzen
+    assert (instanz.host, instanz.port) == ("smtp.gmail.com", 465)
+    assert instanz.context.verify_mode == ssl.CERT_REQUIRED
+    assert instanz.login_daten == ("bot@example.org", PASSWORT)
+    ((nachricht, von, an),) = instanz.gesendet
+    assert (von, an) == ("bot@example.org", [PRUEFER])
+    assert nachricht.get_all("To") == [PRUEFER]
+    for kopf in ("Cc", "Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc"):
+        assert nachricht.get_all(kopf) is None
+    anhang = next(nachricht.iter_attachments())
+    assert anhang.get_content_type() == "application/zip"
+    assert (anhang.get_filename(), anhang.get_content()) == ("Bewerbung.zip", b"PK\x03\x04 zip")
+    assert PRUEFER not in repr(benachrichtiger)
+
+
+def test_freigabe_mail_bleibt_bei_der_eigenen_adresse_auch_mit_durchsicht(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+
+    _mit_durchsicht(tmp_path).senden("Freigabe", "Text\n", (Anhang("Anschreiben.pdf", b"%PDF"),))
+
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == ["erika@example.org"]
+    assert nachricht.get_all("To") == ["erika@example.org"]
+    assert next(nachricht.iter_attachments()).get_content_type() == "application/pdf"
+
+
+@pytest.mark.parametrize("leer", [None, "", "   "])
+def test_ohne_durchsicht_adresse_wird_vor_dem_verbindungsaufbau_gesperrt(
+    tmp_path: Path, monkeypatch, leer: str | None
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    benachrichtiger = _mit_durchsicht(tmp_path, leer)
+
+    assert not benachrichtiger.durchsicht_eingerichtet
+    with pytest.raises(EmpfaengerGesperrt) as fehler:
+        benachrichtiger.durchsicht_senden("Zur Durchsicht", "Text\n")
+    assert "BENACHRICHTIGUNG_DURCHSICHT_AN" in str(fehler.value)
+    assert smtp.instanzen == []
+
+
+def _mit_kopie(nachricht: EmailMessage) -> None:
+    nachricht["Cc"] = "fremd@example.org"
+
+
+def _an_die_eigene_adresse(nachricht: EmailMessage) -> None:
+    del nachricht["To"]
+    nachricht["To"] = "erika@example.org"
+
+
+def _mit_zweitem_pruefer(nachricht: EmailMessage) -> None:
+    nachricht._headers.append(("To", PRUEFER))  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "verfaelschung",
+    [
+        _mit_kopie,
+        _mit_bcc,
+        _mit_resent_to,
+        _mit_zweitem_to,
+        _mit_zweitem_pruefer,
+        _mit_ausgetauschtem_to,
+        _an_die_eigene_adresse,
+    ],
+    ids=[
+        "cc",
+        "bcc",
+        "resent-to",
+        "zweites-to",
+        "doppeltes-pruefer-to",
+        "ausgetauschtes-to",
+        "eigene-adresse",
+    ],
+)
+def test_jede_abweichung_von_der_pruefadresse_wird_vor_dem_verbindungsaufbau_gesperrt(
+    tmp_path: Path, monkeypatch, verfaelschung
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    benachrichtiger = _mit_durchsicht(tmp_path)
+    echt = benachrichtiger.durchsicht_bauen
+
+    def verfaelscht(betreff, text, anhaenge=()):
+        nachricht = echt(betreff, text, anhaenge)
+        verfaelschung(nachricht)
+        return nachricht
+
+    monkeypatch.setattr(benachrichtiger, "durchsicht_bauen", verfaelscht)
+
+    with pytest.raises(EmpfaengerGesperrt) as fehler:
+        benachrichtiger.durchsicht_senden("Zur Durchsicht", "Text\n")
+    assert smtp.instanzen == []
+    assert "@" not in str(fehler.value)
+
+
+def test_kopfzeilen_injektion_in_der_durchsicht_erzeugt_keinen_weiteren_empfaenger(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+
+    _mit_durchsicht(tmp_path).durchsicht_senden(
+        "Zur Durchsicht\r\nBcc: fremd@example.org",
+        "Text\n",
+        (Anhang("Bewerbung.zip\r\nBcc: x@y.example", b"PK", untertyp="zip"),),
+    )
+
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == [PRUEFER]
+    assert nachricht["Subject"] == "Zur Durchsicht Bcc: fremd@example.org"
+    assert next(nachricht.iter_attachments()).get_filename() == "Bewerbung.zip Bcc: x@y.example"
+    assert not any(z.lower().startswith(b"bcc") for z in nachricht.as_bytes().splitlines())
+
+
+@pytest.mark.parametrize(
+    "wert",
+    [
+        "pruefer@example.org, fremd@example.org",
+        "pruefer@example.org;fremd@example.org",
+        "Prüfer <pruefer@example.org>",
+        "pruefer@example.org\nBcc: fremd@example.org",
+        "prüfer@example.org",
+        "pruefer@example.org​",
+        "pruefer\x7f@example.org",
+        "kein-adresse",
+    ],
+    ids=[
+        "komma",
+        "semikolon",
+        "anzeigename",
+        "zeilenumbruch",
+        "umlaut",
+        "zero-width",
+        "steuerzeichen",
+        "keine",
+    ],
+)
+def test_ungueltige_durchsicht_adresse_wird_ohne_den_wert_abgelehnt(
+    tmp_path: Path, wert: str
+) -> None:
+    with pytest.raises(ValueError, match="BENACHRICHTIGUNG_DURCHSICHT_AN") as fehler:
+        _mit_durchsicht(tmp_path, wert)
+
+    sichtbar = str(fehler.value) + repr(fehler.value) + repr(fehler.value.args)
+    assert "@" not in sichtbar
+    assert "pruefer" not in sichtbar and "prüfer" not in sichtbar.lower()
+
+
+def test_passwort_bleibt_auch_auf_dem_durchsicht_weg_verborgen(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(
+        535, ("rejected " + PASSWORT).encode("utf-8")
+    )
+
+    with pytest.raises(BenachrichtigungsFehler) as fehler:
+        _mit_durchsicht(tmp_path).durchsicht_senden("Zur Durchsicht", "Text\n")
+
+    sichtbar = str(fehler.value) + repr(fehler.value) + "".join(
+        traceback.format_exception(fehler.value)
+    )
+    assert "535" in sichtbar
+    assert PASSWORT not in sichtbar
+    assert base64.b64encode(PASSWORT.encode("utf-8")).decode("ascii") not in sichtbar
+
+
+def test_anhang_kennt_nur_pdf_und_zip() -> None:
+    assert Anhang("a.pdf", b"x").untertyp == "pdf"
+    with pytest.raises(ValueError):
+        Anhang("a.html", b"x", untertyp="html")

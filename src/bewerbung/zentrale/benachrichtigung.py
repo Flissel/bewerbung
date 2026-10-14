@@ -11,11 +11,18 @@ sales-claw/sales-mcp/mail_dispatch.py, kopiert statt mitbenutzt:
   - der Betreff wird einzeilig (sonst Kopfzeilen-Injektion, z.B. "Bcc:"),
     der Rumpf quoted-printable (ohne 8BITMIME kaemen Umlaute verstuemmelt an).
 
-Empfaengersperre: Die einzige Empfaengeradresse ist kontakt.email aus
-profil/master.yaml. Der Konstruktor liest sie selbst; es gibt keinen
+Empfaengersperre: Freigabe-Nachrichten (`senden`) gehen nur an kontakt.email
+aus profil/master.yaml. Der Konstruktor liest sie selbst; es gibt keinen
 Parameter fuer eine andere Adresse. Vor jedem Verbindungsaufbau wird die
 fertige Nachricht geprueft (To genau die eigene Adresse, kein Cc, Bcc oder
 Resent-*), und der SMTP-Umschlag nennt ausdruecklich nur diese Adresse.
+
+Durchsicht (Task 24): Ein zweiter, getrennter Weg (`durchsicht_senden`) geht
+an genau eine fest konfigurierte Pruefadresse (BENACHRICHTIGUNG_DURCHSICHT_AN,
+geprueft wie kontakt.email, dazu nur druckbares ASCII). Er traegt nur das
+Durchsicht-Paket ohne Freigabe-Links; dieselbe Pruefung vor dem
+Verbindungsaufbau, dieselbe Geheimnisfilterung. Ohne konfigurierte Adresse
+sperrt er, bevor eine Verbindung entsteht. Keine Meldung nennt die Adresse.
 
 Eigenes Gmail-App-Passwort nur fuer Benachrichtigungen — getrennt vom
 spaeteren Versand-Passwort in bewerbung-dispatch und einzeln widerrufbar.
@@ -39,6 +46,9 @@ SMTP_TIMEOUT_S = 30.0
 BETREFF_MAXLAENGE = 200
 _ADRESSE = re.compile(r"[^@\s<>,;\"'()]+@[^@\s<>,;\"'()]+\.[^@\s<>,;\"'()]+")
 _FREMDE_EMPFAENGER = ("Cc", "Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc")
+DURCHSICHT_VARIABLE = "BENACHRICHTIGUNG_DURCHSICHT_AN"
+# Anhaenge sind entweder das Anschreiben (PDF) oder das Durchsicht-Paket (ZIP).
+_UNTERTYPEN = frozenset({"pdf", "zip"})
 
 
 class BenachrichtigungsFehler(RuntimeError):
@@ -46,13 +56,19 @@ class BenachrichtigungsFehler(RuntimeError):
 
 
 class EmpfaengerGesperrt(BenachrichtigungsFehler):
-    """Eine Nachricht haette jemand anderen als den Nutzer erreicht."""
+    """Eine Nachricht haette jemand anderen als den Nutzer (Freigabe) bzw. die
+    Pruefadresse (Durchsicht) erreicht."""
 
 
 @dataclass(frozen=True)
 class Anhang:
     dateiname: str
     inhalt: bytes = field(repr=False)
+    untertyp: str = "pdf"
+
+    def __post_init__(self) -> None:
+        if self.untertyp not in _UNTERTYPEN:
+            raise ValueError("Anhang: nur pdf oder zip")
 
 
 def _einzeilig(text: object) -> str:
@@ -66,6 +82,21 @@ def _adresse(wert: object, feld: str) -> str:
     return adresse
 
 
+def durchsicht_adresse(wert: object) -> str | None:
+    """BENACHRICHTIGUNG_DURCHSICHT_AN: leer oder fehlend heisst Durchsicht aus
+    (None). Sonst genau eine Adresse wie kontakt.email (kein Komma, kein
+    Zeilenumbruch, kein Anzeigename), dazu nur druckbares ASCII. Die Meldung
+    nennt nur den Variablennamen, nie den Wert."""
+    if wert is None or (isinstance(wert, str) and not wert.strip()):
+        return None
+    adresse = _adresse(wert, DURCHSICHT_VARIABLE)
+    if not (adresse.isascii() and adresse.isprintable()):
+        raise ValueError(
+            f"{DURCHSICHT_VARIABLE} enthaelt Zeichen ausserhalb von druckbarem ASCII"
+        )
+    return adresse
+
+
 def _maskiert(adresse: str) -> str:
     lokal, _, domain = adresse.partition("@")
     return f"{lokal[:2]}…@{domain}" if domain else "…"
@@ -76,7 +107,14 @@ def _antwort(roh: object) -> str:
 
 
 class Benachrichtiger:
-    def __init__(self, profil_pfad: Path, *, benutzer: str, passwort: str) -> None:
+    def __init__(
+        self,
+        profil_pfad: Path,
+        *,
+        benutzer: str,
+        passwort: str,
+        durchsicht_an: str | None = None,
+    ) -> None:
         try:
             eigene = profil.load(Path(profil_pfad))["kontakt"]["email"]
         except (OSError, KeyError, TypeError, AttributeError, profil.ProfileError):
@@ -108,34 +146,83 @@ class Benachrichtiger:
                 "BENACHRICHTIGUNG_SMTP_PASSWORT enthaelt Zeichen ausserhalb von ASCII — "
                 "bitte das App-Passwort neu und ohne Sonderzeichen eintragen"
             )
+        # Die zweite, feste Adresse nur fuer Durchsicht-Nachrichten; None = aus.
+        self._durchsicht = durchsicht_adresse(durchsicht_an)
 
     @property
     def empfaenger(self) -> str:
         return self._empfaenger
 
-    def __repr__(self) -> str:
-        return f"Benachrichtiger(empfaenger={_maskiert(self._empfaenger)})"
+    @property
+    def durchsicht_eingerichtet(self) -> bool:
+        return self._durchsicht is not None
 
-    def nachricht_bauen(
-        self, betreff: str, text: str, anhaenge: tuple[Anhang, ...] = ()
+    def __repr__(self) -> str:
+        # Die Pruefadresse erscheint auch maskiert nicht: sie steht nur in bot.env.
+        durchsicht = ", durchsicht=eingerichtet" if self._durchsicht is not None else ""
+        return f"Benachrichtiger(empfaenger={_maskiert(self._empfaenger)}{durchsicht})"
+
+    def _bauen(
+        self, an: str, betreff: str, text: str, anhaenge: tuple[Anhang, ...]
     ) -> EmailMessage:
         nachricht = EmailMessage()
         nachricht["From"] = self._benutzer
-        nachricht["To"] = self._empfaenger
+        nachricht["To"] = an
         nachricht["Subject"] = _einzeilig(betreff)[:BETREFF_MAXLAENGE] or "Bewerbungszentrale"
         nachricht.set_content(text, subtype="plain", charset="utf-8", cte="quoted-printable")
         for anhang in anhaenge:
             nachricht.add_attachment(
                 anhang.inhalt,
                 maintype="application",
-                subtype="pdf",
+                subtype=anhang.untertyp,
                 filename=_einzeilig(anhang.dateiname),
             )
         return nachricht
 
+    def nachricht_bauen(
+        self, betreff: str, text: str, anhaenge: tuple[Anhang, ...] = ()
+    ) -> EmailMessage:
+        return self._bauen(self._empfaenger, betreff, text, anhaenge)
+
+    def durchsicht_bauen(
+        self, betreff: str, text: str, anhaenge: tuple[Anhang, ...] = ()
+    ) -> EmailMessage:
+        return self._bauen(self._durchsicht_adresse(), betreff, text, anhaenge)
+
     def senden(self, betreff: str, text: str, anhaenge: tuple[Anhang, ...] = ()) -> None:
+        """Freigabe-Nachricht: nur an kontakt.email."""
         nachricht = self.nachricht_bauen(betreff, text, anhaenge)
-        self._pruefe_empfaenger(nachricht)
+        self._pruefe_empfaenger(
+            nachricht,
+            self._empfaenger,
+            "Benachrichtigungen gehen nur an die eigene Adresse aus profil/master.yaml",
+        )
+        self._zustellen(nachricht, self._empfaenger)
+
+    def durchsicht_senden(
+        self, betreff: str, text: str, anhaenge: tuple[Anhang, ...] = ()
+    ) -> None:
+        """Durchsicht-Nachricht: nur an BENACHRICHTIGUNG_DURCHSICHT_AN, getrennt
+        von `senden`. Ohne eingerichtete Adresse gesperrt, vor jeder Verbindung."""
+        an = self._durchsicht_adresse()
+        nachricht = self.durchsicht_bauen(betreff, text, anhaenge)
+        self._pruefe_empfaenger(
+            nachricht,
+            an,
+            f"Durchsicht-Nachrichten gehen nur an die Adresse aus {DURCHSICHT_VARIABLE}",
+        )
+        self._zustellen(nachricht, an)
+
+    def _durchsicht_adresse(self) -> str:
+        if self._durchsicht is None:
+            raise EmpfaengerGesperrt(
+                f"Keine Durchsicht-Adresse eingerichtet ({DURCHSICHT_VARIABLE} ist leer)"
+            )
+        return self._durchsicht
+
+    def _zustellen(self, nachricht: EmailMessage, an: str) -> None:
+        """Verbindung, Anmeldung und Versand an genau `an` (geprueft vom
+        Aufrufer). Fehlertexte ohne Geheimnis und ohne Ausloeser (from None)."""
         verbindung: smtplib.SMTP_SSL | None = None
         try:
             verbindung = smtplib.SMTP_SSL(
@@ -145,9 +232,7 @@ class Benachrichtiger:
                 context=ssl.create_default_context(),
             )
             verbindung.login(self._benutzer, self._passwort)
-            verbindung.send_message(
-                nachricht, from_addr=self._benutzer, to_addrs=[self._empfaenger]
-            )
+            verbindung.send_message(nachricht, from_addr=self._benutzer, to_addrs=[an])
         except smtplib.SMTPAuthenticationError as fehler:
             raise BenachrichtigungsFehler(
                 self._ohne_geheimnis(
@@ -188,14 +273,11 @@ class Benachrichtiger:
                 except Exception:  # noqa: BLE001 - das Abmelden ist Beiwerk
                     pass
 
-    def _pruefe_empfaenger(self, nachricht: EmailMessage) -> None:
+    @staticmethod
+    def _pruefe_empfaenger(nachricht: EmailMessage, erlaubt: str, meldung: str) -> None:
         an = [str(wert).strip() for wert in nachricht.get_all("To") or []]
-        if an != [self._empfaenger] or any(
-            nachricht.get_all(kopf) for kopf in _FREMDE_EMPFAENGER
-        ):
-            raise EmpfaengerGesperrt(
-                "Benachrichtigungen gehen nur an die eigene Adresse aus profil/master.yaml"
-            )
+        if an != [erlaubt] or any(nachricht.get_all(kopf) for kopf in _FREMDE_EMPFAENGER):
+            raise EmpfaengerGesperrt(meldung)
 
     def _ohne_geheimnis(self, text: str) -> str:
         sauber = _einzeilig(text)
