@@ -412,21 +412,23 @@ def _schreibe(
     )
     _schrift(p.add_run(position), TEXT, 9.5, MITTEL, sperrung=1.2)
     _rahmen(p, "bottom", 0.75, "404040", 6)
-    p = _absatz(d, vor=4, nach=20)
+    p = _absatz(d, vor=4, nach=28)
     _schrift(p.add_run(absender.kontakt), TEXT, 8.5, GRAU)
 
-    # Empfaenger links, Datum rechts
+    # Empfaenger links, Datum rechts. Abstaende nach DIN 5008 (Durchsicht
+    # Fassung 1, 15.10.2026): Luft zwischen Kopf, Anschrift, Datum, Betreff und
+    # Anrede, Platz fuer die Unterschrift.
     p = _absatz(d, zeile=1.1)
     for i, zeile in enumerate(brief.empfaenger):
         r = _schrift(p.add_run(zeile), TEXT, 10, DUNKEL)
         if i < len(brief.empfaenger) - 1:
             r.add_break()
-    p = _absatz(d, vor=6, nach=16, ausrichtung=WD_ALIGN_PARAGRAPH.RIGHT)
+    p = _absatz(d, vor=8, nach=24, ausrichtung=WD_ALIGN_PARAGRAPH.RIGHT)
     _schrift(p.add_run(brief.datum), TEXT, 10, DUNKEL)
 
-    p = _absatz(d, nach=12)
+    p = _absatz(d, nach=20)
     _schrift(p.add_run(brief.betreff), KOPF, 11.5, DUNKEL, fett=True)
-    p = _absatz(d, nach=6, zeile=1.15)
+    p = _absatz(d, nach=10, zeile=1.15)
     _schrift(p.add_run(brief.anrede), TEXT, GROESSE, DUNKEL)
 
     for art, zeilen in absaetze:
@@ -454,7 +456,7 @@ def _schreibe(
             p = _absatz(d, nach=7, zeile=1.15)
             _text_mit_fett(p, " ".join(zeilen), GROESSE, DUNKEL)
 
-    p = _absatz(d, vor=4, nach=10, zeile=1.15)
+    p = _absatz(d, vor=4, nach=28, zeile=1.15)
     _schrift(p.add_run(brief.gruss), TEXT, GROESSE, DUNKEL)
     p = _absatz(d)
     _schrift(p.add_run(absender.name), KOPF, 11, DUNKEL)
