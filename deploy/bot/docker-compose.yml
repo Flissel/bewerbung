@@ -135,6 +135,9 @@ services:
       BEWERBUNG_ARTIFACTS: /daten/applications
       BEWERBUNG_PROFILE: /profil/master.yaml
       BEWERBUNG_LEBENSLAUF_VORLAGE: /vorlagen/lebenslauf_de.docx
+      # Basis des Briefs (Schriften, Seitenformat), getrennt vom Lebenslauf:
+      # der Lebenslauf darf anders gestaltet sein als der Brief.
+      BEWERBUNG_BRIEF_VORLAGE: /vorlagen/briefbasis.docx
       # Aus --env-file ~/bewerbung-bot/bot.env; fehlen sie, kommen sie leer an.
       BEWERBUNG_BASIS_URL: ${BEWERBUNG_BASIS_URL:-}
       BENACHRICHTIGUNG_SMTP_USER: ${BENACHRICHTIGUNG_SMTP_USER:-}

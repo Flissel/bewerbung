@@ -62,6 +62,7 @@ from pypdf.errors import PyPdfError
 from bewerbung import profil, render
 
 VORLAGE_UMGEBUNG = "BEWERBUNG_LEBENSLAUF_VORLAGE"
+BRIEF_VORLAGE_UMGEBUNG = "BEWERBUNG_BRIEF_VORLAGE"
 _REPO = Path(__file__).resolve().parents[2]
 _STANDARD_VORLAGE = _REPO / "templates" / "lebenslauf_de.docx"
 _STANDARD_PROFIL = _REPO / "profil" / "master.yaml"
@@ -229,8 +230,17 @@ def absender_aus_profil(daten: dict) -> Absender:
 
 
 def vorlage_pfad() -> Path:
+    """Der Lebenslauf (docx), den die Durchsicht als PDF beilegt."""
     wert = os.environ.get(VORLAGE_UMGEBUNG, "").strip()
     return Path(wert) if wert else _STANDARD_VORLAGE
+
+
+def brief_vorlage_pfad() -> Path:
+    """Die Basis, auf der der Brief gebaut wird (Schriften, Seitenformat).
+    Ohne eigene Angabe ist es die Lebenslauf-Vorlage; getrennt, seit der
+    Lebenslauf eine andere Gestaltung haben darf als der Brief."""
+    wert = os.environ.get(BRIEF_VORLAGE_UMGEBUNG, "").strip()
+    return Path(wert) if wert else vorlage_pfad()
 
 
 def bloecke(text: str) -> list[str]:
@@ -348,7 +358,8 @@ def _text_mit_fett(p: Paragraph, text: str, groesse: float, farbe: RGBColor) -> 
 def _leeres_dokument(vorlage: Path) -> DocxDocument:
     if not vorlage.is_file():
         raise AnschreibenFehler(
-            f"Vorlage fehlt: {vorlage} (abweichender Pfad ueber {VORLAGE_UMGEBUNG})"
+            f"Vorlage fehlt: {vorlage} (abweichender Pfad ueber "
+            f"{BRIEF_VORLAGE_UMGEBUNG} oder {VORLAGE_UMGEBUNG})"
         )
     try:
         d = docx.Document(str(vorlage))
@@ -385,7 +396,7 @@ def baue_docx(
 ) -> DocxDocument:
     pruefe_zeichen(text, "anschreiben.txt", mehrzeilig=True)
     absaetze = _absaetze(text)
-    d = _leeres_dokument(vorlage or vorlage_pfad())
+    d = _leeres_dokument(vorlage or brief_vorlage_pfad())
     try:
         _schreibe(d, absaetze, brief, absender)
     except ValueError as fehler:

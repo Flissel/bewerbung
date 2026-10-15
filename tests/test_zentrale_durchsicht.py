@@ -435,7 +435,8 @@ def test_gescheiterte_durchsicht_wird_mit_wartezeit_wie_die_nachzustellung_nachg
         z[0] for z in aufbau.repository.connection.execute("SELECT payload_json FROM events")
     )
     assert PRUEFER not in protokoll
-    assert "550" not in protokoll
+    # Nicht bloss "550": die Ziffern stehen zufaellig auch in sha256-Werten.
+    assert "antwortet mit 550" not in protokoll
 
 
 def test_neuere_fassung_beendet_die_wiederholung_der_alten(tmp_path: Path, monkeypatch) -> None:

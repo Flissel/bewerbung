@@ -108,6 +108,7 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         assert tick["environment"][name] == "${" + name + ":-}"
     assert tick["environment"]["BEWERBUNG_PROFILE"] == "/profil/master.yaml"
     assert tick["environment"]["BEWERBUNG_LEBENSLAUF_VORLAGE"] == "/vorlagen/lebenslauf_de.docx"
+    assert tick["environment"]["BEWERBUNG_BRIEF_VORLAGE"] == "/vorlagen/briefbasis.docx"
     assert ui["environment"] == {"BEWERBUNG_IM_CONTAINER": "1"}
     assert "env_file" not in ui and "env_file" not in tick
     assert ui["command"] == [

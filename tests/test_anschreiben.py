@@ -127,6 +127,24 @@ def test_vorlage_kommt_aus_der_umgebung(tmp_path: Path, monkeypatch) -> None:
         baue_docx(TEXT, BRIEF, ABSENDER)
 
 
+def test_briefbasis_ist_vom_lebenslauf_getrennt(tmp_path: Path, monkeypatch) -> None:
+    # Der Lebenslauf (Durchsicht) darf eine andere Datei sein als die Basis,
+    # auf der der Brief gebaut wird.
+    monkeypatch.setenv(anschreiben.VORLAGE_UMGEBUNG, str(tmp_path / "lebenslauf_fehlt.docx"))
+    monkeypatch.setenv(anschreiben.BRIEF_VORLAGE_UMGEBUNG, str(_vorlage(tmp_path)))
+
+    assert anschreiben.vorlage_pfad() == tmp_path / "lebenslauf_fehlt.docx"
+    assert anschreiben.brief_vorlage_pfad() == _vorlage(tmp_path)
+    baue_docx(TEXT, BRIEF, ABSENDER)
+
+
+def test_ohne_briefbasis_gilt_die_lebenslauf_vorlage(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv(anschreiben.BRIEF_VORLAGE_UMGEBUNG, raising=False)
+    monkeypatch.setenv(anschreiben.VORLAGE_UMGEBUNG, str(tmp_path / "fehlt.docx"))
+
+    assert anschreiben.brief_vorlage_pfad() == tmp_path / "fehlt.docx"
+
+
 def test_brief_json_verlangt_pflichtfelder_und_einzeilige_werte() -> None:
     with pytest.raises(AnschreibenFehler, match="betreff"):
         Brief.aus_dict({"empfaenger": ["A"], "datum": "09.10.2026", "anrede": "a"})
