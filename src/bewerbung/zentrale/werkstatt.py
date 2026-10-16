@@ -119,7 +119,7 @@ EingabeAnbieter = Callable[[str, str, int], tuple[ProcessingRequestV1, Path]]
 
 
 def baue_anschreiben_pdf(text: str, brief: Brief, absender: Absender, ausgabe: Path) -> Path:
-    """Standard-PdfBauer: Lebenslauf-Vorlage aus BEWERBUNG_LEBENSLAUF_VORLAGE."""
+    """Standard-PdfBauer: Briefbasis aus BEWERBUNG_BRIEF_VORLAGE (sonst der Lebenslauf-Vorlage)."""
     return baue_pdf(text, brief, absender, ausgabe)
 
 

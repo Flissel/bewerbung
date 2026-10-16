@@ -23,6 +23,13 @@ from bewerbung.anschreiben import (
     seitenzahl,
 )
 
+
+@pytest.fixture(autouse=True)
+def _ohne_briefbasis_aus_der_shell(monkeypatch) -> None:
+    # Eine in der Shell gesetzte Briefbasis darf die Tests nicht umlenken.
+    monkeypatch.delenv(anschreiben.BRIEF_VORLAGE_UMGEBUNG, raising=False)
+
+
 BRIEF = Brief(
     empfaenger=("Beispiel GmbH", "Musterstraße 1", "80331 München"),
     datum="München, 09.10.2026",
@@ -139,10 +146,22 @@ def test_briefbasis_ist_vom_lebenslauf_getrennt(tmp_path: Path, monkeypatch) -> 
 
 
 def test_ohne_briefbasis_gilt_die_lebenslauf_vorlage(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv(anschreiben.BRIEF_VORLAGE_UMGEBUNG, raising=False)
     monkeypatch.setenv(anschreiben.VORLAGE_UMGEBUNG, str(tmp_path / "fehlt.docx"))
 
     assert anschreiben.brief_vorlage_pfad() == tmp_path / "fehlt.docx"
+    with pytest.raises(AnschreibenFehler, match=anschreiben.VORLAGE_UMGEBUNG):
+        baue_docx(TEXT, BRIEF, ABSENDER)
+
+
+def test_fehlende_briefbasis_nennt_die_wirksame_variable(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv(anschreiben.VORLAGE_UMGEBUNG, str(_vorlage(tmp_path)))
+    monkeypatch.setenv(anschreiben.BRIEF_VORLAGE_UMGEBUNG, str(tmp_path / "briefbasis_fehlt.docx"))
+
+    with pytest.raises(AnschreibenFehler) as fehler:
+        baue_docx(TEXT, BRIEF, ABSENDER)
+
+    assert anschreiben.BRIEF_VORLAGE_UMGEBUNG in str(fehler.value)
+    assert anschreiben.VORLAGE_UMGEBUNG not in str(fehler.value)
 
 
 def test_brief_json_verlangt_pflichtfelder_und_einzeilige_werte() -> None:

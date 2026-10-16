@@ -103,6 +103,9 @@ def _lebenslauf_attrappe(
     vorlage.parent.mkdir(parents=True, exist_ok=True)
     vorlage.write_bytes(b"docx-attrappe")
     monkeypatch.setenv("BEWERBUNG_LEBENSLAUF_VORLAGE", str(vorlage))
+    # Die Briefbasis ist eine andere Datei: rendert die Durchsicht versehentlich
+    # sie statt des Lebenslaufs, fallen die Pruefungen auf `gerendert` auf.
+    monkeypatch.setenv("BEWERBUNG_BRIEF_VORLAGE", str(tmp_path / "vorlagen" / "briefbasis.docx"))
     gerendert: list[Path] = []
 
     def rendern(docx_path: Path, pdf_path: Path) -> Path:

@@ -5,8 +5,8 @@
 
 Die Logik (Markup, brief.json, Vorlage, Eine-Seite-Pruefung) liegt seit
 Meilenstein 3 in src/bewerbung/anschreiben.py, damit die Zentrale sie im
-Container ohne dieses Skript nutzt. Abweichende Vorlage:
-BEWERBUNG_LEBENSLAUF_VORLAGE.
+Container ohne dieses Skript nutzt. Abweichende Briefbasis:
+BEWERBUNG_BRIEF_VORLAGE (sonst BEWERBUNG_LEBENSLAUF_VORLAGE).
 """
 
 from bewerbung.anschreiben import main

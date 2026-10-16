@@ -24,9 +24,12 @@ sind Montserrat und Source Sans Pro VOLLSTAENDIG eingebettet
 (embedTrueTypeFonts, kein saveSubsetFonts). Ein Brief auf einer leeren Vorlage
 fiele auf eine Ersatzschrift zurueck und passte optisch nicht zum Lebenslauf.
 Der Seiteninhalt der Vorlage wird geleert, Kopf- und Fusszeilen werden
-abgehaengt. Die Vorlage ist gitignored (Adresse, Telefon, Geburtsdatum); im
-Container zeigt BEWERBUNG_LEBENSLAUF_VORLAGE auf die nur lesend eingehaengte
-Kopie.
+abgehaengt. Die Vorlage ist gitignored (Adresse, Telefon, Geburtsdatum).
+Seit 2026-10-15 ist die Briefbasis von der Lebenslauf-Vorlage getrennt: der
+Brief entsteht auf BEWERBUNG_BRIEF_VORLAGE (im Container
+/vorlagen/briefbasis.docx, die alte Lebenslauf-Vorlage), die Durchsicht legt den
+Lebenslauf aus BEWERBUNG_LEBENSLAUF_VORLAGE bei. Ohne BEWERBUNG_BRIEF_VORLAGE
+gilt die Lebenslauf-Vorlage auch als Briefbasis (frueheres Verhalten).
 
 Entstanden am 2026-09-30 fuer die Bewerbung bei The Mobility House als
 scripts/anschreiben_gestaltet.py, danach verallgemeinert und hierher verlegt.
@@ -243,6 +246,13 @@ def brief_vorlage_pfad() -> Path:
     return Path(wert) if wert else vorlage_pfad()
 
 
+def _wirksame_variable() -> str:
+    """Die Variable, die die Briefbasis gerade bestimmt (fuer Fehlermeldungen)."""
+    if os.environ.get(BRIEF_VORLAGE_UMGEBUNG, "").strip():
+        return BRIEF_VORLAGE_UMGEBUNG
+    return VORLAGE_UMGEBUNG
+
+
 def bloecke(text: str) -> list[str]:
     return [block.strip("\n") for block in _zeilenenden(text).split("\n\n") if block.strip()]
 
@@ -358,8 +368,7 @@ def _text_mit_fett(p: Paragraph, text: str, groesse: float, farbe: RGBColor) -> 
 def _leeres_dokument(vorlage: Path) -> DocxDocument:
     if not vorlage.is_file():
         raise AnschreibenFehler(
-            f"Vorlage fehlt: {vorlage} (abweichender Pfad ueber "
-            f"{BRIEF_VORLAGE_UMGEBUNG} oder {VORLAGE_UMGEBUNG})"
+            f"Vorlage fehlt: {vorlage} (abweichender Pfad ueber {_wirksame_variable()})"
         )
     try:
         d = docx.Document(str(vorlage))
