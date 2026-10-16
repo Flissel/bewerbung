@@ -390,7 +390,24 @@ auskommen.
 
 ## 16. Offene Punkte
 
-- Ob der vorhandene Zustandsautomat den E-Mail-Weg ohne Portal-Zustand abbildet
-  (§7, Meilenstein 3).
-- Port für Tailscale `serve` der Zentrale — beim Einrichten gegen die belegten
-  Ports des Knotens prüfen.
+- E-Mail-Weg im Zustandsautomaten (§7) — **Befund Meilenstein 3:** Der Automat
+  bildet ihn noch nicht ohne Zwischenzustand ab. `documents.approve` reserviert
+  immer einen `portal_prepare`-Effekt und geht über `portal_wird_ausgefuellt`
+  nach `wartet_auf_absendefreigabe`. Bis Meilenstein 5 endet eine
+  Unterlagenfreigabe deshalb in `blockiert` (gesperrter Port). Meilenstein 5
+  entscheidet, ob die E-Mail-Vorbereitung (Empfänger, Betreff, Anhänge
+  festschreiben) als `prepare`-Effekt dieses Ports läuft — die zwei Sperren
+  blieben getrennt erfasst — oder ob ein eigener Zustand nötig ist.
+- Port für Tailscale `serve` — **entschieden 14.10.2026:** 8444 (vorher frei;
+  443, 8443, 8445, 8446 und Funnel 10000 unberührt), nur Tailnet.
+- Durchsicht durch eine zweite Person — **entschieden 14.10.2026, im Betrieb
+  seit 15.10.2026:** Jede zugestellte Unterlagen-Fassung geht zusätzlich als
+  „Zur Durchsicht“ mit ZIP (Anschreiben, Lebenslauf, Anzeige, Brieftext,
+  Steckbrief) an eine feste Prüfadresse aus `bot.env`; nie mit Freigabe-Links
+  oder Tokens. Freigeben kann weiter nur der Nutzer, und zwar erst nach dem GO
+  der Prüferin (heute per Absprache, technisch noch nicht erzwungen).
+- Aus dem ersten Betrieb (15.10.2026, 21 Bewerbungen) für Meilenstein 4
+  vorgemerkt: Vorprüfung auch für Betreff/Anrede/Gruß wie die Zentrale;
+  eigener Überarbeiten-Weg ohne Archivieren/Reaktivieren; Fassungsnummer im
+  Betreff der Freigabe-Mail; „Was ist neu“ in der Durchsicht-Mail;
+  Freigabe-Mail erst nach dem GO der Prüferin; Mail-Eingang mit Anhängen.
