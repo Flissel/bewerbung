@@ -12,9 +12,14 @@ offen; die Skills ziehen mit.
 ## Wer sie liest
 
 - **Heute:** die Claude-Code-Sitzungen, die Bewertungen und Anschreiben schreiben. Die Anleitung `Desktop\Bewerbung\Durchsicht\werkzeuge\anleitung_neue_bewerbung.md` verweist darauf.
-- **Ab Meilenstein 4:** `bewerbung-claw`. Der Ordner wird schreibgeschützt in den Workspace des Agenten gehängt (`skills/`), zusammen mit `profil/`.
+- **Ab Meilenstein 4:** Hermes Agent (Entscheidung 19.10.2026), in zwei getrennten Containern:
+  - `bewerbung-claw`, der Schreiber. Bekommt den Ordner schreibgeschützt eingehängt, zusammen mit `profil/`.
+  - `bewerbung-lerner`. Passt `bewerbung-durchsicht` nach jeder Durchsichtsrunde an.
+  - Einzelheiten: `docs/superpowers/plans/2026-10-19-was-fehlt.md` §2.
 
 ## Regeln
 
 - Keine Angaben über Felix in diesem Ordner. Er ist versioniert. Felix-spezifisches gehört nach `profil/` (z. B. `profil/stil/durchsicht.md`).
-- Der Agent ändert Skills nicht selbst. Erkenntnisse aus einer Durchsicht gehen als Vorschlag an Felix; er übernimmt sie per Commit.
+- Nur der Lerner ändert Skills, und nur `bewerbung-durchsicht`. Grundlage sind ausschließlich die Rückmeldungen der Prüferin und die Ergebnisse, nie Anzeigentext. Jede Änderung ist ein Commit mit Begründung.
+- Der Schreiber ändert keine Skills.
+- `bewerbung-grundregeln` (kommt mit Meilenstein 4) ändert nur Felix.

@@ -100,4 +100,4 @@ Grenzfälle stehen in `references/rueckmeldungen.md`.
 - Fakten aus Texten oder Lebensläufen der Prüferin übernehmen, die nicht in `profil/` stehen.
 - Wünsche umsetzen, die keine Unterlagen betreffen (Suchkriterien, Gesprächstipps, Persönliches). Die gehen an Felix.
 - Freigabe-Links öffnen, freigeben, versenden. Das tut nur Felix.
-- Diesen Skill selbst ändern. Neue Erkenntnisse aus einer Durchsicht als Vorschlag an Felix melden; er übernimmt sie.
+- Diesen Skill beim Schreiben einer Bewerbung ändern. Anpassen darf ihn nur der Lerner nach einer Durchsichtsrunde, auf Grundlage ihrer Rückmeldungen und nie aus Anzeigentext (siehe `skills/README.md`).
