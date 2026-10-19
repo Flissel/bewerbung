@@ -99,6 +99,25 @@ def _einzeilig(text: object) -> str:
     return " ".join(str(text).split())
 
 
+def betreff_mit_fassung(kopf: str, fassung: int, *, maxlaenge: int = BETREFF_MAXLAENGE) -> str:
+    """`{kopf} (Fassung {fassung})`, hoechstens `maxlaenge` Zeichen lang.
+
+    `_bauen` schneidet jeden zu langen Betreff von hinten ab; bei einer langen
+    Rolle ginge dabei "(Fassung N)" verloren — und die Fassung sagt, welche
+    Unterlagen gemeint sind. Darum kuerzt diese Funktion den Kopf, hinten auf
+    "…", und laesst die Fassung stehen. Die Fassung geht der Laengengrenze
+    vor: ist schon "(Fassung N)" allein laenger als `maxlaenge`, bleibt nur sie.
+    """
+    anhang = f" (Fassung {fassung})"
+    betreff = f"{kopf}{anhang}"
+    if len(betreff) <= maxlaenge:
+        return betreff
+    platz = maxlaenge - len(anhang) - 1  # ein Zeichen fuer die Ellipse
+    if platz < 0:
+        return anhang.lstrip()
+    return f"{kopf[:platz].rstrip()}…{anhang}"
+
+
 def _adresse(wert: object, feld: str) -> str:
     adresse = wert.strip() if isinstance(wert, str) else ""
     if _ADRESSE.fullmatch(adresse) is None:

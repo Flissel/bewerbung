@@ -43,7 +43,11 @@ from bewerbung.anschreiben import klartext
 from bewerbung.control.runtime import ControlRuntime
 from bewerbung.zentrale import betrieb, durchsicht
 from bewerbung.zentrale.bedienung import archivieren
-from bewerbung.zentrale.benachrichtigung import Benachrichtiger, BenachrichtigungsFehler
+from bewerbung.zentrale.benachrichtigung import (
+    BETREFF_MAXLAENGE,
+    Benachrichtiger,
+    BenachrichtigungsFehler,
+)
 from bewerbung.zentrale.betrieb import Betriebsumgebung, baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -328,7 +332,21 @@ def test_zip_enthaelt_genau_die_fuenf_dateien_mit_dem_richtigen_inhalt(
         *DATEIEN,
     ):
         assert teil in text, teil
-    assert mail["Subject"].startswith("Zur Durchsicht: Beispiel GmbH")
+    assert mail["Subject"] == "Zur Durchsicht: Beispiel GmbH – Automation Engineer (m/w/d) (Fassung 1)"
+
+
+def test_betreff_mit_langer_rolle_behaelt_die_fassung(tmp_path: Path, monkeypatch) -> None:
+    """Die Rolle darf 300 Zeichen lang sein, der Betreff hoechstens 200. Gekuerzt
+    wird der Titel, nicht die Fassung: Sie sagt, welche Unterlagen gemeint sind."""
+    aufbau = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": "R" * 300})
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.zugestellt, bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 1, 0)
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    assert mail["Subject"].startswith("Zur Durchsicht: Beispiel GmbH – RRR")
+    assert mail["Subject"].endswith("… (Fassung 1)")
+    assert len(mail["Subject"]) <= BETREFF_MAXLAENGE
 
 
 def test_lebenslauf_scheitert_mail_geht_trotzdem_ohne_lebenslauf(

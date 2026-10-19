@@ -70,6 +70,7 @@ from bewerbung.zentrale.benachrichtigung import (
     Anhang,
     Benachrichtiger,
     BenachrichtigungsFehler,
+    betreff_mit_fassung,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository, _control_sha256, _utc_now
 from bewerbung.zentrale.freigaben import _COMMAND_TYPES, _REQUIRED_STATUS, ApprovalBinding
@@ -322,7 +323,9 @@ def nachricht(
     if anhaenge:
         zeilen += ["", f"Anhang: {anhaenge[0].dateiname}"]
     zeilen += ["", "Diese Nachricht kommt von der Bewerbungszentrale, nicht vom Agenten."]
-    betreff = f"Freigabe {_STUFE[paket.stage]}: {firma} – {rolle}"
+    betreff = betreff_mit_fassung(
+        f"Freigabe {_STUFE[paket.stage]}: {firma} – {rolle}", paket.artifact_version
+    )
     return betreff, "\n".join(zeilen) + "\n", anhaenge
 
 

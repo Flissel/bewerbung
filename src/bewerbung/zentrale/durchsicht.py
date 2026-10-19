@@ -59,7 +59,12 @@ from urllib.parse import urlsplit
 
 from bewerbung import anschreiben, render
 from bewerbung.zentrale import entwuerfe, zustellung
-from bewerbung.zentrale.benachrichtigung import Anhang, Benachrichtiger, InhaltGesperrt
+from bewerbung.zentrale.benachrichtigung import (
+    Anhang,
+    Benachrichtiger,
+    InhaltGesperrt,
+    betreff_mit_fassung,
+)
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -364,7 +369,7 @@ def _mailtext(
         "",
         "Diese Nachricht kommt von der Bewerbungszentrale.",
     ]
-    betreff = f"Zur Durchsicht: {angaben.firma} – {angaben.rolle} (Fassung {fassung})"
+    betreff = betreff_mit_fassung(f"Zur Durchsicht: {angaben.firma} – {angaben.rolle}", fassung)
     return betreff, "\n".join(zeilen) + "\n"
 
 

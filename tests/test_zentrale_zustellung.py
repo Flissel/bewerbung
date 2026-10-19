@@ -26,7 +26,7 @@ from bot_hilfen import (
     werkstatt_runtime,
 )
 from bewerbung.control.approvals import ensure_current_approval
-from bewerbung.zentrale.benachrichtigung import Benachrichtiger
+from bewerbung.zentrale.benachrichtigung import BETREFF_MAXLAENGE, Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
@@ -115,6 +115,42 @@ def test_freigabe_mail_traegt_links_und_pdf_aber_kein_token_landet_in_der_datenb
     zugestellt = [e for e in repository.list_events(application_id) if e.event_type == ZUGESTELLT]
     assert len(zugestellt) == 1
     assert set(zugestellt[0].payload["approval_ids"]) == {e.approval_id for e in ergebnis.approvals}
+
+
+def test_freigabe_betreff_nennt_die_fassung(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    (paket,) = pakete(ergebnis.approvals)
+
+    betreff, _text, _anhaenge = nachricht(
+        repository, paket, basis_url=BASIS, artifact_root=tmp_path / "applications"
+    )
+
+    assert betreff == "Freigabe Unterlagen: Beispiel GmbH – Automation Engineer (m/w/d) (Fassung 1)"
+
+
+def test_langer_rollentitel_schneidet_die_fassung_im_freigabe_betreff_nicht_ab(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rollen duerfen bis 300 Zeichen lang sein. Der Betreff haelt die Grenze
+    von 200 selbst ein und kuerzt den Titel, nicht die Fassung; benachrichtigung
+    schneidet danach nichts mehr ab."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET role = ? WHERE application_id = ?",
+            ("R" * 300, application_id),
+        )
+    (paket,) = pakete(ergebnis.approvals)
+    wurzel = tmp_path / "applications"
+
+    betreff, _text, _anhaenge = nachricht(repository, paket, basis_url=BASIS, artifact_root=wurzel)
+
+    assert betreff.startswith("Freigabe Unterlagen: Beispiel GmbH – RRR")
+    assert betreff.endswith("… (Fassung 1)")
+    assert len(betreff) <= BETREFF_MAXLAENGE
+    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    ((mail, _von, _an),) = gesendete_nachrichten(smtp)
+    assert mail["Subject"] == betreff
 
 
 def test_gescheiterte_zustellung_wird_mit_neuen_tokens_nachgeholt(
