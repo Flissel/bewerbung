@@ -476,8 +476,13 @@ def test_zwei_pfad_aufruf_ignoriert_ein_brief_json_im_ordner(
 
 
 @pytest.mark.parametrize(
-    "inhalt",
-    ["{", "[]", '{"empfaenger": []}', json.dumps({**BRIEF.als_dict(), "betreff": "a\nb"})],
+    ("inhalt", "erwartet"),
+    [
+        ("{", "FEHLER  brief.json: kein gueltiges JSON (Zeile 1, Spalte 2)"),
+        ("[]", "ein JSON-Objekt wird erwartet"),
+        ('{"empfaenger": []}', "Feld fehlt oder ist leer"),
+        (json.dumps({**BRIEF.als_dict(), "betreff": "a\nb"}), "muss eine einzelne Zeile sein"),
+    ],
     ids=["kein_json", "keine_map", "pflichtfeld_leer", "zeilenumbruch"],
 )
 def test_kaputtes_brief_json_ist_bedienfehler(
@@ -485,15 +490,19 @@ def test_kaputtes_brief_json_ist_bedienfehler(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     inhalt: str,
+    erwartet: str,
 ) -> None:
     ordner = _ordner(tmp_path, monkeypatch)
     (ordner / "brief.json").write_text(inhalt, encoding="utf-8")
 
     assert main([str(ordner)]) == 2
     fehler = capsys.readouterr().err
-    assert fehler.startswith("FEHLER")
-    assert "brief.json" in fehler
+    assert fehler.startswith("FEHLER  brief.json")
+    assert erwartet in fehler
     assert "Traceback" not in fehler
+    # Kein Ausnahmetext der JSON-Bibliothek ("Expecting ... line 1 column 2 (char 1)").
+    assert "Expecting" not in fehler
+    assert "char " not in fehler
     assert len(fehler.strip().splitlines()) == 1
 
 
@@ -504,4 +513,35 @@ def test_brief_json_in_falscher_kodierung_ist_bedienfehler(
     (ordner / "brief.json").write_bytes('{"betreff": "Grüße"}'.encode("cp1252"))
 
     assert main([str(ordner)]) == 2
-    assert "FEHLER" in capsys.readouterr().err
+    # Genau eine Zeile, ohne den Text des Dekodierfehlers ("codec ... can't decode byte").
+    assert capsys.readouterr().err == "FEHLER  brief.json: nicht als UTF-8 lesbar\n"
+
+
+def test_brief_json_mit_bom_wird_gelesen(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Notepad und PowerShell schreiben ein BOM; anschreiben.main und
+    entwurf-einreichen lesen es (utf-8-sig), die Vorpruefung muss es auch."""
+    ordner = _ordner(tmp_path, monkeypatch)
+    inhalt = json.dumps(BRIEF.als_dict(), ensure_ascii=False)
+    (ordner / "brief.json").write_text(inhalt, encoding="utf-8-sig")
+    assert (ordner / "brief.json").read_bytes().startswith(b"\xef\xbb\xbf")
+
+    assert main([str(ordner)]) == 0
+    captured = capsys.readouterr()
+    assert "MUSS BELEGT SEIN (0)" in captured.out
+    assert captured.err == ""
+
+
+def test_brief_json_mit_bom_meldet_befunde_aus_dem_inhalt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    inhalt = json.dumps(
+        {**BRIEF.als_dict(), "betreff": "Bewerbung als Microsoft 365 Engineer"},
+        ensure_ascii=False,
+    )
+    (ordner / "brief.json").write_text(inhalt, encoding="utf-8-sig")
+
+    assert main([str(ordner)]) == 1
+    assert "zahl '365'" in capsys.readouterr().out

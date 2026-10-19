@@ -220,14 +220,21 @@ def profilverzeichnis_aus_umgebung() -> Path:
 
 def _lade_brief(pfad: Path) -> Brief | None:
     """Briefdaten aus brief.json; None, wenn die Datei fehlt. Eine kaputte Datei
-    wirft AnschreibenFehler (eine Zeile, mit "brief.json:" davor), nie JSON- oder
-    Dekodierfehler im Rohzustand."""
+    wirft AnschreibenFehler mit einer Zeile "<Dateiname>: ..." — nie den Text der
+    JSON- oder Dekodierfehler (wie cli.py bei entwurf-einreichen: Dateiname,
+    Zeile und Spalte)."""
     if not pfad.exists():
         return None
     try:
-        daten = json.loads(pfad.read_text(encoding="utf-8"))
-    except ValueError as fehler:  # JSONDecodeError und UnicodeDecodeError
-        raise AnschreibenFehler(f"brief.json: kein gueltiges JSON ({fehler})") from fehler
+        # utf-8-sig wie anschreiben.main und entwurf-einreichen: Ein BOM (Notepad,
+        # PowerShell) ist kein Text, aber json.loads bricht daran.
+        daten = json.loads(pfad.read_text(encoding="utf-8-sig"))
+    except UnicodeDecodeError:
+        raise AnschreibenFehler(f"{pfad.name}: nicht als UTF-8 lesbar") from None
+    except json.JSONDecodeError as fehler:
+        raise AnschreibenFehler(
+            f"{pfad.name}: kein gueltiges JSON (Zeile {fehler.lineno}, Spalte {fehler.colno})"
+        ) from None
     return Brief.aus_dict(daten)
 
 
