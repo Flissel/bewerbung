@@ -500,18 +500,105 @@ def test_abgelehnter_entwurf_aendert_nichts(bis_freigabe) -> None:
         assert approval_token_matches(repository, lebendig.approval_id, lebendig.token)
 
 
-def test_zweimal_hintereinander_legt_kein_zweites_kommando_an(bis_freigabe) -> None:
-    """Review Focus 1: Der zweite Aufruf vor dem Tick nimmt den Entwurf an, findet
-    aber keine lebendige Ueberarbeiten-Freigabe mehr."""
-    repository, _runtime, application_id, _ergebnis = bis_freigabe
-    assert _ueberarbeiten(repository, application_id, TEXT_ZWEI).angenommen
+def _eingereichte_entwuerfe(repository: ZentraleRepository, application_id: str) -> int:
+    return repository.connection.execute(
+        "SELECT COUNT(*) FROM events WHERE application_id = ? AND event_type = ?",
+        (application_id, "entwurf.eingereicht"),
+    ).fetchone()[0]
 
-    with pytest.raises(
-        ApprovalError, match="Keine offene Überarbeiten-Freigabe für die aktuelle Fassung"
-    ):
+
+def _anschreiben_der_fassung(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> str:
+    """Der Brieftext, aus dem die Werkstatt die Fassung gebaut hat (Manifest)."""
+    pfad, _sha = repository.document_artifact(application_id, "processing-result", fassung)
+    return json.loads(Path(pfad).read_text(encoding="utf-8"))["draft"]["cover_letter"]
+
+
+def test_zweimal_hintereinander_legt_kein_zweites_kommando_an(bis_freigabe) -> None:
+    """Review Focus 1: Der zweite Aufruf vor dem Tick wird vor der Annahme
+    abgewiesen. Sein Entwurf wird nicht gespeichert, Fassung 2 entsteht aus dem
+    ersten."""
+    repository, runtime, application_id, _ergebnis = bis_freigabe
+    assert _ueberarbeiten(repository, application_id, TEXT_ZWEI).angenommen
+    entwuerfe = _eingereichte_entwuerfe(repository, application_id)
+
+    with pytest.raises(ApprovalError, match="Eine Überarbeitung dieser Fassung ist bereits eingereiht"):
         _ueberarbeiten(repository, application_id, TEXT_ZWEI + " Noch ein Satz.")
 
+    assert _eingereichte_entwuerfe(repository, application_id) == entwuerfe
     assert _offene_kommandos(repository, application_id) == 1
+    assert repository.connection.in_transaction is False
+    assert tick(runtime).code == "awaiting_documents_approval"
+    assert _stand(repository, application_id) == ("wartet_auf_unterlagenfreigabe", 2)
+    brief = _anschreiben_der_fassung(repository, application_id, 2)
+    assert TEXT_ZWEI.strip() in brief and "Noch ein Satz." not in brief
+
+
+@pytest.mark.parametrize("entscheidung", ["approve", "reject"])
+def test_nach_klick_auf_freigeben_oder_ablehnen_wird_nichts_eingereicht(
+    bis_freigabe, entscheidung: str
+) -> None:
+    """Der Nutzer hat in der Mail schon entschieden, das Kommando wartet auf den
+    Tick: Ueberarbeiten speichert keinen Entwurf und reiht nichts ein."""
+    from bewerbung.zentrale.freigaben import approval_binding_by_id, consume_approval
+
+    repository, _runtime, application_id, ergebnis = bis_freigabe
+    geklickt = umschlag(ergebnis, entscheidung)
+    consume_approval(
+        repository,
+        geklickt.approval_id,
+        geklickt.token,
+        approval_binding_by_id(repository, geklickt.approval_id),
+        entscheidung,
+    )
+    entwuerfe = _eingereichte_entwuerfe(repository, application_id)
+
+    with pytest.raises(ApprovalError, match="Über diese Fassung ist schon entschieden"):
+        _ueberarbeiten(repository, application_id, TEXT_ZWEI)
+
+    assert _eingereichte_entwuerfe(repository, application_id) == entwuerfe
+    assert _offene_kommandos(repository, application_id) == 1
+    ueberarbeiten_umschlag = umschlag(ergebnis, "revise")
+    assert approval_token_matches(
+        repository, ueberarbeiten_umschlag.approval_id, ueberarbeiten_umschlag.token
+    )
+
+
+def test_klick_zwischen_vorpruefung_und_verbrauch_reiht_nichts_ein(
+    bis_freigabe, monkeypatch
+) -> None:
+    """Der Wettlauf hinter der Vorpruefung: Der Nutzer klickt Freigeben, nachdem
+    die Vorpruefung durch ist. Die Pruefung in der Transaktion faengt das ab."""
+    from bewerbung.zentrale import bedienung
+    from bewerbung.zentrale.freigaben import approval_binding_by_id, consume_approval
+
+    repository, _runtime, application_id, ergebnis = bis_freigabe
+    geklickt = umschlag(ergebnis, "approve")
+
+    def vorpruefung_und_dann_klick(repository_, application_id_):
+        consume_approval(
+            repository,
+            geklickt.approval_id,
+            geklickt.token,
+            approval_binding_by_id(repository, geklickt.approval_id),
+            "approve",
+        )
+
+    monkeypatch.setattr(bedienung, "ueberarbeitung_pruefen", vorpruefung_und_dann_klick)
+    entwuerfe = _eingereichte_entwuerfe(repository, application_id)
+
+    with pytest.raises(
+        bedienung.UeberarbeitungNichtAusgeloest, match="Über diese Fassung ist schon entschieden"
+    ):
+        _ueberarbeiten(repository, application_id, TEXT_ZWEI)
+
+    assert _eingereichte_entwuerfe(repository, application_id) == entwuerfe + 1
+    assert [k.command_type for k in repository.list_pending_commands()] == ["documents.approve"]
+    ueberarbeiten_umschlag = umschlag(ergebnis, "revise")
+    assert approval_token_matches(
+        repository, ueberarbeiten_umschlag.approval_id, ueberarbeiten_umschlag.token
+    )
     assert repository.connection.in_transaction is False
 
 
@@ -529,14 +616,48 @@ def test_archivierte_bewerbung_verweist_auf_reaktivieren(bis_freigabe) -> None:
     assert _stand(repository, application_id) == ("archiviert", 1)
 
 
-def test_blockierte_bewerbung_verweist_auf_archivieren(tmp_path: Path) -> None:
+_AUSWEGE = {
+    "neu": "In 'neu' genügt entwurf-einreichen.",
+    "verarbeitung_laeuft": "warten, bis die laufende Verarbeitung fertig ist",
+    "portal_wird_ausgefuellt": "warten, bis die laufende Verarbeitung fertig ist",
+    "absenden_laeuft": "warten, bis die laufende Verarbeitung fertig ist",
+    "versendet": "Nicht möglich, die Bewerbung ist versendet",
+    "versand_unklar": "Nicht möglich, die Bewerbung ist versendet",
+    "archiviert": "bewerbung-reaktivieren",
+    "blockiert": "bewerbung-archivieren",
+    "wartet_auf_absendefreigabe": "bewerbung-archivieren",
+}
+
+
+def test_jeder_andere_zustand_hat_einen_ausweg() -> None:
+    assert set(_AUSWEGE) == {
+        status.value for status in ApplicationStatus
+    } - {"wartet_auf_unterlagenfreigabe"}
+
+
+@pytest.mark.parametrize("status", sorted(_AUSWEGE))
+def test_anderer_zustand_nennt_den_passenden_ausweg(tmp_path: Path, status: str) -> None:
     from bewerbung.zentrale.bedienung import BedienungsFehler
 
-    datenbank, application_id = _blockiert(tmp_path)
-    repository = ZentraleRepository.open(datenbank)
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
     try:
-        with pytest.raises(BedienungsFehler, match="bewerbung-archivieren"):
+        application_id = neue_bewerbung(repository)
+        repository.connection.execute(
+            "UPDATE applications SET status = ? WHERE application_id = ?",
+            (status, application_id),
+        )
+        repository.connection.commit()
+        vorher = len(repository.list_events(application_id))
+
+        with pytest.raises(BedienungsFehler) as fehler:
             _ueberarbeiten(repository, application_id, TEXT_ZWEI)
+
+        meldung = str(fehler.value)
+        assert f"im Zustand '{status}'" in meldung
+        assert _AUSWEGE[status] in meldung
+        if status not in {"archiviert", "blockiert", "wartet_auf_absendefreigabe"}:
+            assert "archivieren" not in meldung and "reaktivieren" not in meldung
+        assert len(repository.list_events(application_id)) == vorher
         assert _offene_kommandos(repository, application_id) == 0
     finally:
         repository.connection.close()
@@ -603,7 +724,9 @@ def test_kommando_entwurf_ueberarbeiten(tmp_path: Path, monkeypatch, capsys) -> 
         repository.connection.close()
     assert kommando.command_type == "documents.revise"
     assert f"(Kommando {kommando.command_id})" in angenommen_ausgabe.out
-    assert "Keine offene Überarbeiten-Freigabe für die aktuelle Fassung" in zweiter_ausgabe.err
+    assert "Eine Überarbeitung dieser Fassung ist bereits eingereiht" in zweiter_ausgabe.err
+    assert "Der Entwurf wurde nicht gespeichert" in zweiter_ausgabe.err
+    assert "angenommen und gespeichert" not in zweiter_ausgabe.err
     assert zweiter_ausgabe.out == ""
 
 

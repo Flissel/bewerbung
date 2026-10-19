@@ -33,7 +33,11 @@ from bewerbung.control.approvals import revoke_live_approval
 from bewerbung.zentrale.aufnahme import sperrfrist_laeuft
 from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, _utc_now
 from bewerbung.zentrale.entwuerfe import EntwurfQuittung, entwurf_einreichen
-from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+from bewerbung.zentrale.freigaben import (
+    ApprovalError,
+    ueberarbeitung_ausloesen,
+    ueberarbeitung_pruefen,
+)
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus
 
 AKTEUR = "operator"
@@ -50,6 +54,12 @@ _VERSENDET = frozenset({ApplicationStatus.VERSENDET.value, ApplicationStatus.VER
 
 class BedienungsFehler(ValueError):
     """Der Eingriff ist in diesem Zustand nicht erlaubt (deutsche Meldung)."""
+
+
+class UeberarbeitungNichtAusgeloest(ApprovalError):
+    """Der Entwurf ist angenommen und gespeichert, die Ueberarbeitung liess sich
+    aber nicht mehr ausloesen: Zwischen Vorpruefung und Verbrauch hat sich der
+    Zustand geaendert (etwa Freigeben in der Mail). Kein Kommando eingereiht."""
 
 
 @dataclass(frozen=True)
@@ -171,10 +181,15 @@ def ueberarbeiten(
     Entwurf einreichen (Pflichtpruefung wie `entwurf-einreichen`) und bei
     Annahme die Ueberarbeiten-Freigabe als Betreiber verbrauchen.
 
-    Ein abgewiesener Entwurf aendert nichts ausser dem Ablehnungszaehler. Findet
-    sich nach der Annahme keine lebendige Ueberarbeiten-Freigabe mehr (etwa ein
-    zweiter Aufruf vor dem Tick), wirft `ueberarbeitung_ausloesen` ApprovalError
-    und reiht kein zweites Kommando ein; der Entwurf bleibt dann gespeichert."""
+    Vor der Annahme prueft `ueberarbeitung_pruefen` nur lesend, ob die
+    Ueberarbeitung durchginge: eine lebendige Ueberarbeiten-Freigabe, ueber die
+    Fassung noch nicht entschieden (auch nicht in der Mail), kein Kommando
+    offen. Sonst ApprovalError, und der Entwurf wird nicht gespeichert — ein
+    zweiter Aufruf vor dem Tick ersetzt also nicht den Entwurf der schon
+    eingereihten Fassung. Ein abgewiesener Entwurf aendert nichts ausser dem
+    Ablehnungszaehler. Nur wenn sich der Zustand genau zwischen Vorpruefung und
+    Verbrauch aendert, bleibt ein angenommener Entwurf ohne neue Fassung liegen
+    (`UeberarbeitungNichtAusgeloest`, kein zweites Kommando)."""
     bewerbung = repository.get_application(application_id)
     if bewerbung is None:
         raise KeyError(application_id)
@@ -182,8 +197,9 @@ def ueberarbeiten(
         raise BedienungsFehler(
             f"Bewerbung ist im Zustand '{bewerbung.status.value}'; überarbeiten lässt "
             "sich nur eine Bewerbung, die auf die Unterlagenfreigabe wartet. "
-            + _ausweg(bewerbung.status)
+            + _AUSWEG.get(bewerbung.status, "")
         )
+    ueberarbeitung_pruefen(repository, application_id)
     quittung = entwurf_einreichen(
         repository,
         application_id,
@@ -196,22 +212,35 @@ def ueberarbeiten(
     )
     if not quittung.angenommen:
         return Ueberarbeitung(False, quittung.grund, quittung, None)
-    kommando = ueberarbeitung_ausloesen(repository, application_id, actor=AKTEUR)
+    try:
+        kommando = ueberarbeitung_ausloesen(repository, application_id, actor=AKTEUR)
+    except ApprovalError as fehler:
+        raise UeberarbeitungNichtAusgeloest(str(fehler)) from fehler
     return Ueberarbeitung(True, quittung.grund, quittung, kommando.command_id)
 
 
-def _ausweg(status: ApplicationStatus) -> str:
-    if status is ApplicationStatus.NEU:
-        return "In 'neu' genügt entwurf-einreichen."
-    if status is ApplicationStatus.ARCHIVIERT:
-        return (
-            "Eine archivierte erst mit bewerbung-reaktivieren zurückholen, "
-            "dann entwurf-einreichen."
-        )
-    return (
-        "Sonst führt der Weg über bewerbung-archivieren und bewerbung-reaktivieren "
-        "zu entwurf-einreichen."
-    )
+_WARTEN = "Erst warten, bis die laufende Verarbeitung fertig ist."
+_VERSENDET_HINWEIS = "Nicht möglich, die Bewerbung ist versendet (oder der Versand ist unklar)."
+_UEBER_ARCHIV = (
+    "Sonst führt der Weg über bewerbung-archivieren und bewerbung-reaktivieren "
+    "zu entwurf-einreichen."
+)
+# Der Ausweg je Zustand, in dem `ueberarbeiten` nicht greift. Archivieren nimmt
+# nur ARCHIVIERBAR an, Reaktivieren nur nie versendete Bewerbungen.
+_AUSWEG: dict[ApplicationStatus, str] = {
+    ApplicationStatus.NEU: "In 'neu' genügt entwurf-einreichen.",
+    ApplicationStatus.VERARBEITUNG_LAEUFT: _WARTEN,
+    ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT: _WARTEN,
+    ApplicationStatus.ABSENDEN_LAEUFT: _WARTEN,
+    ApplicationStatus.VERSENDET: _VERSENDET_HINWEIS,
+    ApplicationStatus.VERSAND_UNKLAR: _VERSENDET_HINWEIS,
+    ApplicationStatus.ARCHIVIERT: (
+        "Eine nie versendete archivierte Bewerbung erst mit bewerbung-reaktivieren "
+        "zurückholen, dann entwurf-einreichen."
+    ),
+    ApplicationStatus.BLOCKIERT: _UEBER_ARCHIV,
+    ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE: _UEBER_ARCHIV,
+}
 
 
 def _jemals_versendet(repository: ZentraleRepository, application_id: str) -> bool:

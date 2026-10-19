@@ -216,7 +216,10 @@ def ueberarbeitung_ausloesen(
     Freigeben und Ablehnen derselben Fassung (Grund `ueberarbeitung`) und reiht
     `documents.revise` ein — in einer Transaktion. Die Runtime verlangt genau
     diese verbrauchte Freigabe samt `approval.consumed`; daran fuehrt kein Weg
-    vorbei. Der Entwurf der naechsten Fassung muss vorliegen (`NeuerEntwurfFehlt`)."""
+    vorbei. Ist ueber die Fassung schon entschieden (etwa Freigeben in der Mail,
+    Kommando noch nicht verarbeitet) oder steht ein Kommando an, ApprovalError
+    (`_ueberarbeitbare_freigabe`). Der Entwurf der naechsten Fassung muss
+    vorliegen (`NeuerEntwurfFehlt`)."""
     from bewerbung.control.approvals import revoke_live_approval
 
     verbindung = repository.connection
@@ -224,20 +227,10 @@ def ueberarbeitung_ausloesen(
         raise RuntimeError("Ueberarbeiten braucht eine freie Verbindung")
     try:
         verbindung.execute("BEGIN IMMEDIATE")
-        row = verbindung.execute(
-            f"""
-            SELECT approvals.*
-            FROM approvals
-            JOIN applications ON applications.application_id = approvals.application_id
-            WHERE approvals.application_id = ?
-              AND approvals.stage = 'documents'
-              AND approvals.approved_decision = 'revise'
-              AND {_lebendig_und_aktuell_sql()}
-            """,
-            (application_id, *_LEBENDIG_PARAMETER),
-        ).fetchone()
-        if row is None:
-            raise ApprovalError("Keine offene Überarbeiten-Freigabe für die aktuelle Fassung")
+        # Dieselbe Pruefung wie `ueberarbeitung_pruefen`, hier unter der
+        # Schreibsperre: zwischen Vorpruefung und Verbrauch kann der Nutzer in
+        # der Mail entschieden haben.
+        row = _ueberarbeitbare_freigabe(repository, application_id)
         command = _verbrauchen(repository, row, "revise", actor)
         geschwister = verbindung.execute(
             """
@@ -263,6 +256,68 @@ def ueberarbeitung_ausloesen(
     except BaseException:
         verbindung.rollback()
         raise
+
+
+def ueberarbeitung_pruefen(repository: ZentraleRepository, application_id: str) -> None:
+    """Nur lesend: ob `ueberarbeitung_ausloesen` jetzt durchginge. Sonst
+    ApprovalError mit deutschem Grund. `bedienung.ueberarbeiten` ruft sie vor der
+    Entwurfsannahme, damit ein Entwurf ohne Wirkung gar nicht erst gespeichert
+    wird; massgeblich bleibt die Pruefung in der Transaktion des Verbrauchs."""
+    _ueberarbeitbare_freigabe(repository, application_id)
+
+
+def _ueberarbeitbare_freigabe(
+    repository: ZentraleRepository, application_id: str
+) -> sqlite3.Row:
+    """Die lebendige documents/revise-Freigabe der aktuellen Fassung (vollstaendige
+    approvals-Zeile) — nur, wenn ueber diese Fassung noch nicht entschieden ist
+    (keine verbrauchte documents-Freigabe desselben Laufs und derselben Fassung)
+    und fuer die Bewerbung kein Kommando ansteht. Sonst ApprovalError."""
+    verbindung = repository.connection
+    entschieden = verbindung.execute(
+        """
+        SELECT approvals.approved_decision
+        FROM approvals
+        JOIN applications ON applications.application_id = approvals.application_id
+        WHERE approvals.application_id = ?
+          AND approvals.stage = 'documents'
+          AND approvals.run_id = applications.run_id
+          AND approvals.artifact_version = applications.artifact_version
+          AND approvals.consumed_at IS NOT NULL
+        ORDER BY approvals.consumed_at DESC
+        LIMIT 1
+        """,
+        (application_id,),
+    ).fetchone()
+    if entschieden is not None:
+        if entschieden["approved_decision"] == "revise":
+            raise ApprovalError("Eine Überarbeitung dieser Fassung ist bereits eingereiht")
+        wort = "Freigeben" if entschieden["approved_decision"] == "approve" else "Ablehnen"
+        raise ApprovalError(f"Über diese Fassung ist schon entschieden ({wort})")
+    offen = verbindung.execute(
+        "SELECT 1 FROM commands WHERE application_id = ? AND consumed_at IS NULL LIMIT 1",
+        (application_id,),
+    ).fetchone()
+    if offen is not None:
+        raise ApprovalError(
+            "Für diese Bewerbung steht noch ein Kommando an; "
+            "nach dem nächsten Tick erneut versuchen"
+        )
+    row = verbindung.execute(
+        f"""
+        SELECT approvals.*
+        FROM approvals
+        JOIN applications ON applications.application_id = approvals.application_id
+        WHERE approvals.application_id = ?
+          AND approvals.stage = 'documents'
+          AND approvals.approved_decision = 'revise'
+          AND {_lebendig_und_aktuell_sql()}
+        """,
+        (application_id, *_LEBENDIG_PARAMETER),
+    ).fetchone()
+    if row is None:
+        raise ApprovalError("Keine offene Überarbeiten-Freigabe für die aktuelle Fassung")
+    return row
 
 
 def _verbrauchen(

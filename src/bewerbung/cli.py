@@ -452,7 +452,7 @@ def cmd_entwurf_ueberarbeiten(args) -> int:
     """Exit 0: angenommen, die naechste Fassung wird gebaut. 1: Pflichtpruefung
     nicht bestanden. 2: Bedienfehler (Datenbank, Bewerbung, Zustand, Eingaben,
     keine offene Ueberarbeiten-Freigabe)."""
-    from .zentrale.bedienung import ueberarbeiten
+    from .zentrale.bedienung import UeberarbeitungNichtAusgeloest, ueberarbeiten
     from .zentrale.datenbank import ControlPreconditionError, ZentraleRepository
     from .zentrale.freigaben import ApprovalError
 
@@ -479,12 +479,20 @@ def cmd_entwurf_ueberarbeiten(args) -> int:
             zahl_kontexte=zahl_kontexte,
             verboten=verboten,
         )
-    except ApprovalError as fehler:
-        # Nur nach einem angenommenen Entwurf erreichbar (ueberarbeitung_ausloesen).
+    except UeberarbeitungNichtAusgeloest as fehler:
+        # Selten: Der Zustand hat sich zwischen Vorpruefung und Verbrauch geaendert.
         print(f"FEHLER  {fehler}", file=sys.stderr)
         print(
             "  Der Entwurf ist angenommen und gespeichert, eine neue Fassung "
             "wurde aber nicht ausgelöst.",
+            file=sys.stderr,
+        )
+        return 2
+    except ApprovalError as fehler:
+        # Die Vorpruefung (ueberarbeitung_pruefen) hat vor der Annahme abgewiesen.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        print(
+            "  Der Entwurf wurde nicht gespeichert, eine neue Fassung wurde nicht ausgelöst.",
             file=sys.stderr,
         )
         return 2

@@ -496,13 +496,17 @@ def _drei_freigaben(repository: ZentraleRepository) -> dict[str, tuple[str, str]
 
 
 def test_ueberarbeitung_ausloesen_verbraucht_wie_consume_approval(tmp_path: Path) -> None:
-    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen, ueberarbeitung_pruefen
 
     repository = ready_repository(tmp_path)
     freigaben = _drei_freigaben(repository)
     entwurf_ablegen(repository, "app-1")
     revise_id = freigaben["revise"][0]
+    events_before = repository.list_events("app-1")
 
+    assert ueberarbeitung_pruefen(repository, "app-1") is None
+    assert repository.list_events("app-1") == events_before
+    assert repository.connection.in_transaction is False
     command = ueberarbeitung_ausloesen(repository, "app-1")
 
     assert command.command_type == "documents.revise"
@@ -564,11 +568,28 @@ def test_ueberarbeitung_ohne_neuen_entwurf_aendert_nichts(tmp_path: Path) -> Non
     assert repository.connection.in_transaction is False
 
 
-@pytest.mark.parametrize("fall", ["nur_freigeben", "bindung_geaendert", "verbraucht", "unbekannt"])
+_KEINE_OFFENE = "^Keine offene Überarbeiten-Freigabe für die aktuelle Fassung$"
+_SCHON_ENTSCHIEDEN = "^Über diese Fassung ist schon entschieden"
+
+
+@pytest.mark.parametrize(
+    ("fall", "meldung"),
+    [
+        ("nur_freigeben", _KEINE_OFFENE),
+        ("bindung_geaendert", _KEINE_OFFENE),
+        ("unbekannt", _KEINE_OFFENE),
+        ("revise", "^Eine Überarbeitung dieser Fassung ist bereits eingereiht"),
+        # Fix-Runde 1: Der Nutzer hat in der Mail schon entschieden, das Kommando
+        # wartet auf den Tick; die revise-Freigabe ist noch lebendig.
+        ("approve", _SCHON_ENTSCHIEDEN),
+        ("reject", _SCHON_ENTSCHIEDEN),
+        ("kommando_offen", "^Für diese Bewerbung steht noch ein Kommando an"),
+    ],
+)
 def test_ueberarbeitung_braucht_eine_lebendige_revise_freigabe(
-    tmp_path: Path, fall: str
+    tmp_path: Path, fall: str, meldung: str
 ) -> None:
-    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen, ueberarbeitung_pruefen
 
     repository = ready_repository(tmp_path)
     entwurf_ablegen(repository, "app-1")
@@ -584,23 +605,28 @@ def test_ueberarbeitung_braucht_eine_lebendige_revise_freigabe(
     if fall == "bindung_geaendert":
         persist_current_binding(repository, "replacement-sha256")
     offen = []
-    if fall == "verbraucht":
-        revise_id, revise_token = freigaben.pop("revise")
+    if fall in {"revise", "approve", "reject"}:
+        approval_id, token = freigaben.pop(fall)
         offen = [
             consume_approval(
                 repository,
-                revise_id,
-                revise_token,
-                ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256", "revise"),
-                "revise",
+                approval_id,
+                token,
+                ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256", fall),
+                fall,
             )
         ]
+    if fall == "kommando_offen":
+        offen = [repository.enqueue_command("app-1", "run-1", "documents.approve", {}, "test")]
     events_before = repository.list_events("app-1")
+    application_id = "app-2" if fall == "unbekannt" else "app-1"
 
-    with pytest.raises(
-        ApprovalError, match="^Keine offene Überarbeiten-Freigabe für die aktuelle Fassung$"
-    ):
-        ueberarbeitung_ausloesen(repository, "app-2" if fall == "unbekannt" else "app-1")
+    # Die Vorpruefung (nur lesend) und die Pruefung in der Transaktion sagen dasselbe.
+    with pytest.raises(ApprovalError, match=meldung):
+        ueberarbeitung_pruefen(repository, application_id)
+    assert repository.connection.in_transaction is False
+    with pytest.raises(ApprovalError, match=meldung):
+        ueberarbeitung_ausloesen(repository, application_id)
 
     assert repository.list_events("app-1") == events_before
     assert repository.list_pending_commands() == offen
