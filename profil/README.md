@@ -10,6 +10,7 @@ Alles hier ist personenbezogen und von Git ausgeschlossen — außer dieser Date
 | `stil/regeln.md` | Stilregeln für Anschreiben | Felix |
 | `stil/muster-anschreiben.txt` | ein von Felix freigegebenes Anschreiben | Felix |
 | `stil/verbotene_formulierungen.txt` | eine Formulierung je Zeile, `#` = Kommentar | Felix |
+| `stil/durchsicht.md` | Felix-spezifische Korrekturen aus der Durchsicht (Begriffe, Kennzahlen, Stationen); gehört zum Skill `skills/bewerbung-durchsicht/` | aus der Durchsicht, Felix bestätigt |
 | `standardwerte.yaml` | Formular-Standardwerte (Gehaltswunsch, Eintritt, Arbeitserlaubnis) | nur Felix |
 | `offene-fragen.md` | Fragen an Felix aus dem Abgleich | wird beantwortet, dann eingearbeitet |
 
