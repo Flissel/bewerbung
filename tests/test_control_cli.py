@@ -45,6 +45,7 @@ LEERLAUF = {
     "unterlage_fehlt": 0,
     "durchsicht": 0,
     "durchsicht_fehlgeschlagen": 0,
+    "zurueckgehalten": 0,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 
@@ -390,6 +391,7 @@ def test_tick_stellt_freigaben_zu_statt_tokens_zu_verwerfen(
         "unterlage_fehlt": 0,
         "durchsicht": 0,
         "durchsicht_fehlgeschlagen": 0,
+        "zurueckgehalten": 0,
     }
     ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
     assert an == ["erika@example.org"]

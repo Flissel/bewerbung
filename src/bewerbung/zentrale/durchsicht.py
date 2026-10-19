@@ -1,8 +1,9 @@
-"""Durchsicht: jede zugestellte Fassung geht einmal an eine zweite Person
-(Task 24, Erweiterung vom 14.10.2026).
+"""Durchsicht: jede Fassung geht einmal an eine zweite Person (Task 24,
+Erweiterung vom 14.10.2026), und erst nach ihrem GO an den Nutzer (M4 Teil 1).
 
 Fuer jede Fassung eines Anschreibens, deren Unterlagen-Freigabe-Mail an den
-Nutzer zugestellt wurde (Ereignis `benachrichtigung.zugestellt`, Stufe
+Nutzer zugestellt oder bis zum GO zurueckgehalten wurde (Ereignis
+`benachrichtigung.zugestellt` bzw. `benachrichtigung.zurueckgehalten`, Stufe
 `documents`), schickt die Zentrale eine Mail "Zur Durchsicht" an die fest
 konfigurierte Pruefadresse (BENACHRICHTIGUNG_DURCHSICHT_AN,
 Benachrichtiger.durchsicht_senden). Archivierte Bewerbungen bekommen keine
@@ -47,7 +48,16 @@ Ereignis raus. Scheitert danach das Schreiben von `durchsicht.zugestellt`
 (Datenbank gesperrt, Prozess beendet), gilt die Fassung als nicht
 zugestellt, und ein spaeterer Tick schickt die Durchsicht ein weiteres Mal.
 
-Ohne Pruefadresse (Variable leer) tut dieses Modul nichts.
+GO (M4 Teil 1, Task 5): Mit Pruefadresse haelt der Tick die Freigabe-Mail der
+Unterlagen zurueck, bis fuer genau diese Fassung `durchsicht.go` vorliegt
+(`go_erfassen`, CLI `bewerbung durchsicht-go`). Kein neuer Zustand: "wartet auf
+Durchsicht" ist `wartet_auf_unterlagenfreigabe` mit einem
+`benachrichtigung.zurueckgehalten` als letztem Zustellereignis. Nach dem GO
+widerruft die Nachzustellung die nie versandten Tokens und stellt die Mail mit
+frischen zu. Ein GO fuer eine aeltere Fassung wird abgelehnt.
+
+Ohne Pruefadresse (Variable leer) tut dieses Modul nichts; die Freigabe-Mail
+geht sofort.
 """
 
 from __future__ import annotations
@@ -73,11 +83,14 @@ from bewerbung.zentrale.benachrichtigung import (
     InhaltGesperrt,
     betreff_mit_fassung,
 )
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 ZUGESTELLT = "durchsicht.zugestellt"
 FEHLGESCHLAGEN = "durchsicht.fehlgeschlagen"
+GO = "durchsicht.go"
+_QUELLE_MAX = 100
+_ENTSCHEIDUNG = {"approve": "Freigeben", "revise": "Überarbeiten", "reject": "Ablehnen"}
 # Groesser geht die Mail nicht raus; zuerst faellt der Lebenslauf weg.
 MAX_ZIP_BYTES = 20 * 1024 * 1024
 ZU_GROSS = "zu_gross"
@@ -602,10 +615,11 @@ def faellige_durchsichten(
     nach: timedelta = zustellung.NACHZUSTELLEN_NACH,
 ) -> tuple[tuple[str, str, int], ...]:
     """(application_id, run_id, Fassung) jeder nicht archivierten Bewerbung,
-    deren aktuelle Fassung per Freigabe-Mail (Stufe documents) zugestellt
-    wurde, noch keine zugestellte Durchsicht hat, nicht endgueltig gescheitert
-    ist (ENDGUELTIG) und deren Wartezeit nach Fehlschlaegen um ist. Aeltere
-    Fassungen zaehlen nicht: eine neuere beendet die Wiederholung."""
+    deren aktuelle Fassung per Freigabe-Mail (Stufe documents) zugestellt oder
+    bis zum GO zurueckgehalten wurde, noch keine zugestellte Durchsicht hat,
+    nicht endgueltig gescheitert ist (ENDGUELTIG) und deren Wartezeit nach
+    Fehlschlaegen um ist. Aeltere Fassungen zaehlen nicht: eine neuere beendet
+    die Wiederholung."""
     if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
         raise ValueError("jetzt braucht eine Zeitzone")
     zeilen = repository.connection.execute(
@@ -614,10 +628,16 @@ def faellige_durchsichten(
                a.run_id, a.artifact_version AS aktuell
         FROM events AS e
         JOIN applications AS a ON a.application_id = e.application_id
-        WHERE e.event_type IN (?, ?, ?) AND a.status <> ?
+        WHERE e.event_type IN (?, ?, ?, ?) AND a.status <> ?
         ORDER BY e.event_id
         """,
-        (zustellung.ZUGESTELLT, ZUGESTELLT, FEHLGESCHLAGEN, _ARCHIVIERT),
+        (
+            zustellung.ZUGESTELLT,
+            zustellung.ZURUECKGEHALTEN,
+            ZUGESTELLT,
+            FEHLGESCHLAGEN,
+            _ARCHIVIERT,
+        ),
     ).fetchall()
     stand: dict[str, _Stand] = {}
     for zeile in zeilen:
@@ -627,7 +647,7 @@ def faellige_durchsichten(
             continue
         eintrag = stand.setdefault(zeile["application_id"], _Stand(zeile["run_id"], version))
         typ = zeile["event_type"]
-        if typ == zustellung.ZUGESTELLT:
+        if typ in (zustellung.ZUGESTELLT, zustellung.ZURUECKGEHALTEN):
             eintrag.angefragt = eintrag.angefragt or nutzlast.get("stage") == "documents"
         elif typ == ZUGESTELLT:
             eintrag.erledigt = True
@@ -738,3 +758,94 @@ def manuell_senden(
         actor="operator",
     )
     return version, None
+
+
+# --- GO der Pruefenden (M4 Teil 1, Task 5) -------------------------------------------
+
+
+def go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_version: int) -> bool:
+    """Ob fuer genau diese Fassung ein `durchsicht.go` im Protokoll steht. Die
+    Fassung steigt je Bewerbung nur an, die Nummer allein ist eindeutig."""
+    for (roh,) in repository.connection.execute(
+        "SELECT payload_json FROM events WHERE application_id = ? AND event_type = ?",
+        (application_id, GO),
+    ):
+        version = _nutzlast(roh).get("artifact_version")
+        if type(version) is int and version == artifact_version:
+            return True
+    return False
+
+
+def go_erfassen(
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    *,
+    quelle: str,
+    actor: str = "operator",
+) -> bool:
+    """Haelt das GO der Pruefenden fuer eine Fassung fest: `durchsicht.go` mit
+    {"artifact_version": N, "quelle": quelle}. Der naechste Tick stellt dann die
+    zurueckgehaltene Freigabe-Mail dieser Fassung mit frischen Tokens zu.
+
+    Nur fuer eine Bewerbung in `wartet_auf_unterlagenfreigabe`, nur fuer ihre
+    aktuelle Fassung und nur, solange ueber sie nicht entschieden ist (etwa
+    Ueberarbeiten eingereiht) — sonst ValueError mit Grund; ein GO fuer eine
+    aeltere Fassung bewirkt also nie eine Freigabe-Mail fuer die neue.
+    KeyError fuer eine unbekannte Bewerbung. Liegt das GO fuer diese Fassung
+    schon vor, schreibt es nichts und gibt False zurueck. Pruefen und Schreiben
+    laufen unter einer Schreibsperre."""
+    if type(artifact_version) is not int:
+        raise ValueError("Fassung muss eine ganze Zahl sein.")
+    if not isinstance(quelle, str) or not quelle.strip() or len(quelle) > _QUELLE_MAX:
+        raise ValueError(f"Quelle des GO fehlt oder ist länger als {_QUELLE_MAX} Zeichen.")
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("GO erfassen braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
+            raise ValueError(
+                f"Bewerbung ist im Zustand '{bewerbung.status.value}'; ein GO gilt nur für "
+                "eine Bewerbung, die auf die Unterlagenfreigabe wartet."
+            )
+        if artifact_version != bewerbung.artifact_version:
+            raise ValueError(
+                f"GO für Fassung {artifact_version} abgelehnt: aktuell ist Fassung "
+                f"{bewerbung.artifact_version}."
+            )
+        if go_liegt_vor(repository, application_id, artifact_version):
+            verbindung.rollback()
+            return False
+        entschieden = verbindung.execute(
+            """
+            SELECT approved_decision FROM approvals
+            WHERE application_id = ? AND run_id = ? AND stage = 'documents'
+              AND artifact_version = ? AND consumed_at IS NOT NULL
+            ORDER BY consumed_at DESC
+            LIMIT 1
+            """,
+            (application_id, bewerbung.run_id, artifact_version),
+        ).fetchone()
+        if entschieden is not None:
+            wort = _ENTSCHEIDUNG.get(entschieden["approved_decision"], "entschieden")
+            raise ValueError(
+                f"GO für Fassung {artifact_version} abgelehnt: über diese Fassung ist "
+                f"schon entschieden ({wort})."
+            )
+        repository._insert_event(
+            application_id,
+            bewerbung.run_id,
+            GO,
+            actor,
+            {"artifact_version": artifact_version, "quelle": quelle},
+            _utc_now(),
+        )
+        verbindung.commit()
+        return True
+    except BaseException:
+        verbindung.rollback()
+        raise

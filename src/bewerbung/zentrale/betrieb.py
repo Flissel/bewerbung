@@ -15,13 +15,16 @@ erreicht. Zugangsdaten kommen nur aus der Umgebung; Meldungen nennen nur
 Variablennamen, nie Werte.
 
 Durchsicht (Task 24): Ist BENACHRICHTIGUNG_DURCHSICHT_AN gesetzt, geht nach
-der Zustellung je zugestellter Unterlagen-Fassung ein ZIP an diese
+der Zustellung je angefragter Unterlagen-Fassung ein ZIP an diese
 Pruefadresse (durchsicht.py, mindestens einmal) — ohne Freigabe-Links.
-Leer = aus.
+Leer = aus. Mit Pruefadresse haelt der Tick die Freigabe-Mail der Unterlagen
+zurueck, bis das GO fuer genau diese Fassung vorliegt (M4 Teil 1, Task 5);
+danach stellt die Nachzustellung sie mit frischen Tokens zu.
 
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
-zugestellt/fehlgeschlagen) — nie Tokens, Links, Adressen oder Mailrumpf.
+zugestellt/fehlgeschlagen, zurueckgehalten) — nie Tokens, Links, Adressen
+oder Mailrumpf.
 Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
 Danach schreibt die Schleife den Herzschlag fuer den Healthcheck
 (herzschlag.py: Zeitpunkt und Fehler in Folge).
@@ -179,7 +182,9 @@ class TickBericht:
     fehlgeschlagen (wird nachgestellt) und unterlage_fehlt (endgueltig, diese
     Fassung wird nicht neu versucht) machen haengende Zustellungen sichtbar.
     durchsicht / durchsicht_fehlgeschlagen zaehlen die Durchsicht-Mails
-    (Task 24; 0, wenn keine Pruefadresse eingerichtet ist)."""
+    (Task 24; 0, wenn keine Pruefadresse eingerichtet ist). zurueckgehalten
+    zaehlt Freigabe-Mails, die auf das GO der Pruefadresse warten (Task 5).
+    Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
     processed: int
@@ -189,6 +194,7 @@ class TickBericht:
     unterlage_fehlt: int
     durchsicht: int = 0
     durchsicht_fehlgeschlagen: int = 0
+    zurueckgehalten: int = 0
 
     def als_json(self) -> str:
         return json.dumps(
@@ -201,10 +207,21 @@ class TickBericht:
                 "unterlage_fehlt": self.unterlage_fehlt,
                 "durchsicht": self.durchsicht,
                 "durchsicht_fehlgeschlagen": self.durchsicht_fehlgeschlagen,
+                "zurueckgehalten": self.zurueckgehalten,
             },
             sort_keys=True,
             separators=(",", ":"),
         )
+
+
+def _bis_zum_go(repository: ZentraleRepository) -> zustellung.Zurueckhalten:
+    """Haelt die Freigabe-Mail einer Unterlagen-Fassung zurueck, solange fuer
+    sie kein `durchsicht.go` vorliegt."""
+
+    def zurueckhalten(application_id: str, artifact_version: int) -> bool:
+        return not durchsicht.go_liegt_vor(repository, application_id, artifact_version)
+
+    return zurueckhalten
 
 
 async def tick_und_zustellen(
@@ -223,7 +240,12 @@ async def tick_und_zustellen(
     artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
     Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen.
     Die Durchsicht bekommt keine Freigaben und keine Tokens, nur Repository,
-    Pfad und Zeit — sie liest, was die Zustellung protokolliert hat."""
+    Pfad und Zeit — sie liest, was die Zustellung protokolliert hat.
+
+    Mit Pruefadresse wartet die Freigabe-Mail der Unterlagen (neu ausgestellt
+    wie nachgestellt) auf das GO fuer genau diese Fassung; ohne geht sie wie
+    bisher sofort."""
+    zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
     ergebnis = await runtime.tick(worker_id)
     neu = zustellung.zustellen_mit_bilanz(
         repository,
@@ -231,15 +253,19 @@ async def tick_und_zustellen(
         benachrichtiger,
         basis_url=basis_url,
         artifact_root=artifact_root,
+        zurueckhalten=zurueckhalten,
     )
     zeitpunkt = jetzt or datetime.now(timezone.utc)
-    nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
+    nachzustellen = zustellung.nachzustellende_freigaben(
+        repository, jetzt=zeitpunkt, zurueckhalten=zurueckhalten
+    )
     nachgeholt = zustellung.zustellen_mit_bilanz(
         repository,
         nachzustellen,
         benachrichtiger,
         basis_url=basis_url,
         artifact_root=artifact_root,
+        zurueckhalten=zurueckhalten,
     )
     durchgesehen = durchsicht.durchsichten_zustellen(
         repository, benachrichtiger, artifact_root=artifact_root, jetzt=zeitpunkt
@@ -253,6 +279,7 @@ async def tick_und_zustellen(
         unterlage_fehlt=neu.unterlage_fehlt + nachgeholt.unterlage_fehlt,
         durchsicht=durchgesehen.zugestellt,
         durchsicht_fehlgeschlagen=durchgesehen.fehlgeschlagen,
+        zurueckgehalten=neu.zurueckgehalten + nachgeholt.zurueckgehalten,
     )
 
 

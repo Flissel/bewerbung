@@ -159,6 +159,7 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "processed": 1,
         "unterlage_fehlt": 0,
         "zugestellt": 1,
+        "zurueckgehalten": 0,
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -618,6 +619,7 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "processed": 1,
         "unterlage_fehlt": 0,
         "zugestellt": 0,
+        "zurueckgehalten": 0,
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -832,7 +834,9 @@ def test_ungueltige_durchsicht_adresse_endet_mit_exit_2_ohne_wert(
 
 
 def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
-    bericht = betrieb.TickBericht("idle", 0, 0, 0, 0, 0, durchsicht=2, durchsicht_fehlgeschlagen=1)
+    bericht = betrieb.TickBericht(
+        "idle", 0, 0, 0, 0, 0, durchsicht=2, durchsicht_fehlgeschlagen=1, zurueckgehalten=3
+    )
 
     assert json.loads(bericht.als_json()) == {
         "code": "idle",
@@ -843,7 +847,11 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         "processed": 0,
         "unterlage_fehlt": 0,
         "zugestellt": 0,
+        "zurueckgehalten": 3,
     }
+    # Neue Felder kommen hinten an und haben einen Default: positionell gebaute
+    # Berichte (_ARBEIT, _LEERLAUF) bleiben gueltig.
     assert betrieb.TickBericht("idle", 0, 0, 0, 0, 0) == betrieb.TickBericht(
-        "idle", 0, 0, 0, 0, 0, durchsicht=0, durchsicht_fehlgeschlagen=0
+        "idle", 0, 0, 0, 0, 0, durchsicht=0, durchsicht_fehlgeschlagen=0, zurueckgehalten=0
     )
+    assert json.loads(_LEERLAUF.als_json())["zurueckgehalten"] == 0

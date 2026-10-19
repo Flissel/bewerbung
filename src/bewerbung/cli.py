@@ -644,6 +644,38 @@ def cmd_durchsicht_senden(args) -> int:
     return 0
 
 
+def cmd_durchsicht_go(args) -> int:
+    """GO der Pruefenden fuer genau eine Fassung festhalten (M4 Teil 1, Task 5);
+    der naechste Tick stellt die zurueckgehaltene Freigabe-Mail zu. Exit 0:
+    erfasst oder lag schon vor. 2: Bedienfehler (Datenbank, Bewerbung, Zustand,
+    falsche Fassung). Schreibt nur ein Ereignis, braucht keine Zugangsdaten."""
+    from .zentrale import durchsicht
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        neu = durchsicht.go_erfassen(
+            repository, args.application_id, args.fassung, quelle="cli", actor="operator"
+        )
+    except KeyError as fehler:
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 2
+    except ValueError as fehler:
+        # Feste deutsche Gruende (Zustand, Fassung), keine Tokens.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        repository.connection.close()
+    print(f"GO für Fassung {args.fassung} erfasst" if neu else "GO lag schon vor")
+    return 0
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -834,6 +866,19 @@ def main(argv: list[str] | None = None) -> int:
         "--fassung", type=int, default=None, help="Vorgabe: die aktuelle Fassung"
     )
 
+    durchsicht_go = subparsers.add_parser(
+        "durchsicht-go",
+        help=(
+            "GO der Pruefenden fuer eine Fassung festhalten; danach geht die "
+            "Freigabe-Mail mit dem naechsten Tick raus"
+        ),
+    )
+    durchsicht_go.add_argument("application_id")
+    durchsicht_go.add_argument(
+        "--fassung", type=int, required=True, help="die Fassung, fuer die das GO gilt"
+    )
+    durchsicht_go.add_argument("--database", default=_standard_datenbank())
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -867,6 +912,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_bewerbung_reaktivieren(args)
     if args.command == "durchsicht-senden":
         return cmd_durchsicht_senden(args)
+    if args.command == "durchsicht-go":
+        return cmd_durchsicht_go(args)
     return 2
 
 

@@ -29,11 +29,17 @@ from bewerbung.control.approvals import ensure_current_approval
 from bewerbung.zentrale.benachrichtigung import BETREFF_MAXLAENGE, Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
-from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
+from bewerbung.zentrale.freigaben import (
+    ApprovalBinding,
+    ApprovalError,
+    approval_token_matches,
+    consume_approval,
+)
 from bewerbung.zentrale.zustellung import (
     FEHLGESCHLAGEN,
     UNTERLAGE_FEHLT,
     ZUGESTELLT,
+    ZURUECKGEHALTEN,
     Zustellbilanz,
     basis_url_pruefen,
     nachricht,
@@ -823,3 +829,217 @@ def test_basis_url_pruefen_weist_rechnernamen_ausserhalb_rfc_1123_ab(wert: str) 
     # Die Meldung nennt nur den Variablennamen, nie den Wert.
     assert wert not in str(fehler.value)
     assert "<" not in str(fehler.value) and "example" not in str(fehler.value)
+
+
+# --- Zurueckhalten bis zum GO der Pruefadresse (M4 Teil 1, Task 5) ---------------------
+
+
+def _zurueckgehalten(repository: ZentraleRepository, application_id: str) -> list:
+    return [e for e in repository.list_events(application_id) if e.event_type == ZURUECKGEHALTEN]
+
+
+def test_zurueckgehaltene_unterlagen_gehen_nicht_raus_und_stehen_im_protokoll(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    gefragt: list[tuple[str, int]] = []
+
+    def zurueckhalten(bewerbung: str, fassung: int) -> bool:
+        gefragt.append((bewerbung, fassung))
+        return True
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=zurueckhalten,
+    )
+
+    assert bilanz == Zustellbilanz(
+        zugestellt=0, fehlgeschlagen=0, unterlage_fehlt=0, zurueckgehalten=1
+    )
+    assert gefragt == [(application_id, 1)]
+    assert smtp.instanzen == []
+    (ereignis,) = _zurueckgehalten(repository, application_id)
+    assert ereignis.actor == "control-plane"
+    assert (ereignis.payload["stage"], ereignis.payload["artifact_version"]) == ("documents", 1)
+    assert set(ereignis.payload["approval_ids"]) == {e.approval_id for e in ergebnis.approvals}
+    assert _ereignisse(repository, application_id) == [ZURUECKGEHALTEN]
+    protokoll = "".join(z[0] for z in repository.connection.execute("SELECT payload_json FROM events"))
+    _geheimnisfrei([e.token for e in ergebnis.approvals], protokoll)
+
+
+def test_nein_beim_zurueckhalten_stellt_wie_bisher_zu(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=lambda _bewerbung, _fassung: False,
+    )
+
+    assert bilanz == Zustellbilanz(zugestellt=1, fehlgeschlagen=0, unterlage_fehlt=0)
+    assert bilanz.zurueckgehalten == 0
+    assert len(gesendete_nachrichten(smtp)) == 1
+    assert _ereignisse(repository, application_id) == [ZUGESTELLT]
+
+
+def test_zurueckhalten_gilt_nur_fuer_die_unterlagen_stufe(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    versand = _zur_versandfreigabe(repository, ergebnis)
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        versand,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=lambda _bewerbung, _fassung: True,
+    )
+
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (1, 0)
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    assert gesendet["Subject"].startswith("Freigabe Versand:")
+
+
+def test_fehler_beim_zurueckhalten_haelt_zurueck_und_nennt_nur_den_typ(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Fail closed: Laesst sich das GO nicht pruefen, geht die Freigabe-Mail
+    nicht raus; Log und Ereignis tragen keinen Ausnahmetext."""
+    caplog.set_level(logging.DEBUG)
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+
+    def kaputt(_bewerbung: str, _fassung: int) -> bool:
+        raise sqlite3.OperationalError("database is locked: geheimer Text")
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=kaputt,
+    )
+
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
+    assert smtp.instanzen == []
+    assert _ereignisse(repository, application_id) == [ZURUECKGEHALTEN]
+    assert "OperationalError" in caplog.text
+    protokoll = "".join(z[0] for z in repository.connection.execute("SELECT payload_json FROM events"))
+    assert "geheimer Text" not in caplog.text + protokoll
+
+
+def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_nachgestellt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Zwei Fehlschlaege vor dem Einschalten der Durchsicht: die Wartezeit
+    waere 30 Minuten. Zurueckgehalten gilt sie nicht mehr — ohne GO nie, mit
+    GO sofort; die beim Zurueckhalten lebenden Tokens werden widerrufen."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    wurzel = tmp_path / "applications"
+    smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
+    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    erneut = nachzustellende_freigaben(
+        repository, jetzt=_letzter_fehlschlag(repository, application_id) + timedelta(minutes=15)
+    )
+    assert zustellen(repository, erneut, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    smtp.fehler_beim_login = None
+    letzter = _letzter_fehlschlag(repository, application_id)
+
+    def nie(_bewerbung: str, _fassung: int) -> bool:
+        return True  # kein GO
+
+    gehalten = nachzustellende_freigaben(
+        repository, jetzt=letzter + timedelta(minutes=30), zurueckhalten=nie
+    )
+    assert len(gehalten) == 3
+    bilanz = zustellen_mit_bilanz(
+        repository, gehalten, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=nie
+    )
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
+    assert gesendete_nachrichten(smtp) == []
+
+    # Ohne GO nie faellig, auch nicht nach Wochen.
+    assert (
+        nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=30), zurueckhalten=nie)
+        == ()
+    )
+    gefragt: list[tuple[str, int]] = []
+
+    def go(bewerbung: str, fassung: int) -> bool:
+        gefragt.append((bewerbung, fassung))
+        return False
+
+    # Mit GO sofort, obwohl die Wartezeit nach dem zweiten Fehlschlag nicht um ist.
+    neu = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=1), zurueckhalten=go)
+
+    assert gefragt == [(application_id, 1)]
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+    assert all(e.token for e in neu)
+    for alt in gehalten:
+        assert not approval_token_matches(repository, alt.approval_id, alt.token)
+    gruende = {
+        z[0]
+        for z in repository.connection.execute(
+            "SELECT revocation_reason FROM approvals WHERE approval_id IN (?, ?, ?)",
+            tuple(e.approval_id for e in gehalten),
+        )
+    }
+    assert gruende == {"neu_zugestellt"}
+    assert zustellen_mit_bilanz(
+        repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=go
+    ) == Zustellbilanz(zugestellt=1, fehlgeschlagen=0, unterlage_fehlt=0)
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    frisch = next(e for e in neu if e.decision == "approve")
+    text = gesendet.get_body(preferencelist=("plain",)).get_content()
+    assert _links(text)["Freigeben"] == f"{BASIS}/freigabe/{frisch.approval_id}?t={frisch.token}"
+    assert approval_token_matches(repository, frisch.approval_id, frisch.token)
+    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=1), zurueckhalten=go) == ()
+
+
+def test_ohne_pruefadresse_wird_eine_zurueckgehaltene_fassung_sofort_nachgestellt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Wird die Durchsicht abgeschaltet (kein `zurueckhalten`), bleibt keine
+    Fassung haengen: wie heute geht die Freigabe-Mail mit neuen Tokens raus."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    wurzel = tmp_path / "applications"
+    zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=wurzel,
+        zurueckhalten=lambda _bewerbung, _fassung: True,
+    )
+
+    neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc))
+
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+
+
+def test_fehler_beim_go_pruefen_stellt_nichts_nach(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=lambda _bewerbung, _fassung: True,
+    )
+
+    def kaputt(_bewerbung: str, _fassung: int) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    spaeter = datetime.now(timezone.utc) + timedelta(days=1)
+    assert nachzustellende_freigaben(repository, jetzt=spaeter, zurueckhalten=kaputt) == ()
+    for alt in ergebnis.approvals:
+        assert approval_token_matches(repository, alt.approval_id, alt.token)
