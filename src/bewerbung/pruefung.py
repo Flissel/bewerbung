@@ -7,6 +7,14 @@ Mit einem Ordner werden <ordner>/anschreiben.txt und <ordner>/stelle.txt
 genommen. Das Profil kommt aus dem Ordner von BEWERBUNG_PROFILE (Pfad zur
 master.yaml), sonst aus profil/ im Repo.
 
+Liegt im Ordner ein brief.json, prueft main wie die Zentrale bei der Annahme
+(entwuerfe.pflichtpruefung): Betreff, Anrede und Gruss laufen durch dieselbe
+Zahlenpruefung wie der Text, der Adressblock (Empfaenger, Datum) wird auf
+verbotene Formulierungen geprueft, und der ganze Brief darf hoechstens
+entwuerfe.MAX_WOERTER Woerter haben. Ein kaputtes brief.json ist ein
+Bedienfehler (Exit 2, eine Zeile auf stderr). Ohne brief.json und beim
+Zwei-Pfad-Aufruf prueft main nur den Text.
+
 Teilt die unbelegten Fundstellen aus verify.uncovered() in zwei Gruppen:
   MUSS BELEGT SEIN  Zahlen, Jahre, Woerter mit Ziffern, Unterstrich oder einem
                     Grossbuchstaben im Wortinneren — Kennzahlen, Produkte,
@@ -48,6 +56,7 @@ oder ein Zeichen, das kein Buchstabe und keine Ziffer ist. " CTO" trifft also
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -56,7 +65,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bewerbung import verify
-from bewerbung.anschreiben import klartext
+from bewerbung.anschreiben import AnschreibenFehler, Brief, klartext
 from bewerbung.profil import ProfileError
 from bewerbung.verify import Claim
 
@@ -209,15 +218,30 @@ def profilverzeichnis_aus_umgebung() -> Path:
     return Path(profil_datei).parent if profil_datei else _REPO_PROFIL
 
 
+def _lade_brief(pfad: Path) -> Brief | None:
+    """Briefdaten aus brief.json; None, wenn die Datei fehlt. Eine kaputte Datei
+    wirft AnschreibenFehler (eine Zeile, mit "brief.json:" davor), nie JSON- oder
+    Dekodierfehler im Rohzustand."""
+    if not pfad.exists():
+        return None
+    try:
+        daten = json.loads(pfad.read_text(encoding="utf-8"))
+    except ValueError as fehler:  # JSONDecodeError und UnicodeDecodeError
+        raise AnschreibenFehler(f"brief.json: kein gueltiges JSON ({fehler})") from fehler
+    return Brief.aus_dict(daten)
+
+
 def main(argv: list[str] | None = None) -> int:
     from bewerbung import fakten
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     argumente = list(sys.argv[1:] if argv is None else argv)
+    brief_json: Path | None = None
     if len(argumente) == 1:
         ordner = Path(argumente[0])
         brief_pfad, anzeige_pfad = ordner / "anschreiben.txt", ordner / "stelle.txt"
+        brief_json = ordner / "brief.json"
     elif len(argumente) == 2:
         brief_pfad, anzeige_pfad = Path(argumente[0]), Path(argumente[1])
     else:
@@ -226,18 +250,39 @@ def main(argv: list[str] | None = None) -> int:
     try:
         anzeige = anzeige_pfad.read_text(encoding="utf-8") if anzeige_pfad.exists() else ""
         text = brief_pfad.read_text(encoding="utf-8")
+        brief = _lade_brief(brief_json) if brief_json is not None else None
         profil_verzeichnis = profilverzeichnis_aus_umgebung()
         korpus = fakten.korpus(profil_verzeichnis)
         verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
         zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
-    except (ProfileError, OSError, UnicodeDecodeError) as fehler:
+    except (ProfileError, AnschreibenFehler, OSError, UnicodeDecodeError) as fehler:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return 2
     if not anzeige:
         print("Hinweis: keine stelle.txt — Begriffe aus der Anzeige gelten als unbelegt.")
-    befund = pruefe_entwurf(text, anzeige, korpus, verboten, zahl_kontexte=zahl_kontexte)
+    zu_lang = ""
+    if brief is None:
+        befund = pruefe_entwurf(text, anzeige, korpus, verboten, zahl_kontexte=zahl_kontexte)
+        woerter = befund.woerter
+    else:
+        # entwuerfe importiert dieses Modul auf Modulebene: erst hier, nicht oben.
+        from bewerbung.zentrale.entwuerfe import MAX_WOERTER, pflichtpruefung
+
+        pflicht = pflichtpruefung(
+            text,
+            brief,
+            anzeige,
+            korpus=korpus,
+            zahl_kontexte=zahl_kontexte,
+            verboten=verboten,
+        )
+        befund, woerter = pflicht.befund, pflicht.woerter
+        if woerter > MAX_WOERTER:
+            zu_lang = f"ZU LANG: {woerter} Woerter > {MAX_WOERTER} (ganzer Brief)"
     anders = dict(befund.folgewoerter)
-    print("Woerter:", befund.woerter)
+    print("Woerter:", woerter)
+    if zu_lang:
+        print(zu_lang)
     print()
     print(f"MUSS BELEGT SEIN ({len(befund.muss)}):")
     for claim in befund.muss:
@@ -252,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"SICHTEN ({len(befund.sichten)} gewoehnliche Hauptwoerter):")
     print("  " + ", ".join(claim.text for claim in befund.sichten))
-    return 0 if befund.ok else 1
+    return 0 if befund.ok and not zu_lang else 1
 
 
 if __name__ == "__main__":

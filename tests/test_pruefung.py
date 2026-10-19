@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from bot_hilfen import PROFIL_YAML
+from bot_hilfen import BRIEF, PROFIL_YAML
 from bewerbung import fakten, profil
 from bewerbung.pruefung import (
     anzeige_begriffe,
@@ -362,4 +363,145 @@ def test_main_meldet_profil_und_dateifehler_mit_exit_2(
     assert "FEHLER" in capsys.readouterr().err
 
     assert main([str(tmp_path / "gibt_es_nicht")]) == 2
+    assert "FEHLER" in capsys.readouterr().err
+
+
+# --- Vorpruefung liest brief.json (M4 Task 1) ---------------------------------
+
+# Gegen _profil_mit_zahlen belegt ("42 Agenten im Betrieb"), sonst ohne Zahlen.
+TEXT_GUT = "Ich bin Erika Muster und betreibe 42 Agenten mit Python."
+
+
+def _ordner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, text: str = TEXT_GUT) -> Path:
+    """Stellenordner mit anschreiben.txt und stelle.txt; das Profil kommt aus
+    BEWERBUNG_PROFILE (_profil_mit_zahlen)."""
+    verzeichnis = _profil_mit_zahlen(tmp_path / "profil")
+    monkeypatch.setenv("BEWERBUNG_PROFILE", str(verzeichnis / "master.yaml"))
+    ordner = tmp_path / "stelle"
+    ordner.mkdir()
+    (ordner / "anschreiben.txt").write_text(text, encoding="utf-8")
+    (ordner / "stelle.txt").write_text("Wir suchen Python.", encoding="utf-8")
+    return ordner
+
+
+def _brief(ordner: Path, **felder: object) -> Path:
+    """Schreibt ein gueltiges brief.json (Felder wie bot_hilfen.BRIEF, ueberschreibbar)."""
+    daten = {**BRIEF.als_dict(), **felder}
+    pfad = ordner / "brief.json"
+    pfad.write_text(json.dumps(daten, ensure_ascii=False), encoding="utf-8")
+    return pfad
+
+
+def test_ordner_mit_brief_json_prueft_zahl_im_betreff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    _brief(ordner, betreff="Bewerbung als Microsoft 365 Engineer")
+
+    assert main([str(ordner)]) == 1
+    ausgabe = capsys.readouterr().out
+    assert "MUSS BELEGT SEIN (1)" in ausgabe
+    assert "365" in ausgabe
+
+
+def test_ordner_mit_brief_json_und_sauberem_betreff_besteht(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    _brief(ordner, betreff="Bewerbung als Automation Engineer")
+
+    assert main([str(ordner)]) == 0
+    ausgabe = capsys.readouterr().out
+    assert "MUSS BELEGT SEIN (0)" in ausgabe
+    assert "VERBOTENE FORMULIERUNGEN (0)" in ausgabe
+
+
+def test_ordner_mit_brief_json_prueft_anrede_und_gruss_auf_zahlen(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    _brief(ordner, anrede="Hallo 77 Kollegen,", gruss="Beste Grüße von Platz 88 Team")
+
+    assert main([str(ordner)]) == 1
+    ausgabe = capsys.readouterr().out
+    assert "'77'" in ausgabe
+    assert "'88'" in ausgabe
+
+
+def test_ordner_mit_brief_json_findet_verbotenes_im_adressblock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    stil = tmp_path / "profil" / "stil"
+    stil.mkdir()
+    (stil / "verbotene_formulierungen.txt").write_text("Muster Holding\n", encoding="utf-8")
+    _brief(ordner, empfaenger=["Muster Holding GmbH", "Musterstraße 1", "80331 München"])
+
+    assert main([str(ordner)]) == 1
+    ausgabe = capsys.readouterr().out
+    assert "VERBOTENE FORMULIERUNGEN (1)" in ausgabe
+    assert "'Muster Holding'" in ausgabe
+
+
+def test_ordner_mit_brief_json_begrenzt_den_ganzen_brief_auf_450_woerter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch, text="Ich nutze Python. " + "Sachlich. " * 440)
+    _brief(ordner)
+
+    assert main([str(ordner)]) == 1
+    ausgabe = capsys.readouterr().out
+    assert "MUSS BELEGT SEIN (0)" in ausgabe
+    assert "ZU LANG" in ausgabe
+    assert "> 450" in ausgabe
+
+
+def test_ordner_ohne_brief_json_prueft_wie_bisher(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch, text="Ich nutze Python. " + "Sachlich. " * 440)
+
+    assert main([str(ordner)]) == 0
+    assert "MUSS BELEGT SEIN (0)" in capsys.readouterr().out
+
+
+def test_zwei_pfad_aufruf_ignoriert_ein_brief_json_im_ordner(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    _brief(ordner, betreff="Bewerbung als Microsoft 365 Engineer")
+
+    assert main([str(ordner / "anschreiben.txt"), str(ordner / "stelle.txt")]) == 0
+    assert "MUSS BELEGT SEIN (0)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "inhalt",
+    ["{", "[]", '{"empfaenger": []}', json.dumps({**BRIEF.als_dict(), "betreff": "a\nb"})],
+    ids=["kein_json", "keine_map", "pflichtfeld_leer", "zeilenumbruch"],
+)
+def test_kaputtes_brief_json_ist_bedienfehler(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    inhalt: str,
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    (ordner / "brief.json").write_text(inhalt, encoding="utf-8")
+
+    assert main([str(ordner)]) == 2
+    fehler = capsys.readouterr().err
+    assert fehler.startswith("FEHLER")
+    assert "brief.json" in fehler
+    assert "Traceback" not in fehler
+    assert len(fehler.strip().splitlines()) == 1
+
+
+def test_brief_json_in_falscher_kodierung_ist_bedienfehler(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordner = _ordner(tmp_path, monkeypatch)
+    (ordner / "brief.json").write_bytes('{"betreff": "Grüße"}'.encode("cp1252"))
+
+    assert main([str(ordner)]) == 2
     assert "FEHLER" in capsys.readouterr().err
