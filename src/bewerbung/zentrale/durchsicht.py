@@ -17,6 +17,14 @@ Sie traegt ein ZIP mit allem, was die Zentrale zur Bewerbung hat:
   Anschreiben.txt     der eingereichte Entwurf dieser Fassung als Text
   Steckbrief.txt      Eckdaten, Bewertung, Pruefhinweise, Datum
 
+Der Mailtext traegt die Kennung der Bewerbung (`Kennung: <application_id>`;
+Antworten der zweiten Person lassen sich darueber zuordnen) und ab Fassung 2
+den Block "Was ist neu gegenueber Fassung N-1" (aenderungen.was_ist_neu: die
+Briefangaben und die Saetze, die sich gegenueber der Vorfassung geaendert
+haben). Fehlt der Entwurf einer der beiden Fassungen oder scheitert der
+Vergleich, steht dort, dass er nicht verfuegbar ist; die Mail geht trotzdem raus.
+Die Dateien im ZIP bleiben dieselben fuenf.
+
 Keine Freigabe-Links, keine Tokens: Diese Bausteine bekommen nie
 ApprovalEnvelopes oder Tokens, nur Repository, Pfade und Zeiten. Freigeben
 kann weiterhin nur der Nutzer ueber seine eigene Freigabe-Mail.
@@ -58,7 +66,7 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 from bewerbung import anschreiben, render
-from bewerbung.zentrale import entwuerfe, zustellung
+from bewerbung.zentrale import aenderungen, entwuerfe, zustellung
 from bewerbung.zentrale.benachrichtigung import (
     Anhang,
     Benachrichtiger,
@@ -344,12 +352,34 @@ def _zip(dateien: dict[str, bytes], jetzt: datetime) -> bytes:
     return puffer.getvalue()
 
 
+def _was_neu(
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    entwurf: entwuerfe.Entwurf | None,
+) -> list[str] | None:
+    """Die Zeilen fuer "Was ist neu" oder None, wenn es nichts zu vergleichen
+    gibt: Fassung 1 hat keine Vorfassung; fehlt oder bricht einer der beiden
+    Entwuerfe, steht in der Mail "nicht verfuegbar" (siehe _mailtext)."""
+    if artifact_version < 2 or entwurf is None:
+        return None
+    try:
+        vorher = entwuerfe.entwurf_fuer_version(repository, application_id, artifact_version - 1)
+        if vorher is None:
+            return None
+        return aenderungen.was_ist_neu(vorher, entwurf)
+    except Exception:  # noqa: BLE001 - ein kaputter Vergleich haelt die Durchsicht nicht auf
+        return None
+
+
 def _mailtext(
     angaben: _Angaben,
     fassung: int,
     name: str,
     dateien: list[str],
     ohne_lebenslauf: str | None,
+    was_neu: list[str] | None,
+    application_id: str,
 ) -> tuple[str, str]:
     zeilen = [
         f"Zur Durchsicht: Bewerbung bei {angaben.firma} (Fassung {fassung})",
@@ -357,9 +387,20 @@ def _mailtext(
         f"Firma:    {angaben.firma}",
         f"Stelle:   {angaben.rolle}",
         f"Anzeige:  {angaben.link}",
+        # Antworten der zweiten Person werden ueber diese Zeile zugeordnet: Wortlaut
+        # und Schreibweise ("Kennung: " + application_id) nicht aendern.
+        f"Kennung: {zustellung._anzeigetext(application_id)}",
         "",
-        f"Im Anhang ({name}):",
     ]
+    if fassung >= 2:
+        zeilen.append(f"Was ist neu gegenüber Fassung {fassung - 1}:")
+        if was_neu is None:
+            zeilen.append(f"  (Vergleich mit Fassung {fassung - 1} nicht verfügbar)")
+        else:
+            # Wie jeder Wert im Rumpf: einzeilig, Adressen entschaerft.
+            zeilen.extend(f"  {zustellung._anzeigetext(zeile)}" for zeile in was_neu)
+        zeilen.append("")
+    zeilen.append(f"Im Anhang ({name}):")
     zeilen.extend(f"  - {datei}: {_DATEIEN[datei]}" for datei in dateien)
     if ohne_lebenslauf is not None:
         zeilen.append(f"  - {LEBENSLAUF_PDF} fehlt diesmal ({ohne_lebenslauf})")
@@ -452,7 +493,15 @@ def durchsicht_bauen(
     if len(paket) > MAX_ZIP_BYTES:
         raise DurchsichtFehler(ZU_GROSS)
     name = zip_name(angaben.firma, artifact_version)
-    betreff, text = _mailtext(angaben, artifact_version, name, namen, ohne_lebenslauf)
+    betreff, text = _mailtext(
+        angaben,
+        artifact_version,
+        name,
+        namen,
+        ohne_lebenslauf,
+        _was_neu(repository, application_id, artifact_version, entwurf),
+        application_id,
+    )
     return Durchsicht(betreff, text, Anhang(name, paket, untertyp="zip"), ohne_lebenslauf)
 
 

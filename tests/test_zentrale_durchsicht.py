@@ -27,6 +27,7 @@ from bot_hilfen import (
     BRIEF,
     KORPUS,
     TEXT_GUT,
+    TEXT_ZWEI,
     VERBOTEN,
     ZAHL_KONTEXTE,
     FakeSMTP,
@@ -39,9 +40,9 @@ from bot_hilfen import (
     werkstatt_attrappe,
 )
 from bewerbung import cli, render
-from bewerbung.anschreiben import klartext
+from bewerbung.anschreiben import Brief, klartext
 from bewerbung.control.runtime import ControlRuntime
-from bewerbung.zentrale import betrieb, durchsicht
+from bewerbung.zentrale import aenderungen, betrieb, durchsicht
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.benachrichtigung import (
     BETREFF_MAXLAENGE,
@@ -50,7 +51,7 @@ from bewerbung.zentrale.benachrichtigung import (
 )
 from bewerbung.zentrale.betrieb import Betriebsumgebung, baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
-from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_einreichen, entwurf_sha256
 from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -493,6 +494,196 @@ def test_neuere_fassung_beendet_die_wiederholung_der_alten(tmp_path: Path, monke
     ]
     assert _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=5)).durchsicht == 0
     assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+
+
+# --- Was ist neu und Kennung (M4 Teil 1, Task 3) ---------------------------------------
+
+
+def _ueberarbeiten_gewaehlt(
+    aufbau: Aufbau, text: str = TEXT_ZWEI, brief: Brief = BRIEF
+) -> None:
+    """Fassung 1 ist zugestellt und durchgesehen; der Nutzer hat "Ueberarbeiten"
+    gewaehlt, der Entwurf fuer Fassung 2 (`text`, `brief`) liegt bereit. Der
+    naechste Tick baut Fassung 2 (`_fassung_zwei_bauen`)."""
+    assert _ticken(aufbau).durchsicht == 1
+    (freigabe,) = _mails_an(aufbau.smtp, EIGENE)
+    entscheidungen = {
+        art: (approval_id, token)
+        for art, approval_id, token in _ENTSCHEIDUNG.findall(_text(freigabe))
+    }
+    bewerbung = aufbau.repository.get_application(aufbau.application_id)
+    assert bewerbung is not None
+    aufbau.repository.append_event(
+        aufbau.application_id,
+        bewerbung.run_id,
+        EINGEREICHT,
+        "test",
+        {
+            "basis_version": bewerbung.artifact_version,
+            "entwurf_sha256": entwurf_sha256(text, brief),
+            "anschreiben": text,
+            "brief": brief.als_dict(),
+        },
+    )
+    _verbrauchen(aufbau.repository, *entscheidungen["Überarbeiten"], "revise")
+
+
+def _fassung_zwei_bauen(aufbau: Aufbau) -> str:
+    """Der Tick, der Fassung 2 baut und zustellt; gibt den Text der zweiten
+    Durchsicht-Mail an die Pruefadresse zurueck."""
+    bericht = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=1))
+    assert (bericht.zugestellt, bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (1, 1, 0)
+    erste, zweite = _mails_an(aufbau.smtp, PRUEFER)
+    assert _zip(erste)[0] == "Bewerbung_Beispiel-GmbH_Fassung1.zip"
+    assert _zip(zweite)[0] == "Bewerbung_Beispiel-GmbH_Fassung2.zip"
+    # Die ZIP-Mitglieder bleiben dieselben fuenf Dateien.
+    assert tuple(_zip(zweite)[1]) == DATEIEN
+    return _text(zweite)
+
+
+def test_durchsicht_fassung_zwei_sagt_was_neu_ist_und_traegt_die_kennung(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau)
+
+    text = _fassung_zwei_bauen(aufbau)
+
+    assert "Was ist neu gegenüber Fassung 1:" in text
+    assert "– gestrichen: Ich freue mich auf ein Gespräch." in text
+    assert "+ neu: Ich freue mich auf ein Kennenlernen." in text
+    # Unveraendertes (der erste Satz, der Zitatblock) steht nicht im Block.
+    assert "Mit Python habe ich" not in text
+    assert "Augenmaß" not in text
+    assert f"Kennung: {aufbau.application_id}" in text
+    # Reihenfolge: Kopfzeilen, Kennung, Was ist neu, Anhang.
+    assert (
+        text.index("Anzeige:")
+        < text.index("Kennung:")
+        < text.index("Was ist neu")
+        < text.index("Im Anhang")
+    )
+
+
+def test_kennung_ist_eine_eigene_zeile_im_format_fuer_die_antwortzuordnung(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Task 6 liest `Kennung: <application_id>` aus zitierten Antworten
+    ("> Kennung: ..."); die Zeile muss darum genau so aussehen."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau)
+
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+
+    assert re.findall(r"^Kennung: (\S+)$", _text(mail), re.M) == [aufbau.application_id]
+
+
+def test_durchsicht_fassung_eins_hat_die_kennung_aber_keinen_vergleich(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+
+    _ticken(aufbau)
+
+    (mail,) = _mails_an(aufbau.smtp, PRUEFER)
+    text = _text(mail)
+    assert f"Kennung: {aufbau.application_id}" in text
+    assert "Was ist neu" not in text
+    assert "vergleich" not in text.lower()
+    assert tuple(_zip(mail)[1]) == DATEIEN
+
+
+def test_gleicher_text_in_fassung_zwei_meldet_keinen_unterschied(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau, TEXT_GUT)
+
+    text = _fassung_zwei_bauen(aufbau)
+
+    assert "Was ist neu gegenüber Fassung 1:" in text
+    assert "Kein Unterschied zum Text der Vorfassung." in text
+    assert "gestrichen" not in text
+
+
+def test_geaenderte_briefangaben_stehen_als_zeilen_im_block(tmp_path: Path, monkeypatch) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau, TEXT_GUT, replace(BRIEF, betreff="Neuer Betreff"))
+
+    text = _fassung_zwei_bauen(aufbau)
+
+    assert f"Betreff: „{BRIEF.betreff}“ → „Neuer Betreff“" in text
+    assert "gestrichen" not in text
+
+
+def test_fehlt_der_entwurf_der_vorfassung_steht_das_in_der_mail(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau)
+    # Der Entwurf der Fassung 1 (basis_version 0) wird unlesbar: sein Hash passt nicht mehr.
+    aufbau.repository.connection.execute(
+        "UPDATE events SET payload_json = json_set(payload_json, '$.anschreiben', 'anders') "
+        "WHERE event_type = 'entwurf.eingereicht' "
+        "AND json_extract(payload_json, '$.basis_version') = 0"
+    )
+    aufbau.repository.connection.commit()
+
+    text = _fassung_zwei_bauen(aufbau)
+
+    assert "Was ist neu gegenüber Fassung 1:" in text
+    assert "(Vergleich mit Fassung 1 nicht verfügbar)" in text
+    assert "gestrichen" not in text and "+ neu" not in text
+    assert f"Kennung: {aufbau.application_id}" in text
+
+
+def test_ein_kaputter_vergleich_haelt_die_durchsicht_nicht_auf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau)
+
+    def kaputt(*_args: object, **_kwargs: object) -> list[str]:
+        raise RuntimeError("Vergleich kaputt")
+
+    monkeypatch.setattr(aenderungen, "was_ist_neu", kaputt)
+
+    text = _fassung_zwei_bauen(aufbau)
+
+    assert "(Vergleich mit Fassung 1 nicht verfügbar)" in text
+    assert "kaputt" not in text
+
+
+def test_adressen_im_vergleich_sind_wie_im_rest_der_mail_entschaerft(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Die Mail-Rumpf-Werte laufen durch zustellung._anzeigetext: ein Satz mit
+    Link wird dort nicht anklickbar. Im ZIP (Anschreiben.txt) bleibt er stehen."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau, TEXT_GUT + " Mehr unter https://beispiel.example/portfolio.")
+
+    text = _fassung_zwei_bauen(aufbau)
+
+    assert "+ neu: Mehr unter hxxps[:]//beispiel.example/portfolio." in text
+    assert "https://beispiel.example" not in text
+    _erste, zweite = _mails_an(aufbau.smtp, PRUEFER)
+    assert "https://beispiel.example/portfolio" in _zip(zweite)[1]["Anschreiben.txt"].decode()
+
+
+def test_ein_freigabe_link_im_neuen_satz_sperrt_die_durchsicht_weiterhin(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ueberarbeiten_gewaehlt(aufbau, TEXT_GUT + " Siehe /freigabe/abc?t=geheim")
+
+    bericht = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=1))
+
+    assert (bericht.durchsicht, bericht.durchsicht_fehlgeschlagen) == (0, 1)
+    assert len(_mails_an(aufbau.smtp, PRUEFER)) == 1
+    assert _durchsicht_ereignisse(aufbau.repository, aufbau.application_id)[-1] == (
+        "durchsicht.fehlgeschlagen",
+        {"artifact_version": 2, "grund": "inhalt_gesperrt"},
+    )
 
 
 # --- Groesse ---------------------------------------------------------------------------
