@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import sqlite3
 from dataclasses import dataclass
 from typing import Literal
 
@@ -116,6 +117,30 @@ def approval_binding_by_id(
     )
 
 
+def _lebendig_und_aktuell_sql() -> str:
+    """Bedingungen fuer eine lebendige Freigabe der aktuellen Fassung: weder
+    verbraucht noch widerrufen, Lauf und Fassung der Bewerbung, Wartezustand der
+    Stufe, aktuelle Bindung. Gemeinsam fuer `approval_token_matches` und
+    `ueberarbeitung_ausloesen`; erwartet `approvals JOIN applications` und als
+    Parameter die Wartezustaende von documents und send (`_LEBENDIG_PARAMETER`)."""
+    return f"""
+          approvals.consumed_at IS NULL
+          AND approvals.revoked_at IS NULL
+          AND applications.run_id = approvals.run_id
+          AND applications.artifact_version = approvals.artifact_version
+          AND applications.status = CASE approvals.stage WHEN 'documents' THEN ? ELSE ? END
+          AND {current_binding_exists_sql(
+              'approvals.application_id',
+              'approvals.run_id',
+              'approvals.artifact_version',
+              'approvals.binding_sha256',
+          )}
+    """
+
+
+_LEBENDIG_PARAMETER = (_REQUIRED_STATUS["documents"], _REQUIRED_STATUS["send"])
+
+
 def approval_token_matches(
     repository: ZentraleRepository, approval_id: str, token: str
 ) -> bool:
@@ -129,19 +154,9 @@ def approval_token_matches(
         FROM approvals
         JOIN applications ON applications.application_id = approvals.application_id
         WHERE approvals.approval_id = ?
-          AND approvals.consumed_at IS NULL
-          AND approvals.revoked_at IS NULL
-          AND applications.run_id = approvals.run_id
-          AND applications.artifact_version = approvals.artifact_version
-          AND applications.status = CASE approvals.stage WHEN 'documents' THEN ? ELSE ? END
-          AND {current_binding_exists_sql(
-              'approvals.application_id',
-              'approvals.run_id',
-              'approvals.artifact_version',
-              'approvals.binding_sha256',
-          )}
+          AND {_lebendig_und_aktuell_sql()}
         """,
-        (approval_id, _REQUIRED_STATUS["documents"], _REQUIRED_STATUS["send"]),
+        (approval_id, *_LEBENDIG_PARAMETER),
     ).fetchone()
     return row is not None and secrets.compare_digest(
         row["token_sha256"], _token_digest(token)
@@ -179,8 +194,7 @@ def consume_approval(
             raise ApprovalError("Approval token does not match")
         if decision != binding.decision:
             raise ApprovalError("Approval decision does not match")
-        command_type = _COMMAND_TYPES[binding.stage].get(decision)
-        if command_type is None:
+        if _COMMAND_TYPES[binding.stage].get(decision) is None:
             raise ApprovalError("Approval decision is not allowed for this stage")
         application = repository.get_application(binding.application_id)
         if (
@@ -191,76 +205,153 @@ def consume_approval(
             raise ApprovalError("Current application binding does not match approval")
         if application.status is not _REQUIRED_STATUS[binding.stage]:
             raise ApprovalError("Application status does not allow this approval stage")
+        return _verbrauchen(repository, row, decision, "user")
 
-        consumed_at = _utc_now()
-        cursor = repository.connection.execute(
+
+def ueberarbeitung_ausloesen(
+    repository: ZentraleRepository, application_id: str, *, actor: str = "operator"
+) -> CommandRecord:
+    """"Ueberarbeiten" durch den Betreiber, ohne Token: verbraucht die lebendige
+    documents/revise-Freigabe der aktuellen Fassung wie der Link-Weg, widerruft
+    Freigeben und Ablehnen derselben Fassung (Grund `ueberarbeitung`) und reiht
+    `documents.revise` ein — in einer Transaktion. Die Runtime verlangt genau
+    diese verbrauchte Freigabe samt `approval.consumed`; daran fuehrt kein Weg
+    vorbei. Der Entwurf der naechsten Fassung muss vorliegen (`NeuerEntwurfFehlt`)."""
+    from bewerbung.control.approvals import revoke_live_approval
+
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Ueberarbeiten braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        row = verbindung.execute(
             f"""
-            UPDATE approvals SET decision = ?, consumed_at = ?
-            WHERE approval_id = ?
-              AND consumed_at IS NULL
-              AND revoked_at IS NULL
-              AND approved_decision = ?
-              AND EXISTS (
-                  SELECT 1 FROM applications
-                  WHERE application_id = ?
-                    AND run_id = ?
-                    AND artifact_version = ?
-                    AND status = ?
-              )
-              AND {current_binding_exists_sql(
-                  'approvals.application_id',
-                  'approvals.run_id',
-                  'approvals.artifact_version',
-                  'approvals.binding_sha256',
-              )}
+            SELECT approvals.*
+            FROM approvals
+            JOIN applications ON applications.application_id = approvals.application_id
+            WHERE approvals.application_id = ?
+              AND approvals.stage = 'documents'
+              AND approvals.approved_decision = 'revise'
+              AND {_lebendig_und_aktuell_sql()}
             """,
-            (
-                decision,
-                consumed_at,
-                approval_id,
-                decision,
-                binding.application_id,
-                binding.run_id,
-                binding.artifact_version,
-                _REQUIRED_STATUS[binding.stage],
-            ),
-        )
-        if cursor.rowcount != 1:
-            raise ApprovalError("Approval is no longer consumable")
-        if decision == "revise":
-            # In derselben Schreibtransaktion wie der Verbrauch: Fehlt der
-            # Entwurf, rollt `with` die Freigabe zurueck. Hier statt in einer
-            # Route, damit JSON-Route, Link-Route und jeder kuenftige Weg sie teilen.
-            from bewerbung.zentrale.entwuerfe import neuer_entwurf_liegt_vor
-
-            if not neuer_entwurf_liegt_vor(repository, binding.application_id):
-                raise NeuerEntwurfFehlt("Revision requires a new draft for the next version")
-        command = repository._enqueue_command(
-            binding.application_id,
-            binding.run_id,
-            command_type,
-            {
-                "approval_id": approval_id,
-                "decision": decision,
-                "artifact_version": binding.artifact_version,
-                "binding_sha256": binding.binding_sha256,
-            },
-            "user",
-        )
-        repository._insert_event(
-            binding.application_id,
-            binding.run_id,
-            "approval.consumed",
-            "user",
-            {
-                "approval_id": approval_id,
-                "decision": decision,
-                "command_id": command.command_id,
-                "command_type": command.command_type,
-            },
-            consumed_at,
-        )
+            (application_id, *_LEBENDIG_PARAMETER),
+        ).fetchone()
+        if row is None:
+            raise ApprovalError("Keine offene Überarbeiten-Freigabe für die aktuelle Fassung")
+        command = _verbrauchen(repository, row, "revise", actor)
+        geschwister = verbindung.execute(
+            """
+            SELECT approval_id FROM approvals
+            WHERE application_id = ? AND run_id = ? AND stage = 'documents'
+              AND artifact_version = ? AND approved_decision IN ('approve', 'reject')
+              AND consumed_at IS NULL AND revoked_at IS NULL
+            ORDER BY created_at, approval_id
+            """,
+            (row["application_id"], row["run_id"], row["artifact_version"]),
+        ).fetchall()
+        widerrufen_um = _utc_now()
+        for geschwister_zeile in geschwister:
+            revoke_live_approval(
+                repository,
+                geschwister_zeile["approval_id"],
+                run_id=row["run_id"],
+                reason="ueberarbeitung",
+                revoked_at=widerrufen_um,
+            )
+        verbindung.commit()
         return command
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
+def _verbrauchen(
+    repository: ZentraleRepository,
+    row: sqlite3.Row,
+    decision: ApprovalDecision,
+    actor: str,
+) -> CommandRecord:
+    """Gemeinsamer Verbrauchskern von `consume_approval` (Link- und JSON-Weg,
+    Akteur `user`) und `ueberarbeitung_ausloesen` (Betreiber): bewachtes UPDATE
+    gegen Lauf, Fassung, Zustand und aktuelle Bindung, bei "revise" die
+    Entwurfspruefung, dann Kommando und `approval.consumed`.
+
+    `row` ist die vollstaendige approvals-Zeile. Transaktionsfrei: Der Aufrufer
+    haelt die Schreibtransaktion und rollt bei jeder Ausnahme alles zurueck."""
+    stage: ApprovalStage = row["stage"]
+    command_type = _COMMAND_TYPES.get(stage, {}).get(decision)
+    if command_type is None:
+        raise ApprovalError("Approval decision is not allowed for this stage")
+    approval_id = row["approval_id"]
+    consumed_at = _utc_now()
+    cursor = repository.connection.execute(
+        f"""
+        UPDATE approvals SET decision = ?, consumed_at = ?
+        WHERE approval_id = ?
+          AND consumed_at IS NULL
+          AND revoked_at IS NULL
+          AND approved_decision = ?
+          AND EXISTS (
+              SELECT 1 FROM applications
+              WHERE application_id = ?
+                AND run_id = ?
+                AND artifact_version = ?
+                AND status = ?
+          )
+          AND {current_binding_exists_sql(
+              'approvals.application_id',
+              'approvals.run_id',
+              'approvals.artifact_version',
+              'approvals.binding_sha256',
+          )}
+        """,
+        (
+            decision,
+            consumed_at,
+            approval_id,
+            decision,
+            row["application_id"],
+            row["run_id"],
+            row["artifact_version"],
+            _REQUIRED_STATUS[stage],
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise ApprovalError("Approval is no longer consumable")
+    if decision == "revise":
+        # In derselben Schreibtransaktion wie der Verbrauch: Fehlt der Entwurf,
+        # rollt der Aufrufer die Freigabe zurueck. Hier statt in einer Route,
+        # damit JSON-Route, Link-Route, Betreiber und jeder kuenftige Weg sie teilen.
+        from bewerbung.zentrale.entwuerfe import neuer_entwurf_liegt_vor
+
+        if not neuer_entwurf_liegt_vor(repository, row["application_id"]):
+            raise NeuerEntwurfFehlt("Revision requires a new draft for the next version")
+    command = repository._enqueue_command(
+        row["application_id"],
+        row["run_id"],
+        command_type,
+        {
+            "approval_id": approval_id,
+            "decision": decision,
+            "artifact_version": row["artifact_version"],
+            "binding_sha256": row["binding_sha256"],
+        },
+        actor,
+    )
+    repository._insert_event(
+        row["application_id"],
+        row["run_id"],
+        "approval.consumed",
+        actor,
+        {
+            "approval_id": approval_id,
+            "decision": decision,
+            "command_id": command.command_id,
+            "command_type": command.command_type,
+        },
+        consumed_at,
+    )
+    return command
 
 
 def _token_digest(token: str) -> str:

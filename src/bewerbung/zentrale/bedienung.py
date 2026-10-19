@@ -14,15 +14,26 @@ Die eigentliche Neueinreichung durch den Agenten ist Meilenstein 4.
 Beide Eingriffe laufen ueber `ZentraleRepository.transition_status` und
 hinterlassen ein `status.changed`-Ereignis mit Akteur `operator`. Der Grund
 steht im Ereignis; Tokens, Entwuerfe oder Briefinhalte nie.
+
+Ueberarbeiten (CLI `bewerbung entwurf-ueberarbeiten`, M4 Teil 1): Wartet eine
+Bewerbung auf die Unterlagenfreigabe, braucht eine neue Fassung weder
+Archivieren noch Reaktivieren. Der Entwurf geht durch die Pflichtpruefung, dann
+verbraucht der Betreiber die lebendige Ueberarbeiten-Freigabe ohne Token
+(`freigaben.ueberarbeitung_ausloesen`); der naechste Tick baut die Fassung.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
+from bewerbung.anschreiben import Brief
 from bewerbung.control.approvals import revoke_live_approval
 from bewerbung.zentrale.aufnahme import sperrfrist_laeuft
 from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, _utc_now
+from bewerbung.zentrale.entwuerfe import EntwurfQuittung, entwurf_einreichen
+from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus
 
 AKTEUR = "operator"
@@ -39,6 +50,18 @@ _VERSENDET = frozenset({ApplicationStatus.VERSENDET.value, ApplicationStatus.VER
 
 class BedienungsFehler(ValueError):
     """Der Eingriff ist in diesem Zustand nicht erlaubt (deutsche Meldung)."""
+
+
+@dataclass(frozen=True)
+class Ueberarbeitung:
+    """Ergebnis von `ueberarbeiten`: angenommen und `grund` wie in der Quittung
+    der Pflichtpruefung; `command_id` ist das eingereihte `documents.revise`,
+    None bei einem abgewiesenen Entwurf."""
+
+    angenommen: bool
+    grund: str
+    quittung: EntwurfQuittung
+    command_id: str | None
 
 
 def archivieren(
@@ -132,6 +155,63 @@ def reaktivieren(
     except BaseException:
         verbindung.rollback()
         raise
+
+
+def ueberarbeiten(
+    repository: ZentraleRepository,
+    application_id: str,
+    anschreiben: str,
+    brief: Brief,
+    *,
+    korpus: set[str],
+    zahl_kontexte: set[tuple[str, str]],
+    verboten: Iterable[str],
+) -> Ueberarbeitung:
+    """Neue Fassung einer Bewerbung, die auf die Unterlagenfreigabe wartet:
+    Entwurf einreichen (Pflichtpruefung wie `entwurf-einreichen`) und bei
+    Annahme die Ueberarbeiten-Freigabe als Betreiber verbrauchen.
+
+    Ein abgewiesener Entwurf aendert nichts ausser dem Ablehnungszaehler. Findet
+    sich nach der Annahme keine lebendige Ueberarbeiten-Freigabe mehr (etwa ein
+    zweiter Aufruf vor dem Tick), wirft `ueberarbeitung_ausloesen` ApprovalError
+    und reiht kein zweites Kommando ein; der Entwurf bleibt dann gespeichert."""
+    bewerbung = repository.get_application(application_id)
+    if bewerbung is None:
+        raise KeyError(application_id)
+    if bewerbung.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
+        raise BedienungsFehler(
+            f"Bewerbung ist im Zustand '{bewerbung.status.value}'; überarbeiten lässt "
+            "sich nur eine Bewerbung, die auf die Unterlagenfreigabe wartet. "
+            + _ausweg(bewerbung.status)
+        )
+    quittung = entwurf_einreichen(
+        repository,
+        application_id,
+        anschreiben,
+        brief,
+        korpus=korpus,
+        zahl_kontexte=zahl_kontexte,
+        verboten=verboten,
+        actor=AKTEUR,
+    )
+    if not quittung.angenommen:
+        return Ueberarbeitung(False, quittung.grund, quittung, None)
+    kommando = ueberarbeitung_ausloesen(repository, application_id, actor=AKTEUR)
+    return Ueberarbeitung(True, quittung.grund, quittung, kommando.command_id)
+
+
+def _ausweg(status: ApplicationStatus) -> str:
+    if status is ApplicationStatus.NEU:
+        return "In 'neu' genügt entwurf-einreichen."
+    if status is ApplicationStatus.ARCHIVIERT:
+        return (
+            "Eine archivierte erst mit bewerbung-reaktivieren zurückholen, "
+            "dann entwurf-einreichen."
+        )
+    return (
+        "Sonst führt der Weg über bewerbung-archivieren und bewerbung-reaktivieren "
+        "zu entwurf-einreichen."
+    )
 
 
 def _jemals_versendet(repository: ZentraleRepository, application_id: str) -> bool:

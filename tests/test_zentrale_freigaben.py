@@ -10,6 +10,7 @@ from bewerbung.zentrale.freigaben import (
     ApprovalBinding,
     ApprovalError,
     NeuerEntwurfFehlt,
+    approval_token_matches,
     consume_approval,
     issue_approval,
 )
@@ -477,3 +478,150 @@ def test_legacy_issuance_cannot_return_a_second_plaintext_token(tmp_path: Path) 
     assert repository.connection.execute(
         "SELECT approval_id FROM approvals"
     ).fetchone()["approval_id"] == approval_id
+
+
+# --- Ueberarbeiten durch den Betreiber (M4 Teil 1, Task 4) ---------------------------
+
+
+def _drei_freigaben(repository: ZentraleRepository) -> dict[str, tuple[str, str]]:
+    """Freigeben, Ueberarbeiten und Ablehnen fuer Fassung 0, wie die Runtime sie
+    nach dem Rendern ausstellt."""
+    return {
+        decision: issue_approval(
+            repository,
+            ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256", decision),
+        )
+        for decision in ("approve", "revise", "reject")
+    }
+
+
+def test_ueberarbeitung_ausloesen_verbraucht_wie_consume_approval(tmp_path: Path) -> None:
+    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+
+    repository = ready_repository(tmp_path)
+    freigaben = _drei_freigaben(repository)
+    entwurf_ablegen(repository, "app-1")
+    revise_id = freigaben["revise"][0]
+
+    command = ueberarbeitung_ausloesen(repository, "app-1")
+
+    assert command.command_type == "documents.revise"
+    assert (command.application_id, command.run_id) == ("app-1", "run-1")
+    assert command.payload == {
+        "approval_id": revise_id,
+        "artifact_version": 0,
+        "binding_sha256": "documents-sha256",
+        "decision": "revise",
+    }
+    assert repository.list_pending_commands() == [command]
+    zeilen = {
+        zeile["approval_id"]: zeile
+        for zeile in repository.connection.execute(
+            "SELECT approval_id, decision, consumed_at, revoked_at, revocation_reason "
+            "FROM approvals"
+        )
+    }
+    assert zeilen[revise_id]["decision"] == "revise"
+    assert zeilen[revise_id]["consumed_at"] is not None
+    assert zeilen[revise_id]["revoked_at"] is None
+    for decision in ("approve", "reject"):
+        zeile = zeilen[freigaben[decision][0]]
+        assert zeile["consumed_at"] is None and zeile["revoked_at"] is not None
+        assert zeile["revocation_reason"] == "ueberarbeitung"
+        assert not approval_token_matches(repository, *freigaben[decision])
+    events = repository.list_events("app-1")
+    (consumed,) = [e for e in events if e.event_type == "approval.consumed"]
+    assert consumed.actor == "operator"
+    assert consumed.payload == {
+        "approval_id": revise_id,
+        "command_id": command.command_id,
+        "command_type": "documents.revise",
+        "decision": "revise",
+    }
+    (queued,) = [e for e in events if e.event_type == "command.queued"]
+    assert queued.actor == "operator"
+    assert [e.payload["reason"] for e in events if e.event_type == "approval.revoked"] == [
+        "ueberarbeitung",
+        "ueberarbeitung",
+    ]
+    assert repository.connection.in_transaction is False
+
+
+def test_ueberarbeitung_ohne_neuen_entwurf_aendert_nichts(tmp_path: Path) -> None:
+    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+
+    repository = ready_repository(tmp_path)
+    freigaben = _drei_freigaben(repository)
+    events_before = repository.list_events("app-1")
+
+    with pytest.raises(NeuerEntwurfFehlt):
+        ueberarbeitung_ausloesen(repository, "app-1")
+
+    for approval_id, token in freigaben.values():
+        assert_approval_is_unchanged(repository, approval_id)
+        assert approval_token_matches(repository, approval_id, token)
+    assert repository.list_events("app-1") == events_before
+    assert repository.connection.in_transaction is False
+
+
+@pytest.mark.parametrize("fall", ["nur_freigeben", "bindung_geaendert", "verbraucht", "unbekannt"])
+def test_ueberarbeitung_braucht_eine_lebendige_revise_freigabe(
+    tmp_path: Path, fall: str
+) -> None:
+    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+
+    repository = ready_repository(tmp_path)
+    entwurf_ablegen(repository, "app-1")
+    if fall == "nur_freigeben":
+        freigaben = {
+            "approve": issue_approval(
+                repository,
+                ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256", "approve"),
+            )
+        }
+    else:
+        freigaben = _drei_freigaben(repository)
+    if fall == "bindung_geaendert":
+        persist_current_binding(repository, "replacement-sha256")
+    offen = []
+    if fall == "verbraucht":
+        revise_id, revise_token = freigaben.pop("revise")
+        offen = [
+            consume_approval(
+                repository,
+                revise_id,
+                revise_token,
+                ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256", "revise"),
+                "revise",
+            )
+        ]
+    events_before = repository.list_events("app-1")
+
+    with pytest.raises(
+        ApprovalError, match="^Keine offene Überarbeiten-Freigabe für die aktuelle Fassung$"
+    ):
+        ueberarbeitung_ausloesen(repository, "app-2" if fall == "unbekannt" else "app-1")
+
+    assert repository.list_events("app-1") == events_before
+    assert repository.list_pending_commands() == offen
+    for approval_id, _token in freigaben.values():
+        row = repository.connection.execute(
+            "SELECT decision, consumed_at, revoked_at FROM approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        assert tuple(row) == (None, None, None)
+    assert repository.connection.in_transaction is False
+
+
+def test_consume_approval_bleibt_beim_akteur_user(tmp_path: Path) -> None:
+    """Der gemeinsame Verbrauchskern aendert den Link-Weg nicht: Akteur `user`."""
+    repository = ready_repository(tmp_path)
+    entwurf_ablegen(repository, "app-1")
+    binding = ApprovalBinding("app-1", "run-1", "documents", 0, "documents-sha256", "revise")
+    approval_id, token = issue_approval(repository, binding)
+
+    consume_approval(repository, approval_id, token, binding, "revise")
+
+    events = repository.list_events("app-1")
+    assert [e.actor for e in events if e.event_type == "approval.consumed"] == ["user"]
+    assert [e.actor for e in events if e.event_type == "command.queued"] == ["user"]

@@ -344,23 +344,21 @@ def _endliche_schwelle(text: str) -> float:
     return wert
 
 
-def cmd_entwurf_einreichen(args) -> int:
+def _entwurf_eingaben(args):
+    """Anschreiben, Brief und Profilwerte fuer entwurf-einreichen und
+    entwurf-ueberarbeiten: (text, brief, korpus, zahl_kontexte, verboten), oder
+    None nach einer FEHLER-Zeile auf stderr."""
     import json as _json
 
     from . import fakten
     from .anschreiben import AnschreibenFehler, Brief
     from .pruefung import profilverzeichnis_aus_umgebung
-    from .zentrale.datenbank import ControlPreconditionError, ZentraleRepository
-    from .zentrale.entwuerfe import entwurf_einreichen
 
     profil_verzeichnis = (
         Path(args.profil_verzeichnis)
         if args.profil_verzeichnis
         else profilverzeichnis_aus_umgebung()
     )
-    # Eingaben zuerst: ein unbrauchbares brief.json oder Profil ist ein Fehler des
-    # Aufrufers. Es legt keine Datenbank an und zaehlt nicht als abgelehnter Entwurf
-    # (die Zentrale zaehlt Ablehnungen je Fassung, drei loesen die Frage an den Nutzer aus).
     try:
         # utf-8-sig wie anschreiben.main: Ein BOM (Notepad) ist kein Text. Im
         # Brieftext waere U+FEFF ein unzulaessiges Zeichen und zaehlte als Ablehnung;
@@ -380,7 +378,37 @@ def cmd_entwurf_einreichen(args) -> int:
         verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
     except (OSError, ValueError, AnschreibenFehler, profil.ProfileError) as fehler:
         print(f"FEHLER  {fehler}", file=sys.stderr)
+        return None
+    return text, brief, korpus, zahl_kontexte, verboten
+
+
+def _bitte_sichten(quittung) -> None:
+    if quittung.befund is not None and quittung.befund.sichten:
+        print("Bitte sichten: " + ", ".join(c.text for c in quittung.befund.sichten))
+
+
+def _entwurf_abgewiesen(quittung) -> None:
+    print(f"Entwurf abgewiesen ({quittung.grund}):", file=sys.stderr)
+    # Die Meldungen tragen alle Gruende (Zeichen, Briefdaten, Laenge und die Zeilen
+    # des Befunds) - auch dort, wo der Befund fehlt oder ok ist. Darum nicht
+    # `befund.zeilen()`: Das fehlte bei Zeichen- und Laengenablehnungen.
+    for zeile in quittung.meldungen:
+        print(f"  - {zeile}", file=sys.stderr)
+    if quittung.grund == "frage_an_nutzer":
+        print("  Dreimal nicht bestanden — jetzt entscheidet der Nutzer.", file=sys.stderr)
+
+
+def cmd_entwurf_einreichen(args) -> int:
+    from .zentrale.datenbank import ControlPreconditionError, ZentraleRepository
+    from .zentrale.entwuerfe import entwurf_einreichen
+
+    # Eingaben zuerst: ein unbrauchbares brief.json oder Profil ist ein Fehler des
+    # Aufrufers. Es legt keine Datenbank an und zaehlt nicht als abgelehnter Entwurf
+    # (die Zentrale zaehlt Ablehnungen je Fassung, drei loesen die Frage an den Nutzer aus).
+    eingaben = _entwurf_eingaben(args)
+    if eingaben is None:
         return 1
+    text, brief, korpus, zahl_kontexte, verboten = eingaben
     repository = ZentraleRepository.open(Path(args.database))
     try:
         # Kein `except TypeError`: Ein Programmierfehler (etwa ein fehlendes
@@ -414,17 +442,67 @@ def cmd_entwurf_einreichen(args) -> int:
             else "liegt für 'Überarbeiten' bereit"
         )
         print(f"Entwurf angenommen ({quittung.entwurf_sha256[:19]}…); {weiter}.")
-        if quittung.befund is not None and quittung.befund.sichten:
-            print("Bitte sichten: " + ", ".join(c.text for c in quittung.befund.sichten))
+        _bitte_sichten(quittung)
         return 0
-    print(f"Entwurf abgewiesen ({quittung.grund}):", file=sys.stderr)
-    # Die Meldungen tragen alle Gruende (Zeichen, Briefdaten, Laenge und die Zeilen
-    # des Befunds) - auch dort, wo der Befund fehlt oder ok ist. Darum nicht
-    # `befund.zeilen()`: Das fehlte bei Zeichen- und Laengenablehnungen.
-    for zeile in quittung.meldungen:
-        print(f"  - {zeile}", file=sys.stderr)
-    if quittung.grund == "frage_an_nutzer":
-        print("  Dreimal nicht bestanden — jetzt entscheidet der Nutzer.", file=sys.stderr)
+    _entwurf_abgewiesen(quittung)
+    return 1
+
+
+def cmd_entwurf_ueberarbeiten(args) -> int:
+    """Exit 0: angenommen, die naechste Fassung wird gebaut. 1: Pflichtpruefung
+    nicht bestanden. 2: Bedienfehler (Datenbank, Bewerbung, Zustand, Eingaben,
+    keine offene Ueberarbeiten-Freigabe)."""
+    from .zentrale.bedienung import ueberarbeiten
+    from .zentrale.datenbank import ControlPreconditionError, ZentraleRepository
+    from .zentrale.freigaben import ApprovalError
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    eingaben = _entwurf_eingaben(args)
+    if eingaben is None:
+        return 2
+    text, brief, korpus, zahl_kontexte, verboten = eingaben
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        bewerbung = repository.get_application(args.application_id)
+        if bewerbung is None:
+            print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+            return 2
+        ergebnis = ueberarbeiten(
+            repository,
+            args.application_id,
+            text,
+            brief,
+            korpus=korpus,
+            zahl_kontexte=zahl_kontexte,
+            verboten=verboten,
+        )
+    except ApprovalError as fehler:
+        # Nur nach einem angenommenen Entwurf erreichbar (ueberarbeitung_ausloesen).
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        print(
+            "  Der Entwurf ist angenommen und gespeichert, eine neue Fassung "
+            "wurde aber nicht ausgelöst.",
+            file=sys.stderr,
+        )
+        return 2
+    except (ControlPreconditionError, ValueError) as fehler:
+        # BedienungsFehler (Zustand) und die Annahme (leer, zu lang, Zustand
+        # gewechselt): feste deutsche Meldungen, keine Tokens.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        repository.connection.close()
+    if ergebnis.angenommen:
+        print(
+            f"Entwurf angenommen, Fassung {bewerbung.artifact_version + 1} wird gebaut "
+            f"(Kommando {ergebnis.command_id})."
+        )
+        _bitte_sichten(ergebnis.quittung)
+        return 0
+    _entwurf_abgewiesen(ergebnis.quittung)
     return 1
 
 
@@ -700,6 +778,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Ordner mit master.yaml (Vorgabe: Ordner von BEWERBUNG_PROFILE, sonst profil/ im Repo)",
     )
 
+    ueberarbeiten = subparsers.add_parser(
+        "entwurf-ueberarbeiten",
+        help=(
+            "Neuen Entwurf fuer eine auf die Unterlagenfreigabe wartende Bewerbung "
+            "einreichen und die naechste Fassung ausloesen (ohne Archivieren)"
+        ),
+    )
+    ueberarbeiten.add_argument("application_id")
+    ueberarbeiten.add_argument("anschreiben", help="anschreiben.txt mit Markup")
+    ueberarbeiten.add_argument("--brief", required=True, help="brief.json")
+    ueberarbeiten.add_argument("--database", default=_standard_datenbank())
+    ueberarbeiten.add_argument(
+        "--profil-verzeichnis",
+        dest="profil_verzeichnis",
+        default=None,
+        help="Ordner mit master.yaml (Vorgabe: Ordner von BEWERBUNG_PROFILE, sonst profil/ im Repo)",
+    )
+
     zentrale_tick = subparsers.add_parser(
         "zentrale-tick",
         help="Tick-Schleife der Zentrale: Kommandos abarbeiten, Freigaben zustellen",
@@ -753,6 +849,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stelle_aufnehmen(args)
     if args.command == "entwurf-einreichen":
         return cmd_entwurf_einreichen(args)
+    if args.command == "entwurf-ueberarbeiten":
+        return cmd_entwurf_ueberarbeiten(args)
     if args.command == "zentrale-tick":
         return cmd_zentrale_tick(args)
     if args.command == "bewerbung-archivieren":
