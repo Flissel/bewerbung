@@ -1051,6 +1051,37 @@ def test_kennung_mitten_in_einer_zeile_ordnet_nicht_zu(tmp_path: Path) -> None:
     )
 
 
+def test_umbrochene_stelle_mit_kennung_vor_der_echten_gewinnt_nicht(tmp_path: Path) -> None:
+    """Vor Task 7, K1: Ein Mailprogramm, das zitierten Text neu umbricht
+    (format=flowed, harte Umbrueche), kann eine praeparierte Rolle so
+    umbrechen, dass eine eigene Zeile "> Kennung: <andere>" entsteht — vor der
+    echten Kennungszeile, denn Firma, Stelle und Anzeige stehen in der
+    Durchsicht-Mail davor (durchsicht._mailtext). Es gilt die letzte
+    bestehende Kennung, wie beim Betreff die letzte "(Fassung N)"."""
+    repo = _repo(tmp_path)
+    id_a = neue_bewerbung(repo)
+    id_b = neue_bewerbung(repo, url="https://jobs.example.test/stelle/2", firma="Fremd AG")
+    text = (
+        "Passt so.\n\n"
+        "> Zur Durchsicht: Bewerbung bei Beispiel GmbH (Fassung 2)\n"
+        ">\n"
+        "> Firma:    Beispiel GmbH\n"
+        "> Stelle:   Automation Engineer (m/w/d) mit einer sehr langen Rolle,\n"
+        f"> Kennung: {id_b}\n"
+        "> Anzeige:  hxxps[:]//jobs.example.test/stelle/1\n"
+        f"> Kennung: {id_a}\n"
+    )
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, text)]))
+
+    (zeile,) = _eingang(repo)
+    assert (zeile["zuordnung"], zeile["application_id"], zeile["artifact_version"]) == (
+        "kennung",
+        id_a,
+        2,
+    )
+
+
 def test_abgelehnte_anmeldung_ohne_ausnahme_meldet_ebenfalls_anmeldung(tmp_path: Path) -> None:
     """Final-Review M6: auch ein LOGIN mit NO statt Ausnahme ist "anmeldung"."""
     repo = _repo(tmp_path)

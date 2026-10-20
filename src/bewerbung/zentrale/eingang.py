@@ -23,8 +23,10 @@ Betreff gelten deshalb als eine).
   zuordnung        'kennung', wenn der Text (auch zitiert) eine Zeile
                    "Kennung: <application_id>" einer bestehenden Bewerbung
                    traegt (durchsicht._mailtext) — am Zeilenanfang, nur nach
-                   ">" und Leerraum; die Fassung kommt dann aus dem letzten
-                   "(Fassung N)" im Betreff, sonst NULL. Sonst 'keine'.
+                   ">" und Leerraum; bei mehreren gilt die letzte bestehende
+                   (Firma, Stelle und Anzeige stehen davor). Die Fassung kommt
+                   dann aus dem letzten "(Fassung N)" im Betreff, sonst NULL.
+                   Sonst 'keine'.
   authentifiziert  1 nur, wenn die oberste Authentication-Results-Zeile von
                    Gmail (mx.google.com) fuer die Domain der Pruefadresse
                    `dmarc=pass` mit `header.from=<Domain>` oder `dkim=pass`
@@ -118,7 +120,9 @@ DOPPELT = "doppelt"
 # Firma und Stelle aus der Anzeige stehen in der Durchsicht-Mail vor der
 # Kennung, aber nie am Anfang einer Zeile (zustellung._anzeigetext macht sie
 # einzeilig). Nur waagrechter Leerraum: "\s" naehme Zeilenumbrueche mit, und
-# Zeilen aus Leerraum liessen die Suche quadratisch werden.
+# Zeilen aus Leerraum liessen die Suche quadratisch werden. Bricht ein
+# Mailprogramm das Zitat neu um, kann doch eine solche Zeile entstehen —
+# deshalb gilt die letzte (_zuordnen, K1).
 _KENNUNG = re.compile(r"^[> \t]*Kennung: (bw-[a-z]{2}-[0-9a-f]{16})", re.M)
 # Die Fassung aus dem Betreff: die letzte, denn die Rolle (aus der Anzeige)
 # steht vor dem angehaengten "(Fassung N)" (betreff_mit_fassung).
@@ -467,11 +471,15 @@ def _fassung(betreff: str) -> int | None:
 
 
 def _zuordnen(verbindung: sqlite3.Connection, text: str) -> str | None:
-    for treffer in _KENNUNG.finditer(text):
+    """Die letzte Kennungszeile einer bestehenden Bewerbung (wie beim Betreff
+    die letzte Fassung): Firma, Stelle und Anzeige stehen in der
+    Durchsicht-Mail vor der Kennung, und ein Mailprogramm, das Zitate neu
+    umbricht, kann daraus eine eigene Zeile "Kennung: ..." machen (K1)."""
+    for kennung in reversed(_KENNUNG.findall(text)):
         if verbindung.execute(
-            "SELECT 1 FROM applications WHERE application_id = ?", (treffer.group(1),)
+            "SELECT 1 FROM applications WHERE application_id = ?", (kennung,)
         ).fetchone():
-            return treffer.group(1)
+            return kennung
     return None
 
 
