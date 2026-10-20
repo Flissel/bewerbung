@@ -264,6 +264,7 @@ def entscheiden_ohne_token(
     artifact_version: int,
     binding_sha256: str,
     actor: str,
+    durchsicht_aktiv: bool = False,
 ) -> CommandRecord:
     """Freigeben oder Ablehnen der Unterlagen aus dem Pult (sales-ui), ohne
     Einmal-Token, gebunden an die Fassung und Bindung, die das Pult gezeigt hat.
@@ -277,8 +278,10 @@ def entscheiden_ohne_token(
     `nicht_offen` (nicht in `wartet_auf_unterlagenfreigabe`),
     `fassung_veraltet` (Fassung oder Bindung nicht die aktuelle),
     `schon_entschieden` (`_schon_entschieden`: documents-Freigabe der Fassung
-    verbraucht oder ein Kommando offen), `wartet_auf_durchsicht` (Freigabe-Mail
-    der Fassung bis zum GO zurueckgehalten); fehlt die lebendige Freigabe dieser
+    verbraucht oder ein Kommando offen), `wartet_auf_durchsicht`
+    (`durchsicht.freigabe_wartet_auf_durchsicht`: Freigabe-Mail der Fassung bis
+    zum GO zurueckgehalten, mit `durchsicht_aktiv` auch noch nie zugestellt und
+    ohne GO — fail closed); fehlt die lebendige Freigabe dieser
     Entscheidung, `nicht_offen`. Ueberarbeiten gibt es hier nicht (im Pult
     laeuft es ueber Feedback): eine andere Entscheidung, eine Fassung, die keine
     ganze Zahl ist, oder eine Bindung, die kein Text ist, sind ein ApprovalError
@@ -310,7 +313,9 @@ def entscheiden_ohne_token(
             raise PultAblehnung("fassung_veraltet")
         if _schon_entschieden(repository, application_id) is not None:
             raise PultAblehnung("schon_entschieden")
-        if freigabe_wartet_auf_durchsicht(repository, application_id, artifact_version):
+        if freigabe_wartet_auf_durchsicht(
+            repository, application_id, artifact_version, durchsicht_aktiv=durchsicht_aktiv
+        ):
             raise PultAblehnung("wartet_auf_durchsicht")
         row = _lebendige_documents_freigabe(repository, application_id, entscheidung)
         if row is None:

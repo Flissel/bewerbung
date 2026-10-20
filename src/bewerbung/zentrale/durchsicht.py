@@ -821,17 +821,38 @@ def go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_v
 
 
 def freigabe_wartet_auf_durchsicht(
-    repository: ZentraleRepository, application_id: str, artifact_version: int
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    *,
+    durchsicht_aktiv: bool = False,
 ) -> bool:
-    """Ob die Unterlagen-Freigabe-Mail dieser Fassung auf das GO wartet: ihr
-    letztes Zustellereignis (Stufe documents) ist ZURUECKGEHALTEN, und fuer
-    genau diese Fassung liegt kein `durchsicht.go` vor. Die eine Stelle, die
-    "wartet auf Durchsicht" bestimmt — fuer `zurueckgehaltene_fassungen` und
-    das Pult (freigaben.entscheiden_ohne_token, Pult-Karten). Nur lesend."""
+    """Ob die Unterlagen-Freigabe dieser Fassung auf das GO wartet. Nie, wenn
+    fuer genau diese Fassung `durchsicht.go` vorliegt. Sonst ja, wenn ihr
+    letztes Zustellereignis (Stufe documents) ZURUECKGEHALTEN ist.
+
+    Mit `durchsicht_aktiv` (Pruefadresse eingerichtet) auch dann, wenn ihre
+    Freigabe-Mail nie zugestellt wurde (kein ZUGESTELLT der Stufe documents
+    fuer diese Fassung): Zwischen dem Ausstellen im Tick und dem Ereignis
+    ZURUECKGEHALTEN gibt es kein Halte-Ereignis, und nach einem Absturz oder
+    einem nicht gespeicherten Ereignis bleibt es aus — im Zweifel wartet die
+    Fassung (fail closed). Eine schon zugestellte Fassung (vor dem GO-Tor
+    ausgestellt) bleibt ohne GO entscheidbar.
+
+    Die eine Stelle, die "wartet auf Durchsicht" bestimmt — fuer
+    `zurueckgehaltene_fassungen` (ohne `durchsicht_aktiv`) und das Pult
+    (freigaben.entscheiden_ohne_token, Pult-Karten). Nur lesend."""
+    if go_liegt_vor(repository, application_id, artifact_version):
+        return False
     ereignisse = zustellung._zustellereignisse(repository, application_id)
-    return zustellung._zuletzt_zurueckgehalten(
-        ereignisse, "documents", artifact_version
-    ) and not go_liegt_vor(repository, application_id, artifact_version)
+    if zustellung._zuletzt_zurueckgehalten(ereignisse, "documents", artifact_version):
+        return True
+    return durchsicht_aktiv and not any(
+        typ == zustellung.ZUGESTELLT
+        and nutzlast.get("stage") == "documents"
+        and nutzlast.get("artifact_version") == artifact_version
+        for typ, nutzlast, _zeit in ereignisse
+    )
 
 
 def _entscheidung(

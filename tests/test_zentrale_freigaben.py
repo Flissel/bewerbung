@@ -2,6 +2,7 @@ import hashlib
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -13,21 +14,29 @@ from bot_hilfen import (
     smtp_attrappe,
     tick,
     umschlag,
+    werkstatt_attrappe,
     werkstatt_runtime,
 )
-from bewerbung.control.runtime import TickResult
+from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
+from bewerbung.control.runtime import ControlRuntime, TickResult
 from bewerbung.zentrale import betrieb, durchsicht, zustellung
+from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import (
     ApprovalBinding,
     ApprovalError,
     NeuerEntwurfFehlt,
+    PultAblehnung,
+    approval_binding_by_id,
     approval_token_matches,
     consume_approval,
+    entscheiden_ohne_token,
     issue_approval,
+    ueberarbeitung_ausloesen,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
+from bewerbung.zentrale.werkstatt import eingabe_anbieter
 
 
 def ready_repository(tmp_path: Path) -> ZentraleRepository:
@@ -695,8 +704,6 @@ def pult(tmp_path: Path) -> Iterator[_Pult]:
 
 
 def _entscheiden(pult: _Pult, entscheidung: str, **werte: object):
-    from bewerbung.zentrale.freigaben import entscheiden_ohne_token
-
     angaben: dict[str, object] = {
         "artifact_version": 1,
         "binding_sha256": pult.bindung,
@@ -710,8 +717,6 @@ def _entscheiden(pult: _Pult, entscheidung: str, **werte: object):
 
 def _abgelehnt(pult: _Pult, entscheidung: str, **werte: object) -> str:
     """Der Grund der PultAblehnung; dabei aendert sich nichts."""
-    from bewerbung.zentrale.freigaben import PultAblehnung
-
     vorher = _schnappschuss(pult)
     with pytest.raises(PultAblehnung) as fehler:
         _entscheiden(pult, entscheidung, **werte)
@@ -815,8 +820,6 @@ def test_veraltete_fassung_wird_abgewiesen(pult: _Pult, werte: dict[str, object]
 
 def test_karte_der_vorfassung_ist_nach_der_ueberarbeitung_veraltet(pult: _Pult) -> None:
     """Review Focus 1 im Ablauf: Fassung 2 ist inzwischen aktuell."""
-    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
-
     repository, application_id = pult.repository, pult.application_id
     entwurf_ablegen(repository, application_id)
     ueberarbeitung_ausloesen(repository, application_id)
@@ -850,8 +853,6 @@ def test_zweite_entscheidung_ist_schon_entschieden(pult: _Pult, zweite: str) -> 
 
 @pytest.mark.parametrize("fall", ["mail_link", "kommando_offen"])
 def test_entscheidung_auf_anderem_weg_ist_schon_entschieden(pult: _Pult, fall: str) -> None:
-    from bewerbung.zentrale.freigaben import approval_binding_by_id
-
     repository, application_id = pult.repository, pult.application_id
     if fall == "mail_link":
         # Felix hat in der Mail abgelehnt; das Kommando wartet auf den Tick.
@@ -871,24 +872,29 @@ def test_entscheidung_auf_anderem_weg_ist_schon_entschieden(pult: _Pult, fall: s
     assert _offene_kommandos(repository, application_id) == 1
 
 
-def _zurueckhalten(pult: _Pult, monkeypatch) -> None:
-    """Wie der Tick mit Pruefadresse: Die Freigabe-Mail der Fassung wartet auf
-    das GO (betrieb._bis_zum_go), es geht keine Mail raus."""
-    smtp = smtp_attrappe(monkeypatch)
+def _zustellen(pult: _Pult, *, zurueckhalten: zustellung.Zurueckhalten | None):
+    """Die Zustellung der Freigabe-Mail wie im Tick (SMTP-Attrappe, kein Netz)."""
     benachrichtiger = Benachrichtiger(
         pult.profil,
         benutzer="bot@example.org",
         passwort="app-passwort-geheim",
         durchsicht_an="pruefer@example.org",
     )
-    bilanz = zustellung.zustellen_mit_bilanz(
+    return zustellung.zustellen_mit_bilanz(
         pult.repository,
         pult.ergebnis.approvals,
         benachrichtiger,
         basis_url="https://zentrale.example.test:8444",
         artifact_root=pult.artefakte,
-        zurueckhalten=betrieb._bis_zum_go(pult.repository),
+        zurueckhalten=zurueckhalten,
     )
+
+
+def _zurueckhalten(pult: _Pult, monkeypatch) -> None:
+    """Wie der Tick mit Pruefadresse: Die Freigabe-Mail der Fassung wartet auf
+    das GO (betrieb._bis_zum_go), es geht keine Mail raus."""
+    smtp = smtp_attrappe(monkeypatch)
+    bilanz = _zustellen(pult, zurueckhalten=betrieb._bis_zum_go(pult.repository))
     assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
     assert smtp.instanzen == []
 
@@ -925,8 +931,6 @@ def test_ohne_zurueckhalten_wartet_nichts_auf_die_durchsicht(pult: _Pult) -> Non
 
 
 def test_archivierte_bewerbung_ist_nicht_offen(pult: _Pult) -> None:
-    from bewerbung.zentrale.bedienung import archivieren
-
     archivieren(pult.repository, pult.application_id, "Stelle passt nicht")
 
     assert _abgelehnt(pult, "approve") == "nicht_offen"
@@ -944,8 +948,6 @@ def test_ohne_lebendige_freigabe_der_entscheidung_ist_nicht_offen(pult: _Pult) -
 
 
 def test_unbekannte_bewerbung_ist_ein_keyerror(pult: _Pult) -> None:
-    from bewerbung.zentrale.freigaben import entscheiden_ohne_token
-
     vorher = _schnappschuss(pult)
     with pytest.raises(KeyError):
         entscheiden_ohne_token(
@@ -970,8 +972,6 @@ def test_pult_kennt_nur_freigeben_und_ablehnen_einer_fassung(
 ) -> None:
     """Ueberarbeiten laeuft im Pult ueber das Feedback, nicht ueber diesen Weg.
     Ungueltige Eingaben sind ein ApprovalError, aber keine PultAblehnung."""
-    from bewerbung.zentrale.freigaben import PultAblehnung
-
     vorher = _schnappschuss(pult)
     with pytest.raises(ApprovalError) as fehler:
         _entscheiden(pult, entscheidung, **werte)
@@ -998,3 +998,149 @@ def test_scheitert_der_widerruf_bleibt_alles_beim_alten(pult: _Pult) -> None:
 
     assert _schnappschuss(pult) == vorher
     assert pult.repository.connection.in_transaction is False
+
+
+# --- Fix-Runde 1: GO-Tor ohne Halte-Ereignis (durchsicht_aktiv), Ende zu Ende -------
+
+
+def _zustellereignis(pult: _Pult, ereignis: str, fassung: int) -> None:
+    """Ein Zustellereignis der Stufe documents, wie zustellung._festhalten es schreibt."""
+    pult.repository.append_event(
+        pult.application_id,
+        umschlag(pult.ergebnis, "approve").run_id,
+        ereignis,
+        "control-plane",
+        {
+            "approval_ids": [u.approval_id for u in pult.ergebnis.approvals],
+            "stage": "documents",
+            "artifact_version": fassung,
+            **({"grund": "SMTPException"} if ereignis == zustellung.FEHLGESCHLAGEN else {}),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "fall", ["ohne_zustellereignis", "zustellung_fehlgeschlagen", "andere_fassung_zugestellt"]
+)
+def test_mit_durchsicht_wartet_eine_nie_zugestellte_fassung_auf_das_go(
+    pult: _Pult, fall: str
+) -> None:
+    """Fail closed: Zwischen dem Ausstellen im Tick und ZURUECKGEHALTEN gibt es
+    kein Halte-Ereignis, nach Absturz oder nicht gespeichertem Ereignis bleibt
+    es aus. Mit eingerichteter Durchsicht entscheidet das Pult dort nicht."""
+    repository, application_id = pult.repository, pult.application_id
+    if fall == "zustellung_fehlgeschlagen":
+        _zustellereignis(pult, zustellung.FEHLGESCHLAGEN, 1)
+    elif fall == "andere_fassung_zugestellt":
+        _zustellereignis(pult, zustellung.ZUGESTELLT, 0)
+    # Ohne durchsicht_aktiv wie bisher: kein Halte-Ereignis, also kein Warten.
+    assert durchsicht.freigabe_wartet_auf_durchsicht(repository, application_id, 1) is False
+    assert (
+        durchsicht.freigabe_wartet_auf_durchsicht(
+            repository, application_id, 1, durchsicht_aktiv=True
+        )
+        is True
+    )
+
+    for entscheidung in ("approve", "reject"):
+        assert _abgelehnt(pult, entscheidung, durchsicht_aktiv=True) == "wartet_auf_durchsicht"
+    assert _offene_kommandos(repository, application_id) == 0
+
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="cli")
+    assert (
+        durchsicht.freigabe_wartet_auf_durchsicht(
+            repository, application_id, 1, durchsicht_aktiv=True
+        )
+        is False
+    )
+    kommando = _entscheiden(pult, "approve", durchsicht_aktiv=True)
+    assert kommando.command_type == "documents.approve"
+
+
+def test_ohne_durchsicht_aktiv_entscheidet_das_pult_ohne_zustellereignis(pult: _Pult) -> None:
+    """durchsicht_aktiv=False haelt das bisherige Verhalten."""
+    kommando = _entscheiden(pult, "approve", durchsicht_aktiv=False)
+    assert kommando.command_type == "documents.approve"
+
+
+def test_mit_durchsicht_bleibt_eine_zugestellte_fassung_ohne_go_entscheidbar(
+    pult: _Pult, monkeypatch
+) -> None:
+    """Eine Fassung, deren Freigabe-Mail schon zugestellt ist (vor dem GO-Tor
+    ausgestellt), wartet nicht auf ein GO."""
+    smtp = smtp_attrappe(monkeypatch)
+    bilanz = _zustellen(pult, zurueckhalten=None)
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten, len(smtp.instanzen)) == (1, 0, 1)
+    assert (
+        durchsicht.freigabe_wartet_auf_durchsicht(
+            pult.repository, pult.application_id, 1, durchsicht_aktiv=True
+        )
+        is False
+    )
+
+    kommando = _entscheiden(pult, "approve", durchsicht_aktiv=True)
+    assert kommando.command_type == "documents.approve"
+
+
+class _PortalBereit:
+    """Das Portal bereitet vor, der Versand bleibt gesperrt: Die Runtime kommt
+    nach dem Freigeben bis zur Absendefreigabe."""
+
+    def prepare(self, _bindung: PortalBindingV1) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="prepared", receipt_ref="portal-receipt")
+
+    def send_once(self, _bindung: PortalBindingV1, _schluessel: str) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+
+def _runtime_bis_zur_absendefreigabe(pult: _Pult) -> ControlRuntime:
+    port = _PortalBereit()
+    return ControlRuntime(
+        repository=pult.repository,
+        processing_service=werkstatt_attrappe(pult.repository, pult.artefakte, pult.profil),  # type: ignore[arg-type]
+        portal_port=port,
+        send_port=port,
+        clock=lambda: datetime.now(timezone.utc),
+        lease_seconds=600,
+        processing_input_provider=eingabe_anbieter(pult.repository, pult.profil),
+        portal_binding_provider=betrieb.gesperrte_portalbindung,
+    )
+
+
+@pytest.mark.parametrize(
+    ("weg", "entscheidung", "code", "status"),
+    [
+        ("link", "approve", "awaiting_send_approval", ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE),
+        ("pult", "approve", "awaiting_send_approval", ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE),
+        ("pult", "reject", "completed", ApplicationStatus.ARCHIVIERT),
+    ],
+)
+def test_runtime_nimmt_die_pult_entscheidung_an_wie_den_link(
+    pult: _Pult, weg: str, entscheidung: str, code: str, status: ApplicationStatus
+) -> None:
+    """Ende zu Ende: Das Kommando aus dem Pult besteht die Pruefung der Runtime
+    (verbrauchte Freigabe, genau ein `approval.consumed`) und fuehrt weiter wie
+    der Link-Weg."""
+    repository, application_id = pult.repository, pult.application_id
+    if weg == "link":
+        geklickt = umschlag(pult.ergebnis, entscheidung)
+        consume_approval(
+            repository,
+            geklickt.approval_id,
+            geklickt.token,
+            approval_binding_by_id(repository, geklickt.approval_id),
+            entscheidung,
+        )
+    else:
+        _entscheiden(pult, entscheidung)
+
+    ergebnis = tick(_runtime_bis_zur_absendefreigabe(pult))
+
+    assert ergebnis.code == code
+    assert repository.get_application(application_id).status is status
+    assert _offene_kommandos(repository, application_id) == 0
+    if entscheidung == "approve":
+        assert {(u.stage, u.decision) for u in ergebnis.approvals} == {
+            ("send", "approve"),
+            ("send", "reject"),
+        }
