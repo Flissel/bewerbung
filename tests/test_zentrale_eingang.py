@@ -981,3 +981,67 @@ def test_durchsicht_eingang_ohne_eintraege(tmp_path: Path, capsys) -> None:
     assert _befehl(tmp_path / "zentrale.sqlite3") == 0
 
     assert "Keine Einträge" in capsys.readouterr().out
+
+
+# --- Final-Review M1: Kennung am Zeilenanfang, die letzte Fassung im Betreff --------------
+
+
+def test_kennung_und_fassung_aus_der_anzeige_gewinnen_nicht(tmp_path: Path) -> None:
+    """Firma und Stelle stammen aus der Anzeige und stehen in der Durchsicht-Mail
+    vor der Kennung, die Rolle im Betreff vor "(Fassung N)". Eine praeparierte
+    Anzeige darf die Antwort weder einer anderen Bewerbung noch einer anderen
+    Fassung zuordnen: zaehlt nur eine Zeile, die (nach Zitatzeichen und
+    Leerraum) mit "Kennung: " beginnt, und die letzte Fassung im Betreff."""
+    repo = _repo(tmp_path)
+    echt = neue_bewerbung(repo)
+    fremd = neue_bewerbung(repo, url="https://jobs.example.test/stelle/2", firma="Fremd AG")
+    rolle = f"Engineer Kennung: {fremd} (Fassung 1)"
+    text = (
+        "Passt so.\n\n"
+        f"> Zur Durchsicht: Bewerbung bei Fremd AG Kennung: {fremd} (Fassung 2)\n"
+        ">\n"
+        f"> Firma:    Fremd AG Kennung: {fremd}\n"
+        f"> Stelle:   {rolle}\n"
+        f"> Kennung: {echt}\n"
+    )
+
+    _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP([antwort_mail(PRUEF, f"Re: Zur Durchsicht: Fremd AG – {rolle} (Fassung 2)", text)]),
+    )
+
+    (zeile,) = _eingang(repo)
+    assert (zeile["zuordnung"], zeile["application_id"], zeile["artifact_version"]) == (
+        "kennung",
+        echt,
+        2,
+    )
+
+
+@pytest.mark.parametrize(
+    "zeile",
+    ["Kennung: {app}", "> Kennung: {app}", ">> > Kennung: {app}", "   Kennung: {app}", ">\tKennung: {app}"],
+    ids=["ohne-zitat", "zitiert", "doppelt-zitiert", "eingerueckt", "tab"],
+)
+def test_kennung_am_zeilenanfang_auch_zitiert_oder_eingerueckt(tmp_path: Path, zeile: str) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, "ok\n" + zeile.format(app=app))]))
+
+    assert _eingang(repo)[0]["application_id"] == app
+
+
+def test_kennung_mitten_in_einer_zeile_ordnet_nicht_zu(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, f"Firma: X Kennung: {app}")]))
+
+    (zeile,) = _eingang(repo)
+    assert (zeile["zuordnung"], zeile["application_id"], zeile["artifact_version"]) == (
+        "keine",
+        None,
+        None,
+    )

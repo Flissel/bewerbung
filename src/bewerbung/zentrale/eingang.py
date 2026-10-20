@@ -22,7 +22,8 @@ Betreff gelten deshalb als eine).
 
   zuordnung        'kennung', wenn der Text (auch zitiert) eine Zeile
                    "Kennung: <application_id>" einer bestehenden Bewerbung
-                   traegt (durchsicht._mailtext); die Fassung kommt dann aus
+                   traegt (durchsicht._mailtext) — am Zeilenanfang, nur nach
+                   ">" und Leerraum; die Fassung kommt dann aus dem letzten
                    "(Fassung N)" im Betreff, sonst NULL. Sonst 'keine'.
   authentifiziert  1 nur, wenn die oberste Authentication-Results-Zeile von
                    Gmail (mx.google.com) fuer die Domain der Pruefadresse
@@ -102,7 +103,14 @@ NEU = "neu"
 FREMD = "fremd"
 DOPPELT = "doppelt"
 # Ruling R1: trifft das Format aus aufnahme.py ("bw-" + job_id_fuer: "co-" + 16 hex).
-_KENNUNG = re.compile(r"Kennung: (bw-[a-z]{2}-[0-9a-f]{16})")
+# Final-Review M1: nur am Zeilenanfang (nach Zitatzeichen ">" und Leerraum) —
+# Firma und Stelle aus der Anzeige stehen in der Durchsicht-Mail vor der
+# Kennung, aber nie am Anfang einer Zeile (zustellung._anzeigetext macht sie
+# einzeilig). Nur waagrechter Leerraum: "\s" naehme Zeilenumbrueche mit, und
+# Zeilen aus Leerraum liessen die Suche quadratisch werden.
+_KENNUNG = re.compile(r"^[> \t]*Kennung: (bw-[a-z]{2}-[0-9a-f]{16})", re.M)
+# Die Fassung aus dem Betreff: die letzte, denn die Rolle (aus der Anzeige)
+# steht vor dem angehaengten "(Fassung N)" (betreff_mit_fassung).
 _FASSUNG = re.compile(r"\(Fassung (\d+)\)")
 _FASSUNG_MAX_STELLEN = 9
 # methodspec nach RFC 8601: method [ "/" version ] "=" result
@@ -431,10 +439,10 @@ def _message_id(nachricht: Message) -> str:
 
 
 def _fassung(betreff: str) -> int | None:
-    treffer = _FASSUNG.search(betreff)
-    if treffer is None or len(treffer.group(1)) > _FASSUNG_MAX_STELLEN:
+    treffer = _FASSUNG.findall(betreff)
+    if not treffer or len(treffer[-1]) > _FASSUNG_MAX_STELLEN:
         return None
-    nummer = int(treffer.group(1))
+    nummer = int(treffer[-1])
     return nummer if nummer >= 1 else None
 
 
