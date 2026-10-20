@@ -37,6 +37,7 @@ from bot_hilfen import (
     ZAHL_KONTEXTE,
     FakeIMAP,
     FakeSMTP,
+    FakeUhr,
     antwort_mail,
     betriebsumgebung,
     gesendete_nachrichten,
@@ -1052,6 +1053,7 @@ def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
         "eingang": 0,
         "eingang_fremd": 0,
         "eingang_code": None,
+        "eingang_uebersprungen": 0,
     }
     assert "@" not in erfasst.out + erfasst.err
     assert len(_mails_an(smtp, PRUEFER)) == 1
@@ -1731,3 +1733,26 @@ def test_ohne_eingang_meldet_der_tick_keinen_abruf(tmp_path: Path, monkeypatch) 
     bericht = _ticken(aufbau)
 
     assert (bericht.eingang, bericht.eingang_fremd, bericht.eingang_code) == (0, 0, None)
+
+
+def test_langsames_imap_haelt_den_tick_nicht_ueber_die_frist(tmp_path: Path, monkeypatch) -> None:
+    """Fix-Runde 1, Befund 3: Jeder IMAP-Befehl ist an die Frist gebunden; ein
+    Server, der nach der Anmeldung haengt, beendet nur den Eingang."""
+    from bewerbung.zentrale import eingang
+
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    uhr = FakeUhr()
+    monkeypatch.setattr(eingang, "_uhr", uhr)
+    imap = FakeIMAP(
+        [antwort_mail(PRUEFER, "Re: (Fassung 1)", f"Kennung: {aufbau.application_id}")],
+        uhr=uhr,
+        dauer={"login": 25.0},
+    )
+
+    bericht = _ticken(aufbau, eingang=_aufruf(aufbau, verbinden=lambda: imap))
+
+    assert bericht.code != "fehler" and _mails_an(aufbau.smtp, PRUEFER)
+    assert (bericht.durchsicht, bericht.zurueckgehalten) == (1, 1)
+    assert (bericht.eingang, bericht.eingang_code) == (0, "TimeoutError")
+    assert [befehl[0] for befehl in imap.befehle] == ["login", "logout"]
+    assert imap.sock.zeitlimits == [eingang.IMAP_TIMEOUT_S, eingang.ABMELDEN_S]

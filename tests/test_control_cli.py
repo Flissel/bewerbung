@@ -51,6 +51,7 @@ LEERLAUF = {
     "eingang": 0,
     "eingang_fremd": 0,
     "eingang_code": None,
+    "eingang_uebersprungen": 0,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 

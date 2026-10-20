@@ -227,7 +227,8 @@ class TickBericht:
     eingang / eingang_fremd zaehlen neu gespeicherte bzw. fremde Antworten aus
     dem IMAP-Eingang, eingang_code ist "ok" oder der Typname eines Fehlers —
     None, wenn der Tick das Postfach nicht gelesen hat (aus oder noch nicht
-    wieder faellig; Task 6).
+    wieder faellig; Task 6). eingang_uebersprungen zaehlt Antworten, die nach
+    drei Fehlversuchen nicht mehr gelesen werden (Fix-Runde 1).
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -242,6 +243,7 @@ class TickBericht:
     eingang: int = 0
     eingang_fremd: int = 0
     eingang_code: str | None = None
+    eingang_uebersprungen: int = 0
 
     def als_json(self) -> str:
         return json.dumps(
@@ -258,6 +260,7 @@ class TickBericht:
                 "eingang": self.eingang,
                 "eingang_fremd": self.eingang_fremd,
                 "eingang_code": self.eingang_code,
+                "eingang_uebersprungen": self.eingang_uebersprungen,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -294,6 +297,7 @@ def _eingang_lesen(
             eingang_root=aufruf.eingang_root,
             jetzt=jetzt,
             verbinden=aufruf.verbinden,
+            fehlversuche=aufruf.fehlversuche,
         )
     except Exception as fehler:  # noqa: BLE001 - der Eingang haelt den Tick nie auf
         return _eingang.EingangBericht(0, 0, 0, type(fehler).__name__)
@@ -366,6 +370,7 @@ async def tick_und_zustellen(
         eingang=gelesen.neu if gelesen is not None else 0,
         eingang_fremd=gelesen.fremd if gelesen is not None else 0,
         eingang_code=gelesen.code if gelesen is not None else None,
+        eingang_uebersprungen=gelesen.uebersprungen if gelesen is not None else 0,
     )
 
 

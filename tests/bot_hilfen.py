@@ -317,54 +317,138 @@ def entwurf_ablegen(repository: ZentraleRepository, application_id: str) -> None
 # --- Eingang (M4 Teil 1, Task 6) -----------------------------------------------------
 
 
+class FakeUhr:
+    """Monotone Uhr fuer das Zeitlimit des Eingangs; FakeIMAP stellt sie vor."""
+
+    def __init__(self, start: float = 1_000.0) -> None:
+        self.jetzt = start
+
+    def __call__(self) -> float:
+        return self.jetzt
+
+    def vorstellen(self, sekunden: float) -> None:
+        self.jetzt += sekunden
+
+
+class FakeSocket:
+    """Merkt sich jedes settimeout des Lesers."""
+
+    def __init__(self) -> None:
+        self.zeitlimits: list[float | None] = []
+
+    def settimeout(self, wert: float | None) -> None:
+        self.zeitlimits.append(wert)
+
+
+def kopfzeilen(roh: bytes, namen: set[str]) -> bytes:
+    """Wie BODY.PEEK[HEADER.FIELDS (...)]: nur diese Kopfzeilen (gefaltet wie
+    im Original), dann eine Leerzeile."""
+    import re
+
+    kopf = re.split(rb"\r?\n\r?\n", roh, maxsplit=1)[0]
+    zeilen = [
+        zeile
+        for zeile in re.split(rb"\r?\n(?![ \t])", kopf)
+        if zeile.split(b":", 1)[0].strip().decode("ascii", "replace").lower() in namen
+    ]
+    return b"\r\n".join(zeilen) + b"\r\n\r\n"
+
+
 class FakeIMAP:
     """Attrappe fuer imaplib.IMAP4_SSL — liefert echte Mails als Bytes, kein Netz.
 
-    Die Suche liefert jede Nachricht: Der Server vergleicht FROM nur als
-    Teilzeichenkette, der Leser muss selbst pruefen. `fehler_bei` wirft beim
-    genannten Befehl. Befehle ohne Gegenstueck hier (store, expunge, copy, ...)
-    gibt es nicht — ein Leser, der sie aufriefe, scheiterte mit AttributeError."""
+    Nur UID-Befehle (SEARCH, FETCH); die UIDs (101, 102, ...) unterscheiden
+    sich absichtlich von den Sequenznummern. Die Suche liefert jede Nachricht:
+    Der Server vergleicht FROM nur als Teilzeichenkette, der Leser muss selbst
+    pruefen. FETCH kennt `BODY.PEEK[HEADER.FIELDS (...)]` und `BODY.PEEK[]`;
+    `uid_hinten` stellt die UID hinter das Literal, wie manche Server antworten.
+    `fehler_bei` wirft beim genannten Befehl (login, select, search, fetch,
+    logout); `dauer` stellt `uhr` je Befehl vor. Befehle ohne Gegenstueck hier
+    (store, expunge, copy, search/fetch ohne UID, ...) gibt es nicht — ein
+    Leser, der sie aufriefe, scheiterte mit AttributeError."""
 
     def __init__(
         self,
         nachrichten: list[bytes] | tuple[bytes, ...] = (),
         *,
         fehler_bei: dict[str, BaseException] | None = None,
+        uid_hinten: bool = False,
+        uhr: FakeUhr | None = None,
+        dauer: dict[str, float] | None = None,
     ) -> None:
         self.nachrichten = list(nachrichten)
+        self.uids = [str(101 + index) for index in range(len(self.nachrichten))]
         self.befehle: list[tuple[object, ...]] = []
         self.login_daten: tuple[str, str] | None = None
         self.abgemeldet = False
+        self.sock = FakeSocket()
         self._fehler = dict(fehler_bei or {})
+        self._uid_hinten = uid_hinten
+        self._uhr = uhr
+        self._dauer = dict(dauer or {})
 
-    def _befehl(self, name: str, *werte: object) -> None:
-        self.befehle.append((name, *werte))
-        if name in self._fehler:
-            raise self._fehler[name]
+    def _befehl(self, schluessel: str, *eintrag: object) -> None:
+        self.befehle.append(eintrag)
+        if self._uhr is not None:
+            self._uhr.vorstellen(self._dauer.get(schluessel, 0.0))
+        if schluessel in self._fehler:
+            raise self._fehler[schluessel]
 
     def login(self, benutzer: str, passwort: str) -> tuple[str, list[bytes]]:
-        self._befehl("login", benutzer)
+        self._befehl("login", "login", benutzer)
         self.login_daten = (benutzer, passwort)
         return "OK", [b"angemeldet"]
 
     def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
-        self._befehl("select", mailbox, readonly)
+        self._befehl("select", "select", mailbox, readonly)
         return "OK", [str(len(self.nachrichten)).encode()]
 
-    def search(self, charset: str | None, *kriterien: str) -> tuple[str, list[bytes]]:
-        self._befehl("search", charset, *kriterien)
-        nummern = " ".join(str(nummer) for nummer in range(1, len(self.nachrichten) + 1))
-        return "OK", [nummern.encode()]
-
-    def fetch(self, nummern: str, teile: str) -> tuple[str, list[object]]:
-        self._befehl("fetch", nummern, teile)
-        roh = self.nachrichten[int(nummern) - 1]
-        return "OK", [(f"{nummern} (BODY[] {{{len(roh)}}}".encode(), roh), b")"]
+    def uid(self, befehl: str, *werte: object) -> tuple[str, list[object]]:
+        befehl = befehl.upper()
+        self._befehl(befehl.lower(), "uid", befehl, *werte)
+        if befehl == "SEARCH":
+            return "OK", [" ".join(self.uids).encode()]
+        if befehl != "FETCH":
+            raise AssertionError(f"unerwarteter UID-Befehl {befehl}")
+        menge, teile = str(werte[0]), str(werte[1])
+        antwort: list[object] = []
+        for uid in menge.split(","):
+            if uid not in self.uids:
+                continue
+            nummer = self.uids.index(uid) + 1
+            roh = self.nachrichten[nummer - 1]
+            if "HEADER.FIELDS (" in teile:
+                anfang = teile.index("HEADER.FIELDS (") + len("HEADER.FIELDS (")
+                namen = teile[anfang : teile.index(")", anfang)]
+                inhalt = kopfzeilen(roh, set(namen.lower().split()))
+                element = f"BODY[HEADER.FIELDS ({namen})]"
+            else:
+                inhalt, element = roh, "BODY[]"
+            if self._uid_hinten:
+                antwort += [
+                    (f"{nummer} ({element} {{{len(inhalt)}}}".encode(), inhalt),
+                    f" UID {uid})".encode(),
+                ]
+            else:
+                antwort += [
+                    (f"{nummer} (UID {uid} {element} {{{len(inhalt)}}}".encode(), inhalt),
+                    b")",
+                ]
+        return "OK", antwort
 
     def logout(self) -> tuple[str, list[bytes]]:
-        self._befehl("logout")
+        self._befehl("logout", "logout")
         self.abgemeldet = True
         return "BYE", [b"abgemeldet"]
+
+
+def volle_abrufe(imap: FakeIMAP) -> list[str]:
+    """Die UIDs, deren ganze Nachricht (BODY.PEEK[]) abgerufen wurde."""
+    return [
+        str(befehl[2])
+        for befehl in imap.befehle
+        if befehl[:2] == ("uid", "FETCH") and befehl[3] == "(BODY.PEEK[])"
+    ]
 
 
 def antwort_mail(

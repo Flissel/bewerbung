@@ -165,6 +165,7 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "eingang": 0,
         "eingang_code": None,
         "eingang_fremd": 0,
+        "eingang_uebersprungen": 0,
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -628,6 +629,7 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "eingang": 0,
         "eingang_code": None,
         "eingang_fremd": 0,
+        "eingang_uebersprungen": 0,
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -771,14 +773,15 @@ def test_herzschlag_grenze_deckt_pause_und_libreoffice() -> None:
 
     # 3 x Pause + 2 x LibreOffice-Zeitlimit (Anschreiben und Lebenslauf fuer die
     # Durchsicht, Task 24) + Zustellung + IMAP-Zeitlimit des Eingangs (M4 Teil 1,
-    # Task 6); ein langsamer Tick ist kein Haenger.
+    # Task 6: Frist 20 s + 0,5 s letzter Befehl + 2 s Abmelden, Fix-Runde 1);
+    # ein langsamer Tick ist kein Haenger.
     summe = (
         3 * betrieb.PAUSE_SEKUNDEN
         + 2 * render.LIBREOFFICE_TIMEOUT_S
         + 60
-        + eingang.IMAP_TIMEOUT_S
+        + eingang.IMAP_HOECHSTDAUER_S
     )
-    assert herzschlag.HOECHSTALTER_S >= summe == 530
+    assert herzschlag.HOECHSTALTER_S >= summe == 532.5
     # Die naechste Zehnerstelle ueber der neuen Summe.
     assert herzschlag.HOECHSTALTER_S == 540
     # ... und weit unter der Lease: ein haengender Tick faellt vor ihrem Ende auf.
@@ -867,6 +870,7 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         "eingang": 0,
         "eingang_code": None,
         "eingang_fremd": 0,
+        "eingang_uebersprungen": 0,
     }
     # Neue Felder kommen hinten an und haben einen Default: positionell gebaute
     # Berichte (_ARBEIT, _LEERLAUF) bleiben gueltig.
@@ -883,6 +887,7 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         eingang=0,
         eingang_fremd=0,
         eingang_code=None,
+        eingang_uebersprungen=0,
     )
     assert json.loads(_LEERLAUF.als_json())["zurueckgehalten"] == 0
 
@@ -892,16 +897,26 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
 
 def test_tick_bericht_nennt_den_eingang_nur_als_zahlen_und_code() -> None:
     bericht = betrieb.TickBericht(
-        "idle", 0, 0, 0, 0, 0, eingang=2, eingang_fremd=1, eingang_code="TimeoutError"
+        "idle",
+        0,
+        0,
+        0,
+        0,
+        0,
+        eingang=2,
+        eingang_fremd=1,
+        eingang_code="TimeoutError",
+        eingang_uebersprungen=3,
     )
 
     daten = json.loads(bericht.als_json())
 
-    assert (daten["eingang"], daten["eingang_fremd"], daten["eingang_code"]) == (
-        2,
-        1,
-        "TimeoutError",
-    )
+    assert (
+        daten["eingang"],
+        daten["eingang_fremd"],
+        daten["eingang_code"],
+        daten["eingang_uebersprungen"],
+    ) == (2, 1, "TimeoutError", 3)
 
 
 @pytest.mark.parametrize("leer", [None, "", "   "], ids=["fehlt", "leer", "leerraum"])

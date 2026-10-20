@@ -13,7 +13,7 @@ import json
 import os
 import re
 import ssl
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
 from hashlib import sha256
 from pathlib import Path
@@ -22,13 +22,15 @@ import pytest
 
 from bot_hilfen import (
     FakeIMAP,
+    FakeUhr,
     antwort_mail,
     bis_zur_unterlagenfreigabe,
     neue_bewerbung,
     profil_anlegen,
+    volle_abrufe,
 )
 from bewerbung import cli
-from bewerbung.zentrale import eingang, werkstatt
+from bewerbung.zentrale import betrieb, eingang, werkstatt
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.durchsicht import go_liegt_vor
 from bewerbung.zentrale.eingang import anhang_ablegen, postfach_lesen
@@ -53,6 +55,7 @@ def _lesen(
     *,
     pruefadresse: str = PRUEF,
     jetzt: datetime = JETZT,
+    fehlversuche: dict[str, int] | None = None,
 ) -> eingang.EingangBericht:
     return postfach_lesen(
         repo,
@@ -62,6 +65,7 @@ def _lesen(
         eingang_root=tmp_path / "eingang",
         jetzt=jetzt,
         verbinden=lambda: imap,
+        fehlversuche=fehlversuche,
     )
 
 
@@ -124,11 +128,14 @@ def test_antwort_mit_kennung_wird_zugeordnet(tmp_path: Path) -> None:
 
 def test_fremder_absender_wird_nicht_gespeichert(tmp_path: Path) -> None:  # Review Focus 4
     repo = _repo(tmp_path)
+    imap = FakeIMAP([antwort_mail("x@evil.example", "Re: …", "GO")])
 
-    bericht = _lesen(repo, tmp_path, FakeIMAP([antwort_mail("x@evil.example", "Re: …", "GO")]))
+    bericht = _lesen(repo, tmp_path, imap)
 
     assert bericht.fremd == 1 and _eingang(repo) == []
     assert (bericht.neu, bericht.code) == (0, "ok")
+    # Fremde Mails werden nur am Kopf erkannt, nie ganz geladen.
+    assert volle_abrufe(imap) == []
     assert not (tmp_path / "eingang").exists() or list((tmp_path / "eingang").iterdir()) == []
 
 
@@ -178,6 +185,58 @@ def test_gleiche_message_id_nur_einmal(tmp_path: Path) -> None:
     assert erster.doppelt == 1 and erster.neu == 1
     assert (spaeter.neu, spaeter.doppelt) == (0, 1)
     assert [zeile["message_id"] for zeile in _eingang(repo)] == ["<eins@example.org>"]
+
+
+def test_zweiter_abruf_laedt_gespeicherte_nicht_noch_einmal(tmp_path: Path) -> None:
+    """Fix-Runde 1, Befund 1: erst nur die Koepfe, ganz nur unbekannte Mails."""
+    repo = _repo(tmp_path)
+    postfach = [antwort_mail(PRUEF, BETREFF, text) for text in ("eins", "zwei")]
+    erster = FakeIMAP(postfach)
+    _lesen(repo, tmp_path, erster)
+    zweiter = FakeIMAP(postfach)
+
+    bericht = _lesen(repo, tmp_path, zweiter)
+
+    assert sorted(volle_abrufe(erster)) == ["101", "102"]
+    assert (bericht.neu, bericht.doppelt) == (0, 2)
+    assert volle_abrufe(zweiter) == []
+    assert [befehl[:3] for befehl in zweiter.befehle if befehl[:2] == ("uid", "FETCH")] == [
+        ("uid", "FETCH", "101,102")
+    ]
+
+
+def test_aeltere_unbekannte_mail_kommt_hinter_gespeicherten_dran(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Fix-Runde 1, Befund 1: die neueren sind schon gespeichert, das Zeitlimit
+    reicht nur fuer einen ganzen Abruf — der gilt der aelteren unbekannten."""
+    uhr = FakeUhr()
+    monkeypatch.setattr(eingang, "_uhr", uhr)
+    repo = _repo(tmp_path)
+    alt, neu1, neu2 = (antwort_mail(PRUEF, BETREFF, text) for text in ("alt", "neu1", "neu2"))
+    _lesen(repo, tmp_path, FakeIMAP([neu1, neu2]))
+    imap = FakeIMAP([alt, neu1, neu2], uhr=uhr, dauer={"fetch": 9.0})
+
+    bericht = _lesen(repo, tmp_path, imap)
+
+    assert (bericht.neu, bericht.doppelt, bericht.code) == (1, 2, "ok")
+    assert volle_abrufe(imap) == ["101"]
+    assert sorted(zeile["text"].strip() for zeile in _eingang(repo)) == ["alt", "neu1", "neu2"]
+
+
+def test_uid_hinter_dem_literal(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+    imap = FakeIMAP(
+        [antwort_mail(PRUEF, BETREFF, f"> Kennung: {app}"), antwort_mail(PRUEF, BETREFF, "x")],
+        uid_hinten=True,
+    )
+
+    bericht = _lesen(repo, tmp_path, imap)
+
+    assert (bericht.neu, bericht.code) == (2, "ok")
+    assert volle_abrufe(imap) == ["102", "101"]
+    assert [zeile["zuordnung"] for zeile in _eingang(repo)] == ["keine", "kennung"]
 
 
 def test_anhang_mit_pfad_im_namen_bleibt_in_der_wurzel(tmp_path: Path) -> None:  # Review Focus 3
@@ -339,23 +398,66 @@ def test_kennung_in_einer_html_antwort(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("kopf", "erwartet"),
     [
+        # Ruling Fix-Runde 1, Befund 2: nur an der Domain der Pruefadresse
+        # (example.org) ausgerichtete Ergebnisse zaehlen.
         (GMAIL_DKIM, 1),
-        ("mx.google.com; spf=pass (google.com: domain designates) smtp.mailfrom=x", 1),
+        ("mx.google.com; dkim=pass header.d=example.org header.s=s1", 1),
+        ("mx.google.com; dkim=pass header.i=@Example.ORG; spf=fail smtp.mailfrom=x", 1),
+        ("mx.google.com; dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=example.org", 1),
         (
             # Lang genug, dass die Zeile beim Versand gefaltet wird.
             "mx.google.com; dkim=fail header.i=@example.org header.s=20230601 "
             "header.b=AbCdEfGh; spf=pass (google.com: domain of x@example.org designates "
-            "192.0.2.1 as permitted sender) smtp.mailfrom=x@example.org",
+            "192.0.2.1 as permitted sender) smtp.mailfrom=x@example.org; "
+            "dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=example.org",
             1,
         ),
-        ("mx.google.com; dkim=fail header.i=@x; spf=softfail smtp.mailfrom=x", 0),
-        ("mx.google.com; dmarc=pass (p=NONE) header.from=x", 0),
-        ("evil.example; dkim=pass header.i=@x", 0),
+        # spf=pass allein bestaetigt nur den Umschlag, nicht den From-Kopf.
+        ("mx.google.com; spf=pass (google.com: domain designates) smtp.mailfrom=x@example.org", 0),
+        ("mx.google.com; dkim=pass header.i=@evil.example header.s=s1", 0),
+        ("mx.google.com; dkim=pass header.d=evil.example header.i=@evil.example", 0),
+        ("mx.google.com; dkim=pass header.i=@mail.example.org", 0),
+        ("mx.google.com; dmarc=pass (p=NONE) header.from=evil.example", 0),
+        ("mx.google.com; dmarc=fail (p=NONE) header.from=example.org", 0),
+        ("mx.google.com; dkim=fail header.i=@example.org; spf=softfail smtp.mailfrom=x", 0),
+        # Ein ";dkim=pass" in einem Kommentar oder in Anfuehrungszeichen zaehlt nicht.
+        (
+            "mx.google.com; spf=softfail (google.com: x; dkim=pass header.i=@example.org) "
+            "smtp.mailfrom=x@evil.example",
+            0,
+        ),
+        (
+            'mx.google.com; spf=softfail smtp.mailfrom="x;dkim=pass header.d=example.org"',
+            0,
+        ),
+        ('mx.google.com; "dkim=pass" header.d=example.org', 0),
+        ("mx.google.com; spf=fail (offen; dkim=pass header.d=example.org", 0),
+        ("evil.example; dkim=pass header.d=example.org", 0),
         # Gmails Zeile steht oben; eine gefaelschte darunter zaehlt nicht.
-        (("mx.google.com; dkim=fail; spf=fail", "mx.google.com; dkim=pass"), 0),
+        (("mx.google.com; dkim=fail; spf=fail", "mx.google.com; dkim=pass header.d=example.org"), 0),
         ((), 0),
     ],
-    ids=["dkim", "spf", "gefaltet", "fail", "nur-dmarc", "fremder-pruefer", "gefaelscht", "ohne"],
+    ids=[
+        "dkim-i",
+        "dkim-d",
+        "dkim-gross",
+        "dmarc",
+        "gefaltet",
+        "spf-allein",
+        "dkim-fremd-i",
+        "dkim-fremd-d",
+        "dkim-subdomain",
+        "dmarc-fremd",
+        "dmarc-fail",
+        "fail",
+        "im-kommentar",
+        "in-anfuehrungszeichen",
+        "methode-zitiert",
+        "kommentar-offen",
+        "fremder-pruefer",
+        "gefaelscht",
+        "ohne",
+    ],
 )
 def test_authentifiziert_nur_mit_bestandener_gmail_pruefung(
     tmp_path: Path, kopf: str | tuple[str, ...], erwartet: int
@@ -440,29 +542,44 @@ def test_html_ohne_stil_und_skript(tmp_path: Path) -> None:
     assert "color" not in text and "alert" not in text
 
 
-def test_ohne_message_id_und_datum_trotzdem_nur_einmal(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    nachricht = message_from_bytes(
-        antwort_mail(PRUEF, BETREFF, "passt", datum=None), policy=policy.default
-    )
+def _ohne_message_id(roh: bytes) -> bytes:
+    nachricht = message_from_bytes(roh, policy=policy.default)
     del nachricht["Message-ID"]
-    roh = nachricht.as_bytes()
+    return nachricht.as_bytes()
 
-    erster = _lesen(repo, tmp_path, FakeIMAP([roh]))
-    zweiter = _lesen(repo, tmp_path, FakeIMAP([roh]))
 
-    assert (erster.neu, zweiter.neu, zweiter.doppelt) == (1, 0, 1)
-    (zeile,) = _eingang(repo)
-    assert zeile["message_id"] == "sha256:" + sha256(roh).hexdigest()
-    assert zeile["empfangen_am"] == JETZT.isoformat()
+def test_ohne_message_id_und_datum_trotzdem_nur_einmal(tmp_path: Path) -> None:
+    """Ersatzkennung aus Date, From und Subject: schon am Kopf erkennbar, also
+    beim zweiten Abruf ohne ganzen Download als doppelt."""
+    repo = _repo(tmp_path)
+    roh = _ohne_message_id(antwort_mail(PRUEF, BETREFF, "passt", datum=None))
+    anders = _ohne_message_id(antwort_mail(PRUEF, BETREFF + " (2)", "passt", datum=None))
+
+    erster = _lesen(repo, tmp_path, FakeIMAP([roh, anders]))
+    nochmal = FakeIMAP([roh, anders])
+    zweiter = _lesen(repo, tmp_path, nochmal)
+
+    assert (erster.neu, zweiter.neu, zweiter.doppelt) == (2, 0, 2)
+    assert volle_abrufe(nochmal) == []
+    kennungen = [zeile["message_id"] for zeile in _eingang(repo)]
+    assert all(re.fullmatch(r"ohne-id:[0-9a-f]{64}", kennung) for kennung in kennungen)
+    assert len(set(kennungen)) == 2
+    assert _eingang(repo)[0]["empfangen_am"] == JETZT.isoformat()
 
 
 # --- IMAP: nur lesend, Fehler nur als Typname ------------------------------------------
 
 
-def test_postfach_wird_nur_lesend_geoeffnet_und_durchsucht(tmp_path: Path) -> None:
+def test_postfach_wird_nur_lesend_geoeffnet_und_durchsucht(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(eingang, "_uhr", FakeUhr())
     repo = _repo(tmp_path)
-    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, "eins"), antwort_mail(PRUEF, BETREFF, "zwei")])
+    imap = FakeIMAP(
+        [
+            antwort_mail(PRUEF, BETREFF, "eins"),
+            antwort_mail("x@evil.example", BETREFF, "fremd"),
+            antwort_mail(PRUEF, BETREFF, "zwei"),
+        ]
+    )
 
     _lesen(repo, tmp_path, imap)
 
@@ -470,13 +587,22 @@ def test_postfach_wird_nur_lesend_geoeffnet_und_durchsucht(tmp_path: Path) -> No
     assert imap.befehle == [
         ("login", BOT),
         ("select", "INBOX", True),
-        ("search", None, "FROM", f'"{PRUEF}"', "SINCE", "05-Oct-2026"),
-        # Neueste zuerst: ein Zeitlimit trifft dann die schon gespeicherten.
-        ("fetch", "2", "(BODY.PEEK[])"),
-        ("fetch", "1", "(BODY.PEEK[])"),
+        ("uid", "SEARCH", None, "FROM", f'"{PRUEF}"', "SINCE", "05-Oct-2026"),
+        # Erst nur die Koepfe aller Treffer ...
+        (
+            "uid",
+            "FETCH",
+            "101,102,103",
+            "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID DATE FROM SUBJECT)])",
+        ),
+        # ... dann ganz nur die unbekannten der Pruefadresse, die neueste zuerst.
+        ("uid", "FETCH", "103", "(BODY.PEEK[])"),
+        ("uid", "FETCH", "101", "(BODY.PEEK[])"),
         ("logout",),
     ]
     assert imap.abgemeldet
+    # Vor jedem Befehl die Restzeit (hier steht die Uhr), zum Abmelden 2 s.
+    assert imap.sock.zeitlimits == [20.0] * 6 + [eingang.ABMELDEN_S] == [20.0] * 6 + [2.0]
 
 
 def test_ohne_pruefadresse_ist_der_eingang_aus(tmp_path: Path) -> None:
@@ -593,16 +719,138 @@ def test_echte_verbindung_prueft_das_zertifikat(tmp_path: Path, monkeypatch) -> 
 
 
 def test_zeitlimit_stoppt_den_abruf_nach_der_neuesten(tmp_path: Path, monkeypatch) -> None:
-    uhr = iter([0.0, 1.0, eingang.IMAP_TIMEOUT_S + 1.0])
-    monkeypatch.setattr(eingang, "_uhr", lambda: next(uhr))
+    uhr = FakeUhr()
+    monkeypatch.setattr(eingang, "_uhr", uhr)
     repo = _repo(tmp_path)
-    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, text) for text in ("alt", "mittel", "neu")])
+    imap = FakeIMAP(
+        [antwort_mail(PRUEF, BETREFF, text) for text in ("alt", "mittel", "neu")],
+        uhr=uhr,
+        dauer={"fetch": 12.0},
+    )
 
     bericht = _lesen(repo, tmp_path, imap)
 
     assert (bericht.neu, bericht.code) == (1, "TimeoutError")
     assert [zeile["text"].strip() for zeile in _eingang(repo)] == ["neu"]
+    assert volle_abrufe(imap) == ["103"]
     assert imap.abgemeldet
+
+
+@pytest.mark.parametrize(
+    ("dauer", "zeitlimits", "letzter_befehl"),
+    [
+        # Nach Anmeldung und Auswahl ist die Frist um: keine Suche mehr.
+        ({"login": 12.0, "select": 9.0}, [20.0, 8.0, 2.0], ("select", "INBOX", True)),
+        # Weniger als 0,5 s Rest: der Befehl bekommt 0,5 s, danach ist Schluss.
+        ({"login": 19.8, "select": 0.5}, [20.0, 0.5, 2.0], ("select", "INBOX", True)),
+        # Die Verbindung allein dauert zu lange: keine Anmeldung mehr.
+        ({"verbinden": 21.0}, [2.0], None),
+    ],
+    ids=["nach-auswahl", "halbe-sekunde", "beim-verbinden"],
+)
+def test_frist_gilt_fuer_jeden_imap_befehl(
+    tmp_path: Path,
+    monkeypatch,
+    dauer: dict[str, float],
+    zeitlimits: list[float],
+    letzter_befehl: tuple[object, ...] | None,
+) -> None:
+    """Fix-Runde 1, Befund 3: vor jedem Befehl Restzeit als Socket-Zeitlimit,
+    Frist vor LOGIN, EXAMINE, SEARCH und jedem FETCH; Abmelden mit 2 s."""
+    uhr = FakeUhr()
+    monkeypatch.setattr(eingang, "_uhr", uhr)
+    repo = _repo(tmp_path)
+    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, "x")], uhr=uhr, dauer=dauer)
+
+    def verbinden() -> FakeIMAP:
+        uhr.vorstellen(dauer.get("verbinden", 0.0))
+        return imap
+
+    bericht = postfach_lesen(
+        repo,
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse=PRUEF,
+        eingang_root=tmp_path / "eingang",
+        jetzt=JETZT,
+        verbinden=verbinden,
+    )
+
+    assert bericht == eingang.EingangBericht(neu=0, fremd=0, doppelt=0, code="TimeoutError")
+    assert imap.sock.zeitlimits == zeitlimits
+    befehle = [befehl for befehl in imap.befehle if befehl != ("logout",)]
+    assert (befehle[-1] if befehle else None) == letzter_befehl
+    assert imap.befehle[-1] == ("logout",)
+    assert _eingang(repo) == []
+
+
+def test_zeitbudget_des_eingangs() -> None:
+    """Die Frist plus hoechstens 0,5 s fuer den letzten Befehl plus 2 s Abmelden."""
+    assert eingang.IMAP_HOECHSTDAUER_S == eingang.IMAP_TIMEOUT_S + 0.5 + eingang.ABMELDEN_S == 22.5
+
+
+# --- Giftige Nachricht (Fix-Runde 1, Befund 4) ------------------------------------------
+
+
+def _gift_ablegen(monkeypatch) -> None:
+    echt = eingang.anhang_ablegen
+
+    def ablegen(wurzel: Path, eingang_id: int, name: str, daten: bytes, **optionen: object) -> dict:
+        if name == "gift.pdf":
+            raise OSError(f"kaputt {PRUEF}")
+        return echt(wurzel, eingang_id, name, daten, **optionen)
+
+    monkeypatch.setattr(eingang, "anhang_ablegen", ablegen)
+
+
+def test_giftige_nachricht_wird_nach_drei_versuchen_uebersprungen(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _gift_ablegen(monkeypatch)
+    repo = _repo(tmp_path)
+    gift = antwort_mail(
+        PRUEF, BETREFF, "gift", message_id="<gift@example.org>", anhaenge=(("gift.pdf", b"x"),)
+    )
+    gut = antwort_mail(PRUEF, BETREFF, "gut", message_id="<gut@example.org>")
+    fehlversuche: dict[str, int] = {}
+    berichte = []
+    abrufe = []
+    for _ in range(4):
+        imap = FakeIMAP([gut, gift])
+        berichte.append(_lesen(repo, tmp_path, imap, fehlversuche=fehlversuche))
+        abrufe.append(volle_abrufe(imap))
+
+    # Der Fehler der einen Nachricht verdeckt nicht, dass die andere gespeichert wurde.
+    assert berichte[0] == eingang.EingangBericht(1, 0, 0, "OSError", uebersprungen=0)
+    assert berichte[1] == berichte[2] == eingang.EingangBericht(0, 0, 1, "OSError", uebersprungen=0)
+    assert berichte[3] == eingang.EingangBericht(0, 0, 1, "ok", uebersprungen=1)
+    assert abrufe == [["102", "101"], ["102"], ["102"], []]
+    assert fehlversuche == {"<gift@example.org>": 3}
+    assert [zeile["text"].strip() for zeile in _eingang(repo)] == ["gut"]
+
+
+def test_tick_merkt_sich_fehlversuche_im_aufruf(tmp_path: Path, monkeypatch) -> None:
+    _gift_ablegen(monkeypatch)
+    repo = _repo(tmp_path)
+    gift = antwort_mail(
+        PRUEF, BETREFF, "gift", message_id="<gift@example.org>", anhaenge=(("gift.pdf", b"x"),)
+    )
+    aufruf = eingang.EingangAufruf(
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse=PRUEF,
+        eingang_root=tmp_path / "eingang",
+        verbinden=lambda: FakeIMAP([gift]),
+    )
+
+    codes = [
+        betrieb._eingang_lesen(repo, aufruf, JETZT + timedelta(minutes=5 * schritt))
+        for schritt in range(4)
+    ]
+
+    assert [(b.code, b.uebersprungen) for b in codes] == [("OSError", 0)] * 3 + [("ok", 1)]
+    assert aufruf.fehlversuche == {"<gift@example.org>": 3}
+    assert "gift@example.org" not in repr(aufruf)
 
 
 def test_kaputte_nachricht_haelt_die_uebrigen_nicht_auf(tmp_path: Path, monkeypatch) -> None:
