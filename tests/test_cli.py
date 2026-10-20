@@ -672,12 +672,22 @@ def test_zentrale_start_reicht_pult_schluessel_weiter_und_entfernt_ihn_aus_der_u
     """Wie das SMTP-Passwort in zentrale-tick: Der Schluessel lebt nach dem Start
     nur noch im App-Objekt, kein spaeterer Kindprozess erbt ihn."""
     aufrufe = _create_app_aufzeichnen(monkeypatch)
+    # Schon beim Start des Servers (nicht erst danach) ist die Variable weg.
+    beim_start: list[bool] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            run=lambda app, **options: beim_start.append("BEWERBUNG_PULT_KEY" in os.environ)
+        ),
+    )
     monkeypatch.setenv("BEWERBUNG_PULT_KEY", "  geheimer-testwert  ")
 
     exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
 
     assert exit_code == 0
     assert aufrufe[0]["pult_schluessel"] == "geheimer-testwert"
+    assert beim_start == [False]
     assert "BEWERBUNG_PULT_KEY" not in os.environ
 
 
@@ -695,6 +705,8 @@ def test_zentrale_start_pult_schluessel_wird_auch_bei_fehlstart_nicht_geloggt(
 ):
     """Ein unerlaubter Host beendet den Start vor dem Lesen: kein Schluessel in den Meldungen."""
     _create_app_aufzeichnen(monkeypatch)
+    # Im Container waere 0.0.0.0 erlaubt; der Test meint den Fehlstart.
+    monkeypatch.delenv("BEWERBUNG_IM_CONTAINER", raising=False)
     monkeypatch.setenv("BEWERBUNG_PULT_KEY", "geheimer-testwert")
 
     exit_code = cli.main(

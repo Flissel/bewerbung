@@ -34,6 +34,7 @@ from bewerbung.zentrale.freigaben import (
     entscheiden_ohne_token,
     issue_approval,
     ueberarbeitung_ausloesen,
+    ueberarbeitung_pruefen,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
 from bewerbung.zentrale.werkstatt import eingabe_anbieter
@@ -518,8 +519,6 @@ def _drei_freigaben(repository: ZentraleRepository) -> dict[str, tuple[str, str]
 
 
 def test_ueberarbeitung_ausloesen_verbraucht_wie_consume_approval(tmp_path: Path) -> None:
-    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen, ueberarbeitung_pruefen
-
     repository = ready_repository(tmp_path)
     freigaben = _drei_freigaben(repository)
     entwurf_ablegen(repository, "app-1")
@@ -574,8 +573,6 @@ def test_ueberarbeitung_ausloesen_verbraucht_wie_consume_approval(tmp_path: Path
 
 
 def test_ueberarbeitung_ohne_neuen_entwurf_aendert_nichts(tmp_path: Path) -> None:
-    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
-
     repository = ready_repository(tmp_path)
     freigaben = _drei_freigaben(repository)
     events_before = repository.list_events("app-1")
@@ -611,8 +608,6 @@ _SCHON_ENTSCHIEDEN = "^Über diese Fassung ist schon entschieden"
 def test_ueberarbeitung_braucht_eine_lebendige_revise_freigabe(
     tmp_path: Path, fall: str, meldung: str
 ) -> None:
-    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen, ueberarbeitung_pruefen
-
     repository = ready_repository(tmp_path)
     entwurf_ablegen(repository, "app-1")
     if fall == "nur_freigeben":
