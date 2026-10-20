@@ -1,10 +1,23 @@
 import hashlib
 import sqlite3
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-from bot_hilfen import entwurf_ablegen
+from bot_hilfen import (
+    bis_zur_unterlagenfreigabe,
+    entwurf_ablegen,
+    profil_anlegen,
+    smtp_attrappe,
+    tick,
+    umschlag,
+    werkstatt_runtime,
+)
+from bewerbung.control.runtime import TickResult
+from bewerbung.zentrale import betrieb, durchsicht, zustellung
+from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import (
     ApprovalBinding,
@@ -651,3 +664,337 @@ def test_consume_approval_bleibt_beim_akteur_user(tmp_path: Path) -> None:
     events = repository.list_events("app-1")
     assert [e.actor for e in events if e.event_type == "approval.consumed"] == ["user"]
     assert [e.actor for e in events if e.event_type == "command.queued"] == ["user"]
+
+
+# --- Entscheidung ohne Token fuer das Pult (H1, Task 1) -------------------------------
+
+
+@dataclass
+class _Pult:
+    repository: ZentraleRepository
+    application_id: str
+    bindung: str
+    ergebnis: TickResult
+    artefakte: Path
+    profil: Path
+
+
+@pytest.fixture
+def pult(tmp_path: Path) -> Iterator[_Pult]:
+    """Fassung 1 wartet auf die Unterlagenfreigabe; Freigeben, Ueberarbeiten und
+    Ablehnen sind lebendig, ihre Mail-Links stehen in `ergebnis`."""
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    profil = profil_anlegen(tmp_path / "profil")
+    artefakte = tmp_path / "applications"
+    try:
+        application_id, ergebnis = bis_zur_unterlagenfreigabe(repository, artefakte, profil)
+        bindung = umschlag(ergebnis, "approve").binding_sha256
+        yield _Pult(repository, application_id, bindung, ergebnis, artefakte, profil)
+    finally:
+        repository.connection.close()
+
+
+def _entscheiden(pult: _Pult, entscheidung: str, **werte: object):
+    from bewerbung.zentrale.freigaben import entscheiden_ohne_token
+
+    angaben: dict[str, object] = {
+        "artifact_version": 1,
+        "binding_sha256": pult.bindung,
+        "actor": "sales-ui:felix",
+        **werte,
+    }
+    return entscheiden_ohne_token(
+        pult.repository, pult.application_id, entscheidung=entscheidung, **angaben
+    )
+
+
+def _abgelehnt(pult: _Pult, entscheidung: str, **werte: object) -> str:
+    """Der Grund der PultAblehnung; dabei aendert sich nichts."""
+    from bewerbung.zentrale.freigaben import PultAblehnung
+
+    vorher = _schnappschuss(pult)
+    with pytest.raises(PultAblehnung) as fehler:
+        _entscheiden(pult, entscheidung, **werte)
+    assert str(fehler.value) == fehler.value.grund
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+    return fehler.value.grund
+
+
+def _schnappschuss(pult: _Pult) -> tuple[object, ...]:
+    verbindung = pult.repository.connection
+    return (
+        pult.repository.list_events(pult.application_id),
+        [tuple(z) for z in verbindung.execute("SELECT * FROM approvals ORDER BY approval_id")],
+        [tuple(z) for z in verbindung.execute("SELECT * FROM commands ORDER BY command_id")],
+        [tuple(z) for z in verbindung.execute("SELECT * FROM applications")],
+    )
+
+
+def _letztes(repository: ZentraleRepository, application_id: str, event_type: str):
+    return [e for e in repository.list_events(application_id) if e.event_type == event_type][-1]
+
+
+def _lebendige_freigaben(repository: ZentraleRepository, application_id: str) -> list[str]:
+    return [
+        zeile["approval_id"]
+        for zeile in repository.connection.execute(
+            "SELECT approval_id FROM approvals WHERE application_id = ? "
+            "AND consumed_at IS NULL AND revoked_at IS NULL",
+            (application_id,),
+        )
+    ]
+
+
+def _offene_kommandos(repository: ZentraleRepository, application_id: str) -> int:
+    return repository.connection.execute(
+        "SELECT COUNT(*) FROM commands WHERE application_id = ? AND consumed_at IS NULL",
+        (application_id,),
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("entscheidung", "command_type"),
+    [("approve", "documents.approve"), ("reject", "application.archive")],
+)
+def test_entscheidung_ohne_token_verbraucht_die_freigabe_und_reiht_ein(
+    pult: _Pult, entscheidung: str, command_type: str
+) -> None:
+    repository, application_id = pult.repository, pult.application_id
+    geklickt = umschlag(pult.ergebnis, entscheidung)
+    vorher = len(repository.list_events(application_id))
+
+    kommando = _entscheiden(pult, entscheidung)
+
+    assert kommando.command_type == command_type
+    assert (kommando.application_id, kommando.run_id) == (application_id, geklickt.run_id)
+    assert kommando.payload == {
+        "approval_id": geklickt.approval_id,
+        "artifact_version": 1,
+        "binding_sha256": pult.bindung,
+        "decision": entscheidung,
+    }
+    assert repository.list_pending_commands() == [kommando]
+    verbraucht = _letztes(repository, application_id, "approval.consumed")
+    assert verbraucht.actor == "sales-ui:felix"
+    assert verbraucht.payload == {
+        "approval_id": geklickt.approval_id,
+        "command_id": kommando.command_id,
+        "command_type": command_type,
+        "decision": entscheidung,
+    }
+    assert _letztes(repository, application_id, "command.queued").actor == "sales-ui:felix"
+    # Die Geschwister sind widerrufen: kein Mail-Link wirkt mehr.
+    assert _lebendige_freigaben(repository, application_id) == []
+    neu = repository.list_events(application_id)[vorher:]
+    assert {
+        e.payload["approval_id"]: e.payload["reason"]
+        for e in neu
+        if e.event_type == "approval.revoked"
+    } == {
+        u.approval_id: "entschieden_im_pult"
+        for u in pult.ergebnis.approvals
+        if u.decision != entscheidung
+    }
+    for u in pult.ergebnis.approvals:
+        assert not approval_token_matches(repository, u.approval_id, u.token)
+        assert u.token not in str([e.payload for e in neu])
+    assert repository.connection.in_transaction is False
+
+
+@pytest.mark.parametrize(
+    "werte",
+    [{"binding_sha256": "sha256:" + "0" * 64}, {"artifact_version": 2}, {"artifact_version": 0}],
+    ids=["bindung", "fassung_neuer", "fassung_aelter"],
+)
+def test_veraltete_fassung_wird_abgewiesen(pult: _Pult, werte: dict[str, object]) -> None:
+    """Review Focus 1: nichts verbraucht, nichts eingereiht."""
+    assert _abgelehnt(pult, "approve", **werte) == "fassung_veraltet"
+    assert _offene_kommandos(pult.repository, pult.application_id) == 0
+
+
+def test_karte_der_vorfassung_ist_nach_der_ueberarbeitung_veraltet(pult: _Pult) -> None:
+    """Review Focus 1 im Ablauf: Fassung 2 ist inzwischen aktuell."""
+    from bewerbung.zentrale.freigaben import ueberarbeitung_ausloesen
+
+    repository, application_id = pult.repository, pult.application_id
+    entwurf_ablegen(repository, application_id)
+    ueberarbeitung_ausloesen(repository, application_id)
+    assert tick(werkstatt_runtime(repository, pult.artefakte, pult.profil)).code == (
+        "awaiting_documents_approval"
+    )
+    assert repository.get_application(application_id).artifact_version == 2
+
+    for entscheidung in ("approve", "reject"):
+        assert _abgelehnt(pult, entscheidung) == "fassung_veraltet"
+    assert _offene_kommandos(repository, application_id) == 0
+
+    neue_bindung = repository.connection.execute(
+        "SELECT sha256 FROM artifacts WHERE application_id = ? "
+        "AND kind = 'approval-binding' AND version = 2",
+        (application_id,),
+    ).fetchone()["sha256"]
+    kommando = _entscheiden(pult, "approve", artifact_version=2, binding_sha256=neue_bindung)
+    assert kommando.command_type == "documents.approve"
+    assert kommando.payload["artifact_version"] == 2
+
+
+@pytest.mark.parametrize("zweite", ["approve", "reject"])
+def test_zweite_entscheidung_ist_schon_entschieden(pult: _Pult, zweite: str) -> None:
+    """Review Focus 2: Doppelklick oder zwei Tabs - genau ein Kommando."""
+    _entscheiden(pult, "approve")
+
+    assert _abgelehnt(pult, zweite) == "schon_entschieden"
+    assert _offene_kommandos(pult.repository, pult.application_id) == 1
+
+
+@pytest.mark.parametrize("fall", ["mail_link", "kommando_offen"])
+def test_entscheidung_auf_anderem_weg_ist_schon_entschieden(pult: _Pult, fall: str) -> None:
+    from bewerbung.zentrale.freigaben import approval_binding_by_id
+
+    repository, application_id = pult.repository, pult.application_id
+    if fall == "mail_link":
+        # Felix hat in der Mail abgelehnt; das Kommando wartet auf den Tick.
+        geklickt = umschlag(pult.ergebnis, "reject")
+        consume_approval(
+            repository,
+            geklickt.approval_id,
+            geklickt.token,
+            approval_binding_by_id(repository, geklickt.approval_id),
+            "reject",
+        )
+    else:
+        run_id = umschlag(pult.ergebnis, "approve").run_id
+        repository.enqueue_command(application_id, run_id, "documents.approve", {}, "test")
+
+    assert _abgelehnt(pult, "approve") == "schon_entschieden"
+    assert _offene_kommandos(repository, application_id) == 1
+
+
+def _zurueckhalten(pult: _Pult, monkeypatch) -> None:
+    """Wie der Tick mit Pruefadresse: Die Freigabe-Mail der Fassung wartet auf
+    das GO (betrieb._bis_zum_go), es geht keine Mail raus."""
+    smtp = smtp_attrappe(monkeypatch)
+    benachrichtiger = Benachrichtiger(
+        pult.profil,
+        benutzer="bot@example.org",
+        passwort="app-passwort-geheim",
+        durchsicht_an="pruefer@example.org",
+    )
+    bilanz = zustellung.zustellen_mit_bilanz(
+        pult.repository,
+        pult.ergebnis.approvals,
+        benachrichtiger,
+        basis_url="https://zentrale.example.test:8444",
+        artifact_root=pult.artefakte,
+        zurueckhalten=betrieb._bis_zum_go(pult.repository),
+    )
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
+    assert smtp.instanzen == []
+
+
+@pytest.mark.parametrize(
+    ("entscheidung", "command_type"),
+    [("approve", "documents.approve"), ("reject", "application.archive")],
+)
+def test_zurueckgehalten_ohne_go_wartet_auf_durchsicht(
+    pult: _Pult, monkeypatch, entscheidung: str, command_type: str
+) -> None:
+    """Review Focus 3: Ohne GO der Pruefenden entscheidet das Pult nicht."""
+    repository, application_id = pult.repository, pult.application_id
+    _zurueckhalten(pult, monkeypatch)
+    assert durchsicht.freigabe_wartet_auf_durchsicht(repository, application_id, 1) is True
+
+    assert _abgelehnt(pult, entscheidung) == "wartet_auf_durchsicht"
+    # Pruefreihenfolge: Eine veraltete Karte bleibt veraltet.
+    assert _abgelehnt(pult, entscheidung, artifact_version=2) == "fassung_veraltet"
+    assert _offene_kommandos(repository, application_id) == 0
+
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="cli")
+    assert durchsicht.freigabe_wartet_auf_durchsicht(repository, application_id, 1) is False
+
+    assert _entscheiden(pult, entscheidung).command_type == command_type
+    assert _lebendige_freigaben(repository, application_id) == []
+
+
+def test_ohne_zurueckhalten_wartet_nichts_auf_die_durchsicht(pult: _Pult) -> None:
+    assert (
+        durchsicht.freigabe_wartet_auf_durchsicht(pult.repository, pult.application_id, 1)
+        is False
+    )
+
+
+def test_archivierte_bewerbung_ist_nicht_offen(pult: _Pult) -> None:
+    from bewerbung.zentrale.bedienung import archivieren
+
+    archivieren(pult.repository, pult.application_id, "Stelle passt nicht")
+
+    assert _abgelehnt(pult, "approve") == "nicht_offen"
+
+
+def test_ohne_lebendige_freigabe_der_entscheidung_ist_nicht_offen(pult: _Pult) -> None:
+    pult.repository.connection.execute(
+        "UPDATE approvals SET revoked_at = '2026-10-20T10:00:00+00:00', "
+        "revocation_reason = 'test' WHERE approval_id = ?",
+        (umschlag(pult.ergebnis, "approve").approval_id,),
+    )
+    pult.repository.connection.commit()
+
+    assert _abgelehnt(pult, "approve") == "nicht_offen"
+
+
+def test_unbekannte_bewerbung_ist_ein_keyerror(pult: _Pult) -> None:
+    from bewerbung.zentrale.freigaben import entscheiden_ohne_token
+
+    vorher = _schnappschuss(pult)
+    with pytest.raises(KeyError):
+        entscheiden_ohne_token(
+            pult.repository,
+            "bw-xx-unbekannt",
+            entscheidung="approve",
+            artifact_version=1,
+            binding_sha256=pult.bindung,
+            actor="sales-ui:felix",
+        )
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
+@pytest.mark.parametrize(
+    ("entscheidung", "werte"),
+    [("revise", {}), ("approve", {"artifact_version": True})],
+    ids=["ueberarbeiten", "fassung_kein_int"],
+)
+def test_pult_kennt_nur_freigeben_und_ablehnen_einer_fassung(
+    pult: _Pult, entscheidung: str, werte: dict[str, object]
+) -> None:
+    """Ueberarbeiten laeuft im Pult ueber das Feedback, nicht ueber diesen Weg.
+    Ungueltige Eingaben sind ein ApprovalError, aber keine PultAblehnung."""
+    from bewerbung.zentrale.freigaben import PultAblehnung
+
+    vorher = _schnappschuss(pult)
+    with pytest.raises(ApprovalError) as fehler:
+        _entscheiden(pult, entscheidung, **werte)
+    assert not isinstance(fehler.value, PultAblehnung)
+    assert _schnappschuss(pult) == vorher
+
+
+def test_scheitert_der_widerruf_bleibt_alles_beim_alten(pult: _Pult) -> None:
+    """Verbrauch, Kommando und Widerruf in einer Transaktion."""
+    pult.repository.connection.execute(
+        """
+        CREATE TRIGGER reject_revoked_approval_event
+        BEFORE INSERT ON events
+        WHEN NEW.event_type = 'approval.revoked'
+        BEGIN
+            SELECT RAISE(ABORT, 'revocation audit rejected');
+        END
+        """
+    )
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(sqlite3.IntegrityError, match="revocation audit rejected"):
+        _entscheiden(pult, "approve")
+
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False

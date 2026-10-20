@@ -48,6 +48,21 @@ class NeuerEntwurfFehlt(ApprovalError):
     endete in `blockiert` (entwurf_fehlt). Die Freigabe bleibt unverbraucht."""
 
 
+PultEntscheidung = Literal["approve", "reject"]
+PultGrund = Literal["fassung_veraltet", "schon_entschieden", "wartet_auf_durchsicht", "nicht_offen"]
+_PULT_ENTSCHEIDUNGEN: tuple[PultEntscheidung, ...] = ("approve", "reject")
+
+
+class PultAblehnung(ApprovalError):
+    """Das Pult entscheidet nicht (`entscheiden_ohne_token`). `grund` ist der
+    feste Code fuer die Antwort; der Text ist nur dieser Code, nie ein Wert aus
+    Eingabe oder Datenbank."""
+
+    def __init__(self, grund: PultGrund) -> None:
+        super().__init__(grund)
+        self.grund: PultGrund = grund
+
+
 def current_binding_exists_sql(
     application_id_sql: str,
     run_id_sql: str,
@@ -120,9 +135,10 @@ def approval_binding_by_id(
 def _lebendig_und_aktuell_sql() -> str:
     """Bedingungen fuer eine lebendige Freigabe der aktuellen Fassung: weder
     verbraucht noch widerrufen, Lauf und Fassung der Bewerbung, Wartezustand der
-    Stufe, aktuelle Bindung. Gemeinsam fuer `approval_token_matches` und
-    `ueberarbeitung_ausloesen`; erwartet `approvals JOIN applications` und als
-    Parameter die Wartezustaende von documents und send (`_LEBENDIG_PARAMETER`)."""
+    Stufe, aktuelle Bindung. Gemeinsam fuer `approval_token_matches`,
+    `ueberarbeitung_ausloesen` und `entscheiden_ohne_token`; erwartet
+    `approvals JOIN applications` und als Parameter die Wartezustaende von
+    documents und send (`_LEBENDIG_PARAMETER`)."""
     return f"""
           approvals.consumed_at IS NULL
           AND approvals.revoked_at IS NULL
@@ -220,8 +236,6 @@ def ueberarbeitung_ausloesen(
     Kommando noch nicht verarbeitet) oder steht ein Kommando an, ApprovalError
     (`_ueberarbeitbare_freigabe`). Der Entwurf der naechsten Fassung muss
     vorliegen (`NeuerEntwurfFehlt`)."""
-    from bewerbung.control.approvals import revoke_live_approval
-
     verbindung = repository.connection
     if verbindung.in_transaction:
         raise RuntimeError("Ueberarbeiten braucht eine freie Verbindung")
@@ -232,25 +246,82 @@ def ueberarbeitung_ausloesen(
         # der Mail entschieden haben.
         row = _ueberarbeitbare_freigabe(repository, application_id)
         command = _verbrauchen(repository, row, "revise", actor)
-        geschwister = verbindung.execute(
-            """
-            SELECT approval_id FROM approvals
-            WHERE application_id = ? AND run_id = ? AND stage = 'documents'
-              AND artifact_version = ? AND approved_decision IN ('approve', 'reject')
-              AND consumed_at IS NULL AND revoked_at IS NULL
-            ORDER BY created_at, approval_id
-            """,
-            (row["application_id"], row["run_id"], row["artifact_version"]),
-        ).fetchall()
-        widerrufen_um = _utc_now()
-        for geschwister_zeile in geschwister:
-            revoke_live_approval(
-                repository,
-                geschwister_zeile["approval_id"],
-                run_id=row["run_id"],
-                reason="ueberarbeitung",
-                revoked_at=widerrufen_um,
-            )
+        _geschwister_widerrufen(
+            repository, row, entscheidungen=("approve", "reject"), grund="ueberarbeitung"
+        )
+        verbindung.commit()
+        return command
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
+def entscheiden_ohne_token(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    entscheidung: PultEntscheidung,
+    artifact_version: int,
+    binding_sha256: str,
+    actor: str,
+) -> CommandRecord:
+    """Freigeben oder Ablehnen der Unterlagen aus dem Pult (sales-ui), ohne
+    Einmal-Token, gebunden an die Fassung und Bindung, die das Pult gezeigt hat.
+    Verbraucht die lebendige documents-Freigabe dieser Entscheidung ueber
+    `_verbrauchen` wie der Link-Weg (Kommando und `approval.consumed` mit
+    `actor`) und widerruft ihre lebendigen Geschwister derselben Fassung (Grund
+    `entschieden_im_pult`; die Mail-Links wirken danach nicht mehr) — in einer
+    Transaktion unter `BEGIN IMMEDIATE`.
+
+    Pruefreihenfolge: unbekannte Bewerbung KeyError; dann PultAblehnung mit
+    `nicht_offen` (nicht in `wartet_auf_unterlagenfreigabe`),
+    `fassung_veraltet` (Fassung oder Bindung nicht die aktuelle),
+    `schon_entschieden` (`_schon_entschieden`: documents-Freigabe der Fassung
+    verbraucht oder ein Kommando offen), `wartet_auf_durchsicht` (Freigabe-Mail
+    der Fassung bis zum GO zurueckgehalten); fehlt die lebendige Freigabe dieser
+    Entscheidung, `nicht_offen`. Ueberarbeiten gibt es hier nicht (im Pult
+    laeuft es ueber Feedback): eine andere Entscheidung, eine Fassung, die keine
+    ganze Zahl ist, oder eine Bindung, die kein Text ist, sind ein ApprovalError
+    vor jedem Zugriff."""
+    # durchsicht importiert dieses Modul (ueber zustellung); darum erst hier.
+    from bewerbung.zentrale.durchsicht import freigabe_wartet_auf_durchsicht
+
+    if entscheidung not in _PULT_ENTSCHEIDUNGEN:
+        raise ApprovalError("Im Pult gibt es nur Freigeben oder Ablehnen")
+    if type(artifact_version) is not int:
+        raise ApprovalError("Fassung muss eine ganze Zahl sein")
+    if not isinstance(binding_sha256, str):
+        raise ApprovalError("Bindung muss ein Text sein")
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Entscheiden im Pult braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
+            raise PultAblehnung("nicht_offen")
+        bindung_aktuell = verbindung.execute(
+            f"SELECT {current_binding_exists_sql('?', '?', '?', '?')}",
+            (application_id, bewerbung.run_id, artifact_version, binding_sha256),
+        ).fetchone()[0]
+        if artifact_version != bewerbung.artifact_version or not bindung_aktuell:
+            raise PultAblehnung("fassung_veraltet")
+        if _schon_entschieden(repository, application_id) is not None:
+            raise PultAblehnung("schon_entschieden")
+        if freigabe_wartet_auf_durchsicht(repository, application_id, artifact_version):
+            raise PultAblehnung("wartet_auf_durchsicht")
+        row = _lebendige_documents_freigabe(repository, application_id, entscheidung)
+        if row is None:
+            raise PultAblehnung("nicht_offen")
+        command = _verbrauchen(repository, row, entscheidung, actor)
+        _geschwister_widerrufen(
+            repository,
+            row,
+            entscheidungen=tuple(_COMMAND_TYPES["documents"]),
+            grund="entschieden_im_pult",
+        )
         verbindung.commit()
         return command
     except BaseException:
@@ -273,6 +344,21 @@ def _ueberarbeitbare_freigabe(
     approvals-Zeile) — nur, wenn ueber diese Fassung noch nicht entschieden ist
     (keine verbrauchte documents-Freigabe desselben Laufs und derselben Fassung)
     und fuer die Bewerbung kein Kommando ansteht. Sonst ApprovalError."""
+    grund = _schon_entschieden(repository, application_id)
+    if grund is not None:
+        raise ApprovalError(grund)
+    row = _lebendige_documents_freigabe(repository, application_id, "revise")
+    if row is None:
+        raise ApprovalError("Keine offene Überarbeiten-Freigabe für die aktuelle Fassung")
+    return row
+
+
+def _schon_entschieden(repository: ZentraleRepository, application_id: str) -> str | None:
+    """Gemeinsamer Waechter von `ueberarbeitung_ausloesen` und
+    `entscheiden_ohne_token`: warum ueber die aktuelle Fassung nicht mehr zu
+    entscheiden ist (deutscher Grund), sonst None. Entschieden ist sie, wenn
+    eine documents-Freigabe desselben Laufs und derselben Fassung verbraucht
+    ist oder fuer die Bewerbung ein Kommando ansteht. Nur lesend."""
     verbindung = repository.connection
     entschieden = verbindung.execute(
         """
@@ -291,33 +377,73 @@ def _ueberarbeitbare_freigabe(
     ).fetchone()
     if entschieden is not None:
         if entschieden["approved_decision"] == "revise":
-            raise ApprovalError("Eine Überarbeitung dieser Fassung ist bereits eingereiht")
+            return "Eine Überarbeitung dieser Fassung ist bereits eingereiht"
         wort = "Freigeben" if entschieden["approved_decision"] == "approve" else "Ablehnen"
-        raise ApprovalError(f"Über diese Fassung ist schon entschieden ({wort})")
+        return f"Über diese Fassung ist schon entschieden ({wort})"
     offen = verbindung.execute(
         "SELECT 1 FROM commands WHERE application_id = ? AND consumed_at IS NULL LIMIT 1",
         (application_id,),
     ).fetchone()
     if offen is not None:
-        raise ApprovalError(
+        return (
             "Für diese Bewerbung steht noch ein Kommando an; "
             "nach dem nächsten Tick erneut versuchen"
         )
-    row = verbindung.execute(
+    return None
+
+
+def _lebendige_documents_freigabe(
+    repository: ZentraleRepository, application_id: str, entscheidung: ApprovalDecision
+) -> sqlite3.Row | None:
+    """Die lebendige documents-Freigabe dieser Entscheidung fuer die aktuelle
+    Fassung (vollstaendige approvals-Zeile, `_lebendig_und_aktuell_sql`), sonst None."""
+    return repository.connection.execute(
         f"""
         SELECT approvals.*
         FROM approvals
         JOIN applications ON applications.application_id = approvals.application_id
         WHERE approvals.application_id = ?
           AND approvals.stage = 'documents'
-          AND approvals.approved_decision = 'revise'
+          AND approvals.approved_decision = ?
           AND {_lebendig_und_aktuell_sql()}
         """,
-        (application_id, *_LEBENDIG_PARAMETER),
+        (application_id, entscheidung, *_LEBENDIG_PARAMETER),
     ).fetchone()
-    if row is None:
-        raise ApprovalError("Keine offene Überarbeiten-Freigabe für die aktuelle Fassung")
-    return row
+
+
+def _geschwister_widerrufen(
+    repository: ZentraleRepository,
+    row: sqlite3.Row,
+    *,
+    entscheidungen: tuple[str, ...],
+    grund: str,
+) -> None:
+    """Widerruft die lebendigen documents-Freigaben mit diesen Entscheidungen
+    fuer Bewerbung, Lauf und Fassung von `row` (die gerade verbrauchte ist
+    nicht mehr lebendig), je mit `approval.revoked` und `grund`.
+    Transaktionsfrei wie `_verbrauchen`."""
+    from bewerbung.control.approvals import revoke_live_approval
+
+    platzhalter = ", ".join("?" for _ in entscheidungen)
+    geschwister = repository.connection.execute(
+        f"""
+        SELECT approval_id FROM approvals
+        WHERE application_id = ? AND run_id = ? AND stage = 'documents'
+          AND artifact_version = ? AND approved_decision IN ({platzhalter})
+          AND consumed_at IS NULL AND revoked_at IS NULL
+        ORDER BY created_at, approval_id
+        """,
+        (row["application_id"], row["run_id"], row["artifact_version"], *entscheidungen),
+    ).fetchall()
+    widerrufen_um = _utc_now()
+    for geschwister_zeile in geschwister:
+        revoke_live_approval(
+            repository,
+            geschwister_zeile["approval_id"],
+            run_id=row["run_id"],
+            reason=grund,
+            revoked_at=widerrufen_um,
+        )
 
 
 def _verbrauchen(
@@ -327,7 +453,8 @@ def _verbrauchen(
     actor: str,
 ) -> CommandRecord:
     """Gemeinsamer Verbrauchskern von `consume_approval` (Link- und JSON-Weg,
-    Akteur `user`) und `ueberarbeitung_ausloesen` (Betreiber): bewachtes UPDATE
+    Akteur `user`), `ueberarbeitung_ausloesen` (Betreiber) und
+    `entscheiden_ohne_token` (Pult, Akteur `sales-ui:<von>`): bewachtes UPDATE
     gegen Lauf, Fassung, Zustand und aktuelle Bindung, bei "revise" die
     Entwurfspruefung, dann Kommando und `approval.consumed`.
 
