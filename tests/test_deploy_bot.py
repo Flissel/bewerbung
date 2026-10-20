@@ -519,3 +519,15 @@ def test_eingang_ist_optional_und_nur_im_tick() -> None:
     kommentar = "\n".join(zeilen[max(0, index - 8) : index])
     assert zeilen[index - 1].startswith("#")
     assert "/daten/eingang" in kommentar and "IMAP" in kommentar
+
+
+def test_beide_zentrale_dienste_nutzen_das_image_von_meilenstein_4() -> None:
+    """Final-Review I2: Task 7 baut `bewerbung-bot/zentrale:m4`. Stuende in
+    Compose noch `:m3`, startete `up -d` das alte Image (pull_policy: never)
+    oder der Bau ueberschriebe den Tag des Rueckfall-Images."""
+    dienste = _compose()["services"]
+
+    for name in ZENTRALE:
+        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m4", name
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "zentrale:m3" not in text
