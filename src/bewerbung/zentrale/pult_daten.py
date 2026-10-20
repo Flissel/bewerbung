@@ -1,0 +1,484 @@
+"""Pult-Daten: was die Freigabeseite (sales-ui) von der Zentrale liest und
+schreibt (H1, Spec §4 Schritt 5/6, §5.3).
+
+Lesen:
+  offene_bewerbungen     Karten der Bewerbungen, die auf Felix' Entscheidung
+                         warten, die aelteste zuerst
+  entschiedene_bewerbungen  Verlauf der Entscheidungen aus dem Pult
+
+Schreiben (nur ein Ereignis, keine Entscheidung):
+  feedback_erfassen      `feedback.erfasst`; umgesetzt wird es in der
+                         Uebergangszeit von der Durchsicht-Sitzung
+                         (`bewerbung feedback-offen`), ab H3 von Hermes
+  offenes_feedback       was davon noch umzusetzen ist
+
+Alles hier ist Datenzugriff ohne HTTP und ohne PDF (das kommt mit dem Router).
+Die Karten tragen nie Freigabe-Tokens, Token-Hashes oder Ausnahmetexte; `bindung`
+ist der `binding_sha256` der Fassung und kein Geheimnis. Texte aus Anzeige und
+Datenbank sind bereinigt (Steuer- und Formatzeichen fallen weg, einzelne
+Surrogate werden U+FFFD), aber nicht maskiert: Das Maskieren fuer HTML ist
+Sache der Anzeige.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+from bewerbung.zentrale import durchsicht, entwuerfe, zustellung
+from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
+from bewerbung.zentrale.freigaben import (
+    _LEBENDIG_PARAMETER,
+    PultAblehnung,
+    _lebendig_und_aktuell_sql,
+    _schon_entschieden,
+)
+from bewerbung.zentrale.modelle import ApplicationStatus
+
+FEEDBACK_ERFASST = "feedback.erfasst"
+AKTEUR_PRAEFIX = "sales-ui:"
+MAX_KOMMENTAR = 2000
+MAX_TEXT = 15_000
+MAX_ENTSCHIEDEN = 10
+# Wie die Akteure der Pult-Entscheidungen (Global Constraints): `<von>` ist ein
+# Name oder eine Adresse, nie Leerraum, Doppelpunkt oder Markup.
+_VON = re.compile(r"[A-Za-z0-9_.@-]{1,60}")
+_LUECKE = "größte Lücke:"
+# Steht statt der Hinweise, wenn das Verarbeitungsergebnis nicht lesbar ist:
+# "keine Hinweise" waere die falsche Auskunft.
+PRUEFHINWEISE_UNLESBAR = "Prüfhinweise nicht lesbar"
+_ENTSCHEIDUNGEN = ("approve", "reject")
+_WARTET = ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+
+
+@dataclass(frozen=True)
+class PultKarte:
+    """Eine Bewerbung, die auf die Unterlagenfreigabe wartet, mit allem, was
+    Felix zum Entscheiden sieht.
+
+    `fassung` und `bindung` binden die Entscheidung an genau diese Fassung.
+    `score` ist Fit/20 mit einer Nachkommastelle. `kanal` ist der Code der
+    Bewerbung (`email` oder `portal`). `was_neu` ist bei Fassung 1 None, ab
+    Fassung 2 immer ein Tupel (ist der Vergleich nicht moeglich, steht der Grund
+    darin). `anschreiben` ist der volle Brief der Fassung (Empfaenger bis
+    Gruss, `entwuerfe.brieftext`), leer wenn der Entwurf nicht lesbar ist.
+    `seit` ist der Zeitpunkt, zu dem die Fassung zur Freigabe vorlag."""
+
+    application_id: str
+    firma: str
+    rolle: str
+    fassung: int
+    bindung: str
+    score: float | None
+    luecke: str | None
+    anzeige_url: str | None
+    ort: str | None
+    kanal: str
+    pruefhinweise: tuple[str, ...]
+    was_neu: tuple[str, ...] | None
+    anschreiben: str
+    wartet_auf_durchsicht: bool
+    seit: str
+
+    def als_dict(self) -> dict[str, object]:
+        return _als_dict(self)
+
+
+@dataclass(frozen=True)
+class PultVerlauf:
+    """Eine Entscheidung aus dem Pult. `entscheidung` ist `approve` oder
+    `reject`, `von` der Teil nach `sales-ui:`, `am` der Zeitpunkt der
+    Verbuchung und `status` der heutige Zustand der Bewerbung."""
+
+    application_id: str
+    firma: str
+    rolle: str
+    fassung: int
+    entscheidung: str
+    von: str
+    am: str
+    status: str
+
+    def als_dict(self) -> dict[str, object]:
+        return _als_dict(self)
+
+
+def _als_dict(wert: PultKarte | PultVerlauf) -> dict[str, object]:
+    """Die Felder als JSON-faehiges dict: Tupel werden Listen."""
+    daten: dict[str, object] = {}
+    for feld in fields(wert):
+        inhalt = getattr(wert, feld.name)
+        daten[feld.name] = list(inhalt) if isinstance(inhalt, tuple) else inhalt
+    return daten
+
+
+# --- Texte -----------------------------------------------------------------------------
+
+
+def _einzeilig(wert: object) -> str:
+    """Ein Wert aus Datenbank oder Anzeige als eine Zeile ohne Steuerzeichen."""
+    return " ".join(durchsicht._mehrzeilig(wert).split())
+
+
+def _luecke(begruendung: object) -> str | None:
+    """Der Text nach "größte Lücke:" in `rankings.reason` (aufnahme._begruendung),
+    ohne lokalen Berichtspfad."""
+    _, trenner, rest = _einzeilig(begruendung).partition(_LUECKE)
+    luecke = durchsicht._ohne_berichtspfad(rest.strip()) if trenner else ""
+    return luecke or None
+
+
+def _anzeige_url(wert: object) -> str | None:
+    """Nur eine echte http(s)-Adresse; alles andere (etwa `javascript:`) gibt es
+    im Pult nicht als Link."""
+    adresse = durchsicht._anzeige_link(wert)
+    return adresse if adresse.startswith(("http://", "https://")) else None
+
+
+def _pruefhinweise(
+    repository: ZentraleRepository, application_id: str, fassung: int, wurzel: Path | None
+) -> tuple[str, ...]:
+    if wurzel is None:
+        return (PRUEFHINWEISE_UNLESBAR,)
+    try:
+        hinweise = zustellung._pruefhinweise(repository, application_id, fassung, wurzel)
+    except (zustellung.UnterlageFehlt, zustellung.UnterlageNichtErreichbar):
+        return (PRUEFHINWEISE_UNLESBAR,)
+    return tuple(text for text in (_einzeilig(hinweis) for hinweis in hinweise) if text)
+
+
+def _entwurf(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> entwuerfe.Entwurf | None:
+    try:
+        return entwuerfe.entwurf_fuer_version(repository, application_id, fassung)
+    except Exception:  # noqa: BLE001 - ein kaputter Entwurf haelt die Liste nicht auf
+        return None
+
+
+def _was_neu(
+    repository: ZentraleRepository,
+    application_id: str,
+    fassung: int,
+    entwurf: entwuerfe.Entwurf | None,
+) -> tuple[str, ...] | None:
+    if fassung < 2:
+        return None
+    zeilen = durchsicht._was_neu(repository, application_id, fassung, entwurf)
+    if zeilen is None:
+        return (f"Vergleich mit Fassung {fassung - 1} nicht verfügbar",)
+    return tuple(text for text in (_einzeilig(zeile) for zeile in zeilen) if text)
+
+
+# --- Karten ----------------------------------------------------------------------------
+
+
+# Bewerbungen im Wartezustand der Unterlagen mit mindestens einer lebendigen
+# documents-Freigabe der aktuellen Fassung und Bindung (dieselbe Bedingung wie
+# bei `entscheiden_ohne_token`), die aelteste Vorlage zuerst. `applications`
+# heisst in der Unterabfrage so, weil `_lebendig_und_aktuell_sql` es erwartet.
+_OFFENE_KARTEN_SQL = f"""
+    SELECT a.application_id, a.company, a.role, a.channel, a.artifact_version,
+           bindung.sha256 AS bindung, bindung.created_at AS seit,
+           j.location, j.url, r.fit, r.reason
+    FROM applications AS a
+    JOIN artifacts AS bindung
+      ON bindung.application_id = a.application_id
+     AND bindung.kind = 'approval-binding'
+     AND bindung.version = a.artifact_version
+    LEFT JOIN jobs AS j ON j.job_id = a.job_id
+    LEFT JOIN rankings AS r ON r.job_id = a.job_id
+    WHERE a.status = ?
+      AND EXISTS (
+          SELECT 1
+          FROM approvals
+          JOIN applications ON applications.application_id = approvals.application_id
+          WHERE approvals.application_id = a.application_id
+            AND approvals.stage = 'documents'
+            AND {_lebendig_und_aktuell_sql()}
+      )
+    ORDER BY bindung.created_at, a.application_id
+"""
+
+
+def offene_bewerbungen(
+    repository: ZentraleRepository,
+    *,
+    artifact_root: Path,
+    durchsicht_aktiv: bool = False,
+) -> list[PultKarte]:
+    """Alle Bewerbungen in `wartet_auf_unterlagenfreigabe`, ueber deren aktuelle
+    Fassung noch nicht entschieden ist (`freigaben._schon_entschieden`; eine
+    Entscheidung per Mail-Link, deren Kommando noch aussteht, zaehlt mit) und
+    fuer die lebendige documents-Freigaben der aktuellen Fassung und Bindung
+    vorliegen; die aelteste Vorlage zuerst. Nur lesend.
+
+    `wartet_auf_durchsicht` ist dieselbe Sperre wie bei `entscheiden_ohne_token`
+    (`durchsicht.freigabe_wartet_auf_durchsicht`), mit demselben
+    `durchsicht_aktiv`: Die Karte darf kein Freigeben anbieten, das die
+    Entscheidung dann mit 409 abweist. Solche Karten bleiben in der Liste.
+
+    Die Pruefhinweise stehen im Verarbeitungsergebnis unter `artifact_root`;
+    ist es nicht lesbar, steht `PRUEFHINWEISE_UNLESBAR` statt der Hinweise."""
+    try:
+        wurzel: Path | None = Path(artifact_root).resolve(strict=True)
+    except (OSError, ValueError):
+        wurzel = None
+    zeilen = repository.connection.execute(
+        _OFFENE_KARTEN_SQL, (_WARTET, *_LEBENDIG_PARAMETER)
+    ).fetchall()
+    karten: list[PultKarte] = []
+    for zeile in zeilen:
+        application_id = zeile["application_id"]
+        if _schon_entschieden(repository, application_id) is not None:
+            continue
+        fassung = zeile["artifact_version"]
+        entwurf = _entwurf(repository, application_id, fassung)
+        karten.append(
+            PultKarte(
+                application_id=application_id,
+                firma=_einzeilig(zeile["company"]),
+                rolle=_einzeilig(zeile["role"]),
+                fassung=fassung,
+                bindung=zeile["bindung"],
+                score=None if zeile["fit"] is None else round(zeile["fit"] / 20, 1),
+                luecke=_luecke(zeile["reason"]),
+                anzeige_url=_anzeige_url(zeile["url"]),
+                ort=_einzeilig(zeile["location"]) or None,
+                kanal=zeile["channel"],
+                pruefhinweise=_pruefhinweise(repository, application_id, fassung, wurzel),
+                was_neu=_was_neu(repository, application_id, fassung, entwurf),
+                anschreiben=durchsicht._mehrzeilig(entwurf.brieftext()) if entwurf else "",
+                wartet_auf_durchsicht=durchsicht.freigabe_wartet_auf_durchsicht(
+                    repository, application_id, fassung, durchsicht_aktiv=durchsicht_aktiv
+                ),
+                seit=zeile["seit"],
+            )
+        )
+    return karten
+
+
+# --- Verlauf ---------------------------------------------------------------------------
+
+
+def entschiedene_bewerbungen(
+    repository: ZentraleRepository, *, grenze: int = MAX_ENTSCHIEDEN
+) -> list[PultVerlauf]:
+    """Die letzten Entscheidungen aus dem Pult, die neueste zuerst, hoechstens
+    `grenze`: `approval.consumed` mit Akteur `sales-ui:<von>` (nicht die per
+    Mail-Link oder vom Betreiber verbuchten). ValueError fuer eine `grenze`, die
+    keine positive ganze Zahl ist. Nur lesend."""
+    if type(grenze) is not int or grenze < 1:
+        raise ValueError("grenze muss eine positive ganze Zahl sein")
+    verbindung = repository.connection
+    verlauf: list[PultVerlauf] = []
+    ereignisse = verbindung.execute(
+        """
+        SELECT e.actor, e.payload_json, e.created_at,
+               a.application_id, a.company, a.role, a.status
+        FROM events AS e
+        JOIN applications AS a ON a.application_id = e.application_id
+        WHERE e.event_type = 'approval.consumed' AND e.actor GLOB 'sales-ui:*'
+        ORDER BY e.event_id DESC
+        """
+    )
+    for zeile in ereignisse:
+        nutzlast = durchsicht._nutzlast(zeile["payload_json"])
+        approval_id = nutzlast.get("approval_id")
+        entscheidung = nutzlast.get("decision")
+        if not isinstance(approval_id, str) or entscheidung not in _ENTSCHEIDUNGEN:
+            continue
+        freigabe = verbindung.execute(
+            "SELECT artifact_version FROM approvals WHERE approval_id = ? AND application_id = ?",
+            (approval_id, zeile["application_id"]),
+        ).fetchone()
+        if freigabe is None:
+            continue
+        verlauf.append(
+            PultVerlauf(
+                application_id=zeile["application_id"],
+                firma=_einzeilig(zeile["company"]),
+                rolle=_einzeilig(zeile["role"]),
+                fassung=freigabe["artifact_version"],
+                entscheidung=entscheidung,
+                von=_einzeilig(zeile["actor"].removeprefix(AKTEUR_PRAEFIX)),
+                am=zeile["created_at"],
+                status=zeile["status"],
+            )
+        )
+        if len(verlauf) == grenze:
+            break
+    return verlauf
+
+
+# --- Feedback --------------------------------------------------------------------------
+
+
+def _optionaler_text(wert: object, name: str, hoechstens: int) -> str | None:
+    """Der Text, wie er kam, oder None fuer "nicht angegeben" (None oder nur
+    Leerraum). ValueError bei einem Nicht-Text, einem Surrogat, das sich nicht
+    speichern laesst, oder zu vielen Zeichen."""
+    if wert is None:
+        return None
+    if not isinstance(wert, str):
+        # ValueError statt TypeError: Eingabefehler bilden auf 422 ab (Router).
+        raise ValueError(f"{name} muss ein Text sein")  # noqa: TRY004
+    try:
+        wert.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{name} ist kein gültiger Text") from None
+    if len(wert) > hoechstens:
+        raise ValueError(f"{name} ist länger als {hoechstens} Zeichen")
+    return wert if wert.strip() else None
+
+
+def feedback_erfassen(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    fassung: int,
+    kommentar: str | None,
+    text: str | None,
+    von: str,
+) -> None:
+    """Haelt Felix' Feedback zu einer Fassung fest: das Ereignis `feedback.erfasst`
+    mit {fassung, kommentar, text, von} und Akteur `sales-ui:<von>`. Kein Kommando,
+    kein Zustandswechsel; die Durchsicht-Sitzung setzt es um (`offenes_feedback`).
+
+    ValueError, bevor etwas gelesen wird: `von` passt nicht auf
+    `[A-Za-z0-9_.@-]{1,60}`, `fassung` ist keine ganze Zahl, weder `kommentar`
+    (hoechstens 2000 Zeichen) noch `text` (das geaenderte Anschreiben, hoechstens
+    15000) ist angegeben oder einer ist zu lang. Dann KeyError fuer eine
+    unbekannte Bewerbung und PultAblehnung mit `nicht_offen` (nicht in
+    `wartet_auf_unterlagenfreigabe`), `fassung_veraltet` (nicht die aktuelle
+    Fassung) oder `schon_entschieden` (die Fassung ist verbucht oder ein
+    Kommando steht an: das Feedback ginge verloren). Feedback ist Datum, keine
+    Entscheidung: Auch eine Fassung, die auf das GO der Durchsicht wartet,
+    nimmt es an. Pruefen und Schreiben laufen unter einer Schreibsperre."""
+    if not isinstance(von, str) or _VON.fullmatch(von) is None:
+        raise ValueError("von darf nur Buchstaben, Ziffern und _ . @ - enthalten (1 bis 60 Zeichen)")
+    if type(fassung) is not int:
+        raise ValueError("Fassung muss eine ganze Zahl sein")
+    kommentar = _optionaler_text(kommentar, "Kommentar", MAX_KOMMENTAR)
+    text = _optionaler_text(text, "Text", MAX_TEXT)
+    if kommentar is None and text is None:
+        raise ValueError("Feedback braucht einen Kommentar oder einen geänderten Text")
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Feedback erfassen braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        if bewerbung.status is not _WARTET:
+            raise PultAblehnung("nicht_offen")
+        if fassung != bewerbung.artifact_version:
+            raise PultAblehnung("fassung_veraltet")
+        if _schon_entschieden(repository, application_id) is not None:
+            raise PultAblehnung("schon_entschieden")
+        repository._insert_event(
+            application_id,
+            bewerbung.run_id,
+            FEEDBACK_ERFASST,
+            f"{AKTEUR_PRAEFIX}{von}",
+            {"fassung": fassung, "kommentar": kommentar, "text": text, "von": von},
+            _utc_now(),
+        )
+        verbindung.commit()
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
+def offenes_feedback(repository: ZentraleRepository) -> list[dict[str, object]]:
+    """Das Feedback, das noch umzusetzen ist, das aelteste zuerst: `feedback.erfasst`
+    zur aktuellen Fassung einer Bewerbung, die noch auf die Unterlagenfreigabe
+    wartet und ueber deren Fassung noch nichts verbucht ist (weder Freigeben,
+    Ablehnen noch die Ueberarbeitung, die das Feedback umsetzt). Eine neue Fassung
+    oder eine Entscheidung beendet es. Je Eintrag application_id, firma, rolle,
+    fassung, kommentar, text (voll, oder None), von und am. Nur lesend."""
+    zeilen = repository.connection.execute(
+        """
+        SELECT e.payload_json, e.created_at,
+               a.application_id, a.company, a.role, a.artifact_version
+        FROM events AS e
+        JOIN applications AS a ON a.application_id = e.application_id
+        WHERE e.event_type = ?
+          AND a.status = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM approvals
+              WHERE approvals.application_id = a.application_id
+                AND approvals.stage = 'documents'
+                AND approvals.run_id = a.run_id
+                AND approvals.artifact_version = a.artifact_version
+                AND approvals.consumed_at IS NOT NULL
+          )
+        ORDER BY e.event_id
+        """,
+        (FEEDBACK_ERFASST, _WARTET),
+    ).fetchall()
+    offen: list[dict[str, object]] = []
+    for zeile in zeilen:
+        nutzlast = durchsicht._nutzlast(zeile["payload_json"])
+        fassung = nutzlast.get("fassung")
+        if type(fassung) is not int or fassung != zeile["artifact_version"]:
+            continue
+        kommentar, text, von = (nutzlast.get(name) for name in ("kommentar", "text", "von"))
+        offen.append(
+            {
+                "application_id": zeile["application_id"],
+                "firma": _einzeilig(zeile["company"]),
+                "rolle": _einzeilig(zeile["role"]),
+                "fassung": fassung,
+                "kommentar": kommentar if isinstance(kommentar, str) else None,
+                "text": text if isinstance(text, str) else None,
+                "von": _einzeilig(von),
+                "am": zeile["created_at"],
+            }
+        )
+    return offen
+
+
+def _eingerueckt(text: str, einzug: str) -> str:
+    return durchsicht._mehrzeilig(text).strip().replace("\n", f"\n{einzug}")
+
+
+def _kopfzeile(eintrag: dict[str, object]) -> str:
+    return (
+        f"{eintrag['application_id']}  {eintrag['firma']} – {eintrag['rolle']}  "
+        f"Fassung {eintrag['fassung']}"
+    )
+
+
+def feedback_zeilen(eintrag: dict[str, object]) -> list[str]:
+    """Die Zeilen fuer `bewerbung feedback-offen`: ohne den vollen Text, nur ob er
+    geaendert wurde. Fremde Eingabe ist von Steuerzeichen befreit."""
+    kommentar = eintrag["kommentar"]
+    zeilen = [
+        _kopfzeile(eintrag),
+        f"    erfasst: {eintrag['am']}  von: {eintrag['von']}",
+        "    Kommentar: "
+        + (_eingerueckt(kommentar, "        ") if isinstance(kommentar, str) else "–"),
+    ]
+    if eintrag["text"] is None:
+        zeilen.append("    Text geändert: nein")
+    else:
+        zeilen.append(
+            "    Text geändert: ja – voller Text: "
+            f"bewerbung feedback-offen --text {eintrag['application_id']}"
+        )
+    return zeilen
+
+
+def feedback_text_zeilen(eintrag: dict[str, object]) -> list[str]:
+    """Die Zeilen fuer `bewerbung feedback-offen --text`: Kopf und der volle
+    geaenderte Text, von Steuerzeichen befreit."""
+    text = eintrag["text"]
+    return [
+        _kopfzeile(eintrag),
+        f"erfasst: {eintrag['am']}  von: {eintrag['von']}",
+        "",
+        durchsicht._mehrzeilig(text) if isinstance(text, str) else "",
+    ]

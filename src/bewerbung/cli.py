@@ -702,6 +702,47 @@ def cmd_durchsicht_offen(args) -> int:
     return 0
 
 
+def cmd_feedback_offen(args) -> int:
+    """Feedback aus dem Pult (H1), das noch umzusetzen ist: je Eintrag Bewerbung,
+    Firma, Fassung, Zeit, Kommentar und ob der Text geaendert wurde. Den vollen
+    geaenderten Text einer Bewerbung zeigt --text APPLICATION_ID. Nur lesend,
+    braucht keine Zugangsdaten. Exit 2: Datenbank fehlt oder nichts zu zeigen
+    (--text)."""
+    from .zentrale import pult_daten
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        offen = pult_daten.offenes_feedback(repository)
+    finally:
+        repository.connection.close()
+    if args.text is not None:
+        mit_text = [
+            eintrag
+            for eintrag in offen
+            if eintrag["application_id"] == args.text and eintrag["text"] is not None
+        ]
+        if not mit_text:
+            print(
+                f"FEHLER  Kein offenes Feedback mit geändertem Text für {args.text}",
+                file=sys.stderr,
+            )
+            return 2
+        for eintrag in mit_text:
+            print("\n".join(pult_daten.feedback_text_zeilen(eintrag)))
+        return 0
+    if not offen:
+        print("Kein offenes Feedback.")
+        return 0
+    for eintrag in offen:
+        print("\n".join(pult_daten.feedback_zeilen(eintrag)))
+    return 0
+
+
 def cmd_durchsicht_eingang(args) -> int:
     """Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1, Task 6)
     auflisten, in der Reihenfolge des Empfangs: je Eintrag Nummer, Datum,
@@ -966,6 +1007,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     durchsicht_offen.add_argument("--database", default=_standard_datenbank())
 
+    feedback_offen = subparsers.add_parser(
+        "feedback-offen",
+        help=(
+            "Feedback aus dem Pult auflisten, das noch umzusetzen ist (nur lesend; "
+            "den vollen geaenderten Text mit --text APPLICATION_ID)"
+        ),
+    )
+    feedback_offen.add_argument(
+        "--text",
+        default=None,
+        metavar="APPLICATION_ID",
+        help="den vollen geaenderten Text des offenen Feedbacks dieser Bewerbung zeigen",
+    )
+    feedback_offen.add_argument("--database", default=_standard_datenbank())
+
     durchsicht_eingang = subparsers.add_parser(
         "durchsicht-eingang",
         help=(
@@ -1030,6 +1086,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_durchsicht_go(args)
     if args.command == "durchsicht-offen":
         return cmd_durchsicht_offen(args)
+    if args.command == "feedback-offen":
+        return cmd_feedback_offen(args)
     if args.command == "durchsicht-eingang":
         return cmd_durchsicht_eingang(args)
     return 2
