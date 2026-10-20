@@ -32,7 +32,7 @@ Heute schreibt eine Claude-Code-Sitzung die Bewerbungen. Felix' Mutter prüft je
 | Stil | Ziel ist Felix' eigener Schreibstil (allgemein: der Stil des Nutzers) |
 | Lauf | ein Lauf erzeugt 5 Bewerbungen; der nächste Lauf startet per Knopf auf der Freigabeseite |
 | Abgabe | nach Freigabe automatisch über einen Browser mit Felix' Anmeldungen |
-| Modell | Claude über Felix' Konto (Max, OAuth), abgerechnet über Extra Usage — kein API-Schlüssel |
+| Modell | Claude über Felix' Max-Abo, wie Hermes heute schon auf dem PC läuft: Hermes-Provider `custom` gegen den Claude-Code-Shim (OpenAI-kompatibel, ruft die Claude-Code-CLI im Abo). Kein API-Schlüssel, keine Extra Usage |
 
 ## 3. Ziele, Nicht-Ziele, Anti-Ziele
 
@@ -109,8 +109,9 @@ Heute schreibt eine Claude-Code-Sitzung die Bewerbungen. Felix' Mutter prüft je
 
 - Eigener Container auf der VM, gepinntes Image, Gateway nur Loopback.
 - Kein Shell- oder Dateiwerkzeug außer MCP.
-- **Modell:** Claude über Felix' Konto (Max, OAuth, Extra Usage).
-  - Ist das Guthaben erschöpft oder kommt der bekannte Fehler „out of extra usage“, pausiert Hermes. Die Freigabeseite zeigt „Hermes pausiert: Kontingent“.
+- **Modell:** Hermes mit `model.provider=custom` gegen eine eigene Instanz des Claude-Code-Shims (Muster: VibeMind-Shims mit Budget je Dienst, z. B. :8117 Marketing, :8143 Telegram; Hermes auf dem PC nutzt :8114). Die Shim-Instanz für den Bewerbungs-Bot bekommt ein eigenes Tagesbudget und läuft dort, wo die Claude-Code-CLI mit Felix' Abo angemeldet ist.
+  - Ist das Tagesbudget erreicht oder das Abo-Kontingent erschöpft, pausiert Hermes. Die Freigabeseite zeigt „Hermes pausiert: Kontingent“.
+  - Hinweis aus dem Betrieb (WORKBOARD, 20.10.): Systemprompts von openclaw-Kanälen wurden als Extra Usage abgerechnet; der Shim-Weg vermeidet das.
   - Ausweichweg (API-Schlüssel mit Ausgabengrenze) nur nach Felix' Entscheidung.
 - **Werkzeuge** über `bewerbung-mcp`:
   - Lauf abholen, Kandidaten holen, Profil lesen.
@@ -183,9 +184,9 @@ Heute schreibt eine Claude-Code-Sitzung die Bewerbungen. Felix' Mutter prüft je
   - Keine fremden Container anfassen, kein `--remove-orphans`, kein `prune`.
   - Claim im Koordinations-Board.
 - **sales-claw-Änderungen** folgen dessen Regeln: auf dem PC entwickeln, `deploy/update.sh` spielt ein, `smoke.sh` muss grün sein.
-- **Geheimnisse** nur in den Containern, die sie brauchen (Claude-OAuth bei Hermes, Gmail-App-Passwort und Portal-Profil beim Versanddienst, Dienst-Schlüssel bei Pult und UI). Nie in Repo, Logs oder Chats; Felix trägt sie selbst ein.
+- **Geheimnisse** nur in den Containern, die sie brauchen (Claude-Code-Anmeldung beim Shim, Gmail-App-Passwort und Portal-Profil beim Versanddienst, Dienst-Schlüssel bei Pult und UI). Nie in Repo, Logs oder Chats; Felix trägt sie selbst ein.
 - Keine CAPTCHA-Umgehung, keine Konten anlegen, kein LinkedIn, StepStone oder Indeed.
-- Kontingent: Extra Usage auf Felix' Konto mit einer Monatsgrenze, die Felix setzt. Ein Lauf = 5 Bewerbungen; kein Lauf ohne Knopfdruck.
+- Kontingent: Felix' Max-Abo über den Shim, mit eigenem Tagesbudget für den Bewerbungs-Bot. Ein Lauf = 5 Bewerbungen; kein Lauf ohne Knopfdruck.
 
 ## 8. Übergang
 
@@ -217,15 +218,15 @@ Heute schreibt eine Claude-Code-Sitzung die Bewerbungen. Felix' Mutter prüft je
    - Der Lerner schreibt in `profil/stil/gelernt.md`, das in einem **eigenen, lokalen Git-Repo auf der VM** liegt (`~/bewerbung-bot/stil-repo`, ohne Remote). Jeder Lernschritt ist dort ein Commit, „Zurücknehmen“ ist ein Revert.
    - `skills/bewerbung-durchsicht/` bleibt die allgemeine Regel-Basis und wird nur per PR geändert.
    - Die PC-Kopie von `profil/stil/` holt sich der Stand regelmäßig von der VM (Muster `sicherung_holen.ps1`); die VM ist für die gelernten Regeln maßgeblich.
-4. **Modellzugang zuerst beweisen:** Der Plan beginnt mit einem kurzen Durchstich. Hermes im Container, Anmeldung mit Felix' Max-Konto, ein Anschreiben schreiben lassen, Kosten und Fehler messen.
-   - Scheitert das oder kommt „out of extra usage“ bei vorhandenem Guthaben, entscheidet Felix den Ausweichweg (§11).
+4. **Modellzugang zuerst beweisen:** Der Plan beginnt mit einem kurzen Durchstich. Hermes im Container gegen eine Shim-Instanz mit Felix' Abo, ein Anschreiben schreiben lassen, Kosten und Fehler messen.
+   - Scheitert das, entscheidet Felix den Ausweichweg (§11).
    - Der Schreiber-Teil wird so gebaut, dass er über MCP und Skills auch von einem anderen Agenten betrieben werden kann.
 5. **Untergrenze:** Kandidaten unter Score 3,5 nach den Ausschlussregeln kommen nicht auf die Seite. Gibt es weniger als 5 darüber, kommen weniger, mit Grund. Die Schwelle 4,0 in `aufnahme.py` wird dafür auf 3,5 gesenkt (erste Runde: unter 3,1 keine einzige Abnahme).
 6. **Reihenfolge mit M4 Teil 1:** PR #2 und #3 werden zuerst gemergt und M4 Teil 1 in Betrieb genommen. Dabei wird der Durchsicht-Ablauf dieser Sitzung auf `durchsicht-go` umgestellt (Task 7 Schritt 5), denn die GO-Sperre gilt ab dann. Die Abschaltung der Prüfadresse folgt erst beim Umschalten auf Hermes (§8).
 
 ## 11. Modellzugang (Felix, 20.10.2026)
 
-- **Entscheidung:** Hermes läuft mit Felix' Max-Konto. Kein vorab festgelegter Ausweichweg.
+- **Entscheidung:** Hermes läuft mit Felix' Max-Abo über den Claude-Code-Shim, so wie Hermes auf Felix' PC heute schon läuft (WORKBOARD: `%LOCALAPPDATA%\hermes\config.yaml`, Shim :8114). Kein vorab festgelegter Ausweichweg.
 - **Durchstich:** Der Durchstich (§10.4) bestätigt das. Scheitert er, kommt die Frage nach dem Ausweichweg erneut zu Felix, bevor weitergebaut wird.
 
 ## 12. Dem Bauenden überlassen
