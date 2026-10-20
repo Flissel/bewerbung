@@ -17,7 +17,12 @@
 #                                     Die Datenbank bindet beide per SHA-256;
 #                                     neu bauen liessen sie sich nicht
 #                                     byte-gleich (Profil, Vorlage, Schriften
-#                                     und LibreOffice von damals).
+#                                     und LibreOffice von damals). Dazu
+#                                     /daten/eingang (BEWERBUNG_EINGANG, M4),
+#                                     sobald es ihn gibt: die Anhaenge der
+#                                     Antworten der Pruefenden. Ihre Zeilen
+#                                     stehen in der Datenbank; bekannte Mails
+#                                     holt der Eingang nie wieder.
 #   scraper-daten-<Stempel>.tar.gz    scraper-daten/ des Job-Scrapers: data/
 #                                     (Scan-Verlauf, Pipeline), portals.yml,
 #                                     config/, kandidaten/, laeufe/.
@@ -145,9 +150,17 @@ sichere_artefakte() {
   # schreibt processing.json, und eine neue Fassung legt neue Ordner an. GNU
   # tar meldet das mit Exit 1 ("file changed as we read it"). Dann genau ein
   # zweiter Versuch; scheitert auch er oder endet tar anders, scheitert die Stufe.
+  #
+  # /daten/eingang (Anhaenge der Pruefenden, M4) legt erst der erste Abruf des
+  # Eingangs an. Fehlt der Ordner, archiviert tar nur applications/ - ein
+  # fehlender Ordner auf der Befehlszeile liesse tar sonst scheitern.
+  ordner=(applications)
+  if docker exec bewerbung-zentrale-tick test -d /daten/eingang; then
+    ordner+=(eingang)
+  fi
   for versuch in 1 2; do
     rc=0
-    docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' -C /daten -czf - applications > "$art_teil" || rc=$?
+    docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' -C /daten -czf - "${ordner[@]}" > "$art_teil" || rc=$?
     if [ "$rc" -eq 0 ]; then
       break
     fi
@@ -163,6 +176,10 @@ sichere_artefakte() {
     || fehler "Archiv der Artefakte unvollstaendig, nichts gespeichert"
   grep -qx 'applications/' <<< "$liste_art" \
     || fehler "Archiv der Artefakte ohne applications/, nichts gespeichert"
+  if [ "${#ordner[@]}" -gt 1 ]; then
+    grep -qx 'eingang/' <<< "$liste_art" \
+      || fehler "Archiv der Artefakte ohne eingang/, nichts gespeichert"
+  fi
 
   lege_ab "$art_teil" "$ziel_art"
   echo "gesichert: $ziel_art ($(stat -c %s "$ziel_art") Bytes)"

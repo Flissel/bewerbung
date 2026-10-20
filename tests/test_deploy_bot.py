@@ -377,10 +377,11 @@ def test_sicherung_archiviert_die_artefakte_der_zentrale_als_strom() -> None:
     befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
 
     # Ohne die Bauordner der Werkstatt (.anschreiben-*): sie entstehen und
-    # verschwinden waehrend eines Ticks.
+    # verschwinden waehrend eines Ticks. Die Ordner stehen in "$ordner[@]"
+    # (applications, dazu eingang, sobald es ihn gibt; siehe unten).
     assert (
         "docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' "
-        '-C /daten -czf - applications > "$art_teil"'
+        '-C /daten -czf - "${ordner[@]}" > "$art_teil"'
         in befehle
     )
     assert 'ziel_art="sicherung/artefakte-$stempel.tar.gz"' in befehle
@@ -531,3 +532,25 @@ def test_beide_zentrale_dienste_nutzen_das_image_von_meilenstein_4() -> None:
         assert dienste[name]["image"] == "bewerbung-bot/zentrale:m4", name
     text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "zentrale:m3" not in text
+
+
+def test_sicherung_archiviert_auch_die_anhaenge_aus_dem_eingang() -> None:
+    """Final-Review M4: Die Anhaenge der Pruefenden liegen unter /daten/eingang
+    (BEWERBUNG_EINGANG, Task 7). Nach einer Wiederherstellung staenden ihre
+    Zeilen in der Datenbank, die Dateien fehlten, und bekannte Message-IDs holt
+    der Eingang nie wieder. Den Ordner gibt es erst nach dem ersten Abruf: ein
+    fehlender ist kein Fehler, ein archivierter wird wie applications/ geprueft."""
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sichere_db.sh")
+    funktion = skript[skript.index("sichere_artefakte() {"):skript.index("sichere_scraper_daten() {")]
+    zeilen = [z for z in befehle if z in funktion]
+
+    assert "ordner=(applications)" in zeilen
+    assert "if docker exec bewerbung-zentrale-tick test -d /daten/eingang; then" in zeilen
+    assert "ordner+=(eingang)" in zeilen
+    assert zeilen.index("ordner=(applications)") < next(
+        index for index, z in enumerate(zeilen) if "docker exec bewerbung-zentrale-tick tar" in z
+    )
+    # Archiviert, dann auch vorhanden: sonst nichts ablegen.
+    assert any("grep -qx 'eingang/'" in z for z in zeilen)
+    assert "/daten/eingang" in skript[: skript.index("set -euo pipefail")]
