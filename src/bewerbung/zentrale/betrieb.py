@@ -225,7 +225,8 @@ class TickBericht:
     (Task 24; 0, wenn keine Pruefadresse eingerichtet ist). zurueckgehalten
     zaehlt Freigabe-Mails, die auf das GO der Pruefadresse warten (Task 5).
     eingang / eingang_fremd zaehlen neu gespeicherte bzw. fremde Antworten aus
-    dem IMAP-Eingang, eingang_code ist "ok" oder der Typname eines Fehlers —
+    dem IMAP-Eingang, eingang_code ist "ok", "anmeldung" (LOGIN abgelehnt:
+    IMAP aus oder App-Passwort ungueltig) oder der Typname eines Fehlers —
     None, wenn der Tick das Postfach nicht gelesen hat (aus oder noch nicht
     wieder faellig; Task 6). eingang_uebersprungen zaehlt Antworten, die nach
     drei Fehlversuchen nicht mehr gelesen werden (Fix-Runde 1).

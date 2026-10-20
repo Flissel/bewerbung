@@ -647,7 +647,11 @@ def test_eingangswurzel_wird_angelegt(tmp_path: Path) -> None:  # Ruling R4
 @pytest.mark.parametrize(
     ("befehl", "fehler", "code"),
     [
-        ("login", imaplib.IMAP4.error(f"[AUTHENTICATIONFAILED] {BOT} {PASSWORT}"), "error"),
+        # Final-Review M6: eine abgelehnte Anmeldung hat einen festen Code statt
+        # des Typnamens "error", den jeder andere Protokollfehler auch traegt.
+        ("login", imaplib.IMAP4.error(f"[AUTHENTICATIONFAILED] {BOT} {PASSWORT}"), "anmeldung"),
+        # Bricht die Verbindung waehrend der Anmeldung ab, bleibt es der Typname.
+        ("login", imaplib.IMAP4.abort(f"socket error {PASSWORT}"), "abort"),
         ("select", TimeoutError(f"{PRUEF} antwortet nicht"), "TimeoutError"),
         ("search", imaplib.IMAP4.abort(f"socket error {PASSWORT}"), "abort"),
         ("fetch", ssl.SSLError(f"{PRUEF}"), "SSLError"),
@@ -1045,3 +1049,16 @@ def test_kennung_mitten_in_einer_zeile_ordnet_nicht_zu(tmp_path: Path) -> None:
         None,
         None,
     )
+
+
+def test_abgelehnte_anmeldung_ohne_ausnahme_meldet_ebenfalls_anmeldung(tmp_path: Path) -> None:
+    """Final-Review M6: auch ein LOGIN mit NO statt Ausnahme ist "anmeldung"."""
+    repo = _repo(tmp_path)
+    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, "x")])
+    imap.login = lambda *_a: ("NO", [f"[AUTHENTICATIONFAILED] {PASSWORT}".encode()])  # type: ignore[method-assign]
+
+    bericht = _lesen(repo, tmp_path, imap)
+
+    assert bericht == eingang.EingangBericht(neu=0, fremd=0, doppelt=0, code="anmeldung")
+    assert imap.befehle == [("logout",)]
+    assert _eingang(repo) == []

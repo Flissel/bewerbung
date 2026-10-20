@@ -45,7 +45,8 @@ Eingangswurzel. Er legt keine Kommandos, Freigaben, Ereignisse und kein GO an
 Agenten.
 
 Fehler: postfach_lesen faengt jede Ausnahme und meldet nur ihren Typnamen als
-`code` — nie den Text (der kann Adresse oder Anmeldung spiegeln). Ein Fehler
+`code` — nie den Text (der kann Adresse oder Anmeldung spiegeln); eine
+abgelehnte Anmeldung heisst fest "anmeldung" (ANMELDUNG). Ein Fehler
 der Verbindung beendet den Abruf; eine einzelne Nachricht, die sich nicht
 speichern laesst, haelt die uebrigen nicht auf (ihre Zeile und Dateien werden
 zurueckgerollt, der Code nennt den ersten Fehler, die gespeicherten zaehlen
@@ -137,10 +138,19 @@ class PostfachFehler(Exception):
     kann die Anmeldung spiegeln)."""
 
 
+# Fester Code einer abgelehnten Anmeldung (Final-Review M6): imaplib meldet sie
+# als IMAP4.error, und dessen Typname "error" truegen alle Protokollfehler.
+ANMELDUNG = "anmeldung"
+
+
+class AnmeldungAbgelehnt(PostfachFehler):
+    """LOGIN abgelehnt (Ausnahme oder NO): Code ANMELDUNG statt des Typnamens."""
+
+
 @dataclass(frozen=True)
 class EingangBericht:
-    """Ergebnis eines Abrufs: Anzahlen und Code ("ok", "aus" oder der Typname
-    des ersten Fehlers). uebersprungen zaehlt Nachrichten, die nach
+    """Ergebnis eines Abrufs: Anzahlen und Code ("ok", "aus", "anmeldung" oder
+    der Typname des ersten Fehlers). uebersprungen zaehlt Nachrichten, die nach
     MAX_FEHLVERSUCHE nicht mehr versucht werden."""
 
     neu: int
@@ -623,6 +633,24 @@ def _abrufen(imap: imaplib.IMAP4_SSL, frist: _Frist, uid: str) -> bytes | None:
     return None  # etwa inzwischen geloescht
 
 
+def _anmelden(imap: imaplib.IMAP4_SSL, benutzer: str, passwort: str) -> None:
+    """LOGIN; abgelehnt -> AnmeldungAbgelehnt (ohne den Text des Servers). Bricht
+    die Verbindung dabei ab (IMAP4.abort, Zeitlimit), bleibt es dieser Fehler."""
+    try:
+        typ, _daten = imap.login(benutzer, passwort)
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error:
+        raise AnmeldungAbgelehnt from None
+    if typ != "OK":
+        raise AnmeldungAbgelehnt
+
+
+def _code(fehler: BaseException) -> str:
+    """Der Code eines Fehlers fuer den Bericht: fest oder der Typname, nie Text."""
+    return ANMELDUNG if isinstance(fehler, AnmeldungAbgelehnt) else type(fehler).__name__
+
+
 def _abmelden(imap: imaplib.IMAP4_SSL) -> None:
     """Mit ABMELDEN_S als Zeitlimit: verlaengert den Abruf hoechstens darum."""
     try:
@@ -659,7 +687,8 @@ def postfach_lesen(
     fehlversuche: dict[str, int] | None = None,
 ) -> EingangBericht:
     """Ein Abruf (siehe Modultext). Wirft nie (ausser BaseException); code ist
-    "ok", "aus" (keine Pruefadresse) oder der Typname des ersten Fehlers —
+    "ok", "aus" (keine Pruefadresse), "anmeldung" (LOGIN abgelehnt) oder der
+    Typname des ersten Fehlers —
     gespeicherte Nachrichten zaehlen trotzdem. `fehlversuche` (Kennung bzw.
     "uid:<UID>" -> Anzahl) fuehrt der Aufrufer ueber Abrufe hinweg; ohne gilt
     die Zaehlung nur fuer diesen Abruf."""
@@ -685,7 +714,7 @@ def postfach_lesen(
         frist = _Frist()
         imap = (verbinden or _verbinden)()
         frist.vor_befehl(imap)
-        _ok(imap.login(benutzer, passwort))
+        _anmelden(imap, benutzer, passwort)
         frist.vor_befehl(imap)
         _ok(imap.select("INBOX", readonly=True))
         uids = _suchen(imap, frist, adresse, jetzt)
@@ -723,8 +752,8 @@ def postfach_lesen(
                 fehlgeschlagen(kennung, fehler)
             else:
                 versuche.pop(kennung, None)
-    except Exception as fehler:  # noqa: BLE001 - nur der Typname, nie Text oder Adresse
-        erster_fehler = erster_fehler or type(fehler).__name__
+    except Exception as fehler:  # noqa: BLE001 - nur Code oder Typname, nie Text oder Adresse
+        erster_fehler = erster_fehler or _code(fehler)
     finally:
         if imap is not None:
             _abmelden(imap)
