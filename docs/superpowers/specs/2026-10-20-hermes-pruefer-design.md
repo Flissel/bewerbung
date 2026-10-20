@@ -223,9 +223,10 @@ Heute schreibt eine Claude-Code-Sitzung die Bewerbungen. Felix' Mutter prüft je
 5. **Untergrenze:** Kandidaten unter Score 3,5 nach den Ausschlussregeln kommen nicht auf die Seite. Gibt es weniger als 5 darüber, kommen weniger, mit Grund. Die Schwelle 4,0 in `aufnahme.py` wird dafür auf 3,5 gesenkt (erste Runde: unter 3,1 keine einzige Abnahme).
 6. **Reihenfolge mit M4 Teil 1:** PR #2 und #3 werden zuerst gemergt und M4 Teil 1 in Betrieb genommen. Dabei wird der Durchsicht-Ablauf dieser Sitzung auf `durchsicht-go` umgestellt (Task 7 Schritt 5), denn die GO-Sperre gilt ab dann. Die Abschaltung der Prüfadresse folgt erst beim Umschalten auf Hermes (§8).
 
-## 11. Offen für Felix
+## 11. Modellzugang (Felix, 20.10.2026)
 
-- **Ausweichweg,** falls Hermes mit dem Max-Konto nicht zuverlässig läuft: API-Schlüssel mit Ausgabengrenze für Hermes, oder Schreiber und Prüfer auf OpenClaw? OpenClaw läuft auf der VM schon mit dem Abo-Token (`claude setup-token`), und nur der Lerner bliebe auf Hermes.
+- **Entscheidung:** Hermes läuft mit Felix' Max-Konto. Kein vorab festgelegter Ausweichweg.
+- **Durchstich:** Der Durchstich (§10.4) bestätigt das. Scheitert er, kommt die Frage nach dem Ausweichweg erneut zu Felix, bevor weitergebaut wird.
 
 ## 12. Dem Bauenden überlassen
 
