@@ -1210,3 +1210,101 @@ def test_abgelaufene_frist_vor_dem_abruf_ist_kein_fehlversuch(tmp_path: Path, mo
     assert (bericht.neu, bericht.code) == (1, "TimeoutError")
     assert volle_abrufe(imap) == ["103"]
     assert fehlversuche == {}
+
+
+# --- Final-Review I3: durchsicht-eingang als Arbeitsliste ----------------------------------
+
+
+def test_durchsicht_eingang_listet_in_der_reihenfolge_des_empfangs(tmp_path: Path, capsys) -> None:
+    """Ein Abruf speichert die neueste zuerst; gelesen werden muessen die
+    Antworten aber in der Reihenfolge, in der sie kamen ("Bitte X aendern",
+    dann "GO")."""
+    repo = _repo(tmp_path)
+    _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [
+                antwort_mail(PRUEF, "Re: zuerst", "Bitte X aendern.", datum="Mon, 19 Oct 2026 10:00:00 +0200"),
+                antwort_mail(PRUEF, "Re: danach", "GO", datum="Mon, 19 Oct 2026 10:05:00 +0200"),
+            ]
+        ),
+    )
+    assert [zeile["betreff"] for zeile in _eingang(repo)] == ["Re: danach", "Re: zuerst"]
+    repo.connection.close()
+
+    assert _befehl(tmp_path / "zentrale.sqlite3") == 0
+
+    ausgabe = capsys.readouterr().out
+    assert ausgabe.index("Re: zuerst") < ausgabe.index("Re: danach")
+    assert ausgabe.index("#2 ") < ausgabe.index("#1 ")
+
+
+def test_durchsicht_eingang_erledigt_setzt_ausgewertet_genau_einmal(tmp_path: Path, capsys) -> None:
+    datenbank, _app = _mit_zwei_eintraegen(tmp_path)
+
+    assert _befehl(datenbank, "--erledigt", "1") == 0
+    erste = capsys.readouterr().out
+    repo = ZentraleRepository.open(datenbank)
+    (gesetzt,) = repo.connection.execute(
+        "SELECT ausgewertet_am FROM durchsicht_eingang WHERE eingang_id = 1"
+    ).fetchone()
+    repo.connection.close()
+    assert gesetzt is not None and datetime.fromisoformat(gesetzt).utcoffset() is not None
+
+    # Ein zweites Mal aendert nichts: der erste Zeitpunkt bleibt.
+    assert _befehl(datenbank, "--erledigt", "1") == 0
+    zweite = capsys.readouterr().out
+    repo = ZentraleRepository.open(datenbank)
+    werte = dict(
+        tuple(zeile)
+        for zeile in repo.connection.execute(
+            "SELECT eingang_id, ausgewertet_am FROM durchsicht_eingang"
+        )
+    )
+    repo.connection.close()
+    assert werte == {1: gesetzt, 2: None}
+    assert "#1" in erste and "ausgewertet" in erste
+    assert "#1" in zweite and "schon" in zweite
+
+    assert _befehl(datenbank, "--neu") == 0
+    nur_neu = capsys.readouterr().out
+    assert "#2" in nur_neu and "#1" not in nur_neu
+
+
+def test_durchsicht_eingang_erledigt_mit_unbekanntem_eintrag(tmp_path: Path, capsys) -> None:
+    datenbank, _app = _mit_zwei_eintraegen(tmp_path)
+
+    assert _befehl(datenbank, "--erledigt", "99") == 2
+
+    assert "Eintrag unbekannt: 99" in capsys.readouterr().err
+    repo = ZentraleRepository.open(datenbank)
+    try:
+        assert repo.connection.execute(
+            "SELECT COUNT(*) FROM durchsicht_eingang WHERE ausgewertet_am IS NOT NULL"
+        ).fetchone()[0] == 0
+    finally:
+        repo.connection.close()
+    with pytest.raises(SystemExit):
+        _befehl(datenbank, "--erledigt", "1", "--text", "1")
+
+
+def test_durchsicht_eingang_text_nennt_den_pfad_jedes_anhangs(tmp_path: Path, capsys) -> None:
+    """Spec B3: die Sitzung am PC muss das PDF der Pruefenden holen koennen,
+    ohne SQLite von Hand zu fragen."""
+    datenbank, _app = _mit_zwei_eintraegen(tmp_path)
+    repo = ZentraleRepository.open(datenbank)
+    (roh,) = repo.connection.execute(
+        "SELECT anhaenge_json FROM durchsicht_eingang WHERE eingang_id = 2"
+    ).fetchone()
+    repo.connection.close()
+    (eintrag,) = json.loads(roh)
+
+    assert _befehl(datenbank, "--text", "2") == 0
+
+    ausgabe = capsys.readouterr().out
+    assert f"Datei: Brief.pdf -> {eintrag['pfad']}" in ausgabe
+    assert ausgabe.index(eintrag["pfad"]) < ausgabe.index("Bitte Absatz 2 kuerzen.")
+    # Ohne --text kein Pfad (die Liste bleibt kurz).
+    assert _befehl(datenbank) == 0
+    assert eintrag["pfad"] not in capsys.readouterr().out

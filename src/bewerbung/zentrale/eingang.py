@@ -43,9 +43,10 @@ Betreff gelten deshalb als eine).
 
 Nie ein Befehl: Der Leser schreibt nur diese Tabelle und unter die
 Eingangswurzel. Er legt keine Kommandos, Freigaben, Ereignisse und kein GO an
-— auch nicht, wenn im Betreff "GO" steht. Ausgewertet wird spaeter
-(`ausgewertet_am`): vom Betreiber (`bewerbung durchsicht-eingang`) oder vom
-Agenten.
+— auch nicht, wenn im Betreff "GO" steht. Ausgewertet wird spaeter: vom
+Betreiber oder vom Agenten ueber `bewerbung durchsicht-eingang` (Liste in der
+Reihenfolge des Empfangs; `--erledigt <id>` setzt `ausgewertet_am` genau
+einmal, `--neu` zeigt nur, was noch offen ist).
 
 Fehler: postfach_lesen faengt jede Ausnahme und meldet nur ihren Typnamen als
 `code` — nie den Text (der kann Adresse oder Anmeldung spiegeln); eine
@@ -833,10 +834,40 @@ def _anhaenge_anzeige(roh: object) -> str:
 
 
 def eintraege(repository: ZentraleRepository, *, nur_neue: bool = False) -> list[sqlite3.Row]:
+    """In der Reihenfolge des Empfangs (Final-Review I3): ein Abruf speichert die
+    neueste zuerst, die Nummern laufen innerhalb eines Abrufs also rueckwaerts."""
     bedingung = "WHERE ausgewertet_am IS NULL " if nur_neue else ""
     return repository.connection.execute(
-        f"SELECT * FROM durchsicht_eingang {bedingung}ORDER BY eingang_id"
+        f"SELECT * FROM durchsicht_eingang {bedingung}ORDER BY empfangen_am, eingang_id"
     ).fetchall()
+
+
+def erledigen(repository: ZentraleRepository, eingang_id: int, *, jetzt: datetime) -> str | None:
+    """Markiert einen Eintrag als ausgewertet (`ausgewertet_am`), genau einmal:
+    None, wenn er jetzt markiert wurde, sonst der Zeitpunkt der ersten
+    Markierung (bleibt stehen). KeyError fuer einen unbekannten Eintrag."""
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Erledigen braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        zeile = verbindung.execute(
+            "SELECT ausgewertet_am FROM durchsicht_eingang WHERE eingang_id = ?", (eingang_id,)
+        ).fetchone()
+        if zeile is None:
+            raise KeyError(eingang_id)
+        if zeile["ausgewertet_am"] is not None:
+            verbindung.rollback()
+            return str(zeile["ausgewertet_am"])
+        verbindung.execute(
+            "UPDATE durchsicht_eingang SET ausgewertet_am = ? WHERE eingang_id = ?",
+            (_zeit(jetzt), eingang_id),
+        )
+        verbindung.commit()
+        return None
+    except BaseException:
+        verbindung.rollback()
+        raise
 
 
 def eintrag(repository: ZentraleRepository, eingang_id: int) -> sqlite3.Row | None:
@@ -866,6 +897,22 @@ def kopf(zeile: sqlite3.Row) -> list[str]:
         erste,
         f"    Betreff: {_einzeilig(ohne_freigabe_links(str(zeile['betreff'] or '')))}",
         f"    Anhänge: {_anhaenge_anzeige(zeile['anhaenge_json'])}",
+    ]
+
+
+def anhang_pfade(zeile: sqlite3.Row) -> list[str]:
+    """Je abgelegtem Anhang eine Zeile mit dem Pfad der Datei (im Container,
+    unter BEWERBUNG_EINGANG), damit die Sitzung sie holen kann (Spec B3)."""
+    try:
+        eintraege_ = json.loads(str(zeile["anhaenge_json"]))
+    except ValueError:
+        return []
+    if not isinstance(eintraege_, list):
+        return []
+    return [
+        f"    Datei: {_einzeilig(eintrag.get('name'))} -> {_einzeilig(eintrag['pfad'])}"
+        for eintrag in eintraege_
+        if isinstance(eintrag, dict) and "pfad" in eintrag
     ]
 
 

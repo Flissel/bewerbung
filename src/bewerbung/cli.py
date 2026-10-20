@@ -678,10 +678,14 @@ def cmd_durchsicht_go(args) -> int:
 
 def cmd_durchsicht_eingang(args) -> int:
     """Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1, Task 6)
-    auflisten: je Eintrag Nummer, Datum, Zuordnung, Betreff, Anhaenge und ob
-    Gmail den Absender bestaetigt hat — nie die Adresse; den Rumpf nur mit
-    --text. Nur lesend, ausgewertet_am bleibt unberuehrt. Exit 2: Datenbank
-    fehlt oder Eintrag unbekannt."""
+    auflisten, in der Reihenfolge des Empfangs: je Eintrag Nummer, Datum,
+    Zuordnung, Betreff, Anhaenge und ob Gmail den Absender bestaetigt hat — nie
+    die Adresse; den Rumpf und die Pfade der Anhaenge nur mit --text.
+    --erledigt NUMMER setzt ausgewertet_am (genau einmal; danach fehlt der
+    Eintrag in --neu) — sonst nur lesend. Exit 2: Datenbank fehlt oder Eintrag
+    unbekannt."""
+    from datetime import datetime, timezone
+
     from .zentrale import eingang
     from .zentrale.datenbank import ZentraleRepository
 
@@ -691,12 +695,25 @@ def cmd_durchsicht_eingang(args) -> int:
         return 2
     repository = ZentraleRepository.open(datenbank)
     try:
+        if args.erledigt is not None:
+            try:
+                vorher = eingang.erledigen(
+                    repository, args.erledigt, jetzt=datetime.now(timezone.utc)
+                )
+            except KeyError:
+                print(f"FEHLER  Eintrag unbekannt: {args.erledigt}", file=sys.stderr)
+                return 2
+            if vorher is None:
+                print(f"Eintrag #{args.erledigt} als ausgewertet markiert.")
+            else:
+                print(f"Eintrag #{args.erledigt} war schon ausgewertet (seit {vorher}).")
+            return 0
         if args.text is not None:
             zeile = eingang.eintrag(repository, args.text)
             if zeile is None:
                 print(f"FEHLER  Eintrag unbekannt: {args.text}", file=sys.stderr)
                 return 2
-            print("\n".join(eingang.kopf(zeile)))
+            print("\n".join([*eingang.kopf(zeile), *eingang.anhang_pfade(zeile)]))
             print()
             print(eingang.rumpf(zeile))
             return 0
@@ -918,14 +935,26 @@ def main(argv: list[str] | None = None) -> int:
         "durchsicht-eingang",
         help=(
             "Antworten der Pruefenden aus dem IMAP-Eingang auflisten (nur Daten; "
-            "den Text mit --text NUMMER)"
+            "den Text mit --text NUMMER, als ausgewertet markieren mit --erledigt NUMMER)"
         ),
     )
-    durchsicht_eingang.add_argument(
+    eingang_art = durchsicht_eingang.add_mutually_exclusive_group()
+    eingang_art.add_argument(
         "--neu", action="store_true", help="nur Eintraege, die noch nicht ausgewertet sind"
     )
-    durchsicht_eingang.add_argument(
-        "--text", type=int, default=None, metavar="EINGANG_ID", help="Text dieses Eintrags zeigen"
+    eingang_art.add_argument(
+        "--text",
+        type=int,
+        default=None,
+        metavar="EINGANG_ID",
+        help="Text und Pfade der Anhaenge dieses Eintrags zeigen",
+    )
+    eingang_art.add_argument(
+        "--erledigt",
+        type=int,
+        default=None,
+        metavar="EINGANG_ID",
+        help="Eintrag als ausgewertet markieren (genau einmal; fehlt danach in --neu)",
     )
     durchsicht_eingang.add_argument("--database", default=_standard_datenbank())
 
