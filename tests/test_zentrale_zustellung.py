@@ -46,11 +46,18 @@ from bewerbung.zentrale.zustellung import (
     nachricht,
     nachzustellende_freigaben,
     pakete,
-    zustellen,
     zustellen_mit_bilanz,
 )
 
 BASIS = "https://zentrale.example.test:8444"
+
+
+def _zustellen(repository, envelopes, benachrichtiger, *, basis_url: str, artifact_root: Path) -> int:
+    """Anzahl versendeter Mails ueber zustellen_mit_bilanz ohne GO-Tor (Tests
+    ohne Pruefadresse); `zustellung.zustellen` gibt es nicht mehr (M5)."""
+    return zustellen_mit_bilanz(
+        repository, envelopes, benachrichtiger, basis_url=basis_url, artifact_root=artifact_root
+    ).zugestellt
 
 
 def _bereit(tmp_path: Path, monkeypatch):
@@ -85,7 +92,7 @@ def test_freigabe_mail_traegt_links_und_pdf_aber_kein_token_landet_in_der_datenb
     smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -155,7 +162,7 @@ def test_langer_rollentitel_schneidet_die_fassung_im_freigabe_betreff_nicht_ab(
     assert betreff.startswith("Freigabe Unterlagen: Beispiel GmbH – RRR")
     assert betreff.endswith("… (Fassung 1)")
     assert len(betreff) <= BETREFF_MAXLAENGE
-    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
     ((mail, _von, _an),) = gesendete_nachrichten(smtp)
     assert mail["Subject"] == betreff
 
@@ -170,7 +177,7 @@ def test_gescheiterte_zustellung_wird_mit_neuen_tokens_nachgeholt(
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
 
     assert (
-        zustellen(
+        _zustellen(
             repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel
         )
         == 0
@@ -182,7 +189,7 @@ def test_gescheiterte_zustellung_wird_mit_neuen_tokens_nachgeholt(
     neu = nachzustellende_freigaben(repository, jetzt=jetzt + timedelta(minutes=16))
     assert {e.decision for e in neu} == {"approve", "revise", "reject"}
     assert all(e.token for e in neu)
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
 
     alt = umschlag(ergebnis, "approve")
     with pytest.raises(ApprovalError):
@@ -208,7 +215,7 @@ def test_veraenderte_unterlage_wird_nicht_verschickt_und_nicht_endlos_nachgestel
     Path(pdf_pfad).write_bytes(b"%PDF-1.4 verfaelscht")
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -291,7 +298,7 @@ def test_anschreiben_ausserhalb_der_wurzel_wird_nicht_verschickt_und_nicht_nachg
         )
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -342,7 +349,7 @@ def test_fehlende_oder_unlesbare_datei_gilt_als_voruebergehend_und_wird_nachgest
         wurzel = tmp_path / "nicht-eingehaengt"
 
     assert (
-        zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel)
+        _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel)
         == 0
     )
 
@@ -367,7 +374,7 @@ def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
     Path(pdf_pfad).write_bytes(b"%PDF-1.4 verfaelscht")
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             (*ergebnis.approvals, *zweites.approvals),
             benachrichtiger,
@@ -462,7 +469,7 @@ def test_absturz_zwischen_tick_und_mail_wird_erst_nach_der_schonfrist_nachgestel
     alt = umschlag(ergebnis, "approve")
     with pytest.raises(ApprovalError):
         consume_approval(repository, alt.approval_id, alt.token, _bindung(alt), "approve")
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     frisch = next(e for e in neu if e.decision == "approve")
     text = gesendet.get_body(preferencelist=("plain",)).get_content()
@@ -502,9 +509,9 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
     wurzel = tmp_path / "applications"
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
     # Ein Fehlschlag der Unterlagen-Stufe zaehlt nicht fuer die Versand-Stufe.
-    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     versand = _zur_versandfreigabe(repository, ergebnis)
-    assert zustellen(repository, versand, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    assert _zustellen(repository, versand, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     smtp.fehler_beim_login = None
 
     neu = nachzustellende_freigaben(
@@ -512,7 +519,7 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
     )
 
     assert [(e.stage, e.decision) for e in neu] == [("send", "approve"), ("send", "reject")]
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     assert gesendet["Subject"].startswith("Freigabe Versand: Beispiel GmbH")
     text = gesendet.get_body(preferencelist=("plain",)).get_content()
@@ -556,7 +563,7 @@ def test_wiederholte_fehlschlaege_verdoppeln_die_wartezeit_bis_16_stunden(
 
     for fehlschlag, minuten in enumerate((15, 30, 60, 120, 240, 480, 960, 960), start=1):
         assert (
-            zustellen(
+            _zustellen(
                 repository,
                 umschlaege,
                 benachrichtiger,
@@ -597,7 +604,7 @@ def test_firmenname_mit_einzelnem_surrogat_wird_ersetzt_und_verraet_kein_token(
     )
     assert betreff.startswith("Freigabe Unterlagen: Beispiel \ufffd GmbH")
 
-    gesendet = zustellen(
+    gesendet = _zustellen(
         repository,
         ergebnis.approvals,
         benachrichtiger,
@@ -641,7 +648,7 @@ def test_ausnahme_beim_bauen_der_mail_wird_ohne_token_und_rumpf_gemeldet(
         benachrichtiger.senden(betreff, text, anhaenge)
     assert any(token in repr(roh.value.args) for token in tokens)
 
-    gesendet = zustellen(
+    gesendet = _zustellen(
         repository,
         ergebnis.approvals,
         benachrichtiger,
@@ -678,7 +685,7 @@ def test_ein_nicht_speicherbares_ereignis_haelt_die_uebrigen_pakete_nicht_auf(
     monkeypatch.setattr(repository, "append_event", gesperrt)
     tokens = [e.token for e in (*ergebnis.approvals, *zweites.approvals)]
 
-    gesendet = zustellen(
+    gesendet = _zustellen(
         repository,
         (*ergebnis.approvals, *zweites.approvals),
         benachrichtiger,
@@ -716,7 +723,7 @@ def test_zeilenumbruch_und_formatzeichen_im_firmennamen_erzeugen_keinen_weiteren
         )
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -748,7 +755,7 @@ def test_adressen_in_angezeigten_werten_sind_nicht_klickbar(tmp_path: Path, monk
         )
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -970,11 +977,11 @@ def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_n
     wurzel = tmp_path / "applications"
     tor = _halten_bis_zum_go(repository)
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
-    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     erneut = nachzustellende_freigaben(
         repository, jetzt=_letzter_fehlschlag(repository, application_id) + timedelta(minutes=15)
     )
-    assert zustellen(repository, erneut, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    assert _zustellen(repository, erneut, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     smtp.fehler_beim_login = None
     letzter = _letzter_fehlschlag(repository, application_id)
     gehalten = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=30))
@@ -1037,7 +1044,7 @@ def test_ohne_go_stellt_die_nachzustellung_auch_ohne_tor_nichts_nach(
     assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
     neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc))
     assert {e.decision for e in neu} == {"approve", "revise", "reject"}
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
 
 
 def test_fehler_beim_go_pruefen_stellt_nichts_nach(
@@ -1060,3 +1067,25 @@ def test_fehler_beim_go_pruefen_stellt_nichts_nach(
         assert approval_token_matches(repository, alt.approval_id, alt.token)
     assert "OperationalError" in caplog.text
     assert "geheimer Text" not in caplog.text
+
+
+def test_jeder_oeffentliche_zustellweg_kennt_das_go_tor() -> None:
+    """Final-Review M5: `zustellung._zustellen()` stellte ohne `zurueckhalten`
+    zu — ein spaeterer Aufrufer haette das GO-Tor umgangen. Der einzige
+    oeffentliche Weg zum Benachrichtiger ist zustellen_mit_bilanz."""
+    import inspect
+
+    from bewerbung.zentrale import zustellung
+
+    wege = sorted(
+        name
+        for name, funktion in vars(zustellung).items()
+        if inspect.isfunction(funktion)
+        and not name.startswith("_")
+        and funktion.__module__ == zustellung.__name__
+        and "benachrichtiger" in inspect.signature(funktion).parameters
+    )
+
+    assert wege == ["zustellen_mit_bilanz"]
+    assert "zurueckhalten" in inspect.signature(zustellung.zustellen_mit_bilanz).parameters
+    assert not hasattr(zustellung, "zustellen")

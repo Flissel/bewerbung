@@ -22,7 +22,11 @@ Fehlertexten heraus:
     damit ueber den echten Links kein fremder klickbarer Link steht.
   - Jede Ausnahme aus dem Senden wird zu einem Grund ohne Token und Rumpf
     (BenachrichtigungsFehler: sein Text, Tokens geschwaerzt; alles andere:
-    nur der Typname). Keine Ausnahme verlaesst `zustellen` mit dem Rumpf.
+    nur der Typname). Keine Ausnahme verlaesst `zustellen_mit_bilanz` mit dem
+    Rumpf.
+
+Einziger oeffentlicher Zustellweg ist `zustellen_mit_bilanz` (mit dem GO-Tor
+`zurueckhalten`); einen Weg ohne dieses Tor gibt es nicht (Final-Review M5).
 
 Ausgang je Paket (Bewerbung + Stufe), jedes Paket fuer sich — eine kaputte
 Bewerbung haelt die anderen nicht auf, auch kein gescheitertes Ereignis
@@ -497,24 +501,6 @@ def zustellen_mit_bilanz(
         unterlage_fehlt=anzahl[UNTERLAGE_FEHLT],
         zurueckgehalten=anzahl[ZURUECKGEHALTEN],
     )
-
-
-def zustellen(
-    repository: ZentraleRepository,
-    envelopes: Iterable[ApprovalEnvelope],
-    benachrichtiger: Benachrichtiger,
-    *,
-    basis_url: str,
-    artifact_root: Path,
-) -> int:
-    """Wie zustellen_mit_bilanz; liefert nur die Anzahl versendeter Mails."""
-    return zustellen_mit_bilanz(
-        repository,
-        envelopes,
-        benachrichtiger,
-        basis_url=basis_url,
-        artifact_root=artifact_root,
-    ).zugestellt
 
 
 def _zeitpunkt(wert: object) -> datetime | None:
