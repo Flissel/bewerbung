@@ -676,6 +676,32 @@ def cmd_durchsicht_go(args) -> int:
     return 0
 
 
+def cmd_durchsicht_offen(args) -> int:
+    """Freigabe-Mails, die auf das GO der Pruefenden warten (Final-Review I1):
+    je Bewerbung Firma, Stelle, Fassung, seit wann zurueckgehalten und der Stand
+    der Durchsicht-Mail (zugestellt, fehlgeschlagen, endgueltig gescheitert mit
+    festem Grund, noch nicht versucht). Nur lesend, braucht keine Zugangsdaten.
+    Exit 2: Datenbank fehlt."""
+    from .zentrale import durchsicht
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        offen = durchsicht.zurueckgehaltene_fassungen(repository)
+    finally:
+        repository.connection.close()
+    if not offen:
+        print("Keine zurückgehaltene Freigabe-Mail.")
+        return 0
+    for eintrag in offen:
+        print("\n".join(durchsicht.zurueckgehalten_zeilen(eintrag)))
+    return 0
+
+
 def cmd_durchsicht_eingang(args) -> int:
     """Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1, Task 6)
     auflisten, in der Reihenfolge des Empfangs: je Eintrag Nummer, Datum,
@@ -931,6 +957,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     durchsicht_go.add_argument("--database", default=_standard_datenbank())
 
+    durchsicht_offen = subparsers.add_parser(
+        "durchsicht-offen",
+        help=(
+            "Freigabe-Mails auflisten, die auf das GO der Pruefenden warten, mit dem "
+            "Stand der Durchsicht-Mail (nur lesend)"
+        ),
+    )
+    durchsicht_offen.add_argument("--database", default=_standard_datenbank())
+
     durchsicht_eingang = subparsers.add_parser(
         "durchsicht-eingang",
         help=(
@@ -993,6 +1028,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_durchsicht_senden(args)
     if args.command == "durchsicht-go":
         return cmd_durchsicht_go(args)
+    if args.command == "durchsicht-offen":
+        return cmd_durchsicht_offen(args)
     if args.command == "durchsicht-eingang":
         return cmd_durchsicht_eingang(args)
     return 2

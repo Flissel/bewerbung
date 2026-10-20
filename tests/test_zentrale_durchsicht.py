@@ -1756,3 +1756,229 @@ def test_langsames_imap_haelt_den_tick_nicht_ueber_die_frist(tmp_path: Path, mon
     assert (bericht.eingang, bericht.eingang_code) == (0, "TimeoutError")
     assert [befehl[0] for befehl in imap.befehle] == ["login", "logout"]
     assert imap.sock.zeitlimits == [eingang.IMAP_TIMEOUT_S, eingang.ABMELDEN_S]
+
+
+# --- Final-Review I1: zurueckgehaltene Freigabe-Mails sichtbar machen ------------------------
+
+
+def _offen(aufbau: Aufbau) -> list[tuple[str, int, str]]:
+    return [
+        (eintrag.application_id, eintrag.fassung, eintrag.durchsicht)
+        for eintrag in durchsicht.zurueckgehaltene_fassungen(aufbau.repository)
+    ]
+
+
+@pytest.mark.parametrize("weg", ["nach_der_freigabe_mail", "vor_der_freigabe_mail"])
+def test_go_fuer_fassung_eins_haelt_fassung_zwei_weiter_zurueck(
+    tmp_path: Path, monkeypatch, weg: str
+) -> None:
+    """Ledger T5: Das GO gilt fuer genau eine Fassung. Wird nach dem GO fuer
+    Fassung 1 ueberarbeitet, wartet die Freigabe-Mail von Fassung 2 auf ihr
+    eigenes GO — auch Tage spaeter."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau)
+    assert durchsicht.go_erfassen(aufbau.repository, aufbau.application_id, 1, quelle="operator")
+    if weg == "nach_der_freigabe_mail":
+        assert _ticken(aufbau).nachgestellt == 1
+        assert len(_mails_an(aufbau.smtp, EIGENE, fassung=1)) == 1
+    assert _ueberarbeiten_als_betreiber(aufbau).angenommen
+
+    zweite = _ticken(aufbau)
+
+    assert aufbau.repository.get_application(aufbau.application_id).artifact_version == 2
+    assert (zweite.zurueckgehalten, zweite.durchsicht, zweite.nachgestellt) == (1, 1, 0)
+    assert not _mails_an(aufbau.smtp, EIGENE, fassung=2)
+    assert len(_mails_an(aufbau.smtp, PRUEFER, fassung=2)) == 1
+    assert _offen(aufbau) == [(aufbau.application_id, 2, "zugestellt")]
+
+    spaeter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=3))
+
+    assert (spaeter.nachgestellt, spaeter.zurueckgehalten) == (0, 0)
+    assert not _mails_an(aufbau.smtp, EIGENE, fassung=2)
+    assert not durchsicht.go_liegt_vor(aufbau.repository, aufbau.application_id, 2)
+
+    assert durchsicht.go_erfassen(aufbau.repository, aufbau.application_id, 2, quelle="operator")
+    assert _ticken(aufbau).nachgestellt == 1
+    (mail,) = _mails_an(aufbau.smtp, EIGENE, fassung=2)
+    assert approval_token_matches(aufbau.repository, *_link_aus(mail))
+    assert _offen(aufbau) == []
+
+
+def test_zurueckgehaltene_fassung_mit_zugestellter_durchsicht(tmp_path: Path, monkeypatch) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    vorher = datetime.now(timezone.utc)
+
+    _ticken(aufbau)
+
+    (eintrag,) = durchsicht.zurueckgehaltene_fassungen(aufbau.repository)
+    assert (eintrag.application_id, eintrag.fassung, eintrag.durchsicht) == (
+        aufbau.application_id,
+        1,
+        "zugestellt",
+    )
+    assert (eintrag.firma, eintrag.rolle) == ("Beispiel GmbH", "Automation Engineer (m/w/d)")
+    assert eintrag.seit is not None and eintrag.seit >= vorher - timedelta(seconds=1)
+    assert eintrag.zugestellt_am is not None and eintrag.zugestellt_am >= eintrag.seit
+    assert (eintrag.grund, eintrag.versuche) == (None, 0)
+
+
+def test_zurueckgehaltene_fassung_mit_wiederholt_scheiternder_durchsicht(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    monkeypatch.setattr(aufbau.benachrichtiger, "durchsicht_senden", _immer_kaputt)
+    _ticken(aufbau)
+    letzter = _zuletzt(aufbau.repository, "durchsicht.fehlgeschlagen")
+    _ticken(aufbau, letzter + timedelta(minutes=16))
+
+    (eintrag,) = durchsicht.zurueckgehaltene_fassungen(aufbau.repository)
+
+    assert (eintrag.durchsicht, eintrag.versuche, eintrag.grund) == (
+        "fehlgeschlagen",
+        2,
+        "BenachrichtigungsFehler",
+    )
+    assert eintrag.zugestellt_am is None
+
+
+def test_zurueckgehaltene_fassung_mit_endgueltig_gescheiterter_durchsicht(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    monkeypatch.setattr(durchsicht, "MAX_ZIP_BYTES", 100)
+    _ticken(aufbau)
+
+    (eintrag,) = durchsicht.zurueckgehaltene_fassungen(aufbau.repository)
+
+    assert (eintrag.durchsicht, eintrag.grund, eintrag.versuche) == ("endgueltig", "zu_gross", 1)
+
+
+def test_zurueckgehaltene_fassung_ohne_versuch_der_durchsicht(tmp_path: Path, monkeypatch) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        durchsicht, "durchsichten_zustellen", lambda *_a, **_k: durchsicht.Durchsichtbilanz()
+    )
+    _ticken(aufbau)
+
+    assert _offen(aufbau) == [(aufbau.application_id, 1, "ausstehend")]
+
+
+def test_nicht_mehr_wartende_fassungen_fehlen_in_der_liste(tmp_path: Path, monkeypatch) -> None:
+    """Nach dem GO, nach einer Entscheidung (Ueberarbeiten eingereiht) und nach
+    dem Archivieren wartet nichts mehr auf ein GO; ohne Pruefadresse wurde nie
+    etwas zurueckgehalten."""
+    ohne = _aufbauen(tmp_path / "ohne", monkeypatch, durchsicht_an=None)
+    _ticken(ohne)
+    assert _offen(ohne) == []
+
+    go = _aufbauen(tmp_path / "go", monkeypatch)
+    _ticken(go)
+    durchsicht.go_erfassen(go.repository, go.application_id, 1, quelle="operator")
+    assert _offen(go) == []
+
+    entschieden = _aufbauen(tmp_path / "entschieden", monkeypatch)
+    _ticken(entschieden)
+    assert _ueberarbeiten_als_betreiber(entschieden).angenommen
+    assert _offen(entschieden) == []
+
+    archiviert = _aufbauen(tmp_path / "archiviert", monkeypatch)
+    _ticken(archiviert)
+    archivieren(archiviert.repository, archiviert.application_id, "Stelle passt nicht")
+    assert _offen(archiviert) == []
+
+
+def _offen_befehl(aufbau: Aufbau) -> int:
+    return cli.main(["durchsicht-offen", "--database", str(aufbau.umgebung.datenbank)])
+
+
+def test_betreiberbefehl_durchsicht_offen_nennt_fassung_und_stand(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau)
+    aufbau.repository.connection.close()
+
+    assert _offen_befehl(aufbau) == 0
+
+    ausgabe = capsys.readouterr().out
+    assert aufbau.application_id in ausgabe
+    assert "Beispiel GmbH – Automation Engineer (m/w/d)" in ausgabe
+    assert "Fassung 1" in ausgabe
+    assert "zurückgehalten seit:" in ausgabe
+    assert "Durchsicht-Mail: zugestellt" in ausgabe
+    assert f"bewerbung durchsicht-go {aufbau.application_id} --fassung 1" in ausgabe
+    assert "@" not in ausgabe
+
+
+def test_betreiberbefehl_durchsicht_offen_nennt_den_festen_grund_des_scheiterns(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch, stelle={"anzeigentext": ANZEIGE_MIT_ECHTEM_LINK})
+    _ticken(aufbau)
+    aufbau.repository.connection.close()
+
+    assert _offen_befehl(aufbau) == 0
+
+    ausgabe = capsys.readouterr().out
+    assert "endgültig gescheitert (inhalt_gesperrt)" in ausgabe
+    assert "durchsicht-senden" in ausgabe and "durchsicht-go" in ausgabe
+    for teil in (*FREMDE_STELLENDATEN, "?t=", "@"):
+        assert teil not in ausgabe
+
+
+def test_betreiberbefehl_durchsicht_offen_ohne_eintraege_und_ohne_datenbank(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau)
+    durchsicht.go_erfassen(aufbau.repository, aufbau.application_id, 1, quelle="operator")
+    aufbau.repository.connection.close()
+    fehlt = tmp_path / "fehlt.sqlite3"
+
+    assert _offen_befehl(aufbau) == 0
+    assert "Keine zurückgehaltene Freigabe-Mail" in capsys.readouterr().out
+    assert cli.main(["durchsicht-offen", "--database", str(fehlt)]) == 2
+    assert "Datenbank nicht gefunden" in capsys.readouterr().err
+    assert not fehlt.exists()
+
+
+def test_endgueltig_gescheiterte_durchsicht_steht_in_der_tick_zeile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Final-Review I1: Scheitert die Durchsicht endgueltig, sieht die Pruefende
+    die Fassung nie und gibt kein GO — die Tick-Zeile nennt Bewerbung, Fassung,
+    festen Grund und den Ausweg, nie einen Ausnahmetext."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    monkeypatch.setattr(durchsicht, "MAX_ZIP_BYTES", 100)
+
+    bericht = _ticken(aufbau)
+
+    assert bericht.durchsicht_endgueltig == ((aufbau.application_id, 1, "zu_gross"),)
+    zeile = json.loads(bericht.als_json())
+    (eintrag,) = zeile["durchsicht_endgueltig"]
+    assert {k: eintrag[k] for k in ("application_id", "fassung", "grund")} == {
+        "application_id": aufbau.application_id,
+        "fassung": 1,
+        "grund": "zu_gross",
+    }
+    assert eintrag["hinweis"] == durchsicht.HINWEIS_ENDGUELTIG
+    assert "durchsicht-go" in eintrag["hinweis"] and "durchsicht-offen" in eintrag["hinweis"]
+    assert "@" not in bericht.als_json()
+
+    # Nur im Tick, in dem es geschah; danach wird nicht mehr versucht.
+    spaeter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=1))
+    assert spaeter.durchsicht_endgueltig == ()
+    assert "durchsicht_endgueltig" not in json.loads(spaeter.als_json())
+
+
+def test_voruebergehend_gescheiterte_durchsicht_steht_nicht_als_endgueltig_in_der_zeile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    monkeypatch.setattr(aufbau.benachrichtiger, "durchsicht_senden", _immer_kaputt)
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.durchsicht_fehlgeschlagen, bericht.durchsicht_endgueltig) == (1, ())
+    assert "durchsicht_endgueltig" not in json.loads(bericht.als_json())
+    assert "Mailserver" not in bericht.als_json()

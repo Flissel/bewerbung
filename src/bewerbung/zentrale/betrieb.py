@@ -29,7 +29,10 @@ Leer = aus.
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
 zugestellt/fehlgeschlagen, zurueckgehalten, Eingang neu/fremd und sein Code)
-— nie Tokens, Links, Adressen oder Mailrumpf.
+— nie Tokens, Links, Adressen oder Mailrumpf. Scheitert eine Durchsicht
+endgueltig, nennt die Zeile zusaetzlich Bewerbung, Fassung, festen Grund und
+einen festen Hinweis (durchsicht_endgueltig): ohne Durchsicht kein GO, die
+Freigabe-Mail wartete sonst unbemerkt (`bewerbung durchsicht-offen`).
 Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
 Danach schreibt die Schleife den Herzschlag fuer den Healthcheck
 (herzschlag.py: Zeitpunkt und Fehler in Folge).
@@ -230,6 +233,11 @@ class TickBericht:
     None, wenn der Tick das Postfach nicht gelesen hat (aus oder noch nicht
     wieder faellig; Task 6). eingang_uebersprungen zaehlt Antworten, die nach
     drei Fehlversuchen nicht mehr gelesen werden (Fix-Runde 1).
+    durchsicht_endgueltig nennt je Durchsicht, die in diesem Tick endgueltig
+    scheiterte, (application_id, Fassung, fester Grund): die Pruefende sieht die
+    Fassung nicht, die Freigabe-Mail wartet. Die JSON-Zeile traegt den Schluessel
+    nur dann, mit dem festen Hinweis durchsicht.HINWEIS_ENDGUELTIG (Final-Review
+    I1); `bewerbung durchsicht-offen` zeigt alle wartenden Fassungen.
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -245,27 +253,35 @@ class TickBericht:
     eingang_fremd: int = 0
     eingang_code: str | None = None
     eingang_uebersprungen: int = 0
+    durchsicht_endgueltig: tuple[tuple[str, int, str], ...] = ()
 
     def als_json(self) -> str:
-        return json.dumps(
-            {
-                "code": self.code,
-                "processed": self.processed,
-                "zugestellt": self.zugestellt,
-                "nachgestellt": self.nachgestellt,
-                "fehlgeschlagen": self.fehlgeschlagen,
-                "unterlage_fehlt": self.unterlage_fehlt,
-                "durchsicht": self.durchsicht,
-                "durchsicht_fehlgeschlagen": self.durchsicht_fehlgeschlagen,
-                "zurueckgehalten": self.zurueckgehalten,
-                "eingang": self.eingang,
-                "eingang_fremd": self.eingang_fremd,
-                "eingang_code": self.eingang_code,
-                "eingang_uebersprungen": self.eingang_uebersprungen,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        daten: dict[str, object] = {
+            "code": self.code,
+            "processed": self.processed,
+            "zugestellt": self.zugestellt,
+            "nachgestellt": self.nachgestellt,
+            "fehlgeschlagen": self.fehlgeschlagen,
+            "unterlage_fehlt": self.unterlage_fehlt,
+            "durchsicht": self.durchsicht,
+            "durchsicht_fehlgeschlagen": self.durchsicht_fehlgeschlagen,
+            "zurueckgehalten": self.zurueckgehalten,
+            "eingang": self.eingang,
+            "eingang_fremd": self.eingang_fremd,
+            "eingang_code": self.eingang_code,
+            "eingang_uebersprungen": self.eingang_uebersprungen,
+        }
+        if self.durchsicht_endgueltig:
+            daten["durchsicht_endgueltig"] = [
+                {
+                    "application_id": application_id,
+                    "fassung": fassung,
+                    "grund": grund,
+                    "hinweis": durchsicht.HINWEIS_ENDGUELTIG,
+                }
+                for application_id, fassung, grund in self.durchsicht_endgueltig
+            ]
+        return json.dumps(daten, sort_keys=True, separators=(",", ":"))
 
 
 def _bis_zum_go(repository: ZentraleRepository) -> zustellung.Zurueckhalten:
@@ -372,6 +388,7 @@ async def tick_und_zustellen(
         eingang_fremd=gelesen.fremd if gelesen is not None else 0,
         eingang_code=gelesen.code if gelesen is not None else None,
         eingang_uebersprungen=gelesen.uebersprungen if gelesen is not None else 0,
+        durchsicht_endgueltig=durchgesehen.endgueltig,
     )
 
 
