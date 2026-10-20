@@ -101,6 +101,7 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         "BENACHRICHTIGUNG_SMTP_USER",
         "BENACHRICHTIGUNG_SMTP_PASSWORT",
         "BENACHRICHTIGUNG_DURCHSICHT_AN",
+        "BEWERBUNG_EINGANG",
     ):
         # Leer statt Pflicht: fehlt der Wert, beendet sich zentrale-tick mit
         # Exit 2 (Betriebsumgebung.aus_umgebung). ${VAR:?} braeche dagegen jeden
@@ -501,3 +502,20 @@ def test_durchsicht_adresse_ist_leer_und_steht_nirgends_im_repo() -> None:
     assert "Durchsicht" in kommentar
     for text in (beispiel, (BOT / "docker-compose.yml").read_text(encoding="utf-8")):
         assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", text) is None
+
+
+def test_eingang_ist_optional_und_nur_im_tick() -> None:
+    """M4 Teil 1, Task 6: Die Eingangswurzel fuer Antworten der Pruefenden.
+    Leer = Eingang aus; nur zentrale-tick liest das Postfach. Der Wert gehoert
+    in bot.env (Task 7: /daten/eingang, ausserhalb von /daten/applications)."""
+    dienste = _compose()["services"]
+    assert dienste["zentrale-tick"]["environment"]["BEWERBUNG_EINGANG"] == (
+        "${BEWERBUNG_EINGANG:-}"
+    )
+    assert "BEWERBUNG_EINGANG" not in dienste["zentrale-ui"]["environment"]
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_EINGANG")] == ["BEWERBUNG_EINGANG="]
+    index = zeilen.index("BEWERBUNG_EINGANG=")
+    kommentar = "\n".join(zeilen[max(0, index - 8) : index])
+    assert zeilen[index - 1].startswith("#")
+    assert "/daten/eingang" in kommentar and "IMAP" in kommentar

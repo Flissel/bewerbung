@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from bewerbung.zentrale import betrieb
 from bewerbung.zentrale import werkstatt as werkstatt_modul
 from bewerbung.zentrale.betrieb import baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.eingang import EingangAufruf
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus
@@ -160,6 +162,9 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "unterlage_fehlt": 0,
         "zugestellt": 1,
         "zurueckgehalten": 0,
+        "eingang": 0,
+        "eingang_code": None,
+        "eingang_fremd": 0,
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -620,6 +625,9 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "unterlage_fehlt": 0,
         "zugestellt": 0,
         "zurueckgehalten": 0,
+        "eingang": 0,
+        "eingang_code": None,
+        "eingang_fremd": 0,
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -759,12 +767,20 @@ def test_healthcheck_kommando_liest_den_pfad_aus_der_umgebung(tmp_path: Path, mo
 def test_herzschlag_grenze_deckt_pause_und_libreoffice() -> None:
     from bewerbung.zentrale import herzschlag
 
+    from bewerbung.zentrale import eingang
+
     # 3 x Pause + 2 x LibreOffice-Zeitlimit (Anschreiben und Lebenslauf fuer die
-    # Durchsicht, Task 24) + Zustellung; ein langsamer Tick ist kein Haenger.
-    assert herzschlag.HOECHSTALTER_S >= (
-        3 * betrieb.PAUSE_SEKUNDEN + 2 * render.LIBREOFFICE_TIMEOUT_S + 60
+    # Durchsicht, Task 24) + Zustellung + IMAP-Zeitlimit des Eingangs (M4 Teil 1,
+    # Task 6); ein langsamer Tick ist kein Haenger.
+    summe = (
+        3 * betrieb.PAUSE_SEKUNDEN
+        + 2 * render.LIBREOFFICE_TIMEOUT_S
+        + 60
+        + eingang.IMAP_TIMEOUT_S
     )
-    assert herzschlag.HOECHSTALTER_S == 510
+    assert herzschlag.HOECHSTALTER_S >= summe == 530
+    # Die naechste Zehnerstelle ueber der neuen Summe.
+    assert herzschlag.HOECHSTALTER_S == 540
     # ... und weit unter der Lease: ein haengender Tick faellt vor ihrem Ende auf.
     assert herzschlag.HOECHSTALTER_S < betrieb.LEASE_SEKUNDEN
 
@@ -848,10 +864,139 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         "unterlage_fehlt": 0,
         "zugestellt": 0,
         "zurueckgehalten": 3,
+        "eingang": 0,
+        "eingang_code": None,
+        "eingang_fremd": 0,
     }
     # Neue Felder kommen hinten an und haben einen Default: positionell gebaute
     # Berichte (_ARBEIT, _LEERLAUF) bleiben gueltig.
     assert betrieb.TickBericht("idle", 0, 0, 0, 0, 0) == betrieb.TickBericht(
-        "idle", 0, 0, 0, 0, 0, durchsicht=0, durchsicht_fehlgeschlagen=0, zurueckgehalten=0
+        "idle",
+        0,
+        0,
+        0,
+        0,
+        0,
+        durchsicht=0,
+        durchsicht_fehlgeschlagen=0,
+        zurueckgehalten=0,
+        eingang=0,
+        eingang_fremd=0,
+        eingang_code=None,
     )
     assert json.loads(_LEERLAUF.als_json())["zurueckgehalten"] == 0
+
+
+# --- M4 Teil 1, Task 6: Eingang fuer Antworten der Pruefenden --------------------------
+
+
+def test_tick_bericht_nennt_den_eingang_nur_als_zahlen_und_code() -> None:
+    bericht = betrieb.TickBericht(
+        "idle", 0, 0, 0, 0, 0, eingang=2, eingang_fremd=1, eingang_code="TimeoutError"
+    )
+
+    daten = json.loads(bericht.als_json())
+
+    assert (daten["eingang"], daten["eingang_fremd"], daten["eingang_code"]) == (
+        2,
+        1,
+        "TimeoutError",
+    )
+
+
+@pytest.mark.parametrize("leer", [None, "", "   "], ids=["fehlt", "leer", "leerraum"])
+def test_leerer_eingang_schaltet_den_eingang_ab(tmp_path: Path, leer: str | None) -> None:
+    variablen = umgebungsvariablen(betriebsumgebung(tmp_path))
+    variablen["BENACHRICHTIGUNG_DURCHSICHT_AN"] = "pruefer@example.org"
+    variablen.pop("BEWERBUNG_EINGANG")
+    if leer is not None:
+        variablen["BEWERBUNG_EINGANG"] = leer
+
+    umgebung = betrieb.Betriebsumgebung.aus_umgebung(variablen)
+
+    assert umgebung.eingang is None
+    assert umgebung.eingang_aufruf() is None
+
+
+def test_eingang_kommt_aus_der_umgebung_und_braucht_die_pruefadresse(tmp_path: Path) -> None:
+    variablen = umgebungsvariablen(betriebsumgebung(tmp_path))
+    variablen["BEWERBUNG_EINGANG"] = f" {tmp_path / 'daten' / 'eingang'} "
+
+    ohne_pruefadresse = betrieb.Betriebsumgebung.aus_umgebung(variablen)
+    variablen["BENACHRICHTIGUNG_DURCHSICHT_AN"] = "pruefer@example.org"
+    umgebung = betrieb.Betriebsumgebung.aus_umgebung(variablen)
+
+    assert ohne_pruefadresse.eingang == tmp_path / "daten" / "eingang"
+    assert ohne_pruefadresse.eingang_aufruf() is None
+    aufruf = umgebung.eingang_aufruf()
+    assert isinstance(aufruf, EingangAufruf)
+    assert (aufruf.benutzer, aufruf.passwort, aufruf.pruefadresse, aufruf.eingang_root) == (
+        "bot@example.org",
+        "app-passwort-geheim",
+        "pruefer@example.org",
+        tmp_path / "daten" / "eingang",
+    )
+    assert (aufruf.letzter_abruf, aufruf.verbinden) == (None, None)
+    assert "app-passwort-geheim" not in repr(aufruf) + repr(umgebung)
+    assert "pruefer@example.org" not in repr(aufruf) + repr(umgebung)
+
+
+@pytest.mark.parametrize(
+    "unter_artefakten",
+    [lambda artefakte: artefakte / "eingang", lambda artefakte: artefakte, lambda a: a.parent],
+    ids=["darunter", "gleich", "darueber"],
+)
+def test_eingang_in_den_artefakten_endet_mit_exit_2_ohne_wert(
+    tmp_path: Path, monkeypatch, capsys, unter_artefakten
+) -> None:
+    """Die Eingangswurzel liegt ausserhalb von BEWERBUNG_ARTIFACTS: Anhaenge
+    der Pruefenden mischen sich nie mit den Artefakten der Werkstatt."""
+    smtp = smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    _umgebung_setzen(monkeypatch, umgebung)
+    wert = str(unter_artefakten(umgebung.artefakte))
+    monkeypatch.setenv("BEWERBUNG_EINGANG", wert)
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 2
+
+    ausgabe = capsys.readouterr()
+    assert "BEWERBUNG_EINGANG" in ausgabe.err and "BEWERBUNG_ARTIFACTS" in ausgabe.err
+    assert wert not in ausgabe.err
+    assert ausgabe.out == ""
+    assert smtp.instanzen == []
+    assert not umgebung.datenbank.exists()
+
+
+def test_schleife_reicht_einen_eingang_aufruf_durch(tmp_path: Path, monkeypatch) -> None:
+    """Die Schleife baut den Aufruf einmal: letzter_abruf ueberdauert die Ticks."""
+    smtp_attrappe(monkeypatch)
+    umgebung = replace(
+        betriebsumgebung(tmp_path),
+        durchsicht_an="pruefer@example.org",
+        eingang=tmp_path / "eingang",
+    )
+    gesehen: list[object] = []
+
+    async def tick(*_werte: object, **optionen: object) -> betrieb.TickBericht:
+        gesehen.append(optionen.get("eingang", "fehlt"))
+        return _LEERLAUF
+
+    monkeypatch.setattr(betrieb, "tick_und_zustellen", tick)
+    monkeypatch.setattr(betrieb.signal, "signal", lambda *_werte: None)
+    # Erste Pause ohne, zweite mit SIGTERM: genau zwei Ticks.
+    sigterm = iter([False, True])
+    monkeypatch.setattr(
+        betrieb, "_pausieren", lambda halt, _s: setattr(halt, "gesetzt", next(sigterm))
+    )
+
+    assert betrieb.schleife(umgebung, pause_s=1, ausgabe=io.StringIO()) == 0
+
+    assert len(gesehen) == 2 and gesehen[0] is gesehen[1]
+    aufruf = gesehen[0]
+    assert isinstance(aufruf, EingangAufruf)
+    assert (aufruf.pruefadresse, aufruf.eingang_root) == ("pruefer@example.org", tmp_path / "eingang")
+
+    gesehen.clear()
+    for ohne in (replace(umgebung, durchsicht_an=None), replace(umgebung, eingang=None)):
+        assert betrieb.schleife(ohne, einmal=True, ausgabe=io.StringIO()) == 0
+    assert gesehen == [None, None]

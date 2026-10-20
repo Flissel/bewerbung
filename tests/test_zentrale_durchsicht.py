@@ -35,7 +35,9 @@ from bot_hilfen import (
     TEXT_ZWEI,
     VERBOTEN,
     ZAHL_KONTEXTE,
+    FakeIMAP,
     FakeSMTP,
+    antwort_mail,
     betriebsumgebung,
     gesendete_nachrichten,
     neue_bewerbung,
@@ -55,6 +57,7 @@ from bewerbung.zentrale.benachrichtigung import (
 )
 from bewerbung.zentrale.betrieb import Betriebsumgebung, baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.eingang import EingangAufruf
 from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_einreichen, entwurf_sha256
 from bewerbung.zentrale.freigaben import (
     ApprovalBinding,
@@ -167,6 +170,8 @@ def _ticken(
     aufbau: Aufbau,
     jetzt: datetime | None = None,
     benachrichtiger: Benachrichtiger | None = None,
+    *,
+    eingang: EingangAufruf | None = None,
 ) -> betrieb.TickBericht:
     return asyncio.run(
         tick_und_zustellen(
@@ -176,6 +181,7 @@ def _ticken(
             basis_url=aufbau.umgebung.basis_url,
             artifact_root=aufbau.umgebung.artefakte,
             jetzt=jetzt,
+            eingang=eingang,
         )
     )
 
@@ -1043,9 +1049,64 @@ def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
         "unterlage_fehlt": 0,
         "zugestellt": 0,
         "zurueckgehalten": 1,
+        "eingang": 0,
+        "eingang_fremd": 0,
+        "eingang_code": None,
     }
     assert "@" not in erfasst.out + erfasst.err
     assert len(_mails_an(smtp, PRUEFER)) == 1
+
+
+def test_tick_cli_liest_den_eingang_mit_dem_passwort_aus_dem_objekt(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """M4 Teil 1, Task 6: zentrale-tick liest mit BEWERBUNG_EINGANG das Postfach.
+    Das Passwort ist da schon aus os.environ entfernt; der Abruf bekommt es
+    ueber die Betriebsumgebung."""
+    from bewerbung.zentrale import eingang
+
+    smtp = smtp_attrappe(monkeypatch)
+    _lebenslauf_attrappe(monkeypatch, tmp_path)
+    umgebung = replace(
+        betriebsumgebung(tmp_path), durchsicht_an=PRUEFER, eingang=tmp_path / "eingang"
+    )
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    application_id = _eingereicht(repository)
+    repository.connection.close()
+    for name, wert in umgebungsvariablen(umgebung).items():
+        monkeypatch.setenv(name, wert)
+    monkeypatch.setattr(
+        betrieb, "werkstatt", lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil)
+    )
+    verbindungen: list[tuple[FakeIMAP, str | None]] = []
+
+    def imap4_ssl(*_werte: object, **_optionen: object) -> FakeIMAP:
+        imap = FakeIMAP([antwort_mail(PRUEFER, "Re: (Fassung 1)", f"Kennung: {application_id}")])
+        verbindungen.append((imap, os.environ.get("BENACHRICHTIGUNG_SMTP_PASSWORT")))
+        return imap
+
+    monkeypatch.setattr(eingang.imaplib, "IMAP4_SSL", imap4_ssl)
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 0
+
+    erfasst = capsys.readouterr()
+    bericht = json.loads(erfasst.out.strip().splitlines()[-1])
+    assert (bericht["eingang"], bericht["eingang_fremd"], bericht["eingang_code"]) == (1, 0, "ok")
+    assert (bericht["durchsicht"], bericht["zurueckgehalten"]) == (1, 1)
+    ((imap, passwort_in_der_umgebung),) = verbindungen
+    assert imap.login_daten == ("bot@example.org", "app-passwort-geheim")
+    assert passwort_in_der_umgebung is None
+    assert "@" not in erfasst.out + erfasst.err
+    assert "app-passwort-geheim" not in erfasst.out + erfasst.err
+    assert len(_mails_an(smtp, PRUEFER)) == 1
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    try:
+        zeilen = repository.connection.execute(
+            "SELECT application_id, zuordnung FROM durchsicht_eingang"
+        ).fetchall()
+    finally:
+        repository.connection.close()
+    assert [tuple(zeile) for zeile in zeilen] == [(application_id, "kennung")]
 
 
 # --- Betreiberbefehl -----------------------------------------------------------------
@@ -1558,3 +1619,115 @@ def test_betreiberbefehl_durchsicht_go_meldet_unbekanntes_mit_exit_2(
     assert not fehlt.exists()
     with pytest.raises(SystemExit):
         cli.main(["durchsicht-go", aufbau.application_id])  # --fassung ist Pflicht
+
+
+# --- Eingang im Tick (M4 Teil 1, Task 6) ----------------------------------------------------
+
+
+def _aufruf(aufbau: Aufbau, **werte: object) -> EingangAufruf:
+    return EingangAufruf(
+        benutzer=aufbau.umgebung.smtp_benutzer,
+        passwort=aufbau.umgebung.smtp_passwort,
+        pruefadresse=PRUEFER,
+        eingang_root=aufbau.umgebung.datenbank.parent / "eingang",
+        **werte,  # type: ignore[arg-type]
+    )
+
+
+def _wirft(fehler: BaseException):
+    def verbinden() -> FakeIMAP:
+        raise fehler
+
+    return verbinden
+
+
+def test_imap_fehler_bricht_den_tick_nicht_ab(tmp_path: Path, monkeypatch) -> None:  # Review Focus 5
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    aufruf = _aufruf(
+        aufbau, verbinden=_wirft(TimeoutError(f"{PRUEFER} {aufbau.umgebung.smtp_passwort}"))
+    )
+
+    bericht = _ticken(aufbau, eingang=aufruf)
+
+    assert bericht.code != "fehler" and _mails_an(aufbau.smtp, PRUEFER)
+    assert (bericht.durchsicht, bericht.zurueckgehalten) == (1, 1)
+    assert (bericht.eingang, bericht.eingang_fremd, bericht.eingang_code) == (0, 0, "TimeoutError")
+    assert aufruf.letzter_abruf is not None
+    zeile = bericht.als_json()
+    assert json.loads(zeile)["eingang_code"] == "TimeoutError"
+    assert aufbau.umgebung.smtp_passwort not in zeile and PRUEFER not in zeile
+
+    # Nach dem GO geht die Freigabe-Mail raus, obwohl IMAP weiter scheitert.
+    assert durchsicht.go_erfassen(aufbau.repository, aufbau.application_id, 1, quelle="test")
+    spaeter = _ticken(
+        aufbau, datetime.now(timezone.utc) + timedelta(minutes=6), eingang=aufruf
+    )
+
+    assert spaeter.nachgestellt == 1 and spaeter.eingang_code == "TimeoutError"
+    assert len(_mails_an(aufbau.smtp, EIGENE, fassung=1)) == 1
+
+
+def test_auch_ein_fehler_ausserhalb_des_lesers_bricht_den_tick_nicht_ab(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Tiefenverteidigung: selbst wenn postfach_lesen wider Erwarten wirft,
+    meldet der Tick nur den Typnamen."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+
+    def kaputt(*_werte: object, **_optionen: object) -> object:
+        raise RuntimeError(f"geheim {PRUEFER}")
+
+    monkeypatch.setattr(betrieb._eingang, "postfach_lesen", kaputt)
+
+    bericht = _ticken(aufbau, eingang=_aufruf(aufbau, verbinden=lambda: FakeIMAP([])))
+
+    assert (bericht.durchsicht, bericht.zurueckgehalten, bericht.eingang_code) == (
+        1,
+        1,
+        "RuntimeError",
+    )
+    assert PRUEFER not in bericht.als_json()
+
+
+def test_eingang_liest_nach_den_durchsichten_hoechstens_alle_fuenf_minuten(
+    tmp_path: Path, monkeypatch
+) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    verbindungen: list[FakeIMAP] = []
+    antwort = antwort_mail(PRUEFER, "Re: (Fassung 1)", f"passt\n> Kennung: {aufbau.application_id}")
+    fremd = antwort_mail("x@evil.example", "Re: (Fassung 1)", "GO")
+
+    def verbinden() -> FakeIMAP:
+        # Beim ersten Abruf ist die Durchsicht dieses Ticks schon raus.
+        assert _mails_an(aufbau.smtp, PRUEFER)
+        imap = FakeIMAP([antwort, fremd])
+        verbindungen.append(imap)
+        return imap
+
+    aufruf = _aufruf(aufbau, verbinden=verbinden)
+    start = datetime.now(timezone.utc)
+
+    erster = _ticken(aufbau, start, eingang=aufruf)
+    zweiter = _ticken(aufbau, start + timedelta(minutes=4, seconds=59), eingang=aufruf)
+    dritter = _ticken(aufbau, start + timedelta(minutes=5), eingang=aufruf)
+
+    assert len(verbindungen) == 2
+    assert (erster.eingang, erster.eingang_fremd, erster.eingang_code) == (1, 1, "ok")
+    assert (zweiter.eingang, zweiter.eingang_fremd, zweiter.eingang_code) == (0, 0, None)
+    assert (dritter.eingang, dritter.eingang_fremd, dritter.eingang_code) == (0, 1, "ok")
+    assert aufruf.letzter_abruf == start + timedelta(minutes=5)
+    zeilen = aufbau.repository.connection.execute(
+        "SELECT application_id, artifact_version, zuordnung FROM durchsicht_eingang"
+    ).fetchall()
+    assert [tuple(zeile) for zeile in zeilen] == [(aufbau.application_id, 1, "kennung")]
+    # Die Antwort ist nur Daten: kein GO, die Freigabe-Mail bleibt zurueckgehalten.
+    assert not durchsicht.go_liegt_vor(aufbau.repository, aufbau.application_id, 1)
+    assert _mails_an(aufbau.smtp, EIGENE) == []
+
+
+def test_ohne_eingang_meldet_der_tick_keinen_abruf(tmp_path: Path, monkeypatch) -> None:
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+
+    bericht = _ticken(aufbau)
+
+    assert (bericht.eingang, bericht.eingang_fremd, bericht.eingang_code) == (0, 0, None)

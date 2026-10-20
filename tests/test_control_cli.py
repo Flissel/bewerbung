@@ -26,7 +26,7 @@ from bot_hilfen import (
 from bewerbung.control.cli import main
 from bewerbung.control.openfang import CommandResult
 from bewerbung.control.runtime import ControlRuntime, TickResult
-from bewerbung.zentrale import betrieb, durchsicht
+from bewerbung.zentrale import betrieb, durchsicht, eingang
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.zustellung import ZURUECKGEHALTEN
@@ -47,6 +47,10 @@ LEERLAUF = {
     "durchsicht": 0,
     "durchsicht_fehlgeschlagen": 0,
     "zurueckgehalten": 0,
+    # M4 Teil 1, Task 6: dieser Tick liest kein Postfach (nur zentrale-tick).
+    "eingang": 0,
+    "eingang_fremd": 0,
+    "eingang_code": None,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 
@@ -387,15 +391,10 @@ def test_tick_stellt_freigaben_zu_statt_tokens_zu_verwerfen(
     erfasst = capsys.readouterr()
     assert exit_code == 0
     assert json.loads(erfasst.out) == {
+        **LEERLAUF,
         "code": "awaiting_documents_approval",
         "processed": 1,
         "zugestellt": 1,
-        "nachgestellt": 0,
-        "fehlgeschlagen": 0,
-        "unterlage_fehlt": 0,
-        "durchsicht": 0,
-        "durchsicht_fehlgeschlagen": 0,
-        "zurueckgehalten": 0,
     }
     ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
     assert an == ["erika@example.org"]
@@ -438,7 +437,17 @@ def test_tick_mit_pruefadresse_haelt_die_freigabe_mail_bis_zum_go_zurueck(
     )
     # Kein LibreOffice: der Lebenslauf fuer die Durchsicht kommt aus der Attrappe.
     monkeypatch.setattr(durchsicht, "lebenslauf_rendern", lambda _vorlage: b"%PDF-1.4 Lebenslauf")
-    umgebung = {**BOT_UMGEBUNG, "BENACHRICHTIGUNG_DURCHSICHT_AN": "pruefer@example.org"}
+    umgebung = {
+        **BOT_UMGEBUNG,
+        "BENACHRICHTIGUNG_DURCHSICHT_AN": "pruefer@example.org",
+        # Task 6: das Postfach liest nur zentrale-tick, dieser Tick nie.
+        "BEWERBUNG_EINGANG": str(tmp_path / "eingang"),
+    }
+
+    def kein_imap(*_werte: object, **_optionen: object) -> object:
+        raise AssertionError("bewerbung-control tick liest kein Postfach")
+
+    monkeypatch.setattr(eingang.imaplib, "IMAP4_SSL", kein_imap)
 
     exit_code = main(_tick_args(database, artifacts, profile), environ=umgebung)
 
@@ -453,6 +462,7 @@ def test_tick_mit_pruefadresse_haelt_die_freigabe_mail_bis_zum_go_zurueck(
     }
     assert [an for _n, _v, an in gesendete_nachrichten(smtp)] == [["pruefer@example.org"]]
     assert "@" not in erfasst.out + erfasst.err
+    assert not (tmp_path / "eingang").exists()
     repository = ZentraleRepository.open(database)
     try:
         (gehalten,) = [

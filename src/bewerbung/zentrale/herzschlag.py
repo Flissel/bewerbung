@@ -30,10 +30,12 @@ UMGEBUNGSVARIABLE = "BEWERBUNG_HERZSCHLAG"
 # 3 x Pause (betrieb.PAUSE_SEKUNDEN = 30 s) + 2 x LibreOffice-Zeitlimit
 # (render.LIBREOFFICE_TIMEOUT_S = 180 s: Anschreiben des Kommandos und
 # Lebenslauf fuer die Durchsicht) + 60 s fuer die Zustellung (SMTP-Zeitlimit
-# 30 s je Mail): ein langsamer Tick mit zwei Umwandlungen und Mails ist noch
-# kein Haenger. Bleibt unter der Lease (betrieb.LEASE_SEKUNDEN = 900 s).
+# 30 s je Mail) + 20 s fuer den IMAP-Eingang (eingang.IMAP_TIMEOUT_S) = 530 s,
+# aufgerundet auf die naechste Zehnerstelle darueber: ein langsamer Tick mit
+# zwei Umwandlungen, Mails und Postfach ist noch kein Haenger. Bleibt unter der
+# Lease (betrieb.LEASE_SEKUNDEN = 900 s).
 # Als Zahl, nicht berechnet: der Healthcheck importiert nichts Schweres.
-HOECHSTALTER_S = 510
+HOECHSTALTER_S = 540
 MAX_FEHLER_IN_FOLGE = 5
 
 

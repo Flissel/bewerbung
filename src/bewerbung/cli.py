@@ -676,6 +676,41 @@ def cmd_durchsicht_go(args) -> int:
     return 0
 
 
+def cmd_durchsicht_eingang(args) -> int:
+    """Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1, Task 6)
+    auflisten: je Eintrag Nummer, Datum, Zuordnung, Betreff, Anhaenge und ob
+    Gmail den Absender bestaetigt hat — nie die Adresse; den Rumpf nur mit
+    --text. Nur lesend, ausgewertet_am bleibt unberuehrt. Exit 2: Datenbank
+    fehlt oder Eintrag unbekannt."""
+    from .zentrale import eingang
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        if args.text is not None:
+            zeile = eingang.eintrag(repository, args.text)
+            if zeile is None:
+                print(f"FEHLER  Eintrag unbekannt: {args.text}", file=sys.stderr)
+                return 2
+            print("\n".join(eingang.kopf(zeile)))
+            print()
+            print(eingang.rumpf(zeile))
+            return 0
+        zeilen = eingang.eintraege(repository, nur_neue=args.neu)
+    finally:
+        repository.connection.close()
+    if not zeilen:
+        print("Keine neuen Einträge." if args.neu else "Keine Einträge.")
+        return 0
+    for zeile in zeilen:
+        print("\n".join(eingang.kopf(zeile)))
+    return 0
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -879,6 +914,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     durchsicht_go.add_argument("--database", default=_standard_datenbank())
 
+    durchsicht_eingang = subparsers.add_parser(
+        "durchsicht-eingang",
+        help=(
+            "Antworten der Pruefenden aus dem IMAP-Eingang auflisten (nur Daten; "
+            "den Text mit --text NUMMER)"
+        ),
+    )
+    durchsicht_eingang.add_argument(
+        "--neu", action="store_true", help="nur Eintraege, die noch nicht ausgewertet sind"
+    )
+    durchsicht_eingang.add_argument(
+        "--text", type=int, default=None, metavar="EINGANG_ID", help="Text dieses Eintrags zeigen"
+    )
+    durchsicht_eingang.add_argument("--database", default=_standard_datenbank())
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -914,6 +964,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_durchsicht_senden(args)
     if args.command == "durchsicht-go":
         return cmd_durchsicht_go(args)
+    if args.command == "durchsicht-eingang":
+        return cmd_durchsicht_eingang(args)
     return 2
 
 

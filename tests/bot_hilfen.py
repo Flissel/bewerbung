@@ -284,6 +284,8 @@ def umgebungsvariablen(umgebung) -> dict[str, str]:
         "BEWERBUNG_HERZSCHLAG": str(umgebung.herzschlag),
         # Task 24: leer = Durchsicht aus (wie Compose ohne Eintrag in bot.env).
         "BENACHRICHTIGUNG_DURCHSICHT_AN": umgebung.durchsicht_an or "",
+        # M4 Teil 1, Task 6: leer = Eingang aus.
+        "BEWERBUNG_EINGANG": str(umgebung.eingang) if umgebung.eingang is not None else "",
     }
 
 
@@ -310,3 +312,93 @@ def entwurf_ablegen(repository: ZentraleRepository, application_id: str) -> None
             "brief": BRIEF.als_dict(),
         },
     )
+
+
+# --- Eingang (M4 Teil 1, Task 6) -----------------------------------------------------
+
+
+class FakeIMAP:
+    """Attrappe fuer imaplib.IMAP4_SSL — liefert echte Mails als Bytes, kein Netz.
+
+    Die Suche liefert jede Nachricht: Der Server vergleicht FROM nur als
+    Teilzeichenkette, der Leser muss selbst pruefen. `fehler_bei` wirft beim
+    genannten Befehl. Befehle ohne Gegenstueck hier (store, expunge, copy, ...)
+    gibt es nicht — ein Leser, der sie aufriefe, scheiterte mit AttributeError."""
+
+    def __init__(
+        self,
+        nachrichten: list[bytes] | tuple[bytes, ...] = (),
+        *,
+        fehler_bei: dict[str, BaseException] | None = None,
+    ) -> None:
+        self.nachrichten = list(nachrichten)
+        self.befehle: list[tuple[object, ...]] = []
+        self.login_daten: tuple[str, str] | None = None
+        self.abgemeldet = False
+        self._fehler = dict(fehler_bei or {})
+
+    def _befehl(self, name: str, *werte: object) -> None:
+        self.befehle.append((name, *werte))
+        if name in self._fehler:
+            raise self._fehler[name]
+
+    def login(self, benutzer: str, passwort: str) -> tuple[str, list[bytes]]:
+        self._befehl("login", benutzer)
+        self.login_daten = (benutzer, passwort)
+        return "OK", [b"angemeldet"]
+
+    def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
+        self._befehl("select", mailbox, readonly)
+        return "OK", [str(len(self.nachrichten)).encode()]
+
+    def search(self, charset: str | None, *kriterien: str) -> tuple[str, list[bytes]]:
+        self._befehl("search", charset, *kriterien)
+        nummern = " ".join(str(nummer) for nummer in range(1, len(self.nachrichten) + 1))
+        return "OK", [nummern.encode()]
+
+    def fetch(self, nummern: str, teile: str) -> tuple[str, list[object]]:
+        self._befehl("fetch", nummern, teile)
+        roh = self.nachrichten[int(nummern) - 1]
+        return "OK", [(f"{nummern} (BODY[] {{{len(roh)}}}".encode(), roh), b")"]
+
+    def logout(self) -> tuple[str, list[bytes]]:
+        self._befehl("logout")
+        self.abgemeldet = True
+        return "BYE", [b"abgemeldet"]
+
+
+def antwort_mail(
+    von: str,
+    betreff: str,
+    text: str,
+    *,
+    message_id: str | None = None,
+    anhaenge: tuple[tuple[str, bytes], ...] = (),
+    authentifizierung: str | tuple[str, ...] = (),
+    datum: str | None = "Mon, 19 Oct 2026 10:00:00 +0200",
+    html: bool = False,
+) -> bytes:
+    """Eine echte Mail als Bytes, wie IMAP sie mit BODY.PEEK[] liefert."""
+    from email.message import EmailMessage
+    from email.utils import make_msgid
+
+    nachricht = EmailMessage()
+    kopf = (authentifizierung,) if isinstance(authentifizierung, str) else authentifizierung
+    for zeile in kopf:
+        # Gmail setzt seine Zeile oben an; spaetere stammen vom Absender.
+        nachricht["Authentication-Results"] = zeile
+    nachricht["From"] = von
+    nachricht["To"] = "bot@example.org"
+    nachricht["Subject"] = betreff
+    if datum is not None:
+        nachricht["Date"] = datum
+    nachricht["Message-ID"] = message_id or make_msgid(domain="example.org")
+    if html:
+        nachricht.set_content(text, subtype="html")
+    else:
+        nachricht.set_content(text)
+    for name, daten in anhaenge:
+        nachricht.add_attachment(
+            daten, maintype="application", subtype="octet-stream", filename=name
+        )
+    return nachricht.as_bytes()

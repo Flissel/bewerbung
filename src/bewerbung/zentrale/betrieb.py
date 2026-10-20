@@ -21,10 +21,15 @@ Leer = aus. Mit Pruefadresse haelt der Tick die Freigabe-Mail der Unterlagen
 zurueck, bis das GO fuer genau diese Fassung vorliegt (M4 Teil 1, Task 5);
 danach stellt die Nachzustellung sie mit frischen Tokens zu.
 
+Eingang (M4 Teil 1, Task 6): Mit Pruefadresse und BEWERBUNG_EINGANG liest der
+Tick nach den Durchsichten hoechstens alle 5 Minuten per IMAP die Antworten
+der Pruefadresse (eingang.py) und legt sie als Daten ab — nie als Befehl.
+Leer = aus.
+
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
-zugestellt/fehlgeschlagen, zurueckgehalten) — nie Tokens, Links, Adressen
-oder Mailrumpf.
+zugestellt/fehlgeschlagen, zurueckgehalten, Eingang neu/fremd und sein Code)
+— nie Tokens, Links, Adressen oder Mailrumpf.
 Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
 Danach schreibt die Schleife den Herzschlag fuer den Healthcheck
 (herzschlag.py: Zeitpunkt und Fehler in Folge).
@@ -48,6 +53,7 @@ from bewerbung import fakten
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime
 from bewerbung.zentrale import durchsicht
+from bewerbung.zentrale import eingang as _eingang
 from bewerbung.zentrale import herzschlag as _herzschlag
 from bewerbung.zentrale import zustellung
 from bewerbung.zentrale.benachrichtigung import (
@@ -71,6 +77,7 @@ LEASE_SEKUNDEN = 900
 PAUSE_SEKUNDEN = 30.0
 _PAUSENSCHRITT_S = 1.0
 _GESPERRTES_PORTAL = "https://versand-gesperrt.invalid/meilenstein-5"
+EINGANG_VARIABLE = "BEWERBUNG_EINGANG"
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,10 @@ class Betriebsumgebung:
     herzschlag: Path = _herzschlag.PFAD
     # Pruefadresse fuer die Durchsicht (Task 24); None = aus. Nur in bot.env.
     durchsicht_an: str | None = field(default=None, repr=False)
+    # Wurzel fuer Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1,
+    # Task 6), ausserhalb der Artefakte; None = aus. Der Eingang liest nur mit
+    # Pruefadresse.
+    eingang: Path | None = None
 
     @classmethod
     def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
@@ -94,9 +105,10 @@ class Betriebsumgebung:
                 raise ValueError(f"Umgebungsvariable fehlt: {name}")
             return inhalt
 
+        artefakte = Path(wert("BEWERBUNG_ARTIFACTS"))
         return cls(
             datenbank=Path(wert("BEWERBUNG_DATABASE")),
-            artefakte=Path(wert("BEWERBUNG_ARTIFACTS")),
+            artefakte=artefakte,
             profil=Path(wert("BEWERBUNG_PROFILE")),
             basis_url=zustellung.basis_url_pruefen(wert("BEWERBUNG_BASIS_URL")),
             smtp_benutzer=wert("BENACHRICHTIGUNG_SMTP_USER"),
@@ -105,6 +117,7 @@ class Betriebsumgebung:
             # Optional: leer oder fehlend schaltet die Durchsicht ab; ungueltig ->
             # ValueError mit dem Variablennamen (Tick-Start endet mit Exit 2).
             durchsicht_an=durchsicht_adresse(environ.get(DURCHSICHT_VARIABLE)),
+            eingang=_eingang_wurzel(environ.get(EINGANG_VARIABLE), artefakte),
         )
 
     def benachrichtiger(self) -> Benachrichtiger:
@@ -114,6 +127,33 @@ class Betriebsumgebung:
             passwort=self.smtp_passwort,
             durchsicht_an=self.durchsicht_an,
         )
+
+    def eingang_aufruf(self) -> _eingang.EingangAufruf | None:
+        """Der Abruf fuer die Tick-Schleife: nur mit Eingangswurzel und
+        Pruefadresse; dasselbe Gmail-Konto und App-Passwort wie die Mails."""
+        if self.eingang is None or self.durchsicht_an is None:
+            return None
+        return _eingang.EingangAufruf(
+            benutzer=self.smtp_benutzer,
+            passwort=self.smtp_passwort,
+            pruefadresse=self.durchsicht_an,
+            eingang_root=self.eingang,
+        )
+
+
+def _eingang_wurzel(wert: object, artefakte: Path) -> Path | None:
+    """BEWERBUNG_EINGANG: leer oder fehlend heisst aus (None). Die Wurzel liegt
+    weder in BEWERBUNG_ARTIFACTS noch darueber — Anhaenge der Pruefenden
+    mischen sich nie mit den Artefakten der Werkstatt. Die Meldung nennt nur
+    Variablennamen."""
+    inhalt = str(wert or "").strip()
+    if not inhalt:
+        return None
+    wurzel = Path(inhalt)
+    innen, aussen = wurzel.resolve(), artefakte.resolve()
+    if innen.is_relative_to(aussen) or aussen.is_relative_to(innen):
+        raise ValueError(f"{EINGANG_VARIABLE} muss ausserhalb von BEWERBUNG_ARTIFACTS liegen")
+    return wurzel
 
 
 class GesperrterVersand:
@@ -184,6 +224,10 @@ class TickBericht:
     durchsicht / durchsicht_fehlgeschlagen zaehlen die Durchsicht-Mails
     (Task 24; 0, wenn keine Pruefadresse eingerichtet ist). zurueckgehalten
     zaehlt Freigabe-Mails, die auf das GO der Pruefadresse warten (Task 5).
+    eingang / eingang_fremd zaehlen neu gespeicherte bzw. fremde Antworten aus
+    dem IMAP-Eingang, eingang_code ist "ok" oder der Typname eines Fehlers —
+    None, wenn der Tick das Postfach nicht gelesen hat (aus oder noch nicht
+    wieder faellig; Task 6).
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -195,6 +239,9 @@ class TickBericht:
     durchsicht: int = 0
     durchsicht_fehlgeschlagen: int = 0
     zurueckgehalten: int = 0
+    eingang: int = 0
+    eingang_fremd: int = 0
+    eingang_code: str | None = None
 
     def als_json(self) -> str:
         return json.dumps(
@@ -208,6 +255,9 @@ class TickBericht:
                 "durchsicht": self.durchsicht,
                 "durchsicht_fehlgeschlagen": self.durchsicht_fehlgeschlagen,
                 "zurueckgehalten": self.zurueckgehalten,
+                "eingang": self.eingang,
+                "eingang_fremd": self.eingang_fremd,
+                "eingang_code": self.eingang_code,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -224,6 +274,33 @@ def _bis_zum_go(repository: ZentraleRepository) -> zustellung.Zurueckhalten:
     return zurueckhalten
 
 
+def _eingang_lesen(
+    repository: ZentraleRepository,
+    aufruf: _eingang.EingangAufruf | None,
+    jetzt: datetime,
+) -> _eingang.EingangBericht | None:
+    """Der Eingang im Tick: hoechstens alle EINGANG_ALLE, None = nicht gelesen.
+    letzter_abruf gilt nach jedem Versuch, auch einem gescheiterten. Wirft nie:
+    postfach_lesen meldet Fehler als Code, und selbst ein Fehler ausserhalb
+    davon erscheint nur mit seinem Typnamen."""
+    if aufruf is None or not _eingang.faellig(aufruf, jetzt):
+        return None
+    try:
+        return _eingang.postfach_lesen(
+            repository,
+            benutzer=aufruf.benutzer,
+            passwort=aufruf.passwort,
+            pruefadresse=aufruf.pruefadresse,
+            eingang_root=aufruf.eingang_root,
+            jetzt=jetzt,
+            verbinden=aufruf.verbinden,
+        )
+    except Exception as fehler:  # noqa: BLE001 - der Eingang haelt den Tick nie auf
+        return _eingang.EingangBericht(0, 0, 0, type(fehler).__name__)
+    finally:
+        aufruf.letzter_abruf = jetzt
+
+
 async def tick_und_zustellen(
     runtime: ControlRuntime,
     repository: ZentraleRepository,
@@ -233,6 +310,7 @@ async def tick_und_zustellen(
     artifact_root: Path,
     worker_id: str = WORKER_ID,
     jetzt: datetime | None = None,
+    eingang: _eingang.EingangAufruf | None = None,
 ) -> TickBericht:
     """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
     (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
@@ -244,7 +322,11 @@ async def tick_und_zustellen(
 
     Mit Pruefadresse wartet die Freigabe-Mail der Unterlagen (neu ausgestellt
     wie nachgestellt) auf das GO fuer genau diese Fassung; ohne geht sie wie
-    bisher sofort."""
+    bisher sofort.
+
+    Mit `eingang` liest der Tick nach den Durchsichten hoechstens alle
+    eingang.EINGANG_ALLE die Antworten der Pruefenden (eingang.py) — nur als
+    Daten; ein IMAP-Fehler erscheint als eingang_code und haelt nichts auf."""
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
     ergebnis = await runtime.tick(worker_id)
     neu = zustellung.zustellen_mit_bilanz(
@@ -270,6 +352,7 @@ async def tick_und_zustellen(
     durchgesehen = durchsicht.durchsichten_zustellen(
         repository, benachrichtiger, artifact_root=artifact_root, jetzt=zeitpunkt
     )
+    gelesen = _eingang_lesen(repository, eingang, zeitpunkt)
     return TickBericht(
         code=ergebnis.code,
         processed=ergebnis.processed,
@@ -280,6 +363,9 @@ async def tick_und_zustellen(
         durchsicht=durchgesehen.zugestellt,
         durchsicht_fehlgeschlagen=durchgesehen.fehlgeschlagen,
         zurueckgehalten=neu.zurueckgehalten + nachgeholt.zurueckgehalten,
+        eingang=gelesen.neu if gelesen is not None else 0,
+        eingang_fremd=gelesen.fremd if gelesen is not None else 0,
+        eingang_code=gelesen.code if gelesen is not None else None,
     )
 
 
@@ -321,6 +407,8 @@ def schleife(
 ) -> int:
     ziel = ausgabe or sys.stdout
     benachrichtiger = umgebung.benachrichtiger()
+    # Einmal fuer alle Ticks: letzter_abruf drosselt den Eingang ueber Ticks hinweg.
+    eingang = umgebung.eingang_aufruf()
     umgebung.artefakte.mkdir(parents=True, exist_ok=True)
     repository = ZentraleRepository.open(umgebung.datenbank)
     try:
@@ -339,6 +427,7 @@ def schleife(
                         benachrichtiger,
                         basis_url=umgebung.basis_url,
                         artifact_root=umgebung.artefakte,
+                        eingang=eingang,
                     )
                 )
                 ziel.write(bericht.als_json() + "\n")

@@ -144,6 +144,10 @@ services:
       BENACHRICHTIGUNG_SMTP_PASSWORT: ${BENACHRICHTIGUNG_SMTP_PASSWORT:-}
       # Pruefadresse fuer die Durchsicht-Mail (Task 24); leer = aus.
       BENACHRICHTIGUNG_DURCHSICHT_AN: ${BENACHRICHTIGUNG_DURCHSICHT_AN:-}
+      # Ablage fuer Antworten der Pruefadresse aus dem IMAP-Eingang (M4 Teil 1,
+      # Task 6), etwa /daten/eingang im Volume, ausserhalb von
+      # /daten/applications; leer = aus.
+      BEWERBUNG_EINGANG: ${BEWERBUNG_EINGANG:-}
     volumes:
       - zentrale-daten:/daten
       # Nur lesend. create_host_path: false - fehlt ein Ordner, scheitert der
@@ -174,9 +178,10 @@ services:
     # durchsicht.zugestellt holt der naechste Tick die Durchsicht nach.
     stop_grace_period: 240s
     # Nach jedem Tick schreibt die Schleife einen Herzschlag nach /tmp
-    # (zentrale/herzschlag.py). Ungesund, wenn er aelter als 510 s ist
+    # (zentrale/herzschlag.py). Ungesund, wenn er aelter als 540 s ist
     # (3 x Pause + 2 x LibreOffice-Zeitlimit fuer Anschreiben und Lebenslauf
-    # + 60 s Zustellung) oder 5 Ticks in Folge scheiterten. start_period: der
+    # + 60 s Zustellung + 20 s IMAP-Eingang, aufgerundet) oder 5 Ticks in
+    # Folge scheiterten. start_period: der
     # erste Herzschlag kommt erst nach dem ersten Tick, womoeglich mit
     # LibreOffice-Erststart.
     healthcheck:

@@ -1,0 +1,735 @@
+"""M4 Teil 1, Task 6: Antworten der Pruefenden per IMAP — nur als Daten.
+
+Der Leser (eingang.postfach_lesen) speichert in `durchsicht_eingang`, was von
+genau der Pruefadresse kommt, legt Anhaenge unter der Eingangswurzel ab und
+loest nie etwas aus: kein Kommando, keine Freigabe, kein Ereignis, kein GO.
+Kein Netz: jede Verbindung ist eine FakeIMAP-Attrappe mit echten Mails.
+"""
+
+from __future__ import annotations
+
+import imaplib
+import json
+import os
+import re
+import ssl
+from datetime import datetime, timezone
+from email import message_from_bytes, policy
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from bot_hilfen import (
+    FakeIMAP,
+    antwort_mail,
+    bis_zur_unterlagenfreigabe,
+    neue_bewerbung,
+    profil_anlegen,
+)
+from bewerbung import cli
+from bewerbung.zentrale import eingang, werkstatt
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.durchsicht import go_liegt_vor
+from bewerbung.zentrale.eingang import anhang_ablegen, postfach_lesen
+from bewerbung.zentrale.modelle import ApplicationStatus
+
+PRUEF = "pruefer@example.org"
+BOT = "bot@example.org"
+PASSWORT = "app-passwort-geheim"
+JETZT = datetime(2026, 10, 19, 12, 0, tzinfo=timezone.utc)
+GMAIL_DKIM = "mx.google.com; dkim=pass header.i=@example.org header.s=s1 header.b=abc"
+BETREFF = "Re: Zur Durchsicht: Beispiel GmbH – Automation Engineer (m/w/d) (Fassung 2)"
+
+
+def _repo(tmp_path: Path) -> ZentraleRepository:
+    return ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+
+def _lesen(
+    repo: ZentraleRepository,
+    tmp_path: Path,
+    imap: FakeIMAP,
+    *,
+    pruefadresse: str = PRUEF,
+    jetzt: datetime = JETZT,
+) -> eingang.EingangBericht:
+    return postfach_lesen(
+        repo,
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse=pruefadresse,
+        eingang_root=tmp_path / "eingang",
+        jetzt=jetzt,
+        verbinden=lambda: imap,
+    )
+
+
+def _eingang(repo: ZentraleRepository) -> list[dict[str, object]]:
+    return [
+        dict(zeile)
+        for zeile in repo.connection.execute(
+            "SELECT * FROM durchsicht_eingang ORDER BY eingang_id"
+        )
+    ]
+
+
+def _kommandos(repo: ZentraleRepository) -> dict[str, list[tuple[object, ...]]]:
+    """Alles, was ein Befehl veraendern koennte: Kommandos, Freigaben,
+    Ereignisse, Bewerbungen."""
+    return {
+        tabelle: [
+            tuple(zeile)
+            for zeile in repo.connection.execute(f"SELECT * FROM {tabelle} ORDER BY rowid")
+        ]
+        for tabelle in ("commands", "approvals", "events", "applications")
+    }
+
+
+# --- Skizzen aus dem Plan --------------------------------------------------------------
+
+
+def test_antwort_mit_kennung_wird_zugeordnet(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+    # Ruling R1: Die Regex des Plans trifft das echte Format aus aufnahme.py.
+    assert re.fullmatch(r"bw-[a-z]{2}-[0-9a-f]{16}", app)
+
+    bericht = _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [antwort_mail(PRUEF, BETREFF, f"passt\n\n> Kennung: {app}", authentifizierung=GMAIL_DKIM)]
+        ),
+    )
+
+    (zeile,) = _eingang(repo)
+    assert (bericht.neu, zeile["application_id"], zeile["artifact_version"], zeile["zuordnung"]) == (
+        1,
+        app,
+        2,
+        "kennung",
+    )
+    assert (bericht.fremd, bericht.doppelt, bericht.code) == (0, 0, "ok")
+    assert zeile["absender"] == PRUEF
+    assert zeile["betreff"] == BETREFF
+    assert zeile["text"].startswith("passt\n")
+    assert zeile["authentifiziert"] == 1
+    assert json.loads(zeile["anhaenge_json"]) == []
+    assert zeile["empfangen_am"] == "2026-10-19T08:00:00+00:00"
+    assert zeile["eingelesen_am"] == JETZT.isoformat()
+    assert zeile["ausgewertet_am"] is None
+    assert zeile["message_id"].startswith("<") and zeile["message_id"].endswith("@example.org>")
+
+
+def test_fremder_absender_wird_nicht_gespeichert(tmp_path: Path) -> None:  # Review Focus 4
+    repo = _repo(tmp_path)
+
+    bericht = _lesen(repo, tmp_path, FakeIMAP([antwort_mail("x@evil.example", "Re: …", "GO")]))
+
+    assert bericht.fremd == 1 and _eingang(repo) == []
+    assert (bericht.neu, bericht.code) == (0, "ok")
+    assert not (tmp_path / "eingang").exists() or list((tmp_path / "eingang").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "von",
+    [
+        # Die Pruefadresse nur im Anzeigenamen: der Server findet sie (FROM ist
+        # eine Teilzeichenkette), die Adresse ist aber eine andere.
+        f'"{PRUEF}" <x@evil.example>',
+        f"{PRUEF}, x@evil.example",
+        "pruefer@example.org.evil.example",
+        "pruefer@example.or",
+    ],
+    ids=["anzeigename", "zwei-adressen", "laengere-domain", "kuerzere-domain"],
+)
+def test_nur_genau_die_pruefadresse_zaehlt(tmp_path: Path, von: str) -> None:
+    repo = _repo(tmp_path)
+
+    bericht = _lesen(repo, tmp_path, FakeIMAP([antwort_mail(von, BETREFF, "GO")]))
+
+    assert (bericht.neu, bericht.fremd) == (0, 1)
+    assert _eingang(repo) == []
+
+
+def test_pruefadresse_ohne_ruecksicht_auf_gross_und_kleinschreibung(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+
+    bericht = _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP([antwort_mail("Prüferin <Pruefer@Example.ORG>", BETREFF, "passt")]),
+        pruefadresse="PRUEFER@example.org",
+    )
+
+    assert (bericht.neu, bericht.fremd) == (1, 0)
+    assert _eingang(repo)[0]["absender"] == PRUEF
+
+
+def test_gleiche_message_id_nur_einmal(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    m = antwort_mail(PRUEF, BETREFF, "passt", message_id="<eins@example.org>")
+
+    zweimal = FakeIMAP([m, m])
+    erster = _lesen(repo, tmp_path, zweimal)
+    spaeter = _lesen(repo, tmp_path, FakeIMAP([m]))
+
+    assert erster.doppelt == 1 and erster.neu == 1
+    assert (spaeter.neu, spaeter.doppelt) == (0, 1)
+    assert [zeile["message_id"] for zeile in _eingang(repo)] == ["<eins@example.org>"]
+
+
+def test_anhang_mit_pfad_im_namen_bleibt_in_der_wurzel(tmp_path: Path) -> None:  # Review Focus 3
+    wurzel = tmp_path / "eingang"
+
+    eintrag = anhang_ablegen(wurzel, 1, "../../x.sh", b"#!")
+
+    pfad = Path(eintrag["pfad"])
+    assert pfad.resolve().is_relative_to(wurzel.resolve())
+    assert pfad.parent.resolve() == (wurzel / "1").resolve()
+    assert pfad.read_bytes() == b"#!"
+    digest = sha256(b"#!").hexdigest()
+    assert pfad.name == f"{digest[:16]}_x.sh"
+    assert werkstatt._SICHERE_KOMPONENTE.fullmatch(pfad.name)
+    assert eintrag == {"name": "../../x.sh", "sha256": digest, "bytes": 2, "pfad": str(pfad)}
+    assert not (tmp_path / "x.sh").exists()
+    if os.name != "nt":
+        assert pfad.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    ("name", "bereinigt"),
+    [
+        ("Brief für Bewerbung.pdf", "Brief_fuer_Bewerbung.pdf"),
+        ("..\\..\\Windows\\x.exe", "Windows_x.exe"),
+        ("...", "anhang"),
+        ("", "anhang"),
+        ("/etc/passwd", "etc_passwd"),
+        ("a" * 200 + ".pdf", "a" * 80),
+    ],
+)
+def test_anhangname_wird_bereinigt(tmp_path: Path, name: str, bereinigt: str) -> None:
+    eintrag = anhang_ablegen(tmp_path / "eingang", 7, name, b"inhalt")
+
+    pfad = Path(eintrag["pfad"])
+    assert pfad.name == f"{sha256(b'inhalt').hexdigest()[:16]}_{bereinigt}"
+    assert werkstatt._SICHERE_KOMPONENTE.fullmatch(pfad.name)
+    assert pfad.resolve().is_relative_to((tmp_path / "eingang").resolve())
+
+
+def test_zu_grosser_anhang_wird_ausgelassen(tmp_path: Path) -> None:
+    root = tmp_path / "eingang"
+
+    assert anhang_ablegen(root, 1, "a.pdf", b"x" * 20, max_bytes=10) == {
+        "name": "a.pdf",
+        "ausgelassen": "zu_gross",
+    }
+    assert not (root / "1").exists()
+    assert anhang_ablegen(root, 1, "b.pdf", b"x" * 10, max_bytes=10)["bytes"] == 10
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolische Links unter Windows nur mit Rechten")
+def test_verlinkter_ordner_fuehrt_nicht_aus_der_wurzel(tmp_path: Path) -> None:
+    wurzel = tmp_path / "eingang"
+    wurzel.mkdir()
+    draussen = tmp_path / "draussen"
+    draussen.mkdir()
+    (wurzel / "3").symlink_to(draussen, target_is_directory=True)
+
+    with pytest.raises(ValueError):
+        anhang_ablegen(wurzel, 3, "a.pdf", b"x")
+
+    assert list(draussen.iterdir()) == []
+
+
+# Ruling R2: test_imap_fehler_bricht_den_tick_nicht_ab liegt bei `_ticken` in
+# tests/test_zentrale_durchsicht.py.
+
+
+def test_leser_loest_nie_ein_kommando_aus(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app, _ergebnis = bis_zur_unterlagenfreigabe(
+        repo, tmp_path / "applications", profil_anlegen(tmp_path / "profil")
+    )
+    vorher = _kommandos(repo)
+
+    bericht = _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [
+                antwort_mail(PRUEF, "GO", f"Kennung: {app}", authentifizierung=GMAIL_DKIM),
+                antwort_mail(PRUEF, "Re: (Fassung 1)", f"GO\nfreigeben\nKennung: {app}"),
+            ]
+        ),
+    )
+
+    assert bericht.neu == 2
+    assert _kommandos(repo) == vorher and not go_liegt_vor(repo, app, 1)
+    bewerbung = repo.get_application(app)
+    assert bewerbung is not None
+    assert bewerbung.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+    assert {zeile["zuordnung"] for zeile in _eingang(repo)} == {"kennung"}
+
+
+# --- Zuordnung -------------------------------------------------------------------------
+
+
+def test_ohne_kennung_oder_mit_unbekannter_kennung_keine_zuordnung(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    neue_bewerbung(repo)
+
+    bericht = _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [
+                antwort_mail(PRUEF, BETREFF, "passt, aber ohne Kennung"),
+                antwort_mail(PRUEF, BETREFF, "Kennung: bw-co-0000000000000000"),
+                antwort_mail(PRUEF, BETREFF, "Kennung: app-legacy-1"),
+            ]
+        ),
+    )
+
+    assert bericht.neu == 3
+    assert [
+        (zeile["zuordnung"], zeile["application_id"], zeile["artifact_version"])
+        for zeile in _eingang(repo)
+    ] == [("keine", None, None)] * 3
+
+
+def test_fassung_nur_aus_dem_betreff(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+
+    _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [
+                antwort_mail(PRUEF, "Re: Zur Durchsicht", f"(Fassung 3)\nKennung: {app}"),
+                antwort_mail(PRUEF, "Re: x (Fassung 99999999999999999999)", f"Kennung: {app}"),
+            ]
+        ),
+    )
+
+    assert [
+        (zeile["zuordnung"], zeile["application_id"], zeile["artifact_version"])
+        for zeile in _eingang(repo)
+    ] == [("kennung", app, None)] * 2
+
+
+def test_kennung_in_einer_html_antwort(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+    html = f"<p>Sieht gut aus.</p><blockquote>Kennung:&nbsp;{app}</blockquote>"
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, html, html=True)]))
+
+    (zeile,) = _eingang(repo)
+    assert (zeile["zuordnung"], zeile["application_id"]) == ("kennung", app)
+    assert "Sieht gut aus." in zeile["text"]
+    assert "<p>" not in zeile["text"]
+
+
+# --- Inhalt ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kopf", "erwartet"),
+    [
+        (GMAIL_DKIM, 1),
+        ("mx.google.com; spf=pass (google.com: domain designates) smtp.mailfrom=x", 1),
+        (
+            # Lang genug, dass die Zeile beim Versand gefaltet wird.
+            "mx.google.com; dkim=fail header.i=@example.org header.s=20230601 "
+            "header.b=AbCdEfGh; spf=pass (google.com: domain of x@example.org designates "
+            "192.0.2.1 as permitted sender) smtp.mailfrom=x@example.org",
+            1,
+        ),
+        ("mx.google.com; dkim=fail header.i=@x; spf=softfail smtp.mailfrom=x", 0),
+        ("mx.google.com; dmarc=pass (p=NONE) header.from=x", 0),
+        ("evil.example; dkim=pass header.i=@x", 0),
+        # Gmails Zeile steht oben; eine gefaelschte darunter zaehlt nicht.
+        (("mx.google.com; dkim=fail; spf=fail", "mx.google.com; dkim=pass"), 0),
+        ((), 0),
+    ],
+    ids=["dkim", "spf", "gefaltet", "fail", "nur-dmarc", "fremder-pruefer", "gefaelscht", "ohne"],
+)
+def test_authentifiziert_nur_mit_bestandener_gmail_pruefung(
+    tmp_path: Path, kopf: str | tuple[str, ...], erwartet: int
+) -> None:
+    repo = _repo(tmp_path)
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, "x", authentifizierung=kopf)]))
+
+    assert _eingang(repo)[0]["authentifiziert"] == erwartet
+
+
+def test_anhaenge_werden_abgelegt_und_vermerkt(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(eingang, "MAX_ANHANG_BYTES", 100)
+    repo = _repo(tmp_path)
+    brief = b"%PDF-1.4 korrigierter Brief"
+
+    bericht = _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [
+                antwort_mail(
+                    PRUEF,
+                    BETREFF,
+                    "Brief anbei",
+                    anhaenge=(("Brief.pdf", brief), ("../../x.sh", b"#!"), ("gross.zip", b"z" * 101)),
+                )
+            ]
+        ),
+    )
+
+    assert bericht.neu == 1
+    (zeile,) = _eingang(repo)
+    eintraege = json.loads(zeile["anhaenge_json"])
+    assert [e["name"] for e in eintraege] == ["Brief.pdf", "../../x.sh", "gross.zip"]
+    assert eintraege[2] == {"name": "gross.zip", "ausgelassen": "zu_gross"}
+    wurzel = (tmp_path / "eingang").resolve()
+    for eintrag, inhalt in zip(eintraege[:2], (brief, b"#!")):
+        pfad = Path(eintrag["pfad"])
+        assert pfad.resolve().parent == wurzel / str(zeile["eingang_id"])
+        assert pfad.read_bytes() == inhalt
+        assert eintrag["sha256"] == sha256(inhalt).hexdigest()
+        assert eintrag["bytes"] == len(inhalt)
+    assert "Brief anbei" in zeile["text"]
+
+
+def test_text_wird_auf_50000_zeichen_gekappt(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, "a" * 60_000)]))
+
+    assert len(_eingang(repo)[0]["text"]) == 50_000
+
+
+def test_kennung_am_ende_einer_langen_antwort_zaehlt_trotz_kappung(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+    text = "Viele Anmerkungen.\n" * 4_000 + f"> Kennung: {app}\n"
+    assert len(text) > 50_000
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, text)]))
+
+    (zeile,) = _eingang(repo)
+    assert (zeile["zuordnung"], zeile["application_id"], len(zeile["text"])) == (
+        "kennung",
+        app,
+        50_000,
+    )
+
+
+def test_html_ohne_stil_und_skript(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    html = (
+        "<html><head><style>p { color: red; }</style><script>alert(1)</script></head>"
+        "<body><p>Passt so.</p></body></html>"
+    )
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, html, html=True)]))
+
+    text = _eingang(repo)[0]["text"]
+    assert "Passt so." in text
+    assert "color" not in text and "alert" not in text
+
+
+def test_ohne_message_id_und_datum_trotzdem_nur_einmal(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    nachricht = message_from_bytes(
+        antwort_mail(PRUEF, BETREFF, "passt", datum=None), policy=policy.default
+    )
+    del nachricht["Message-ID"]
+    roh = nachricht.as_bytes()
+
+    erster = _lesen(repo, tmp_path, FakeIMAP([roh]))
+    zweiter = _lesen(repo, tmp_path, FakeIMAP([roh]))
+
+    assert (erster.neu, zweiter.neu, zweiter.doppelt) == (1, 0, 1)
+    (zeile,) = _eingang(repo)
+    assert zeile["message_id"] == "sha256:" + sha256(roh).hexdigest()
+    assert zeile["empfangen_am"] == JETZT.isoformat()
+
+
+# --- IMAP: nur lesend, Fehler nur als Typname ------------------------------------------
+
+
+def test_postfach_wird_nur_lesend_geoeffnet_und_durchsucht(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, "eins"), antwort_mail(PRUEF, BETREFF, "zwei")])
+
+    _lesen(repo, tmp_path, imap)
+
+    assert imap.login_daten == (BOT, PASSWORT)
+    assert imap.befehle == [
+        ("login", BOT),
+        ("select", "INBOX", True),
+        ("search", None, "FROM", f'"{PRUEF}"', "SINCE", "05-Oct-2026"),
+        # Neueste zuerst: ein Zeitlimit trifft dann die schon gespeicherten.
+        ("fetch", "2", "(BODY.PEEK[])"),
+        ("fetch", "1", "(BODY.PEEK[])"),
+        ("logout",),
+    ]
+    assert imap.abgemeldet
+
+
+def test_ohne_pruefadresse_ist_der_eingang_aus(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+
+    def verbinden() -> FakeIMAP:
+        raise AssertionError("ohne Pruefadresse keine Verbindung")
+
+    bericht = postfach_lesen(
+        repo,
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse="  ",
+        eingang_root=tmp_path / "eingang",
+        jetzt=JETZT,
+        verbinden=verbinden,
+    )
+
+    assert bericht == eingang.EingangBericht(neu=0, fremd=0, doppelt=0, code="aus")
+
+
+def test_eingangswurzel_wird_angelegt(tmp_path: Path) -> None:  # Ruling R4
+    repo = _repo(tmp_path)
+    wurzel = tmp_path / "daten" / "eingang"
+
+    bericht = postfach_lesen(
+        repo,
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse=PRUEF,
+        eingang_root=wurzel,
+        jetzt=JETZT,
+        verbinden=lambda: FakeIMAP([]),
+    )
+
+    assert bericht.code == "ok"
+    assert wurzel.is_dir()
+    if os.name != "nt":
+        assert wurzel.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize(
+    ("befehl", "fehler", "code"),
+    [
+        ("login", imaplib.IMAP4.error(f"[AUTHENTICATIONFAILED] {BOT} {PASSWORT}"), "error"),
+        ("select", TimeoutError(f"{PRUEF} antwortet nicht"), "TimeoutError"),
+        ("search", imaplib.IMAP4.abort(f"socket error {PASSWORT}"), "abort"),
+        ("fetch", ssl.SSLError(f"{PRUEF}"), "SSLError"),
+    ],
+)
+def test_imap_fehler_nur_als_typname(
+    tmp_path: Path, caplog, befehl: str, fehler: BaseException, code: str
+) -> None:
+    repo = _repo(tmp_path)
+    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, "x")], fehler_bei={befehl: fehler})
+
+    bericht = _lesen(repo, tmp_path, imap)
+
+    assert bericht == eingang.EingangBericht(neu=0, fremd=0, doppelt=0, code=code)
+    assert _eingang(repo) == []
+    assert imap.abgemeldet
+    assert PASSWORT not in caplog.text and PRUEF not in caplog.text
+
+
+def test_verbindungsfehler_und_abgelehnte_auswahl(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+
+    def verbinden() -> FakeIMAP:
+        raise OSError(f"keine Verbindung fuer {BOT} mit {PASSWORT}")
+
+    bericht = postfach_lesen(
+        repo,
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse=PRUEF,
+        eingang_root=tmp_path / "eingang",
+        jetzt=JETZT,
+        verbinden=verbinden,
+    )
+    assert bericht.code == "OSError"
+
+    abgelehnt = FakeIMAP([antwort_mail(PRUEF, BETREFF, "x")])
+    abgelehnt.select = lambda *_a, **_k: ("NO", [b"[NONEXISTENT] Unknown Mailbox"])  # type: ignore[method-assign]
+    assert _lesen(repo, tmp_path, abgelehnt).code == "PostfachFehler"
+    assert _eingang(repo) == []
+
+
+def test_echte_verbindung_prueft_das_zertifikat(tmp_path: Path, monkeypatch) -> None:
+    aufrufe: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def imap4_ssl(*werte: object, **optionen: object) -> FakeIMAP:
+        aufrufe.append((werte, optionen))
+        return FakeIMAP([])
+
+    monkeypatch.setattr(eingang.imaplib, "IMAP4_SSL", imap4_ssl)
+    repo = _repo(tmp_path)
+
+    bericht = postfach_lesen(
+        repo,
+        benutzer=BOT,
+        passwort=PASSWORT,
+        pruefadresse=PRUEF,
+        eingang_root=tmp_path / "eingang",
+        jetzt=JETZT,
+    )
+
+    assert bericht.code == "ok"
+    ((werte, optionen),) = aufrufe
+    assert werte == ("imap.gmail.com", 993)
+    assert optionen["timeout"] == eingang.IMAP_TIMEOUT_S == 20.0
+    kontext = optionen["ssl_context"]
+    assert isinstance(kontext, ssl.SSLContext)
+    assert kontext.verify_mode == ssl.CERT_REQUIRED and kontext.check_hostname
+
+
+def test_zeitlimit_stoppt_den_abruf_nach_der_neuesten(tmp_path: Path, monkeypatch) -> None:
+    uhr = iter([0.0, 1.0, eingang.IMAP_TIMEOUT_S + 1.0])
+    monkeypatch.setattr(eingang, "_uhr", lambda: next(uhr))
+    repo = _repo(tmp_path)
+    imap = FakeIMAP([antwort_mail(PRUEF, BETREFF, text) for text in ("alt", "mittel", "neu")])
+
+    bericht = _lesen(repo, tmp_path, imap)
+
+    assert (bericht.neu, bericht.code) == (1, "TimeoutError")
+    assert [zeile["text"].strip() for zeile in _eingang(repo)] == ["neu"]
+    assert imap.abgemeldet
+
+
+def test_kaputte_nachricht_haelt_die_uebrigen_nicht_auf(tmp_path: Path, monkeypatch) -> None:
+    echt = eingang.anhang_ablegen
+
+    def ablegen(wurzel: Path, eingang_id: int, name: str, daten: bytes, **optionen: object) -> dict:
+        if name == "kaputt.pdf":
+            raise OSError(f"Platte voll {PRUEF}")
+        return echt(wurzel, eingang_id, name, daten, **optionen)
+
+    monkeypatch.setattr(eingang, "anhang_ablegen", ablegen)
+    repo = _repo(tmp_path)
+    kaputt = antwort_mail(
+        PRUEF, BETREFF, "mit Anhang", anhaenge=(("gut.pdf", b"1"), ("kaputt.pdf", b"2"))
+    )
+    gut = antwort_mail(PRUEF, BETREFF, "ohne Anhang")
+
+    bericht = _lesen(repo, tmp_path, FakeIMAP([gut, kaputt]))
+
+    assert (bericht.neu, bericht.code) == (1, "OSError")
+    assert [zeile["text"].strip() for zeile in _eingang(repo)] == ["ohne Anhang"]
+    # Die Nachricht mit dem gescheiterten Anhang hinterlaesst keine Datei.
+    assert [p for p in (tmp_path / "eingang").rglob("*") if p.is_file()] == []
+
+    monkeypatch.setattr(eingang, "anhang_ablegen", echt)
+    nachgeholt = _lesen(repo, tmp_path, FakeIMAP([gut, kaputt]))
+
+    assert (nachgeholt.neu, nachgeholt.doppelt, nachgeholt.code) == (1, 1, "ok")
+    zeile = _eingang(repo)[-1]
+    assert [e["name"] for e in json.loads(zeile["anhaenge_json"])] == ["gut.pdf", "kaputt.pdf"]
+
+
+def test_leser_mit_offener_transaktion_aendert_nichts(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    repo.connection.execute("BEGIN IMMEDIATE")
+
+    bericht = _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, BETREFF, "x")]))
+
+    assert bericht.code == "RuntimeError"
+    assert repo.connection.in_transaction
+    repo.connection.rollback()
+    assert _eingang(repo) == []
+
+
+# --- Betreiberbefehl durchsicht-eingang ------------------------------------------------
+
+
+def _befehl(datenbank: Path, *argumente: str) -> int:
+    return cli.main(["durchsicht-eingang", *argumente, "--database", str(datenbank)])
+
+
+def _mit_zwei_eintraegen(tmp_path: Path) -> tuple[Path, str]:
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+    _lesen(
+        repo,
+        tmp_path,
+        FakeIMAP(
+            [
+                antwort_mail(
+                    PRUEF,
+                    BETREFF,
+                    f"Bitte Absatz 2 kuerzen.\n> Kennung: {app}",
+                    authentifizierung=GMAIL_DKIM,
+                    anhaenge=(("Brief.pdf", b"%PDF"),),
+                ),
+                antwort_mail(PRUEF, "Frage \x1b[31mrot\x1b[0m", "Wie geht es weiter?"),
+            ]
+        ),
+    )
+    repo.connection.close()
+    return tmp_path / "zentrale.sqlite3", app
+
+
+def test_durchsicht_eingang_listet_ohne_rumpf(tmp_path: Path, capsys) -> None:
+    datenbank, app = _mit_zwei_eintraegen(tmp_path)
+
+    assert _befehl(datenbank) == 0
+
+    ausgabe = capsys.readouterr().out
+    # Neueste zuerst gelesen: Eintrag 1 ist die Frage, Eintrag 2 die Antwort.
+    assert "#1" in ausgabe and "#2" in ausgabe
+    assert f"{app} (Fassung 2)" in ausgabe
+    assert "keine" in ausgabe
+    assert BETREFF in ausgabe
+    assert "Brief.pdf" in ausgabe
+    assert "authentifiziert: ja" in ausgabe and "authentifiziert: nein" in ausgabe
+    assert "Bitte Absatz 2 kuerzen" not in ausgabe
+    assert "Wie geht es weiter" not in ausgabe
+    assert "\x1b" not in ausgabe
+    assert PRUEF not in ausgabe
+
+
+def test_durchsicht_eingang_text_und_nur_neue(tmp_path: Path, capsys) -> None:
+    datenbank, app = _mit_zwei_eintraegen(tmp_path)
+    repo = ZentraleRepository.open(datenbank)
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE durchsicht_eingang SET ausgewertet_am = ? WHERE application_id = ?",
+            (JETZT.isoformat(), app),
+        )
+    repo.connection.close()
+
+    assert _befehl(datenbank, "--neu") == 0
+    nur_neu = capsys.readouterr().out
+    assert _befehl(datenbank, "--text", "2") == 0
+    rumpf = capsys.readouterr().out
+
+    assert "#1" in nur_neu and "#2" not in nur_neu
+    assert "Bitte Absatz 2 kuerzen." in rumpf and f"> Kennung: {app}" in rumpf
+    assert "#2" in rumpf and "Wie geht es weiter" not in rumpf
+
+
+def test_durchsicht_eingang_bedienfehler(tmp_path: Path, capsys) -> None:
+    datenbank, _app = _mit_zwei_eintraegen(tmp_path)
+    fehlt = tmp_path / "fehlt.sqlite3"
+
+    assert _befehl(datenbank, "--text", "99") == 2
+    assert "Eintrag unbekannt" in capsys.readouterr().err
+    assert _befehl(fehlt) == 2
+    assert "Datenbank nicht gefunden" in capsys.readouterr().err
+    assert not fehlt.exists()
+
+
+def test_durchsicht_eingang_ohne_eintraege(tmp_path: Path, capsys) -> None:
+    _repo(tmp_path).connection.close()
+
+    assert _befehl(tmp_path / "zentrale.sqlite3") == 0
+
+    assert "Keine Einträge" in capsys.readouterr().out

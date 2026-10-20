@@ -21,7 +21,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_VERSION == 6
     assert {
         "schema_migrations",
         "jobs",
@@ -35,6 +35,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         "follow_ups",
         "workflow_checkpoints",
         "effects",
+        "durchsicht_eingang",
     } <= names
 
 
@@ -84,8 +85,8 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 5
-    assert versions == [1, 2, 3, 4, 5]
+    assert SCHEMA_VERSION == 6
+    assert versions == [1, 2, 3, 4, 5, 6]
 
 
 def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempotently(
@@ -176,7 +177,7 @@ def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempoten
         "legacy",
         0,
     )
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
 
 
 def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
@@ -243,7 +244,7 @@ def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
         "result_code", "last_error_code",
     } <= columns
     assert tuple(row) == ("command-1", 0, None, None)
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
 
 
 def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
@@ -360,7 +361,7 @@ def test_v5_migration_preserves_v4_approval_and_is_idempotent(tmp_path: Path) ->
     assert 'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL' in normalized_index_sql
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5]
+    )] == [1, 2, 3, 4, 5, 6]
 
 
 def test_v5_migration_rolls_back_columns_index_and_marker_on_late_failure(
@@ -647,7 +648,7 @@ def test_concurrent_repository_open_upgrades_v3_without_locking(
                     executor.map(lambda _unused: open_from_separate_connection(), range(2))
                 )
 
-        assert versions == [5, 5]
+        assert versions == [6, 6]
 
 
 @pytest.mark.parametrize(
@@ -725,3 +726,163 @@ def test_v5_migration_rejects_live_legacy_approval_with_null_binding_key(
     assert connection.execute(
         'SELECT 1 FROM schema_migrations WHERE version = 5'
     ).fetchone() is None
+
+
+# --- Schema 6: durchsicht_eingang (M4 Teil 1, Task 6) ------------------------------------
+
+
+_EINGANG_SPALTEN = [
+    # (Name, Typ, NOT NULL, Primaerschluessel)
+    ("eingang_id", "INTEGER", 0, 1),
+    ("message_id", "TEXT", 1, 0),
+    ("empfangen_am", "TEXT", 1, 0),
+    ("absender", "TEXT", 1, 0),
+    ("betreff", "TEXT", 1, 0),
+    ("text", "TEXT", 1, 0),
+    ("authentifiziert", "INTEGER", 1, 0),
+    ("application_id", "TEXT", 0, 0),
+    ("artifact_version", "INTEGER", 0, 0),
+    ("zuordnung", "TEXT", 1, 0),
+    ("anhaenge_json", "TEXT", 1, 0),
+    ("eingelesen_am", "TEXT", 1, 0),
+    ("ausgewertet_am", "TEXT", 0, 0),
+]
+
+
+def _eingang_einfuegen(connection: sqlite3.Connection, **werte: object) -> None:
+    zeile: dict[str, object] = {
+        "message_id": "<eins@example.org>",
+        "empfangen_am": "2026-10-19T08:00:00+00:00",
+        "absender": "pruefer@example.org",
+        "betreff": "Re: Zur Durchsicht",
+        "text": "passt",
+        "authentifiziert": 1,
+        "application_id": None,
+        "artifact_version": None,
+        "zuordnung": "keine",
+        "anhaenge_json": "[]",
+        "eingelesen_am": "2026-10-19T12:00:00+00:00",
+    }
+    zeile.update(werte)
+    spalten = ", ".join(zeile)
+    platzhalter = ", ".join("?" for _ in zeile)
+    connection.execute(
+        f"INSERT INTO durchsicht_eingang ({spalten}) VALUES ({platzhalter})",
+        tuple(zeile.values()),
+    )
+
+
+def _v5_herstellen(connection: sqlite3.Connection) -> None:
+    """Eine aktuelle Datenbank auf den Stand von Schema 5 zuruecksetzen."""
+    connection.execute('DROP TABLE durchsicht_eingang')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 6')
+    connection.commit()
+
+
+def test_v6_legt_durchsicht_eingang_an(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+
+    spalten = [
+        (row['name'], row['type'], row['notnull'], row['pk'])
+        for row in connection.execute('PRAGMA table_info(durchsicht_eingang)')
+    ]
+    fremdschluessel = [
+        (row['from'], row['table'], row['to'])
+        for row in connection.execute('PRAGMA foreign_key_list(durchsicht_eingang)')
+    ]
+    sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'durchsicht_eingang'"
+    ).fetchone()['sql']
+
+    assert spalten == _EINGANG_SPALTEN
+    assert fremdschluessel == [('application_id', 'applications', 'application_id')]
+    assert 'AUTOINCREMENT' in sql.upper()
+
+
+def test_v6_prueft_eintraege(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ('bw-co-0123456789abcdef', 'co-0123456789abcdef', 'Acme', 'Engineer', 'email',
+         'neu', 'run-1', 1, '2026-08-17T00:00:00+00:00', '2026-08-17T00:00:00+00:00'),
+    )
+    _eingang_einfuegen(
+        connection,
+        application_id='bw-co-0123456789abcdef',
+        artifact_version=1,
+        zuordnung='kennung',
+        text='x' * 50_000,
+    )
+
+    for werte in (
+        {'message_id': '<eins@example.org>'},  # schon vorhanden
+        {'message_id': '<a@x>', 'zuordnung': 'befehl'},
+        {'message_id': '<b@x>', 'authentifiziert': 2},
+        {'message_id': '<c@x>', 'text': 'x' * 50_001},
+        {'message_id': '<d@x>', 'application_id': 'bw-co-ffffffffffffffff', 'zuordnung': 'kennung'},
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            _eingang_einfuegen(connection, **werte)
+    assert connection.execute('SELECT COUNT(*) FROM durchsicht_eingang').fetchone()[0] == 1
+
+
+def test_v5_datenbank_wird_verlustfrei_auf_6_gehoben(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ('app-1', 'job-1', 'Acme', 'Engineer', 'portal', 'neu', 'run-1', 0,
+         '2026-08-17T00:00:00+00:00', '2026-08-17T00:00:00+00:00'),
+    )
+    connection.execute(
+        "INSERT INTO events (application_id, run_id, event_type, actor, payload_json, created_at) "
+        "VALUES ('app-1', 'run-1', 'durchsicht.go', 'operator', '{}', '2026-08-17T00:00:00+00:00')"
+    )
+    connection.commit()
+    _v5_herstellen(connection)
+    vorher = {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in ('applications', 'events', 'approvals', 'commands')
+    }
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 5
+
+    initialize_schema(connection)
+    _eingang_einfuegen(connection, application_id='app-1', zuordnung='kennung')
+    connection.commit()
+    initialize_schema(connection)
+
+    nachher = {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in vorher
+    }
+    assert nachher == vorher
+    assert [row['version'] for row in connection.execute(
+        'SELECT version FROM schema_migrations ORDER BY version'
+    )] == [1, 2, 3, 4, 5, 6]
+    assert [
+        tuple(row)
+        for row in connection.execute(
+            'SELECT eingang_id, application_id FROM durchsicht_eingang'
+        )
+    ] == [(1, 'app-1')]
+
+
+def test_v6_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _v5_herstellen(connection)
+    connection.execute('CREATE VIEW durchsicht_eingang AS SELECT 1 AS blockiert')
+    connection.commit()
+
+    with pytest.raises(sqlite3.OperationalError):
+        initialize_schema(connection)
+
+    assert not connection.in_transaction
+    assert connection.execute(
+        'SELECT 1 FROM schema_migrations WHERE version = 6'
+    ).fetchone() is None
+    assert connection.execute(
+        "SELECT type FROM sqlite_master WHERE name = 'durchsicht_eingang'"
+    ).fetchone()['type'] == 'view'
