@@ -534,6 +534,11 @@ def test_pult_schluessel_nur_in_der_ui_und_leer_im_beispiel() -> None:
     kommentar = "\n".join(zeilen[max(0, index - 10) : index])
     assert "sales-claw" in kommentar and "BEWERBUNG_PULT_KEY" in kommentar
     assert "Zufall" in kommentar and "leer" in kommentar.lower()
+    assert "zentrale-tick" in kommentar
+    # Der Kopf zaehlt auf, was zentrale-tick liest (leer = Exit 2, ausser ...). Den
+    # Pult-Schluessel liest der Tick nicht; er steht dort nicht.
+    kopf = zeilen[: next(i for i, z in enumerate(zeilen) if z and not z.startswith("#"))]
+    assert "BEWERBUNG_PULT_KEY" not in "\n".join(kopf)
 
 
 def test_eingang_ist_optional_und_nur_im_tick() -> None:
