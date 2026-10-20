@@ -363,7 +363,9 @@ class FakeIMAP:
     pruefen. FETCH kennt `BODY.PEEK[HEADER.FIELDS (...)]` und `BODY.PEEK[]`;
     `uid_hinten` stellt die UID hinter das Literal, wie manche Server antworten.
     `fehler_bei` wirft beim genannten Befehl (login, select, search, fetch,
-    logout); `dauer` stellt `uhr` je Befehl vor. Befehle ohne Gegenstueck hier
+    logout); `abruf_fehler` gilt nur fuer den ganzen Abruf (BODY.PEEK[]) einer
+    UID: eine Ausnahme wird geworfen, ein Text ("NO", "BAD") ist der Typ der
+    Antwort. `dauer` stellt `uhr` je Befehl vor. Befehle ohne Gegenstueck hier
     (store, expunge, copy, search/fetch ohne UID, ...) gibt es nicht — ein
     Leser, der sie aufriefe, scheiterte mit AttributeError."""
 
@@ -375,8 +377,10 @@ class FakeIMAP:
         uid_hinten: bool = False,
         uhr: FakeUhr | None = None,
         dauer: dict[str, float] | None = None,
+        abruf_fehler: dict[str, BaseException | str] | None = None,
     ) -> None:
         self.nachrichten = list(nachrichten)
+        self._abruf_fehler = dict(abruf_fehler or {})
         self.uids = [str(101 + index) for index in range(len(self.nachrichten))]
         self.befehle: list[tuple[object, ...]] = []
         self.login_daten: tuple[str, str] | None = None
@@ -411,6 +415,11 @@ class FakeIMAP:
         if befehl != "FETCH":
             raise AssertionError(f"unerwarteter UID-Befehl {befehl}")
         menge, teile = str(werte[0]), str(werte[1])
+        if "HEADER.FIELDS (" not in teile and menge in self._abruf_fehler:
+            fehler = self._abruf_fehler[menge]
+            if isinstance(fehler, BaseException):
+                raise fehler
+            return fehler, [b"[UNAVAILABLE] voruebergehend nicht abrufbar"]
         antwort: list[object] = []
         for uid in menge.split(","):
             if uid not in self.uids:

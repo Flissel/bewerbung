@@ -54,7 +54,12 @@ der Verbindung beendet den Abruf; eine einzelne Nachricht, die sich nicht
 speichern laesst, haelt die uebrigen nicht auf (ihre Zeile und Dateien werden
 zurueckgerollt, der Code nennt den ersten Fehler, die gespeicherten zaehlen
 trotzdem). Fehlversuche je Kennung zaehlt der Aufrufer (EingangAufruf, nur im
-Speicher); nach MAX_FEHLVERSUCHE wird die Nachricht uebersprungen.
+Speicher); nach MAX_FEHLVERSUCHE wird die Nachricht uebersprungen. Auch der
+ganze Abruf einer Nachricht zaehlt (Final-Review M8): ein NO oder BAD
+darauf haelt die aelteren nicht auf; ein Zeitlimit oder Abbruch dabei
+beendet den Abruf (die Verbindung ist in unbekanntem Zustand), ist aber
+ebenfalls ein Fehlversuch dieser Nachricht. Ist die Frist schon vor dem
+Befehl um, zaehlt nichts.
 
 Frist: ein Abruf endet nach IMAP_TIMEOUT_S. Vor jedem IMAP-Befehl prueft der
 Leser die Frist und setzt die Restzeit (mindestens 0,5 s) als Zeitlimit des
@@ -633,8 +638,8 @@ def _koepfe(imap: imaplib.IMAP4_SSL, frist: _Frist, uids: list[str]) -> dict[str
     return koepfe
 
 
-def _abrufen(imap: imaplib.IMAP4_SSL, frist: _Frist, uid: str) -> bytes | None:
-    frist.vor_befehl(imap)
+def _abrufen(imap: imaplib.IMAP4_SSL, uid: str) -> bytes | None:
+    """Die ganze Nachricht; die Frist prueft der Aufrufer vorher."""
     for teil in _ok(imap.uid("FETCH", uid, _GANZ)):
         if isinstance(teil, tuple) and len(teil) >= 2 and isinstance(teil[1], bytes):
             return teil[1]
@@ -712,7 +717,7 @@ def postfach_lesen(
     def fehlgeschlagen(schluessel: str, fehler: Exception) -> None:
         nonlocal erster_fehler
         versuche[schluessel] = versuche.get(schluessel, 0) + 1
-        erster_fehler = erster_fehler or type(fehler).__name__
+        erster_fehler = erster_fehler or _code(fehler)
 
     try:
         if repository.connection.in_transaction:
@@ -751,7 +756,21 @@ def postfach_lesen(
                 gesehen.add(kennung)
                 offen.append((uid, kennung))
         for uid, kennung in offen:
-            roh = _abrufen(imap, frist, uid)
+            # Ist die Frist schon vor dem Befehl um, endet der Abruf hier
+            # (TimeoutError, kein Fehlversuch: die Nachricht kann nichts dafuer).
+            frist.vor_befehl(imap)
+            try:
+                roh = _abrufen(imap, uid)
+            except (imaplib.IMAP4.abort, OSError) as fehler:
+                # Zeitlimit des Sockets (es ist die Restzeit des Abrufs) oder
+                # Abbruch: die Verbindung ist in unbekanntem Zustand, der Abruf
+                # endet. Die Nachricht zaehlt als Fehlversuch — sonst blockierte
+                # eine grosse oder langsame Mail alle aelteren (Final-Review M8).
+                fehlgeschlagen(kennung, fehler)
+                break
+            except Exception as fehler:  # noqa: BLE001 - NO/BAD: die Verbindung steht
+                fehlgeschlagen(kennung, fehler)
+                continue
             if roh is None:
                 continue
             try:

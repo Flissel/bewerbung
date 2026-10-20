@@ -1113,3 +1113,100 @@ def test_zitierte_freigabe_mail_speichert_keinen_token(tmp_path: Path, capsys) -
     assert _befehl(tmp_path / "zentrale.sqlite3", "--text", str(zeile["eingang_id"])) == 0
     ausgabe = capsys.readouterr().out
     assert TOKEN not in ausgabe and TOKEN2 not in ausgabe
+
+
+# --- Final-Review M8: ein gescheiterter Einzelabruf zaehlt als Fehlversuch ---------------
+
+
+def _alt_und_neu() -> tuple[bytes, bytes]:
+    return (
+        antwort_mail(PRUEF, BETREFF, "alt", message_id="<alt@example.org>"),
+        antwort_mail(PRUEF, BETREFF, "neu", message_id="<neu@example.org>"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("fehler", "code"),
+    [
+        ("NO", "PostfachFehler"),
+        (imaplib.IMAP4.error(f"FETCH command error: BAD {PASSWORT}"), "error"),
+    ],
+    ids=["no", "bad"],
+)
+def test_abgelehnter_einzelabruf_haelt_aeltere_nicht_auf(
+    tmp_path: Path, fehler: BaseException | str, code: str
+) -> None:
+    """NO (oder BAD) auf den ganzen Abruf einer Nachricht: die Verbindung steht,
+    die aelteren unbekannten kommen im selben Abruf dran. Die abgelehnte zaehlt
+    als Fehlversuch und wird nach drei Versuchen uebersprungen."""
+    repo = _repo(tmp_path)
+    alt, neu = _alt_und_neu()
+    fehlversuche: dict[str, int] = {}
+    berichte = []
+    abrufe = []
+    for _ in range(4):
+        imap = FakeIMAP([alt, neu], abruf_fehler={"102": fehler})
+        berichte.append(_lesen(repo, tmp_path, imap, fehlversuche=fehlversuche))
+        abrufe.append(volle_abrufe(imap))
+
+    assert berichte[0] == eingang.EingangBericht(1, 0, 0, code, uebersprungen=0)
+    assert berichte[1] == berichte[2] == eingang.EingangBericht(0, 0, 1, code, uebersprungen=0)
+    assert berichte[3] == eingang.EingangBericht(0, 0, 1, "ok", uebersprungen=1)
+    assert abrufe == [["102", "101"], ["102"], ["102"], []]
+    assert fehlversuche == {"<neu@example.org>": 3}
+    assert [zeile["text"].strip() for zeile in _eingang(repo)] == ["alt"]
+
+
+@pytest.mark.parametrize(
+    ("fehler", "code"),
+    [
+        (TimeoutError(f"{PRUEF} antwortet nicht"), "TimeoutError"),
+        (imaplib.IMAP4.abort(f"socket error {PASSWORT}"), "abort"),
+    ],
+    ids=["zeitlimit", "abbruch"],
+)
+def test_einzelabruf_mit_zeitlimit_zaehlt_als_fehlversuch(
+    tmp_path: Path, caplog, fehler: BaseException, code: str
+) -> None:
+    """Laeuft der ganze Abruf einer Nachricht ins Zeitlimit des Sockets (es ist
+    die Restzeit des Abrufs) oder bricht die Verbindung ab, endet der Abruf —
+    die Verbindung ist in unbekanntem Zustand. Die Nachricht zaehlt aber als
+    Fehlversuch: nach drei Abrufen wird sie uebersprungen, und die aeltere kommt
+    dran, statt dass eine grosse oder langsame Mail alle anderen blockiert."""
+    repo = _repo(tmp_path)
+    alt, neu = _alt_und_neu()
+    fehlversuche: dict[str, int] = {}
+    berichte = []
+    abrufe = []
+    for _ in range(4):
+        imap = FakeIMAP([alt, neu], abruf_fehler={"102": fehler})
+        berichte.append(_lesen(repo, tmp_path, imap, fehlversuche=fehlversuche))
+        abrufe.append(volle_abrufe(imap))
+        assert imap.abgemeldet
+
+    assert berichte[:3] == [eingang.EingangBericht(0, 0, 0, code, uebersprungen=0)] * 3
+    assert berichte[3] == eingang.EingangBericht(1, 0, 0, "ok", uebersprungen=1)
+    assert abrufe == [["102"], ["102"], ["102"], ["101"]]
+    assert fehlversuche == {"<neu@example.org>": 3}
+    assert [zeile["text"].strip() for zeile in _eingang(repo)] == ["alt"]
+    assert PASSWORT not in caplog.text and PRUEF not in caplog.text
+
+
+def test_abgelaufene_frist_vor_dem_abruf_ist_kein_fehlversuch(tmp_path: Path, monkeypatch) -> None:
+    """Ist die Frist schon vor dem Befehl um, kann die Nachricht nichts dafuer:
+    kein Fehlversuch, sie kommt im naechsten Abruf als erste dran."""
+    uhr = FakeUhr()
+    monkeypatch.setattr(eingang, "_uhr", uhr)
+    repo = _repo(tmp_path)
+    imap = FakeIMAP(
+        [antwort_mail(PRUEF, BETREFF, text) for text in ("alt", "mittel", "neu")],
+        uhr=uhr,
+        dauer={"fetch": 12.0},
+    )
+    fehlversuche: dict[str, int] = {}
+
+    bericht = _lesen(repo, tmp_path, imap, fehlversuche=fehlversuche)
+
+    assert (bericht.neu, bericht.code) == (1, "TimeoutError")
+    assert volle_abrufe(imap) == ["103"]
+    assert fehlversuche == {}
