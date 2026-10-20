@@ -1062,3 +1062,54 @@ def test_abgelehnte_anmeldung_ohne_ausnahme_meldet_ebenfalls_anmeldung(tmp_path:
     assert bericht == eingang.EingangBericht(neu=0, fremd=0, doppelt=0, code="anmeldung")
     assert imap.befehle == [("logout",)]
     assert _eingang(repo) == []
+
+
+# --- Final-Review M7: Freigabe-Links aus dem Eingang schwaerzen ----------------------------
+
+TOKEN = "Geheim_Token-0123456789abcdefghijABCDEFGHIJ"
+TOKEN2 = "Zweites_Token-9876543210zyxwvutsrqZYXWVUTSRQ"
+
+
+def test_zitierte_freigabe_mail_speichert_keinen_token(tmp_path: Path, capsys) -> None:
+    """Eine Antwort, die Felix' Freigabe-Mail zitiert oder weiterleitet, truege
+    lebende Einmal-Links in `durchsicht_eingang.text` — und ueber
+    `durchsicht-eingang --text` in die Sitzung des Agenten (Spec §8). Der ganze
+    Link samt Token wird beim Speichern ersetzt; ein Pfad "/freigabe/" ohne
+    Token-Parameter (fremde Anzeige) bleibt."""
+    repo = _repo(tmp_path)
+    app = neue_bewerbung(repo)
+    basis = "https://zentrale.example.test:8444"
+    text = (
+        "Bitte noch nicht freigeben, erst Absatz 2 aendern.\n\n"
+        "> Entscheiden (nur im Tailnet erreichbar, jeder Link wirkt genau einmal):\n"
+        f">   Freigeben: {basis}/freigabe/apr-1?t={TOKEN}\n"
+        f">   Überarbeiten (erst neuen Entwurf einreichen): <{basis}/freigabe/apr-2?t={TOKEN2}>\n"
+        f"> Vorschau: {basis}/freigabe/apr-1/anschreiben.pdf?x=1&t={TOKEN}\n"
+        "> Anzeige: https://firma.example/karriere/freigabe/formular\n"
+        f"> Kennung: {app}\n"
+    )
+    betreff = f"WG: Freigabe Unterlagen {basis}/freigabe/apr-1?t={TOKEN} (Fassung 1)"
+
+    _lesen(repo, tmp_path, FakeIMAP([antwort_mail(PRUEF, betreff, text)]))
+
+    (zeile,) = _eingang(repo)
+    gespeichert = zeile["text"] + zeile["betreff"]
+    for geheim in (TOKEN, TOKEN2, "?t=", "&t=", "apr-1", "apr-2"):
+        assert geheim not in gespeichert, geheim
+    assert zeile["text"].count("[Freigabe-Link entfernt]") == 3
+    assert ">   Freigeben: [Freigabe-Link entfernt]\n" in zeile["text"]
+    assert "<[Freigabe-Link entfernt]>" in zeile["text"]
+    assert "Bitte noch nicht freigeben, erst Absatz 2 aendern." in zeile["text"]
+    assert "https://firma.example/karriere/freigabe/formular" in zeile["text"]
+    assert zeile["betreff"] == "WG: Freigabe Unterlagen [Freigabe-Link entfernt] (Fassung 1)"
+    # Die Zuordnung leidet nicht.
+    assert (zeile["zuordnung"], zeile["application_id"], zeile["artifact_version"]) == (
+        "kennung",
+        app,
+        1,
+    )
+    repo.connection.close()
+
+    assert _befehl(tmp_path / "zentrale.sqlite3", "--text", str(zeile["eingang_id"])) == 0
+    ausgabe = capsys.readouterr().out
+    assert TOKEN not in ausgabe and TOKEN2 not in ausgabe

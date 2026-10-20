@@ -33,7 +33,10 @@ Betreff gelten deshalb als eine).
                    Umschlag). Kommentare "( ... )" und Anfuehrungszeichen
                    werden beim Zerlegen beachtet (Ruling Fix-Runde 1).
   text             der Klartext (sonst das HTML ohne Tags), hoechstens
-                   MAX_TEXT Zeichen.
+                   MAX_TEXT Zeichen. Freigabe-Links (zitierte oder
+                   weitergeleitete Freigabe-Mail) sind in Text und Betreff
+                   durch "[Freigabe-Link entfernt]" ersetzt: kein Token
+                   gelangt in die Tabelle oder die Ausgabe (Spec §8).
   anhaenge_json    je Anhang {name, sha256, bytes, pfad}, abgelegt unter
                    <eingang_root>/<eingang_id>/<sha256[:16]>_<bereinigt>
                    (anhang_ablegen), oder {name, ausgelassen: "zu_gross"}.
@@ -82,6 +85,7 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 
+from bewerbung.zentrale.benachrichtigung import ohne_freigabe_links
 from bewerbung.zentrale.datenbank import ZentraleRepository
 
 IMAP_HOST = "imap.gmail.com"
@@ -480,8 +484,12 @@ def _einlesen(
     if absender is None or absender != pruefadresse:
         return FREMD
     message_id = _message_id(nachricht)
-    betreff = " ".join(str(nachricht.get("Subject") or "").split())[:_BETREFF_MAX]
+    # Final-Review M7: eine zitierte oder weitergeleitete Freigabe-Mail truege
+    # lebende Einmal-Links bis in die Sitzung des Agenten (durchsicht-eingang).
+    betreff = ohne_freigabe_links(" ".join(str(nachricht.get("Subject") or "").split()))
+    betreff = betreff[:_BETREFF_MAX]
     text, rumpf = _text(nachricht)
+    text = ohne_freigabe_links(text)
     anhaenge = _anhaenge(nachricht, rumpf)
     verbindung = repository.connection
     geschrieben: list[Path] = []
@@ -837,10 +845,11 @@ def kopf(zeile: sqlite3.Row) -> list[str]:
         erste += f"  ausgewertet: {_einzeilig(zeile['ausgewertet_am'])}"
     return [
         erste,
-        f"    Betreff: {_einzeilig(zeile['betreff'])}",
+        f"    Betreff: {_einzeilig(ohne_freigabe_links(str(zeile['betreff'] or '')))}",
         f"    Anhänge: {_anhaenge_anzeige(zeile['anhaenge_json'])}",
     ]
 
 
 def rumpf(zeile: sqlite3.Row) -> str:
-    return _lesbar(zeile["text"])
+    """Der Text; Freigabe-Links auch hier ersetzt (gespeichert wird schon ohne)."""
+    return _lesbar(ohne_freigabe_links(str(zeile["text"] or "")))
