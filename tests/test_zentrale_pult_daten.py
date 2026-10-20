@@ -283,6 +283,30 @@ def test_status_im_verlauf_folgt_der_bewerbung(pult: _Pult) -> None:
     assert (eintrag.entscheidung, eintrag.status) == ("reject", "archiviert")
 
 
+def test_verlauf_traegt_den_anzeige_link(pult: _Pult) -> None:
+    """Nach der Freigabe reicht Felix (Versand gesperrt bis H4) von Hand ein und
+    braucht dafuer die Anzeige: dieselbe http(s)-Regel wie auf der Karte."""
+    _entscheiden(pult)
+
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+    assert eintrag.anzeige_url == "https://jobs.example.test/stelle/1"
+
+    def setze(url: str) -> None:
+        pult.repository.connection.execute("UPDATE jobs SET url = ?", (url,))
+        pult.repository.connection.commit()
+
+    for gefaehrlich in ("javascript:alert(1)", "data:text/html,<b>", "ftp://x.example/a", "  "):
+        setze(gefaehrlich)
+        assert entschiedene_bewerbungen(pult.repository)[0].anzeige_url is None, gefaehrlich
+    setze("http://jobs.example.test/a?b=1")
+    assert entschiedene_bewerbungen(pult.repository)[0].anzeige_url == "http://jobs.example.test/a?b=1"
+    # Ohne Stelle (job_id ohne Zeile in jobs) gibt es keinen Link, der Eintrag bleibt.
+    pult.repository.connection.execute("UPDATE applications SET job_id = 'gibt-es-nicht'")
+    pult.repository.connection.commit()
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+    assert eintrag.anzeige_url is None
+
+
 def test_entscheidung_per_mail_link_ist_weder_offen_noch_im_verlauf(pult: _Pult) -> None:
     """Felix hat in der Mail entschieden; das Kommando wartet auf den Tick. Die
     Karte boete Freigeben an und bekaeme `schon_entschieden`: sie fehlt."""
@@ -309,7 +333,10 @@ def test_verlauf_neueste_zuerst_nur_pult_und_mit_grenze(pult: _Pult) -> None:
             url=f"https://jobs.example.test/{name}",
             firma=f"Firma {name.upper()}",
         )
-    # a und c im Pult (von verschieden), b per Link, d bleibt offen.
+    # a und c im Pult mit sales-ui-Akteur (von verschieden), b ohne Token mit einem
+    # Akteur ausserhalb des Pults ("operator"), d bleibt offen. Nur a und c gehoeren
+    # in den Verlauf (den Weg per Mail-Link deckt
+    # test_entscheidung_per_mail_link_ist_weder_offen_noch_im_verlauf ab).
     entscheiden_ohne_token(
         pult.repository,
         ids["a"],
@@ -318,13 +345,11 @@ def test_verlauf_neueste_zuerst_nur_pult_und_mit_grenze(pult: _Pult) -> None:
         binding_sha256=_bindung(pult),
         actor="sales-ui:felix",
     )
-    link = pult.repository.connection.execute(
+    reject_b = pult.repository.connection.execute(
         "SELECT approval_id FROM approvals WHERE application_id = ? AND approved_decision = 'reject'",
         (ids["b"],),
     ).fetchone()["approval_id"]
-    # Token des Links ist hier unbekannt; der Verbrauch ohne Token waere ein Pult-Weg.
-    # Darum: b im Pult entscheiden, aber mit einem fremden Akteur (kein sales-ui).
-    bindung_b = approval_binding_by_id(pult.repository, link).binding_sha256
+    bindung_b = approval_binding_by_id(pult.repository, reject_b).binding_sha256
     entscheiden_ohne_token(
         pult.repository,
         ids["b"],
@@ -368,6 +393,40 @@ def test_verlauf_verlangt_eine_positive_grenze(pult: _Pult, grenze: object) -> N
 
 
 def test_verlauf_zeigt_standardmaessig_hoechstens_zehn(pult: _Pult) -> None:
+    """Elf echte Pult-Entscheidungen (je eine Bewerbung): ohne `grenze` kommen die
+    zehn neuesten, die aelteste faellt weg."""
+    # Erst alle vorlegen (der Tick nimmt sonst das Kommando der vorigen Entscheidung),
+    # dann der Reihe nach entscheiden.
+    vorgelegt = [(pult.application_id, pult.ergebnis)] + [
+        _vorlegen(
+            pult.repository,
+            pult.artefakte,
+            pult.profil,
+            url=f"https://jobs.example.test/grenze/{nummer}",
+            firma=f"Firma {nummer}",
+        )
+        for nummer in range(2, 12)
+    ]
+    entschieden = []
+    for application_id, ergebnis in vorgelegt:
+        entscheiden_ohne_token(
+            pult.repository,
+            application_id,
+            entscheidung="approve",
+            artifact_version=1,
+            binding_sha256=umschlag(ergebnis, "approve").binding_sha256,
+            actor="sales-ui:felix",
+        )
+        entschieden.append(application_id)
+
+    verlauf = entschiedene_bewerbungen(pult.repository)
+
+    assert len(entschieden) == 11
+    assert [v.application_id for v in verlauf] == entschieden[::-1][:10]
+    assert pult.application_id not in {v.application_id for v in verlauf}
+
+
+def test_verlauf_ueberspringt_verbrauch_ohne_passende_freigabe(pult: _Pult) -> None:
     for nummer in range(12):
         pult.repository.connection.execute(
             "INSERT INTO events (application_id, run_id, event_type, actor, payload_json, "
@@ -514,7 +573,9 @@ def test_verlauf_als_dict_ist_json_und_ohne_geheimnisse(pult: _Pult) -> None:
         "von",
         "am",
         "status",
+        "anzeige_url",
     }
+    assert daten["anzeige_url"] == "https://jobs.example.test/stelle/1"
     text = json.dumps(daten, ensure_ascii=False)
     assert json.loads(text) == daten
     for umschlag_ in pult.ergebnis.approvals:
@@ -745,6 +806,64 @@ def test_offenes_feedback_endet_mit_der_entscheidung_oder_der_neuen_fassung(pult
         binding_sha256=_karte(pult).bindung,
     )
     assert offenes_feedback(pult.repository) == []
+
+
+def test_offenes_feedback_endet_mit_der_entscheidung_per_mail_link(pult: _Pult) -> None:
+    """Felix gibt Feedback im Pult und entscheidet dann doch per Mail-Link: das
+    Kommando wartet noch auf den Tick, umzusetzen ist trotzdem nichts mehr."""
+    feedback_erfassen(
+        pult.repository, pult.application_id, fassung=1, kommentar="k", text=None, von="felix"
+    )
+    assert len(offenes_feedback(pult.repository)) == 1
+
+    geklickt = umschlag(pult.ergebnis, "approve")
+    consume_approval(
+        pult.repository,
+        geklickt.approval_id,
+        geklickt.token,
+        approval_binding_by_id(pult.repository, geklickt.approval_id),
+        "approve",
+    )
+
+    assert offenes_feedback(pult.repository) == []
+    assert _karten(pult) == []
+
+
+def test_karte_zeigt_seit_wann_feedback_offen_ist(pult: _Pult) -> None:
+    """`feedback_offen_seit`: der Zeitpunkt des neuesten offenen Feedbacks zur
+    Fassung der Karte (dieselbe Regel wie `offenes_feedback`), sonst None."""
+    assert _karte(pult).feedback_offen_seit is None
+
+    for kommentar in ("eins", "zwei"):
+        feedback_erfassen(
+            pult.repository,
+            pult.application_id,
+            fassung=1,
+            kommentar=kommentar,
+            text=None,
+            von="felix",
+        )
+    neuestes = _ereignisse(pult, "feedback.erfasst")[-1]
+    assert _karte(pult).feedback_offen_seit == neuestes.created_at
+    assert _karte(pult).als_dict()["feedback_offen_seit"] == neuestes.created_at
+
+    # Die Sitzung setzt es um: Fassung 2 wartet, das Feedback zu Fassung 1 ist erledigt.
+    _zweite_fassung(pult)
+    karte = _karte(pult)
+    assert (karte.fassung, karte.feedback_offen_seit) == (2, None)
+
+    # Eine andere Bewerbung mit offenem Feedback faerbt nicht ab.
+    andere, _ = _vorlegen(
+        pult.repository,
+        pult.artefakte,
+        pult.profil,
+        url="https://jobs.example.test/stelle/andere",
+        firma="Andere AG",
+    )
+    feedback_erfassen(pult.repository, andere, fassung=1, kommentar="k", text=None, von="felix")
+    seit = {k.application_id: k.feedback_offen_seit for k in _karten(pult)}
+    assert seit[pult.application_id] is None
+    assert seit[andere] == offenes_feedback(pult.repository)[-1]["am"]
 
 
 def test_offenes_feedback_einer_archivierten_bewerbung_entfaellt(pult: _Pult) -> None:

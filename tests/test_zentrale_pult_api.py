@@ -234,6 +234,8 @@ def test_liste_und_freigeben(pult: _Pult) -> None:
     (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
     assert verlauf["application_id"] == pult.application_id
     assert (verlauf["entscheidung"], verlauf["von"], verlauf["fassung"]) == ("approve", "felix", 1)
+    # Fuers Einreichen von Hand (Versand gesperrt bis H4): der Link zur Anzeige.
+    assert verlauf["anzeige_url"] == karte["anzeige_url"] == "https://jobs.example.test/stelle/1"
 
 
 def test_status_ist_standardmaessig_offen_und_nur_offen_oder_entschieden(pult: _Pult) -> None:
@@ -516,7 +518,11 @@ def test_feedback_wird_als_ereignis_erfasst(pult: _Pult) -> None:
         )
     ]
     assert _kommandos(pult) == []
-    assert len(_karte(pult)["application_id"]) > 0  # die Karte bleibt offen
+    karte = _karte(pult)  # die Karte bleibt offen und sagt, seit wann Feedback offen ist
+    ((erfasst_am,),) = _lesen(
+        pult, "SELECT created_at FROM events WHERE event_type = 'feedback.erfasst'"
+    )
+    assert karte["feedback_offen_seit"] == erfasst_am
 
 
 @pytest.mark.parametrize(
@@ -717,6 +723,52 @@ def test_unerwartete_ausnahme_ist_500_ohne_ausnahmetext(
     (eintrag,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert eintrag.exc_info is not None and eintrag.exc_info[0] is RuntimeError
     assert SCHLUESSEL not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "funktion"),
+    [("offen", "offene_bewerbungen"), ("entschieden", "entschiedene_bewerbungen")],
+)
+def test_keyerror_in_der_liste_ist_500_nicht_unbekannt(
+    pult: _Pult,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status: str,
+    funktion: str,
+) -> None:
+    """404 `unbekannt` heisst "diese Bewerbung gibt es nicht" und gehoert nur zu
+    Routen mit einer Kennung. Ein KeyError beim Lesen der Liste ist ein Fehler im
+    Code: 500 und ins Protokoll, mit Stapel."""
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise KeyError("GEHEIM-spalte")
+
+    monkeypatch.setattr(pult_modul, funktion, kaputt)
+    with caplog.at_level(logging.ERROR, logger="bewerbung.zentrale.pult"):
+        antwort = pult.client.get(BASIS, params={"status": status}, headers=K)
+
+    assert (antwort.status_code, antwort.json()) == (500, {"detail": "fehler"})
+    assert "GEHEIM" not in antwort.text
+    (eintrag,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert eintrag.exc_info is not None and eintrag.exc_info[0] is KeyError
+
+
+def test_keyerror_auf_routen_mit_kennung_bleibt_unbekannt(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fehlt(*_args: object, **_kwargs: object) -> None:
+        raise KeyError("gibt-es-nicht")
+
+    monkeypatch.setattr(pult_modul, "entscheiden_ohne_token", fehlt)
+    monkeypatch.setattr(pult_modul, "feedback_erfassen", fehlt)
+    karte = _karte(pult)
+    for aktion, koerper in (
+        ("freigeben", _entscheidung(karte)),
+        ("nicht-bewerben", _entscheidung(karte)),
+        ("feedback", {"fassung": 1, "von": "felix", "kommentar": "x"}),
+    ):
+        antwort = pult.client.post(_pfad(pult, aktion), headers=K, json=koerper)
+        assert (antwort.status_code, antwort.json()) == (404, {"detail": "unbekannt"}), aktion
 
 
 def test_fehler_in_der_abhaengigkeit_ist_500_ohne_text(

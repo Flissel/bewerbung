@@ -63,7 +63,9 @@ class PultKarte:
     Fassung 2 immer ein Tupel (ist der Vergleich nicht moeglich, steht der Grund
     darin). `anschreiben` ist der volle Brief der Fassung (Empfaenger bis
     Gruss, `entwuerfe.brieftext`), leer wenn der Entwurf nicht lesbar ist.
-    `seit` ist der Zeitpunkt, zu dem die Fassung zur Freigabe vorlag."""
+    `seit` ist der Zeitpunkt, zu dem die Fassung zur Freigabe vorlag.
+    `feedback_offen_seit` ist der Zeitpunkt des neuesten noch offenen Feedbacks
+    zu dieser Fassung (dieselbe Regel wie `offenes_feedback`), sonst None."""
 
     application_id: str
     firma: str
@@ -80,6 +82,7 @@ class PultKarte:
     anschreiben: str
     wartet_auf_durchsicht: bool
     seit: str
+    feedback_offen_seit: str | None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -89,7 +92,9 @@ class PultKarte:
 class PultVerlauf:
     """Eine Entscheidung aus dem Pult. `entscheidung` ist `approve` oder
     `reject`, `von` der Teil nach `sales-ui:`, `am` der Zeitpunkt der
-    Verbuchung und `status` der heutige Zustand der Bewerbung."""
+    Verbuchung und `status` der heutige Zustand der Bewerbung. `anzeige_url`
+    ist wie auf der Karte nur eine echte http(s)-Adresse, sonst None: Wer nach
+    der Freigabe von Hand einreicht (Versand gesperrt bis H4), braucht sie."""
 
     application_id: str
     firma: str
@@ -99,6 +104,7 @@ class PultVerlauf:
     von: str
     am: str
     status: str
+    anzeige_url: str | None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -229,6 +235,11 @@ def offene_bewerbungen(
     zeilen = repository.connection.execute(
         _OFFENE_KARTEN_SQL, (_WARTET, *_LEBENDIG_PARAMETER)
     ).fetchall()
+    # Das neueste offene Feedback je Bewerbung; `offenes_feedback` liefert nur das
+    # zur aktuellen Fassung und das aelteste zuerst, der letzte Eintrag gewinnt.
+    feedback_seit = {
+        eintrag["application_id"]: eintrag["am"] for eintrag in offenes_feedback(repository)
+    }
     karten: list[PultKarte] = []
     for zeile in zeilen:
         application_id = zeile["application_id"]
@@ -255,6 +266,7 @@ def offene_bewerbungen(
                     repository, application_id, fassung, durchsicht_aktiv=durchsicht_aktiv
                 ),
                 seit=zeile["seit"],
+                feedback_offen_seit=feedback_seit.get(application_id),
             )
         )
     return karten
@@ -268,8 +280,9 @@ def entschiedene_bewerbungen(
 ) -> list[PultVerlauf]:
     """Die letzten Entscheidungen aus dem Pult, die neueste zuerst, hoechstens
     `grenze`: `approval.consumed` mit Akteur `sales-ui:<von>` (nicht die per
-    Mail-Link oder vom Betreiber verbuchten). ValueError fuer eine `grenze`, die
-    keine positive ganze Zahl ist. Nur lesend."""
+    Mail-Link oder vom Betreiber verbuchten), mit dem Link zur Anzeige der
+    Stelle. ValueError fuer eine `grenze`, die keine positive ganze Zahl ist.
+    Nur lesend."""
     if type(grenze) is not int or grenze < 1:
         raise ValueError("grenze muss eine positive ganze Zahl sein")
     verbindung = repository.connection
@@ -277,9 +290,10 @@ def entschiedene_bewerbungen(
     ereignisse = verbindung.execute(
         """
         SELECT e.actor, e.payload_json, e.created_at,
-               a.application_id, a.company, a.role, a.status
+               a.application_id, a.company, a.role, a.status, j.url
         FROM events AS e
         JOIN applications AS a ON a.application_id = e.application_id
+        LEFT JOIN jobs AS j ON j.job_id = a.job_id
         WHERE e.event_type = 'approval.consumed' AND e.actor GLOB 'sales-ui:*'
         ORDER BY e.event_id DESC
         """
@@ -306,6 +320,7 @@ def entschiedene_bewerbungen(
                 von=_einzeilig(zeile["actor"].removeprefix(AKTEUR_PRAEFIX)),
                 am=zeile["created_at"],
                 status=zeile["status"],
+                anzeige_url=_anzeige_url(zeile["url"]),
             )
         )
         if len(verlauf) == grenze:

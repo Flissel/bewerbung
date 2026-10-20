@@ -13,7 +13,7 @@ Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
 Jede Fehlerantwort ist JSON `{"detail": "<Code>"}` (Vertrag des Marketing-Pults,
 dessen Client die sales-ui weiterverwendet): 401 `unauthorized`, 503
 `misconfigured: BEWERBUNG_PULT_KEY` (kein Schluessel konfiguriert: alles zu), 404
-`unbekannt`, 409 `fassung_veraltet` | `schon_entschieden` | `wartet_auf_durchsicht`
+`unbekannt` (nur auf Routen mit Kennung), 409 `fassung_veraltet` | `schon_entschieden` | `wartet_auf_durchsicht`
 | `nicht_offen`, 422 `eingabe_ungueltig`, 500 `fehler`. Nie steht darin ein
 Ausnahmetext, ein Pfad, ein Token oder der Schluessel.
 
@@ -119,6 +119,15 @@ def pult_router(
 
         def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
             handler = super().get_route_handler()
+            # 404 `unbekannt` heisst "diese Bewerbung gibt es nicht" und gibt es nur
+            # auf Routen mit Kennung; sonst ist ein KeyError ein Fehler im Code (500).
+            mit_kennung = "{application_id}" in self.path
+
+            def fehler(request: Request) -> Response:
+                # Im except-Zweig aufrufen: Weder Text noch Pfad nach aussen; der
+                # Stapel nur ins Protokoll.
+                _LOG.exception("Pult-Anfrage fehlgeschlagen: %s %s", request.method, self.path)
+                return _antwort(500, "fehler")
 
             async def pult_handler(request: Request) -> Response:
                 if not erwartet:
@@ -138,7 +147,7 @@ def pult_router(
                 except PultAblehnung as ablehnung:
                     return _antwort(409, ablehnung.grund)
                 except KeyError:
-                    return _antwort(404, "unbekannt")
+                    return _antwort(404, "unbekannt") if mit_kennung else fehler(request)
                 except ApprovalError:
                     # Eingaben sind hier typisiert; ein anderer ApprovalError heisst:
                     # die Freigabe liess sich nicht (mehr) verbrauchen.
@@ -146,9 +155,7 @@ def pult_router(
                 except ValueError:
                     return _antwort(422, "eingabe_ungueltig")
                 except Exception:
-                    # Weder Text noch Pfad nach aussen; der Stapel nur ins Protokoll.
-                    _LOG.exception("Pult-Anfrage fehlgeschlagen: %s %s", request.method, self.path)
-                    return _antwort(500, "fehler")
+                    return fehler(request)
 
             return pult_handler
 
