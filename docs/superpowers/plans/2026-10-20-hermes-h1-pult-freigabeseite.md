@@ -358,12 +358,22 @@ def test_unsichtbar_ohne_pult_konfiguration(client, monkeypatch): ...
 
 ### Task 6: Inbetriebnahme (erst nach Felix' OK, kein neuer Code)
 
-Voraussetzung: Fahrplan V (M4 Teil 1 läuft). Claim im Koordinations-Board.
+Voraussetzung: Fahrplan V (M4 Teil 1 läuft). Vor jeder Arbeit auf der VM ein Claim im Koordinations-Board (secondbrain-Vault, `00_Meta/002_Koordination_Live.md`, sofort committen); bei einem fremden aktiven Claim nichts anfassen, Felix fragen.
 
-- [ ] **Step 1: Schlüssel.** Felix erzeugt einen Schlüssel und trägt ihn selbst ein: in `~/bewerbung-bot/bot.env` als `BEWERBUNG_PULT_KEY` und in `~/sales-claw/.env` als `BEWERBUNG_PULT_KEY`, zusammen mit `BEWERBUNG_PULT_URL=https://vibemind-offload-1.tail6c7d61.ts.net:8444`. Vorher erreichbar prüfen: `tailscale serve status` zeigt 8444 → 127.0.0.1:18765.
-- [ ] **Step 2: Zentrale.** `bot.env` sichern, Image bauen, `zentrale-ui` neu starten (named service). Prüfen: `curl -s -o /dev/null -w "%{http_code}" -H "X-Pult-Key: falsch" https://…:8444/api/pult/bewerbungen` → `401`.
-- [ ] **Step 3: sales-claw.** Branch pushen. Auf der VM den Branch wechseln oder mergen, wie es dort Brauch ist (`deploy/update.sh` folgt dem aktuellen Branch), dann `update.sh`. Der Smoke-Test muss grün sein.
+- [ ] **Step 1: Zentrale, erst ohne Schlüssel.** `bot.env` sichern, Image bauen, `zentrale-ui` neu starten (named service). `BEWERBUNG_PULT_KEY` ist noch leer. Prüfen:
+  - `curl -s -o /dev/null -w "%{http_code}" -H "X-Pult-Key: x" https://…:8444/api/pult/bewerbungen` → `503` (leerer Schlüssel = Pult geschlossen).
+  - `docker compose --env-file ~/bewerbung-bot/bot.env config | grep BEWERBUNG_DURCHSICHT_AKTIV` zeigt `1`, wenn `BENACHRICHTIGUNG_DURCHSICHT_AN` gesetzt ist, und einen leeren Wert, wenn nicht.
+- [ ] **Step 2: Schlüssel.** Felix erzeugt einen Schlüssel und trägt ihn selbst ein: in `~/bewerbung-bot/bot.env` als `BEWERBUNG_PULT_KEY` und in `~/sales-claw/.env` als `BEWERBUNG_PULT_KEY`, zusammen mit `BEWERBUNG_PULT_URL=https://vibemind-offload-1.tail6c7d61.ts.net:8444`. Vorher erreichbar prüfen: `tailscale serve status` zeigt 8444 → 127.0.0.1:18765. Danach `zentrale-ui` neu starten. Prüfen:
+  - ohne Kopf: `curl -s -o /dev/null -w "%{http_code}" https://…:8444/api/pult/bewerbungen` → `401`.
+  - mit falschem Schlüssel: `curl -s -o /dev/null -w "%{http_code}" -H "X-Pult-Key: falsch" https://…:8444/api/pult/bewerbungen` → `401`.
+- [ ] **Step 3: sales-claw mergen, nicht wechseln.** Der VM-Checkout steht auf `feat/stufe-1-fundament`, und dieser Zweig ist seit der Basis 4fbcba0 weitergewandert (rund 22 Commits). Darum `feat/bewerbungen-freigabe` in diesen Zweig MERGEN; den Arbeitsbaum der VM nie per switch/checkout auf einen anderen Zweig stellen.
+  - Zuerst auf dem PC (oder in einem Wegwerf-Klon) `feat/bewerbungen-freigabe` in den aktuellen Stand von `feat/stufe-1-fundament` mergen.
+  - Auf dem gemergten Stand im Container: `python -m pytest -q tests/test_freigabe_bewerbung.py tests/test_freigabe_newsletter.py tests/test_pult_cache.py tests/test_ui.py tests/test_seitenleiste.py` → grün.
+  - Erst dann den Merge pushen und auf der VM mit `deploy/update.sh` ausrollen (es folgt dem aktuellen Branch und prüft selbst mit `smoke.sh --nur-basis`), danach `deploy/smoke.sh`. Der Smoke-Test muss grün sein.
 - [ ] **Step 4: Nachweis.**
   - Felix öffnet `/freigaben` im Laden `sales`. Die heutigen offenen Bewerbungen erscheinen, mit „Wartet auf Durchsicht“, wo Mamas GO fehlt.
   - Eine Bewerbung mit GO gibt er dort frei. `bewerbung-status` zeigt den verbrauchten documents-approve mit Akteur `sales-ui:<name>`.
-- [ ] **Step 5:** Durchsicht-Task (`SKILL.md`) um `feedback-offen` ergänzen; Claim schließen.
+  - Felix öffnet das Anschreiben-PDF von der Seite aus auf seinen echten Geräten (iPhone Safari, Chrome am Desktop). Bleibt es wegen der Sandbox-CSP leer, entscheiden: `Content-Disposition: attachment` oder `sandbox` für diese eine Route weglassen.
+  - Antwortzeit von `/api/pult/bewerbungen` messen, während `zentrale-tick` läuft, aus dem sales-ui-Container (der Schlüssel bleibt dort, nie in der Shell): `docker compose exec sales-ui python -c "import time, bewerbung_pult; t = time.monotonic(); bewerbung_pult.anfrage('GET', '/bewerbungen?status=offen'); print(round(time.monotonic() - t, 2))"`. Massstab: deutlich unter dem Lese-Zeitlimit der Seite von 3 s.
+  - Nur Felix hat im Laden `sales` die Rolle `freigeben` (Benutzerliste der sales-ui bzw. Tabelle `benutzer` des Ladens). Wer diese Rolle hat, kann Bewerbungen freigeben.
+- [ ] **Step 5:** Durchsicht-Task (`SKILL.md`) um `feedback-offen` ergänzen, mit dem Hinweis: `text` im Feedback ist der VOLLE Brief (Empfänger bis Gruß), nicht nur der Rumpf; vor `entwurf-ueberarbeiten` in Rumpf und `brief.json` trennen. Claim schließen.
