@@ -320,10 +320,21 @@ def cmd_zentrale_start(args) -> int:
 
     from .zentrale.web import create_app
 
+    # Wie das SMTP-Passwort in zentrale-tick: Ab hier lebt der Schluessel nur im
+    # App-Objekt, jeder spaetere Kindprozess erbte sonst os.environ. Leer = Pult
+    # geschlossen (alle Pult-Routen 503).
+    pult_schluessel = os.environ.pop("BEWERBUNG_PULT_KEY", "").strip()
+    # Compose setzt den Schalter aus ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}: "1",
+    # wenn eine Pruefadresse eingerichtet ist, sonst leer. Die Adresse selbst
+    # kommt nie in diesen Container.
+    durchsicht_aktiv = os.environ.get("BEWERBUNG_DURCHSICHT_AKTIV", "").strip() not in {"", "0"}
+
     uvicorn.run(
         create_app(
             Path(args.database),
             artifact_root=Path(args.artifacts),
+            pult_schluessel=pult_schluessel,
+            durchsicht_aktiv=durchsicht_aktiv,
         ),
         host=args.host,
         port=args.port,

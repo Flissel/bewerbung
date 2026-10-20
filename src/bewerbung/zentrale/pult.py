@@ -1,0 +1,273 @@
+"""Pult-API der Zentrale: was die Freigabeseite "Bewerbungen" der sales-ui
+(H1, Spec §4 Schritt 5/6, §5.3) von der Zentrale liest und entscheidet.
+
+Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
+`X-Pult-Key`:
+
+  GET  /bewerbungen?status=offen|entschieden      Karten bzw. Verlauf
+  GET  /bewerbungen/{id}/anschreiben.pdf?fassung  das PDF der aktuellen Fassung
+  POST /bewerbungen/{id}/freigeben                {fassung, bindung, von}
+  POST /bewerbungen/{id}/nicht-bewerben           {fassung, bindung, von, grund?}
+  POST /bewerbungen/{id}/feedback                 {fassung, von, kommentar?, text?}
+
+Jede Fehlerantwort ist JSON `{"detail": "<Code>"}` (Vertrag des Marketing-Pults,
+dessen Client die sales-ui weiterverwendet): 401 `unauthorized`, 503
+`misconfigured: BEWERBUNG_PULT_KEY` (kein Schluessel konfiguriert: alles zu), 404
+`unbekannt`, 409 `fassung_veraltet` | `schon_entschieden` | `wartet_auf_durchsicht`
+| `nicht_offen`, 422 `eingabe_ungueltig`, 500 `fehler`. Nie steht darin ein
+Ausnahmetext, ein Pfad, ein Token oder der Schluessel.
+
+Der Router enthaelt nur Schluessel, Abbildung der Ausnahmen und Eingabemodelle;
+die Daten kommen aus `pult_daten`, das Entscheiden aus `freigaben`.
+"""
+
+import logging
+from collections.abc import Callable, Coroutine, Iterator, Mapping
+from hmac import compare_digest
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .datenbank import ZentraleRepository
+from .freigaben import ApprovalError, PultAblehnung, entscheiden_ohne_token
+from .modelle import CommandRecord
+from .pult_daten import (
+    _VON,
+    AKTEUR_PRAEFIX,
+    MAX_ENTSCHIEDEN,
+    _optionaler_text,
+    entschiedene_bewerbungen,
+    feedback_erfassen,
+    offene_bewerbungen,
+)
+from .zustellung import UnterlageFehlt, UnterlageNichtErreichbar, _anschreiben
+
+ENTSCHEIDUNG_GRUND = "entscheidung.grund"
+MAX_GRUND = 500
+# SQLite-INTEGER-sicher und weit ueber jeder echten Fassung: eine Zahl darueber
+# waere beim Binden ein OverflowError (500) statt eines Eingabefehlers.
+_MAX_FASSUNG = 2**31 - 1
+_SCHLUESSEL_KOPF = "x-pult-key"
+_LOG = logging.getLogger(__name__)
+
+
+def _antwort(status_code: int, detail: str) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"detail": detail})
+
+
+def _von_pruefen(wert: str) -> str:
+    if _VON.fullmatch(wert) is None:
+        raise ValueError("von")
+    return wert
+
+
+def _grund_pruefen(wert: str | None) -> str | None:
+    return _optionaler_text(wert, "grund", MAX_GRUND)
+
+
+_Fassung = Annotated[int, Field(strict=True, ge=0, le=_MAX_FASSUNG)]
+_Von = Annotated[str, AfterValidator(_von_pruefen)]
+
+
+class _Entscheidung(BaseModel):
+    """Freigeben, gebunden an die Fassung und Bindung, die das Pult gezeigt hat."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fassung: _Fassung
+    bindung: str = Field(max_length=128)
+    von: _Von
+
+
+class _Ablehnung(_Entscheidung):
+    grund: Annotated[str | None, AfterValidator(_grund_pruefen)] = None
+
+
+class _Feedback(BaseModel):
+    """Grenzen und "mindestens eines von beiden" prueft `feedback_erfassen`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fassung: _Fassung
+    von: _Von
+    kommentar: str | None = None
+    text: str | None = None
+
+
+def pult_router(
+    open_repository: Callable[[], Iterator[ZentraleRepository]],
+    *,
+    artifact_root: Path | None,
+    schluessel: str,
+    durchsicht_aktiv: bool,
+    pdf_kopfzeilen: Mapping[str, str],
+) -> APIRouter:
+    """Der Router fuer `/api/pult`. `schluessel` leer heisst: jede Route 503.
+    `durchsicht_aktiv` geht an die Karten und an die Entscheidung, damit beide
+    dieselbe Sperre zeigen. `pdf_kopfzeilen` sind die Kopfzeilen des PDFs."""
+    erwartet = schluessel.encode("utf-8")
+
+    class _PultRoute(APIRoute):
+        """Schluessel und Abbildung der Ausnahmen fuer jede Pult-Route. Der
+        Schluessel kommt vor allem anderen, auch vor dem Lesen des Rumpfs."""
+
+        def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            handler = super().get_route_handler()
+
+            async def pult_handler(request: Request) -> Response:
+                if not erwartet:
+                    return _antwort(503, "misconfigured: BEWERBUNG_PULT_KEY")
+                gesendet = request.headers.get(_SCHLUESSEL_KOPF)
+                # Bytes, nie str: compare_digest wirft bei Nicht-ASCII ein TypeError.
+                # Der Kopf kommt Latin-1-dekodiert an; so sind es wieder die Bytes
+                # der Leitung, und die konfigurierte Seite ist UTF-8 wie die Datei.
+                if gesendet is None or not compare_digest(gesendet.encode("latin-1"), erwartet):
+                    return _antwort(401, "unauthorized")
+                try:
+                    return await handler(request)
+                except RequestValidationError:
+                    return _antwort(422, "eingabe_ungueltig")
+                except StarletteHTTPException:
+                    raise
+                except PultAblehnung as ablehnung:
+                    return _antwort(409, ablehnung.grund)
+                except KeyError:
+                    return _antwort(404, "unbekannt")
+                except ApprovalError:
+                    # Eingaben sind hier typisiert; ein anderer ApprovalError heisst:
+                    # die Freigabe liess sich nicht (mehr) verbrauchen.
+                    return _antwort(409, "nicht_offen")
+                except ValueError:
+                    return _antwort(422, "eingabe_ungueltig")
+                except Exception:
+                    # Weder Text noch Pfad nach aussen; der Stapel nur ins Protokoll.
+                    _LOG.exception("Pult-Anfrage fehlgeschlagen: %s %s", request.method, self.path)
+                    return _antwort(500, "fehler")
+
+            return pult_handler
+
+    router = APIRouter(route_class=_PultRoute)
+    Repository = Annotated[ZentraleRepository, Depends(open_repository)]
+
+    @router.get("/bewerbungen")
+    def bewerbungen(
+        repository: Repository,
+        art: Annotated[Literal["offen", "entschieden"], Query(alias="status")] = "offen",
+    ) -> dict[str, list[dict[str, object]]]:
+        if art == "offen":
+            eintraege = [
+                karte.als_dict()
+                for karte in offene_bewerbungen(
+                    repository, artifact_root=artifact_root, durchsicht_aktiv=durchsicht_aktiv
+                )
+            ]
+        else:
+            eintraege = [
+                verlauf.als_dict()
+                for verlauf in entschiedene_bewerbungen(repository, grenze=MAX_ENTSCHIEDEN)
+            ]
+        return {"bewerbungen": eintraege}
+
+    @router.get("/bewerbungen/{application_id}/anschreiben.pdf")
+    def anschreiben_pdf(
+        application_id: str,
+        fassung: Annotated[int, Query(ge=0, le=_MAX_FASSUNG)],
+        repository: Repository,
+    ) -> Response:
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None or artifact_root is None:
+            return _antwort(404, "unbekannt")
+        if fassung != bewerbung.artifact_version:
+            raise PultAblehnung("fassung_veraltet")
+        try:
+            # Ausgeliefert werden genau die Bytes, deren Hash zum Beleg passt.
+            pdf = _anschreiben(
+                repository, application_id, fassung, Path(artifact_root).resolve(strict=True)
+            )
+        except (UnterlageFehlt, UnterlageNichtErreichbar, OSError, ValueError) as fehler:
+            # Nur die Art des Fehlers: Pfade und Texte gehoeren nicht ins Protokoll.
+            _LOG.warning(
+                "Pult: Anschreiben-PDF von %s Fassung %d nicht lieferbar (%s)",
+                application_id,
+                fassung,
+                type(fehler).__name__,
+            )
+            return _antwort(404, "unbekannt")
+        return Response(
+            content=pdf.inhalt, media_type="application/pdf", headers=dict(pdf_kopfzeilen)
+        )
+
+    @router.post("/bewerbungen/{application_id}/freigeben")
+    def freigeben(
+        application_id: str, anfrage: _Entscheidung, repository: Repository
+    ) -> dict[str, str]:
+        befehl = entscheiden_ohne_token(
+            repository,
+            application_id,
+            entscheidung="approve",
+            artifact_version=anfrage.fassung,
+            binding_sha256=anfrage.bindung,
+            actor=f"{AKTEUR_PRAEFIX}{anfrage.von}",
+            durchsicht_aktiv=durchsicht_aktiv,
+        )
+        return {"status": "freigegeben", "kommando": befehl.command_id}
+
+    @router.post("/bewerbungen/{application_id}/nicht-bewerben")
+    def nicht_bewerben(
+        application_id: str, anfrage: _Ablehnung, repository: Repository
+    ) -> dict[str, str]:
+        befehl = entscheiden_ohne_token(
+            repository,
+            application_id,
+            entscheidung="reject",
+            artifact_version=anfrage.fassung,
+            binding_sha256=anfrage.bindung,
+            actor=f"{AKTEUR_PRAEFIX}{anfrage.von}",
+            durchsicht_aktiv=durchsicht_aktiv,
+        )
+        if anfrage.grund is not None:
+            _grund_festhalten(repository, befehl, anfrage.fassung, anfrage.grund, anfrage.von)
+        return {"status": "abgelehnt", "kommando": befehl.command_id}
+
+    @router.post("/bewerbungen/{application_id}/feedback")
+    def feedback(
+        application_id: str, anfrage: _Feedback, repository: Repository
+    ) -> dict[str, str]:
+        feedback_erfassen(
+            repository,
+            application_id,
+            fassung=anfrage.fassung,
+            kommentar=anfrage.kommentar,
+            text=anfrage.text,
+            von=anfrage.von,
+        )
+        return {"status": "erfasst"}
+
+    return router
+
+
+def _grund_festhalten(
+    repository: ZentraleRepository, befehl: CommandRecord, fassung: int, grund: str, von: str
+) -> None:
+    """Das Ereignis `entscheidung.grund` zur gerade verbuchten Ablehnung. Die
+    Entscheidung steht bereits: scheitert das Schreiben, kommt es ins Protokoll
+    (ohne den Grund) und die Antwort bleibt der Erfolg."""
+    try:
+        repository.append_event(
+            befehl.application_id,
+            befehl.run_id,
+            ENTSCHEIDUNG_GRUND,
+            f"{AKTEUR_PRAEFIX}{von}",
+            {"fassung": fassung, "grund": grund, "von": von},
+        )
+    except Exception:
+        _LOG.exception(
+            "Pult: Ablehnungsgrund zu %s nicht festgehalten, die Entscheidung steht",
+            befehl.application_id,
+        )

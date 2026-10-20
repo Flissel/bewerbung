@@ -104,6 +104,13 @@ services:
       # Erlaubt 0.0.0.0 - gemeint ist die Schnittstelle IM Container. Nach
       # aussen bindet der ports-Eintrag ausschliesslich an 127.0.0.1.
       BEWERBUNG_IM_CONTAINER: "1"
+      # Schluessel der Pult-API (/api/pult, Freigabeseite in der sales-ui) aus
+      # --env-file ~/bewerbung-bot/bot.env. Leer = Pult geschlossen. Nur diese UI
+      # liest ihn; zentrale-start entfernt ihn nach dem Lesen aus der Umgebung.
+      BEWERBUNG_PULT_KEY: ${BEWERBUNG_PULT_KEY:-}
+      # Schalter der Durchsicht-Sperre: "1", wenn BENACHRICHTIGUNG_DURCHSICHT_AN
+      # gesetzt ist, sonst leer. So kennt die UI die Sperre, nie die Pruefadresse.
+      BEWERBUNG_DURCHSICHT_AKTIV: ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}
     ports:
       - "127.0.0.1:18765:8765"
     volumes:

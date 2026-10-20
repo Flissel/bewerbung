@@ -205,7 +205,7 @@ _OFFENE_KARTEN_SQL = f"""
 def offene_bewerbungen(
     repository: ZentraleRepository,
     *,
-    artifact_root: Path,
+    artifact_root: Path | None,
     durchsicht_aktiv: bool = False,
 ) -> list[PultKarte]:
     """Alle Bewerbungen in `wartet_auf_unterlagenfreigabe`, ueber deren aktuelle
@@ -220,9 +220,10 @@ def offene_bewerbungen(
     Entscheidung dann mit 409 abweist. Solche Karten bleiben in der Liste.
 
     Die Pruefhinweise stehen im Verarbeitungsergebnis unter `artifact_root`;
-    ist es nicht lesbar, steht `PRUEFHINWEISE_UNLESBAR` statt der Hinweise."""
+    ist es nicht lesbar (oder gibt es keine Artefaktwurzel, `None`), steht
+    `PRUEFHINWEISE_UNLESBAR` statt der Hinweise."""
     try:
-        wurzel: Path | None = Path(artifact_root).resolve(strict=True)
+        wurzel = None if artifact_root is None else Path(artifact_root).resolve(strict=True)
     except (OSError, ValueError):
         wurzel = None
     zeilen = repository.connection.execute(
