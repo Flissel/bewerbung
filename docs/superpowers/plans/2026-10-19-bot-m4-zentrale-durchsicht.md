@@ -400,8 +400,10 @@ In `test_zentrale_schema.py`: Version 6, Tabelle `durchsicht_eingang` vorhanden,
 Kein neuer Code. Ablauf mit Nachweis; vorher Claim in `00_Meta/002_Koordination_Live.md` im secondbrain-Vault (committen).
 
 - [ ] **Step 1: Vorab prüfen.**
-  - Gmail: IMAP in den Einstellungen aktiv (Felix). Gilt das vorhandene App-Passwort auch für IMAP?
+  - Gmail: IMAP in den Einstellungen aktiv (Felix). Gilt das vorhandene App-Passwort auch für IMAP? (Abgelehnt meldet die Tick-Zeile `eingang_code: "anmeldung"`.)
   - Erreichbarkeit aus dem Container: `ssh offload-vm "docker exec bewerbung-zentrale-tick python -c \"import socket;socket.create_connection(('imap.gmail.com',993),5);print('ok')\""` → `ok`.
+  - Kein weiterer tickender Prozess ohne `BENACHRICHTIGUNG_DURCHSICHT_AN` (Final-Review M2): Das GO-Tor hängt an der Umgebung jedes Ticks. Nachweis: auf der VM tickt nur `bewerbung-zentrale-tick`; der OpenFang-Dispatcher ist aus oder hat die Variable gesetzt. Sonst gehen neue Fassungen ohne GO an Felix.
+  - `tests/test_zentrale_eingang.py` unter Linux laufen lassen (im Image oder auf der VM): Die POSIX-Tests (Symlink als Ordner, Dateirechte 0o600/0o700) sind unter Windows übersprungen. Nachweis: grün, ohne `skipped`.
 - [ ] **Step 2: Sichern.** `ssh offload-vm "~/bewerbung-bot/sichere_db.sh"`. Dann `bot.env` um `BEWERBUNG_EINGANG=/daten/eingang` ergänzen (Sicherung `bot.env.vor-m4-…` vorher).
 - [ ] **Step 3: Bauen und starten.**
   - Image `bewerbung-bot/zentrale:m4` aus dem Branch-Stand bauen (wie `bau-zentrale.log`).
@@ -411,7 +413,12 @@ Kein neuer Code. Ablauf mit Nachweis; vorher Claim in `00_Meta/002_Koordination_
   1. Für eine laufende Bewerbung `durchsicht-go APP --fassung N` → Felix bekommt die Freigabe-Mail mit `(Fassung N)` im Betreff.
   2. Eine Antwort der Prüferin erscheint in `durchsicht-eingang` mit `zuordnung=kennung`.
   3. `entwurf-ueberarbeiten` für eine Bewerbung mit Textwunsch → die Durchsicht-Mail der neuen Fassung zeigt „Was ist neu“.
+  4. Die echte `Authentication-Results`-Zeile einer Antwort der Prüferin ansehen (Gmail „Original anzeigen“; oberste Zeile von `mx.google.com`, auch Gmails Escaping im `spf`-Kommentar) und bestätigen, dass `durchsicht-eingang` für diese Antwort `authentifiziert: ja` meldet (`authentifiziert=1`). Steht dort `nein`, Ausrichtung (DMARC/DKIM auf ihre Domain) klären, bevor das Flag als Echtheitssignal gilt.
+  5. `bewerbung durchsicht-offen` listet die zurückgehaltenen Freigabe-Mails (Fassung, seit wann, Stand der Durchsicht-Mail); nach dem GO aus Punkt 1 fehlt diese Bewerbung dort.
 - [ ] **Step 5: Ablauf umstellen.**
-  - `~/.claude/scheduled-tasks/bewerbung-durchsicht-mama/SKILL.md`: GO über `durchsicht-go`, Textwünsche über `entwurf-ueberarbeiten` statt archivieren und reaktivieren, Antworten zusätzlich aus `durchsicht-eingang`.
-  - `werkzeuge/einreichen.sh` und die Anleitung entsprechend nachziehen.
+  - `~/.claude/scheduled-tasks/bewerbung-durchsicht-mama/SKILL.md`: GO über `durchsicht-go`, Textwünsche über `entwurf-ueberarbeiten` statt archivieren und reaktivieren, Antworten zusätzlich aus `durchsicht-eingang` (`--neu`; ausgewertete Einträge mit `--erledigt <eingang_id>` markieren, sonst liest jeder Lauf alte Textwünsche erneut).
+  - `werkzeuge/einreichen.sh` und die Anleitung entsprechend nachziehen. In die Anleitung (Betriebshinweise):
+    - Nur `INBOX` wird gelesen (Final-Review M3): Felix archiviert, verschiebt oder löscht Antworten der Prüferin nicht innerhalb von 5 Minuten nach Eingang (der Eingang liest höchstens alle 5 Minuten), und er sieht regelmäßig in den Spam-Ordner — was dort oder außerhalb der INBOX liegt, erscheint nie in `durchsicht-eingang`.
+    - Zurückgehaltene Freigabe-Mails mit `bewerbung durchsicht-offen` prüfen. Steht dort „endgültig gescheitert (Grund)“, sieht die Prüferin die Fassung nicht: Unterlagen prüfen und `durchsicht-senden`, oder ohne Durchsicht `durchsicht-go`. Die Tick-Zeile meldet das einmal als `durchsicht_endgueltig`.
+    - Runbook gescheitertes `documents.revise`: Danach hängt die Fassung — Überarbeiten-Freigabe verbraucht, Geschwister widerrufen; Nachzustellung, `entwurf-ueberarbeiten` und `durchsicht-go` verweigern. Ausweg: `bewerbung-archivieren APP --grund …`, dann `bewerbung-reaktivieren APP` und den Entwurf neu einreichen.
   - Claim schließen.
