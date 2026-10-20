@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from bot_hilfen import BRIEF, TEXT_GUT, TEXT_ZWEI
 from bewerbung.anschreiben import Brief
 from bewerbung.zentrale.aenderungen import was_ist_neu
@@ -61,8 +63,9 @@ def test_genau_hoechstens_viele_zeilen_werden_nicht_gekappt() -> None:
 
 
 def test_vorgabe_hoechstens_ist_zwoelf() -> None:
-    alt = _entwurf(" ".join(f"Alt {n}." for n in range(20)))
-    neu = _entwurf(" ".join(f"Neu {n}." for n in range(20)))
+    # Die Zahl steht nicht vor dem Punkt: "Alt 7." gilt als Ordinalzahl ("7. Mai").
+    alt = _entwurf(" ".join(f"Satz {n} alt." for n in range(20)))
+    neu = _entwurf(" ".join(f"Satz {n} neu." for n in range(20)))
 
     zeilen = was_ist_neu(alt, neu)
 
@@ -169,3 +172,57 @@ def test_leerer_text_beider_seiten_meldet_keinen_unterschied() -> None:
 
 def test_text_von_leer_zu_etwas_nennt_nur_neue_saetze() -> None:
     assert was_ist_neu(_entwurf(" "), _entwurf("Hallo.")) == ["+ neu: Hallo."]
+
+
+# --- Final-Review (Ledger T3): Ordinalzahlen und Abkuerzungen trennen keinen Satz ----------
+
+
+@pytest.mark.parametrize(
+    ("alt", "neu"),
+    [
+        ("Ab dem 1. Januar bin ich frei.", "Ab dem 15. März bin ich frei."),
+        ("Am 24. Dezember 2026 geht es los.", "Am 2. Januar 2027 geht es los."),
+    ],
+    ids=["1-januar", "24-dezember"],
+)
+def test_ordinalzahl_mit_punkt_trennt_keinen_satz(alt: str, neu: str) -> None:
+    zeilen = was_ist_neu(_entwurf(f"Hallo. {alt} Danke."), _entwurf(f"Hallo. {neu} Danke."))
+
+    assert zeilen == [f"– gestrichen: {alt}", f"+ neu: {neu}"]
+
+
+def test_jahreszahl_mit_punkt_beendet_den_satz_weiterhin() -> None:
+    """Nur ein- und zweistellige Zahlen gelten als Ordinalzahl ("1. Januar")."""
+    zeilen = was_ist_neu(
+        _entwurf("Ich baue seit 2019. Danach kam A."), _entwurf("Ich baue seit 2019. Danach kam B.")
+    )
+
+    assert zeilen == ["– gestrichen: Danach kam A.", "+ neu: Danach kam B."]
+
+
+@pytest.mark.parametrize(
+    "abkuerzung",
+    ["z. B.", "z.B.", "u. a.", "d. h.", "bzw.", "ca.", "Dr.", "Nr.", "etc.", "usw.", "ggf."],
+)
+def test_abkuerzung_trennt_keinen_satz(abkuerzung: str) -> None:
+    alt = f"Ich nutze {abkuerzung} Python seit Jahren."
+    neu = f"Ich nutze {abkuerzung} Rust seit Jahren."
+
+    zeilen = was_ist_neu(_entwurf(f"Hallo. {alt} Danke."), _entwurf(f"Hallo. {neu} Danke."))
+
+    assert zeilen == [f"– gestrichen: {alt}", f"+ neu: {neu}"]
+
+
+def test_abkuerzung_am_satzanfang_trennt_keinen_satz() -> None:
+    zeilen = was_ist_neu(
+        _entwurf("Hallo. Z. B. Python passt. Danke."), _entwurf("Hallo. Z. B. Rust passt. Danke.")
+    )
+
+    assert zeilen == ["– gestrichen: Z. B. Python passt.", "+ neu: Z. B. Rust passt."]
+
+
+def test_einzelner_buchstabe_ohne_zweiten_teil_beendet_den_satz() -> None:
+    """Nur "z. B.", "u. a." und "d. h." als Paar; ein "d." allein bleibt ein Satzende."""
+    zeilen = was_ist_neu(_entwurf("Plan A. Plan d. Ende X."), _entwurf("Plan A. Plan d. Ende Y."))
+
+    assert zeilen == ["– gestrichen: Ende X.", "+ neu: Ende Y."]

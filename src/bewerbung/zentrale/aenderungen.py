@@ -25,7 +25,19 @@ from bewerbung.zentrale.entwuerfe import Entwurf
 HOECHSTENS = 12
 KEIN_UNTERSCHIED = "Kein Unterschied zum Text der Vorfassung."
 # Ein Satz endet an . ! ? mit folgendem Leerraum: der Punkt in "4.2" trennt nicht.
-_SATZENDE = re.compile(r"(?<=[.!?])\s+")
+_SATZENDE = re.compile(r"[.!?]\s+")
+# Ein Punkt nach einer ein- oder zweistelligen Zahl ("1. Januar", "am 24.
+# Dezember") oder nach einer gaengigen Abkuerzung ("bzw.", "Dr.", "z. B.") ist
+# kein Satzende (Final-Review, Ledger T3). Gilt fuer den Text bis einschliesslich
+# des Punkts; eine laengere Zahl ("seit 2019.") beendet den Satz weiterhin.
+_KEIN_SATZENDE = re.compile(
+    r"(?<![\w.])(?:\d{1,2}|z\.\s?b|u\.\s?a|d\.\s?h|bzw|ca|dr|nr|etc|usw|ggf)\.$",
+    re.IGNORECASE,
+)
+# Der erste Teil von "z. B.", "u. a." und "d. h.": kein Satzende, wenn der
+# zweite Teil folgt (ein "d." allein bleibt eins).
+_ERSTER_TEIL = re.compile(r"(?<![\w.])([zud])\.$", re.IGNORECASE)
+_ZWEITER_TEIL = {"z": "b.", "u": "a.", "d": "h."}
 # klartext trennt Bloecke (Absaetze, Zitatbloecke) durch eine Leerzeile; ein
 # Block ohne Satzzeichen am Ende, etwa ein Zitat, geht nicht im naechsten auf.
 _ABSATZ = re.compile(r"\n\s*\n")
@@ -35,11 +47,37 @@ def _einzeilig(wert: str) -> str:
     return " ".join(wert.split())
 
 
+def _kein_satzende(vorher: str, nachher: str) -> bool:
+    """Ob der Punkt am Ende von `vorher` (gefolgt von Leerraum und `nachher`)
+    nur eine Ordinalzahl oder Abkuerzung beendet."""
+    if _KEIN_SATZENDE.search(vorher):
+        return True
+    erster = _ERSTER_TEIL.search(vorher)
+    return erster is not None and nachher[:2].lower() == _ZWEITER_TEIL[erster.group(1).lower()]
+
+
+def _absatz_saetze(absatz: str) -> list[str]:
+    teile: list[str] = []
+    anfang = 0
+    for treffer in _SATZENDE.finditer(absatz):
+        ende = treffer.start() + 1  # einschliesslich des Satzzeichens
+        # Die laengste Ausnahme ("z. B.") hat 5 Zeichen; 8 Zeichen davor reichen
+        # samt dem Zeichen vor ihr und halten die Trennung linear.
+        if absatz[treffer.start()] == "." and _kein_satzende(
+            absatz[max(0, ende - 8) : ende], absatz[treffer.end() : treffer.end() + 2]
+        ):
+            continue
+        teile.append(absatz[anfang:ende])
+        anfang = treffer.end()
+    teile.append(absatz[anfang:])
+    return teile
+
+
 def _saetze(text: str) -> list[str]:
     """Die Saetze des gedruckten Textes, je einzeilig und mit einfachem Leerraum."""
     saetze: list[str] = []
     for absatz in _ABSATZ.split(anschreiben.klartext(text)):
-        for satz in _SATZENDE.split(absatz):
+        for satz in _absatz_saetze(absatz):
             satz = _einzeilig(satz)
             if satz:
                 saetze.append(satz)
