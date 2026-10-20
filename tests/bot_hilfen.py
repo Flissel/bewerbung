@@ -364,8 +364,10 @@ class FakeIMAP:
     `uid_hinten` stellt die UID hinter das Literal, wie manche Server antworten.
     `fehler_bei` wirft beim genannten Befehl (login, select, search, fetch,
     logout); `abruf_fehler` gilt nur fuer den ganzen Abruf (BODY.PEEK[]) einer
-    UID: eine Ausnahme wird geworfen, ein Text ("NO", "BAD") ist der Typ der
-    Antwort. `dauer` stellt `uhr` je Befehl vor. Befehle ohne Gegenstueck hier
+    UID: eine Ausnahme wird geworfen, ein Text ist die Antwort ohne Tag — Typ
+    und Rest ("NO [UNAVAILABLE] Temporary System Error"), wie imaplib sie fuer
+    NO liefert (BAD wirft imaplib als IMAP4.error). `dauer` stellt `uhr` je
+    Befehl vor. Befehle ohne Gegenstueck hier
     (store, expunge, copy, search/fetch ohne UID, ...) gibt es nicht — ein
     Leser, der sie aufriefe, scheiterte mit AttributeError."""
 
@@ -419,7 +421,8 @@ class FakeIMAP:
             fehler = self._abruf_fehler[menge]
             if isinstance(fehler, BaseException):
                 raise fehler
-            return fehler, [b"[UNAVAILABLE] voruebergehend nicht abrufbar"]
+            typ, _leer, rest = fehler.partition(" ")
+            return typ, [(rest or "nicht abrufbar").encode()]
         antwort: list[object] = []
         for uid in menge.split(","):
             if uid not in self.uids:

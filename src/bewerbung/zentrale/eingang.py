@@ -57,12 +57,17 @@ der Verbindung beendet den Abruf; eine einzelne Nachricht, die sich nicht
 speichern laesst, haelt die uebrigen nicht auf (ihre Zeile und Dateien werden
 zurueckgerollt, der Code nennt den ersten Fehler, die gespeicherten zaehlen
 trotzdem). Fehlversuche je Kennung zaehlt der Aufrufer (EingangAufruf, nur im
-Speicher); nach MAX_FEHLVERSUCHE wird die Nachricht uebersprungen. Auch der
-ganze Abruf einer Nachricht zaehlt (Final-Review M8): ein NO oder BAD
-darauf haelt die aelteren nicht auf; ein Zeitlimit oder Abbruch dabei
-beendet den Abruf (die Verbindung ist in unbekanntem Zustand), ist aber
-ebenfalls ein Fehlversuch dieser Nachricht. Ist die Frist schon vor dem
-Befehl um, zaehlt nichts.
+Speicher); nach MAX_FEHLVERSUCHE wird die Nachricht uebersprungen. Beim
+ganzen Abruf einer Nachricht zaehlt nur, was an ihr liegen kann (K2):
+  - ein NO oder BAD darauf ist ein Fehlversuch und haelt die aelteren nicht
+    auf — ausser die Antwort traegt einen Antwortcode fuer eine
+    voruebergehende Lage (RFC 5530: [UNAVAILABLE], [SERVERBUG], [INUSE],
+    [LIMIT]) und in diesem Abruf ist noch kein anderer Vollabruf gelungen:
+    dann ist der Server gestoert, der Abruf endet ohne Fehlversuch;
+  - ein Zeitlimit, Abbruch oder OSError dabei ist ein Verbindungsproblem:
+    der Abruf endet (die Verbindung ist in unbekanntem Zustand), ohne
+    Fehlversuch;
+  - ist die Frist schon vor dem Befehl um, zaehlt ebenfalls nichts.
 
 Frist: ein Abruf endet nach IMAP_TIMEOUT_S. Vor jedem IMAP-Befehl prueft der
 Leser die Frist und setzt die Restzeit (mindestens 0,5 s) als Zeitlimit des
@@ -134,6 +139,10 @@ _GMAIL = "mx.google.com"
 _KOPF_TEILE = "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID DATE FROM SUBJECT)])"
 _GANZ = "(BODY.PEEK[])"
 _UID = re.compile(rb"\bUID (\d+)")
+# Antwortcodes fuer eine voruebergehende Lage des Servers (RFC 5530), etwa
+# Gmails "NO [UNAVAILABLE] Temporary System Error". Codes sind Atome: ohne
+# Ruecksicht auf Gross- und Kleinschreibung.
+_VORUEBERGEHEND = re.compile(r"\[(?:UNAVAILABLE|SERVERBUG|INUSE|LIMIT)\]", re.I)
 # Muster von werkstatt._SICHERE_KOMPONENTE, hoechstens 80 Zeichen; mit dem
 # Praefix "<sha256[:16]>_" passt der Dateiname auch zu jenem Muster.
 _SICHERE_KOMPONENTE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -149,7 +158,12 @@ _uhr = time.monotonic
 
 class PostfachFehler(Exception):
     """Der Server beantwortete einen Befehl nicht mit OK (kein Text: die Antwort
-    kann die Anmeldung spiegeln)."""
+    kann die Anmeldung spiegeln). `voruebergehend`, wenn die Antwort mit einem
+    Antwortcode fuer eine voruebergehende Lage beginnt (_VORUEBERGEHEND)."""
+
+    def __init__(self, *, voruebergehend: bool = False) -> None:
+        super().__init__()
+        self.voruebergehend = voruebergehend
 
 
 # Fester Code einer abgelehnten Anmeldung (Final-Review M6): imaplib meldet sie
@@ -574,8 +588,24 @@ def _verbinden() -> imaplib.IMAP4_SSL:
 def _ok(antwort: tuple[str, list[object]]) -> list[object]:
     typ, daten = antwort
     if typ != "OK":
-        raise PostfachFehler
+        # Der Antwortcode steht am Anfang des Antworttexts (RFC 3501 resp-text);
+        # imaplib liefert ihn bei NO als erstes Element.
+        erstes = daten[0] if daten else None
+        text = erstes.decode("ascii", "replace") if isinstance(erstes, bytes) else ""
+        raise PostfachFehler(voruebergehend=_VORUEBERGEHEND.match(text.lstrip()) is not None)
     return daten
+
+
+def _voruebergehend(fehler: Exception) -> bool:
+    """Ob ein abgelehnter Befehl an einer voruebergehenden Lage des Servers
+    liegt: NO mit einem Antwortcode aus _VORUEBERGEHEND (PostfachFehler) oder
+    ein BAD, das ihn traegt (imaplib wirft BAD als IMAP4.error mit der Antwort
+    im Text; der Text wird nur durchsucht, nie gemeldet)."""
+    if isinstance(fehler, PostfachFehler):
+        return fehler.voruebergehend
+    if isinstance(fehler, imaplib.IMAP4.error) and not isinstance(fehler, imaplib.IMAP4.abort):
+        return _VORUEBERGEHEND.search(str(fehler)) is not None
+    return False
 
 
 def _zeitlimit(imap: imaplib.IMAP4_SSL, sekunden: float) -> None:
@@ -764,6 +794,7 @@ def postfach_lesen(
             else:
                 gesehen.add(kennung)
                 offen.append((uid, kennung))
+        gelungen = 0  # Vollabrufe dieses Abrufs, die eine Nachricht lieferten
         for uid, kennung in offen:
             # Ist die Frist schon vor dem Befehl um, endet der Abruf hier
             # (TimeoutError, kein Fehlversuch: die Nachricht kann nichts dafuer).
@@ -771,17 +802,26 @@ def postfach_lesen(
             try:
                 roh = _abrufen(imap, uid)
             except (imaplib.IMAP4.abort, OSError) as fehler:
-                # Zeitlimit des Sockets (es ist die Restzeit des Abrufs) oder
-                # Abbruch: die Verbindung ist in unbekanntem Zustand, der Abruf
-                # endet. Die Nachricht zaehlt als Fehlversuch — sonst blockierte
-                # eine grosse oder langsame Mail alle aelteren (Final-Review M8).
-                fehlgeschlagen(kennung, fehler)
+                # Zeitlimit des Sockets (es ist die Restzeit des Abrufs), Abbruch
+                # oder ein anderer Fehler der Verbindung: sie ist in unbekanntem
+                # Zustand, der Abruf endet. Kein Fehlversuch — eine langsame oder
+                # gestoerte Leitung liesse sonst alle offenen Antworten bis zum
+                # Neustart ueberspringen (K2, ersetzt Final-Review M8).
+                erster_fehler = erster_fehler or _code(fehler)
                 break
             except Exception as fehler:  # noqa: BLE001 - NO/BAD: die Verbindung steht
-                fehlgeschlagen(kennung, fehler)
-                continue
+                if gelungen or not _voruebergehend(fehler):
+                    # Der Server liefert, nur diese Nachricht nicht: Fehlversuch,
+                    # die aelteren kommen trotzdem dran.
+                    fehlgeschlagen(kennung, fehler)
+                    continue
+                # Voruebergehend gestoert und noch nichts gelungen: es liegt am
+                # Server, nicht an der Nachricht. Der Abruf endet ohne Fehlversuch.
+                erster_fehler = erster_fehler or _code(fehler)
+                break
             if roh is None:
                 continue
+            gelungen += 1
             try:
                 zaehler[_einlesen(repository, roh, adresse, Path(eingang_root), jetzt)] += 1
             except Exception as fehler:  # noqa: BLE001 - die uebrigen Nachrichten gehen vor
