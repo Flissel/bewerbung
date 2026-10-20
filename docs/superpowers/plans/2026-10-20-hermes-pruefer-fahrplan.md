@@ -27,7 +27,7 @@ Die Reihenfolge ist V → H0 → H1 → H2 → H3, dann H4 → H5 → H6. H1 hä
    Selbstlernen und Gedächtnis sind aus.
 5. **Aufgabe:** eine echte Stelle aus `scraper-daten/kandidaten` bewerten und ein Anschreiben samt `brief.json` schreiben. Danach `pruefe_anschreiben.py` (mit `brief.json`) laufen lassen.
 6. **Messen:**
-   - Dauer und Tokenverbrauch; Kosten im Extra-Usage-Verlauf.
+   - Dauer und Verbrauch im Tagesbudget der Shim-Instanz.
    - Läuft alles über das Abo (keine Extra Usage im Konto sichtbar)?
    - Hält Hermes die Faktenregeln ein (MUSS 0, verboten 0)?
 7. **Ergebnis:**
