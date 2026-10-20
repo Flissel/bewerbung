@@ -54,9 +54,15 @@ BASIS = "https://zentrale.example.test:8444"
 
 def _zustellen(repository, envelopes, benachrichtiger, *, basis_url: str, artifact_root: Path) -> int:
     """Anzahl versendeter Mails ueber zustellen_mit_bilanz ohne GO-Tor (Tests
-    ohne Pruefadresse); `zustellung.zustellen` gibt es nicht mehr (M5)."""
+    ohne Pruefadresse, bewusst `zurueckhalten=None`); `zustellung.zustellen`
+    gibt es nicht mehr (M5)."""
     return zustellen_mit_bilanz(
-        repository, envelopes, benachrichtiger, basis_url=basis_url, artifact_root=artifact_root
+        repository,
+        envelopes,
+        benachrichtiger,
+        basis_url=basis_url,
+        artifact_root=artifact_root,
+        zurueckhalten=None,
     ).zugestellt
 
 
@@ -409,6 +415,7 @@ def test_bilanz_zaehlt_jeden_ausgang_eines_aufrufs(tmp_path: Path, monkeypatch) 
         benachrichtiger,
         basis_url=BASIS,
         artifact_root=tmp_path / "applications",
+        zurueckhalten=None,
     )
 
     assert bilanz == Zustellbilanz(zugestellt=1, fehlgeschlagen=1, unterlage_fehlt=1)
@@ -444,6 +451,7 @@ def test_bilanz_uebergeht_einen_unbekannten_ausgang(tmp_path: Path, monkeypatch)
         benachrichtiger,
         basis_url=BASIS,
         artifact_root=tmp_path / "applications",
+        zurueckhalten=None,
     )
 
     assert ausgaenge == ["benachrichtigung.kuenftig", ZUGESTELLT]
@@ -1089,3 +1097,20 @@ def test_jeder_oeffentliche_zustellweg_kennt_das_go_tor() -> None:
     assert wege == ["zustellen_mit_bilanz"]
     assert "zurueckhalten" in inspect.signature(zustellung.zustellen_mit_bilanz).parameters
     assert not hasattr(zustellung, "zustellen")
+
+
+def test_zurueckhalten_ist_pflicht_ohne_standardwert() -> None:
+    """Vor Task 7, K3: Mit `zurueckhalten=None` als Standardwert umginge ein
+    kuenftiger Aufrufer, der den Parameter vergisst, das GO-Tor still. Er ist
+    ein Pflicht-Schluesselwortargument; `None` steht nur ausdruecklich dort, wo
+    bewusst ohne Durchsicht zugestellt wird."""
+    import inspect
+
+    with pytest.raises(TypeError, match="zurueckhalten"):
+        zustellen_mit_bilanz(  # type: ignore[call-arg]
+            None, (), None, basis_url=BASIS, artifact_root=Path("unbenutzt")
+        )
+
+    parameter = inspect.signature(zustellen_mit_bilanz).parameters["zurueckhalten"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty

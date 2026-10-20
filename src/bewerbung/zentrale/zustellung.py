@@ -26,7 +26,8 @@ Fehlertexten heraus:
     Rumpf.
 
 Einziger oeffentlicher Zustellweg ist `zustellen_mit_bilanz` (mit dem GO-Tor
-`zurueckhalten`); einen Weg ohne dieses Tor gibt es nicht (Final-Review M5).
+`zurueckhalten`); einen Weg ohne dieses Tor gibt es nicht (Final-Review M5),
+und `zurueckhalten` muss jeder Aufrufer ausdruecklich uebergeben (K3).
 
 Ausgang je Paket (Bewerbung + Stufe), jedes Paket fuer sich — eine kaputte
 Bewerbung haelt die anderen nicht auf, auch kein gescheitertes Ereignis
@@ -472,7 +473,7 @@ def zustellen_mit_bilanz(
     *,
     basis_url: str,
     artifact_root: Path,
-    zurueckhalten: Zurueckhalten | None = None,
+    zurueckhalten: Zurueckhalten | None,
 ) -> Zustellbilanz:
     """Stellt je Bewerbung und Stufe eine Mail zu und zaehlt den Ausgang je
     Paket. Jedes Paket fuer sich: Weder eine kaputte Unterlage noch ein nicht
@@ -482,7 +483,9 @@ def zustellen_mit_bilanz(
     Ist `zurueckhalten(application_id, Fassung)` fuer ein Paket der Stufe
     documents wahr, geht keine Mail raus; stattdessen steht ZURUECKGEHALTEN im
     Protokoll. Die Tokens verfallen ungesehen, nach dem GO stellt die
-    Nachzustellung neue aus (nachzustellende_freigaben)."""
+    Nachzustellung neue aus (nachzustellende_freigaben). `zurueckhalten` hat
+    keinen Standardwert (K3): wer es vergisst, scheitert mit TypeError, statt
+    das GO-Tor still zu umgehen; `None` heisst ausdruecklich ohne Durchsicht."""
     basis = basis_url_pruefen(basis_url)
     anzahl = {ZUGESTELLT: 0, FEHLGESCHLAGEN: 0, UNTERLAGE_FEHLT: 0, ZURUECKGEHALTEN: 0}
     for paket in pakete(envelopes):
