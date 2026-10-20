@@ -26,6 +26,7 @@ from bot_hilfen import (
     werkstatt_runtime,
 )
 from bewerbung.control.approvals import ensure_current_approval
+from bewerbung.zentrale import durchsicht
 from bewerbung.zentrale.benachrichtigung import BETREFF_MAXLAENGE, Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -935,6 +936,30 @@ def test_fehler_beim_zurueckhalten_haelt_zurueck_und_nennt_nur_den_typ(
     assert "geheimer Text" not in caplog.text + protokoll
 
 
+def _halten_bis_zum_go(repository: ZentraleRepository):
+    """Das Tor aus betrieb.tick_und_zustellen bei eingerichteter Pruefadresse."""
+
+    def zurueckhalten(bewerbung: str, fassung: int) -> bool:
+        return not durchsicht.go_liegt_vor(repository, bewerbung, fassung)
+
+    return zurueckhalten
+
+
+def _zurueckhalten_ohne_go(tmp_path: Path, monkeypatch):
+    """Die Freigabe-Mail von Fassung 1 ist zurueckgehalten, ein GO fehlt noch."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=_halten_bis_zum_go(repository),
+    )
+    assert bilanz.zurueckgehalten == 1
+    return smtp, repository, application_id, ergebnis, benachrichtiger
+
+
 def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_nachgestellt(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -943,6 +968,7 @@ def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_n
     GO sofort; die beim Zurueckhalten lebenden Tokens werden widerrufen."""
     smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
     wurzel = tmp_path / "applications"
+    tor = _halten_bis_zum_go(repository)
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
     assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     erneut = nachzustellende_freigaben(
@@ -951,35 +977,21 @@ def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_n
     assert zustellen(repository, erneut, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     smtp.fehler_beim_login = None
     letzter = _letzter_fehlschlag(repository, application_id)
-
-    def nie(_bewerbung: str, _fassung: int) -> bool:
-        return True  # kein GO
-
-    gehalten = nachzustellende_freigaben(
-        repository, jetzt=letzter + timedelta(minutes=30), zurueckhalten=nie
-    )
+    gehalten = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=30))
     assert len(gehalten) == 3
     bilanz = zustellen_mit_bilanz(
-        repository, gehalten, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=nie
+        repository, gehalten, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=tor
     )
     assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
     assert gesendete_nachrichten(smtp) == []
 
     # Ohne GO nie faellig, auch nicht nach Wochen.
-    assert (
-        nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=30), zurueckhalten=nie)
-        == ()
-    )
-    gefragt: list[tuple[str, int]] = []
-
-    def go(bewerbung: str, fassung: int) -> bool:
-        gefragt.append((bewerbung, fassung))
-        return False
+    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=30)) == ()
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
 
     # Mit GO sofort, obwohl die Wartezeit nach dem zweiten Fehlschlag nicht um ist.
-    neu = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=1), zurueckhalten=go)
+    neu = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=1))
 
-    assert gefragt == [(application_id, 1)]
     assert {e.decision for e in neu} == {"approve", "revise", "reject"}
     assert all(e.token for e in neu)
     for alt in gehalten:
@@ -993,53 +1005,58 @@ def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_n
     }
     assert gruende == {"neu_zugestellt"}
     assert zustellen_mit_bilanz(
-        repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=go
+        repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=tor
     ) == Zustellbilanz(zugestellt=1, fehlgeschlagen=0, unterlage_fehlt=0)
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     frisch = next(e for e in neu if e.decision == "approve")
     text = gesendet.get_body(preferencelist=("plain",)).get_content()
     assert _links(text)["Freigeben"] == f"{BASIS}/freigabe/{frisch.approval_id}?t={frisch.token}"
     assert approval_token_matches(repository, frisch.approval_id, frisch.token)
-    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=1), zurueckhalten=go) == ()
+    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=1)) == ()
 
 
-def test_ohne_pruefadresse_wird_eine_zurueckgehaltene_fassung_sofort_nachgestellt(
+def test_ohne_go_stellt_die_nachzustellung_auch_ohne_tor_nichts_nach(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Wird die Durchsicht abgeschaltet (kein `zurueckhalten`), bleibt keine
-    Fassung haengen: wie heute geht die Freigabe-Mail mit neuen Tokens raus."""
-    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
-    wurzel = tmp_path / "applications"
-    zustellen_mit_bilanz(
-        repository,
-        ergebnis.approvals,
-        benachrichtiger,
-        basis_url=BASIS,
-        artifact_root=wurzel,
-        zurueckhalten=lambda _bewerbung, _fassung: True,
+    """Ruling (Fix-Runde 1): Nur das GO gibt eine zurueckgehaltene Fassung frei,
+    nie ein fehlendes Tor (Durchsicht abgeschaltet). Danach gibt das GO sie frei,
+    und die Mail geht auch ohne Tor raus."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _zurueckhalten_ohne_go(
+        tmp_path, monkeypatch
     )
+    wurzel = tmp_path / "applications"
 
+    spaeter = datetime.now(timezone.utc) + timedelta(days=30)
+    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
+
+    assert gesendete_nachrichten(smtp) == []
+    for alt in ergebnis.approvals:
+        assert approval_token_matches(repository, alt.approval_id, alt.token)
+    assert _ereignisse(repository, application_id) == [ZURUECKGEHALTEN]
+
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
     neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc))
-
     assert {e.decision for e in neu} == {"approve", "revise", "reject"}
     assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
 
 
-def test_fehler_beim_go_pruefen_stellt_nichts_nach(tmp_path: Path, monkeypatch) -> None:
-    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
-    zustellen_mit_bilanz(
-        repository,
-        ergebnis.approvals,
-        benachrichtiger,
-        basis_url=BASIS,
-        artifact_root=tmp_path / "applications",
-        zurueckhalten=lambda _bewerbung, _fassung: True,
+def test_fehler_beim_go_pruefen_stellt_nichts_nach(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    smtp, repository, application_id, ergebnis, benachrichtiger = _zurueckhalten_ohne_go(
+        tmp_path, monkeypatch
     )
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
 
-    def kaputt(_bewerbung: str, _fassung: int) -> bool:
-        raise sqlite3.OperationalError("database is locked")
+    def kaputt(*_werte: object) -> bool:
+        raise sqlite3.OperationalError("database is locked: geheimer Text")
+
+    monkeypatch.setattr(durchsicht, "go_liegt_vor", kaputt)
 
     spaeter = datetime.now(timezone.utc) + timedelta(days=1)
-    assert nachzustellende_freigaben(repository, jetzt=spaeter, zurueckhalten=kaputt) == ()
+    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
     for alt in ergebnis.approvals:
         assert approval_token_matches(repository, alt.approval_id, alt.token)
+    assert "OperationalError" in caplog.text
+    assert "geheimer Text" not in caplog.text

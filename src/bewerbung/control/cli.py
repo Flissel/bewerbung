@@ -36,6 +36,10 @@ _BENACHRICHTIGUNG_VARIABLEN = (
     "BEWERBUNG_BASIS_URL",
     "BENACHRICHTIGUNG_SMTP_USER",
     "BENACHRICHTIGUNG_SMTP_PASSWORT",
+    # Optional, leer = aus. Wie bei zentrale-tick: mit Pruefadresse geht die
+    # Durchsicht raus und die Freigabe-Mail wartet auf das GO (M4 Teil 1, Task 5).
+    # Fehlte sie hier, mailte dieser Tick an der Durchsicht vorbei.
+    "BENACHRICHTIGUNG_DURCHSICHT_AN",
 )
 _PATH_ENVIRONMENT = {
     "database": "BEWERBUNG_DATABASE",

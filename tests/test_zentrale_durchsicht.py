@@ -1459,6 +1459,30 @@ def test_auch_die_nachgestellte_freigabe_wartet_auf_das_go(tmp_path: Path, monke
     assert approval_token_matches(aufbau.repository, *_link_aus(mail))
 
 
+def test_abgeschaltete_durchsicht_gibt_die_zurueckgehaltene_mail_nicht_frei(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ruling (Fix-Runde 1): Wird die Pruefadresse abgeschaltet, bleibt eine
+    zurueckgehaltene Freigabe-Mail zurueckgehalten; nur das GO gibt sie frei."""
+    aufbau = _aufbauen(tmp_path, monkeypatch)
+    _ticken(aufbau)
+    ohne = _ohne_durchsicht(aufbau)
+    lebend = _lebende_freigaben(aufbau)
+
+    spaeter = _ticken(aufbau, datetime.now(timezone.utc) + timedelta(days=3), benachrichtiger=ohne)
+
+    assert (spaeter.nachgestellt, spaeter.zugestellt, spaeter.zurueckgehalten) == (0, 0, 0)
+    assert not _mails_an(aufbau.smtp, EIGENE)
+    assert _lebende_freigaben(aufbau) == lebend
+
+    assert durchsicht.go_erfassen(aufbau.repository, aufbau.application_id, 1, quelle="operator")
+    nach_go = _ticken(aufbau, benachrichtiger=ohne)
+
+    assert nach_go.nachgestellt == 1
+    (mail,) = _mails_an(aufbau.smtp, EIGENE, fassung=1)
+    assert approval_token_matches(aufbau.repository, *_link_aus(mail))
+
+
 # --- Betreiberbefehl durchsicht-go -------------------------------------------------------
 
 

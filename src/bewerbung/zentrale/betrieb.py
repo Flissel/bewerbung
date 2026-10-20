@@ -256,9 +256,9 @@ async def tick_und_zustellen(
         zurueckhalten=zurueckhalten,
     )
     zeitpunkt = jetzt or datetime.now(timezone.utc)
-    nachzustellen = zustellung.nachzustellende_freigaben(
-        repository, jetzt=zeitpunkt, zurueckhalten=zurueckhalten
-    )
+    # Eine zurueckgehaltene Fassung stellt die Nachzustellung nur nach ihrem GO
+    # neu aus, auch wenn die Durchsicht inzwischen aus ist.
+    nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
     nachgeholt = zustellung.zustellen_mit_bilanz(
         repository,
         nachzustellen,

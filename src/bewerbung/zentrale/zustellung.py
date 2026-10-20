@@ -50,8 +50,9 @@ offen ist, nie nach `unterlage_fehlt` fuer diese Fassung, und erst:
   - fuer Freigaben ohne jedes Zustellereignis (Absturz) `nach` nach ihrer
     Ausstellung — ein paralleler Tick koennte sie gerade noch zustellen;
   - war das letzte Zustellereignis dieser Stufe und Fassung `zurueckgehalten`:
-    sofort (ohne Wartezeit), sobald `zurueckhalten` sie freigibt (GO liegt
-    vor, oder die Durchsicht ist aus), sonst nie.
+    sofort (ohne Wartezeit), sobald fuer genau diese Fassung `durchsicht.go`
+    vorliegt, sonst nie — auch nicht, wenn die Durchsicht inzwischen aus ist
+    (dann gibt `bewerbung durchsicht-go` sie frei).
 """
 
 from __future__ import annotations
@@ -596,17 +597,34 @@ def _zuletzt_zurueckgehalten(
     return letztes == ZURUECKGEHALTEN
 
 
+def _go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_version: int) -> bool:
+    """durchsicht.go_liegt_vor; laesst es sich nicht pruefen, gilt: kein GO
+    (geloggt wird nur der Typname)."""
+    # durchsicht importiert dieses Modul; darum erst beim Aufruf.
+    from bewerbung.zentrale import durchsicht
+
+    try:
+        return durchsicht.go_liegt_vor(repository, application_id, artifact_version)
+    except Exception as fehler:  # noqa: BLE001 - fail closed, nur der Typname
+        art = type(fehler).__name__
+    _LOG.warning(
+        "GO fuer %s (Fassung %s) nicht pruefbar (%s); nicht nachgestellt",
+        application_id,
+        artifact_version,
+        art,
+    )
+    return False
+
+
 def nachzustellende_freigaben(
     repository: ZentraleRepository,
     *,
     jetzt: datetime,
     nach: timedelta = NACHZUSTELLEN_NACH,
-    zurueckhalten: Zurueckhalten | None = None,
 ) -> tuple[ApprovalEnvelope, ...]:
     """Neue Freigaben fuer jede Bewerbung, deren Freigabe-Mail nachzustellen
-    ist (Modultext). Eine zurueckgehaltene Unterlagen-Fassung ist faellig,
-    sobald `zurueckhalten` sie nicht mehr haelt — sofort, ohne Wartezeit; ohne
-    `zurueckhalten` (Durchsicht aus) gleich."""
+    ist (Modultext). Eine zurueckgehaltene Unterlagen-Fassung ist nur faellig,
+    wenn fuer sie `durchsicht.go` vorliegt — dann sofort, ohne Wartezeit."""
     if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
         raise ValueError("jetzt braucht eine Zeitzone")
     kandidaten = repository.connection.execute(
@@ -615,15 +633,7 @@ def nachzustellende_freigaben(
     ).fetchall()
     neu: list[ApprovalEnvelope] = []
     for zeile in kandidaten:
-        neu.extend(
-            _neu_ausstellen(
-                repository,
-                zeile["application_id"],
-                jetzt=jetzt,
-                nach=nach,
-                zurueckhalten=zurueckhalten,
-            )
-        )
+        neu.extend(_neu_ausstellen(repository, zeile["application_id"], jetzt=jetzt, nach=nach))
     return tuple(neu)
 
 
@@ -633,7 +643,6 @@ def _neu_ausstellen(
     *,
     jetzt: datetime,
     nach: timedelta,
-    zurueckhalten: Zurueckhalten | None = None,
 ) -> list[ApprovalEnvelope]:
     verbindung = repository.connection
     if verbindung.in_transaction:
@@ -641,7 +650,7 @@ def _neu_ausstellen(
     try:
         verbindung.execute("BEGIN IMMEDIATE")
         umschlaege = _neu_ausstellen_in_transaktion(
-            repository, application_id, jetzt=jetzt, nach=nach, zurueckhalten=zurueckhalten
+            repository, application_id, jetzt=jetzt, nach=nach
         )
         verbindung.commit()
         return umschlaege
@@ -656,7 +665,6 @@ def _neu_ausstellen_in_transaktion(
     *,
     jetzt: datetime,
     nach: timedelta,
-    zurueckhalten: Zurueckhalten | None = None,
 ) -> list[ApprovalEnvelope]:
     verbindung = repository.connection
     bewerbung = verbindung.execute(
@@ -731,9 +739,10 @@ def _neu_ausstellen_in_transaktion(
     ):
         return []
     if _zuletzt_zurueckgehalten(ereignisse, stage, version):
-        # Wartet auf das GO: dann ohne Wartezeit, sonst nie. Die zurueckgehaltenen
-        # Freigaben stehen im Ereignis (versucht), (d) haelt sie also nicht auf.
-        if _halten(zurueckhalten, stage, application_id, version):
+        # Wartet auf das GO: dann ohne Wartezeit, sonst nie. Nur das GO gibt sie
+        # frei, nie eine abgeschaltete Durchsicht. Die zurueckgehaltenen Freigaben
+        # stehen im Ereignis (versucht), (d) haelt sie also nicht auf.
+        if not _go_liegt_vor(repository, application_id, version):
             return []
     elif not _wartezeit_um(ereignisse, stage, jetzt=jetzt, nach=nach):
         return []

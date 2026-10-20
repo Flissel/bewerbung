@@ -26,9 +26,10 @@ from bot_hilfen import (
 from bewerbung.control.cli import main
 from bewerbung.control.openfang import CommandResult
 from bewerbung.control.runtime import ControlRuntime, TickResult
-from bewerbung.zentrale import betrieb
+from bewerbung.zentrale import betrieb, durchsicht
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.zustellung import ZURUECKGEHALTEN
 
 BOT_UMGEBUNG = {
     "BEWERBUNG_BASIS_URL": "https://zentrale.example.test:8444",
@@ -313,6 +314,9 @@ def test_tick_ohne_benachrichtiger_claimt_nichts(
         ("BENACHRICHTIGUNG_SMTP_PASSWORT", "   "),
         ("BEWERBUNG_BASIS_URL", "http://zentrale.example.test"),
         ("BENACHRICHTIGUNG_SMTP_USER", "kein-adresse"),
+        # Die Pruefadresse wird gelesen (M4 Teil 1, Task 5) und wie bei
+        # zentrale-tick geprueft: zwei Adressen sind ungueltig.
+        ("BENACHRICHTIGUNG_DURCHSICHT_AN", "pruefer@example.org, fremd@example.org"),
     ],
 )
 def test_tick_mit_unvollstaendiger_umgebung_nennt_nur_den_variablennamen(
@@ -405,6 +409,61 @@ def test_tick_stellt_freigaben_zu_statt_tokens_zu_verwerfen(
         assert token not in ausgabe
     assert "freigabe/" not in ausgabe
     assert "app-passwort-geheim" not in ausgabe
+
+
+def test_tick_mit_pruefadresse_haelt_die_freigabe_mail_bis_zum_go_zurueck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fix-Runde 1 (Task 5): `bewerbung-control tick` liest die Pruefadresse wie
+    zentrale-tick. Ohne GO geht nur die Durchsicht raus; die Freigabe-Mail an
+    den Nutzer wartet (`benachrichtigung.zurueckgehalten`)."""
+    smtp = smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    repository = ZentraleRepository.open(database)
+    application_id = neue_bewerbung(repository)
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    repository.connection.close()
+    monkeypatch.setattr(
+        betrieb, "werkstatt", lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil)
+    )
+    # Kein LibreOffice: der Lebenslauf fuer die Durchsicht kommt aus der Attrappe.
+    monkeypatch.setattr(durchsicht, "lebenslauf_rendern", lambda _vorlage: b"%PDF-1.4 Lebenslauf")
+    umgebung = {**BOT_UMGEBUNG, "BENACHRICHTIGUNG_DURCHSICHT_AN": "pruefer@example.org"}
+
+    exit_code = main(_tick_args(database, artifacts, profile), environ=umgebung)
+
+    erfasst = capsys.readouterr()
+    assert exit_code == 0
+    assert json.loads(erfasst.out) == {
+        **LEERLAUF,
+        "code": "awaiting_documents_approval",
+        "processed": 1,
+        "durchsicht": 1,
+        "zurueckgehalten": 1,
+    }
+    assert [an for _n, _v, an in gesendete_nachrichten(smtp)] == [["pruefer@example.org"]]
+    assert "@" not in erfasst.out + erfasst.err
+    repository = ZentraleRepository.open(database)
+    try:
+        (gehalten,) = [
+            e.payload
+            for e in repository.list_events(application_id)
+            if e.event_type == ZURUECKGEHALTEN
+        ]
+        assert not durchsicht.go_liegt_vor(repository, application_id, 1)
+    finally:
+        repository.connection.close()
+    assert (gehalten["stage"], gehalten["artifact_version"]) == ("documents", 1)
 
 
 @pytest.mark.parametrize("quelle", ["prozess", "getrennt"])
