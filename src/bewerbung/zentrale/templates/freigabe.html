@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Freigabe – Bewerbungszentrale</title>
+    {# Root-relativ, nie url_for: hinter tailscale serve (https) sieht die App
+       http und erzeugte eine absolute http://-Adresse (gemischter Inhalt). #}
+    <link rel="stylesheet" href="/static/app.css">
+  </head>
+  <body>
+    <main class="workspace">
+      <section class="detail-panel" aria-labelledby="freigabe-titel">
+        {% if fehler %}
+          <p class="eyebrow">Freigabe</p>
+          <h1 id="freigabe-titel">Nicht möglich</h1>
+          <p>{{ fehler }}</p>
+        {% elif erledigt %}
+          <p class="eyebrow">{{ stufe }} · Fassung {{ fassung }}</p>
+          <h1 id="freigabe-titel">Entscheidung eingereiht</h1>
+          <p><strong>{{ entscheidung }}</strong> für {{ firma }} – {{ rolle }} ist eingereiht. Dieser Link ist damit verbraucht.</p>
+        {% else %}
+          <p class="eyebrow">{{ stufe }} · Fassung {{ fassung }}</p>
+          <h1 id="freigabe-titel">{{ firma }}</h1>
+          <p class="role">{{ rolle }}</p>
+          <p>Entscheidung: <strong>{{ entscheidung }}</strong></p>
+          {% if mit_pdf %}
+            <p><a href="/freigabe/{{ approval_id | urlencode }}/anschreiben.pdf?t={{ token | urlencode }}">Anschreiben (PDF) ansehen</a></p>
+          {% endif %}
+          <form method="post" action="/freigabe/{{ approval_id | urlencode }}">
+            <input type="hidden" name="token" value="{{ token }}">
+            <button type="submit" class="action-button primary">{{ entscheidung }} bestätigen</button>
+          </form>
+          <p class="header-note">Erst dieser Knopf verbraucht den Link. Das Öffnen allein ändert nichts.</p>
+        {% endif %}
+      </section>
+    </main>
+  </body>
+</html>

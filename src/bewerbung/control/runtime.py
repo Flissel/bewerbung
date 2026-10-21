@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Callable, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
 from bewerbung.control.approvals import ApprovalEnvelope
 from bewerbung.control.contracts import (
@@ -24,7 +24,6 @@ from bewerbung.control.store import (
     fail_command,
 )
 from bewerbung.processing.contracts import ProcessingRequestV1, ProcessingResultV1
-from bewerbung.processing.service import ProcessingService
 from bewerbung.zentrale.datenbank import (
     ControlEffectConflictError,
     ControlPreconditionError,
@@ -35,6 +34,9 @@ from bewerbung.zentrale.modelle import (
     ApplicationStatus,
     ClaimedCommand,
 )
+
+if TYPE_CHECKING:
+    from bewerbung.processing.service import ProcessingService
 
 
 TickCode = Literal[
@@ -183,7 +185,18 @@ class ControlRuntime:
             if revision
             else ApplicationStatus.NEU
         )
-        initial_version = approval.artifact_version if approval is not None else 0
+        if approval is not None:
+            initial_version = approval.artifact_version
+        elif application.status is ApplicationStatus.NEU:
+            # Eine reaktivierte Bewerbung (archiviert -> neu, zentrale/bedienung.py)
+            # behaelt ihre Fassung; der Start reserviert die naechste.
+            initial_version = application.artifact_version
+        elif checkpoint is not None:
+            # Wiederaufnahme dieses Kommandos: die reservierte Fassung steht im
+            # Checkpoint. Jeder Zweig unten verlangt, dass er diesem Kommando gehoert.
+            initial_version = int(checkpoint["artifact_version"]) - 1
+        else:
+            initial_version = 0
         reserved_version = initial_version + 1
         checkpoint_owned = checkpoint is not None and self._checkpoint_owned_by(
             claim, checkpoint

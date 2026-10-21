@@ -116,7 +116,9 @@ class ApplicationDetail:
 
 
 _ACTIONS: dict[ApplicationStatus, tuple[str, ...]] = {
-    ApplicationStatus.NEU: ("processing.start",),
+    # Kein "Verarbeitung starten": den Start reiht der angenommene Entwurf ein
+    # (entwuerfe.entwurf_einreichen). Ohne Entwurf endete er in `blockiert`.
+    ApplicationStatus.NEU: (),
     ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE: (
         "documents.approve",
         "documents.revise",

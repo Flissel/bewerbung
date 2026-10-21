@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from typing import NoReturn, Sequence, TypeVar
+from typing import TYPE_CHECKING, NoReturn, Sequence, TypeVar
 
 from pydantic import BaseModel
 
-from bewerbung.processing.agents import StructuredAgent
+if TYPE_CHECKING:
+    from bewerbung.processing.agents import StructuredAgent
+
 from bewerbung.processing.contracts import (
     CompanyAnalysisV1,
     FactV1,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import math
+import os
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -34,6 +36,12 @@ FETCH_ERRORS_PATH = ROOT / "state" / "fetch_errors.jsonl"
 MASTER_PROFIL_PATH = ROOT / "profil" / "master.yaml"
 DATABASE_PATH = ROOT / "state" / "zentrale.sqlite3"
 ARTIFACTS_PATH = ROOT / "state" / "applications"
+
+
+def _standard_datenbank() -> str:
+    """Im Container zeigt BEWERBUNG_DATABASE auf das Volume; ROOT laege dort
+    in site-packages."""
+    return os.environ.get("BEWERBUNG_DATABASE") or str(DATABASE_PATH)
 
 
 def load_config() -> dict:
@@ -294,9 +302,16 @@ def cmd_zentrale_init(args) -> int:
 
 
 def cmd_zentrale_start(args) -> int:
-    if args.host not in {"127.0.0.1", "localhost"}:
+    erlaubt = {"127.0.0.1", "localhost"}
+    if os.environ.get("BEWERBUNG_IM_CONTAINER") == "1":
+        # 0.0.0.0 meint hier die Schnittstellen DES CONTAINERS. Nach aussen
+        # bindet Compose den Port ausschliesslich an 127.0.0.1 der VM
+        # (deploy/bot/docker-compose.yml), ins Tailnet holt ihn tailscale serve.
+        erlaubt.add("0.0.0.0")
+    if args.host not in erlaubt:
         print(
-            "FEHLER  Bewerbungszentrale bindet nur an 127.0.0.1 oder localhost.",
+            "FEHLER  Bewerbungszentrale bindet nur an 127.0.0.1 oder localhost "
+            "(im Container mit BEWERBUNG_IM_CONTAINER=1 zusaetzlich 0.0.0.0).",
             file=sys.stderr,
         )
         return 1
@@ -313,6 +328,271 @@ def cmd_zentrale_start(args) -> int:
         host=args.host,
         port=args.port,
         log_level="info",
+        # Kein Zugriffsprotokoll: der Freigabe-Token steht in der URL.
+        access_log=False,
+    )
+    return 0
+
+
+def _endliche_schwelle(text: str) -> float:
+    try:
+        wert = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' ist keine Zahl") from None
+    if not math.isfinite(wert):
+        raise argparse.ArgumentTypeError(f"'{text}' ist keine endliche Zahl")
+    return wert
+
+
+def cmd_entwurf_einreichen(args) -> int:
+    import json as _json
+
+    from . import fakten
+    from .anschreiben import AnschreibenFehler, Brief
+    from .pruefung import profilverzeichnis_aus_umgebung
+    from .zentrale.datenbank import ControlPreconditionError, ZentraleRepository
+    from .zentrale.entwuerfe import entwurf_einreichen
+
+    profil_verzeichnis = (
+        Path(args.profil_verzeichnis)
+        if args.profil_verzeichnis
+        else profilverzeichnis_aus_umgebung()
+    )
+    # Eingaben zuerst: ein unbrauchbares brief.json oder Profil ist ein Fehler des
+    # Aufrufers. Es legt keine Datenbank an und zaehlt nicht als abgelehnter Entwurf
+    # (die Zentrale zaehlt Ablehnungen je Fassung, drei loesen die Frage an den Nutzer aus).
+    try:
+        # utf-8-sig wie anschreiben.main: Ein BOM (Notepad) ist kein Text. Im
+        # Brieftext waere U+FEFF ein unzulaessiges Zeichen und zaehlte als Ablehnung;
+        # in brief.json bricht json.loads daran.
+        text = Path(args.anschreiben).read_text(encoding="utf-8-sig")
+        brief_text = Path(args.brief).read_text(encoding="utf-8-sig")
+        try:
+            brief_daten = _json.loads(brief_text)
+        except _json.JSONDecodeError as fehler:
+            raise ValueError(
+                f"{Path(args.brief).name}: kein gueltiges JSON "
+                f"(Zeile {fehler.lineno}, Spalte {fehler.colno})"
+            ) from None
+        brief = Brief.aus_dict(brief_daten)
+        korpus = fakten.korpus(profil_verzeichnis)
+        zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
+        verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
+    except (OSError, ValueError, AnschreibenFehler, profil.ProfileError) as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(Path(args.database))
+    try:
+        # Kein `except TypeError`: Ein Programmierfehler (etwa ein fehlendes
+        # zahl_kontexte) soll als Traceback sichtbar werden, nicht als Meldung.
+        quittung = entwurf_einreichen(
+            repository,
+            args.application_id,
+            text,
+            brief,
+            korpus=korpus,
+            zahl_kontexte=zahl_kontexte,
+            verboten=verboten,
+            actor="cli",
+        )
+    except KeyError as fehler:
+        # entwurf_einreichen wirft KeyError(application_id) fuer eine unbekannte
+        # Bewerbung; jeder andere KeyError ist ein Programmfehler und bleibt sichtbar.
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except (ControlPreconditionError, ValueError) as fehler:
+        print(f"FEHLER  Entwurf nicht angenommen: {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+    if quittung.angenommen:
+        weiter = (
+            "Verarbeitung eingereiht"
+            if quittung.verarbeitung_eingereiht
+            else "liegt für 'Überarbeiten' bereit"
+        )
+        print(f"Entwurf angenommen ({quittung.entwurf_sha256[:19]}…); {weiter}.")
+        if quittung.befund is not None and quittung.befund.sichten:
+            print("Bitte sichten: " + ", ".join(c.text for c in quittung.befund.sichten))
+        return 0
+    print(f"Entwurf abgewiesen ({quittung.grund}):", file=sys.stderr)
+    # Die Meldungen tragen alle Gruende (Zeichen, Briefdaten, Laenge und die Zeilen
+    # des Befunds) - auch dort, wo der Befund fehlt oder ok ist. Darum nicht
+    # `befund.zeilen()`: Das fehlte bei Zeichen- und Laengenablehnungen.
+    for zeile in quittung.meldungen:
+        print(f"  - {zeile}", file=sys.stderr)
+    if quittung.grund == "frage_an_nutzer":
+        print("  Dreimal nicht bestanden — jetzt entscheidet der Nutzer.", file=sys.stderr)
+    return 1
+
+
+def _bedienung(args, eingriff) -> int:
+    """Gemeinsamer Rahmen der Betreiber-Eingriffe: nie eine leere Datenbank
+    anlegen, Fehler als eine deutsche Zeile mit Exit 1."""
+    from .zentrale.bedienung import BedienungsFehler
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        bewerbung = eingriff(repository)
+    except KeyError as fehler:
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except BedienungsFehler as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+    print(
+        f"Bewerbung {bewerbung.application_id} ({bewerbung.company} — {bewerbung.role}) "
+        f"ist jetzt '{bewerbung.status.value}'."
+    )
+    return 0
+
+
+def cmd_bewerbung_archivieren(args) -> int:
+    from .zentrale.bedienung import archivieren
+
+    return _bedienung(
+        args, lambda repository: archivieren(repository, args.application_id, args.grund)
+    )
+
+
+def cmd_bewerbung_reaktivieren(args) -> int:
+    from .zentrale.bedienung import reaktivieren
+
+    return _bedienung(args, lambda repository: reaktivieren(repository, args.application_id))
+
+
+def cmd_zentrale_tick(args) -> int:
+    from .zentrale.betrieb import Betriebsumgebung, schleife
+
+    try:
+        umgebung = Betriebsumgebung.aus_umgebung(os.environ)
+    except ValueError as fehler:
+        # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        # Ab hier lebt das Passwort nur in `umgebung`. LibreOffice bekommt
+        # ohnehin nur eine Positivliste (render._libreoffice_umgebung); jeder
+        # andere Kindprozess erbte os.environ.
+        os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+    try:
+        return schleife(umgebung, einmal=args.einmal)
+    except ValueError as fehler:
+        # Benachrichtiger und Basis-URL melden ebenfalls nur Namen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+
+
+def cmd_durchsicht_senden(args) -> int:
+    """Durchsicht-Mail (Task 24) fuer die aktuelle oder angegebene Fassung
+    (erneut) an BENACHRICHTIGUNG_DURCHSICHT_AN. Liest dieselbe Umgebung wie
+    zentrale-tick; Meldungen nennen nie die Adresse."""
+    from .zentrale import durchsicht
+    from .zentrale.betrieb import Betriebsumgebung
+    from .zentrale.datenbank import ZentraleRepository
+
+    try:
+        umgebung = Betriebsumgebung.aus_umgebung(os.environ)
+    except ValueError as fehler:
+        # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        # Wie bei zentrale-tick: LibreOffice (Lebenslauf) erbt das Passwort nicht.
+        os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+    if umgebung.durchsicht_an is None:
+        print(
+            "FEHLER  Durchsicht ist nicht eingerichtet: BENACHRICHTIGUNG_DURCHSICHT_AN ist leer",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        benachrichtiger = umgebung.benachrichtiger()
+    except ValueError as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    if not umgebung.datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {umgebung.datenbank}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    try:
+        fassung, grund = durchsicht.manuell_senden(
+            repository,
+            benachrichtiger,
+            args.application_id,
+            artifact_root=umgebung.artefakte,
+            fassung=args.fassung,
+        )
+    except KeyError as fehler:
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except durchsicht.DurchsichtNichtMoeglich as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+    if grund is not None:
+        print(
+            f"FEHLER  Durchsicht fuer {args.application_id} (Fassung {fassung}) "
+            f"nicht zugestellt ({grund})",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"Durchsicht fuer {args.application_id} (Fassung {fassung}) "
+        "an die Pruefadresse zugestellt."
+    )
+    return 0
+
+
+def cmd_stelle_aufnehmen(args) -> int:
+    from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
+    from .zentrale.datenbank import ZentraleRepository
+
+    # Bericht und Adresse zuerst pruefen: unbrauchbare Eingaben legen keine
+    # Datenbank an. job_id_fuer wirft bei Adressen, die sich nicht zerlegen lassen.
+    try:
+        kandidat = kandidat_aus_report(Path(args.report), kanal=args.kanal)
+    except (OSError, ValueError) as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    try:
+        job_id_fuer(kandidat.url)
+    except ValueError as fehler:
+        print(f"FEHLER  {Path(args.report).name}: Adresse unbrauchbar ({fehler})", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(Path(args.database))
+    try:
+        ergebnis = nimm_auf(repository, kandidat, schwelle=args.schwelle)
+    finally:
+        repository.connection.close()
+    if ergebnis.application_id is not None:
+        print(
+            f"Bewerbung angelegt: {ergebnis.application_id} "
+            f"({kandidat.firma} — {kandidat.rolle}, Fit {ergebnis.fit})"
+        )
+        return 0
+    gruende = {
+        "unter_schwelle": f"Score {kandidat.score:.1f} liegt unter der Schwelle {args.schwelle:.1f}",
+        "bewerbung_existiert": "für diese Stelle gibt es schon eine Bewerbung",
+        "sperrfrist": "für diese Firma läuft die Sperrfrist von 180 Tagen",
+    }
+    print(
+        f"Keine Bewerbung angelegt ({ergebnis.grund}): {gruende[ergebnis.grund]}. "
+        f"Stelle {ergebnis.job_id} mit Fit {ergebnis.fit} gespeichert."
     )
     return 0
 
@@ -392,6 +672,64 @@ def main(argv: list[str] | None = None) -> int:
     zentrale_start.add_argument("--host", default="127.0.0.1")
     zentrale_start.add_argument("--port", type=int, default=8765)
 
+    aufnehmen = subparsers.add_parser(
+        "stelle-aufnehmen",
+        help="Bewertete Stelle (career-ops-Bericht) aufnehmen; ab der Schwelle entsteht eine Bewerbung",
+    )
+    aufnehmen.add_argument("--report", required=True)
+    aufnehmen.add_argument("--kanal", required=True, choices=["email", "portal"])
+    # Startwert der Spec (§7 Schritt 4); aufnahme.SCHWELLE ist derselbe Wert.
+    aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=4.0)
+    aufnehmen.add_argument("--database", default=_standard_datenbank())
+
+    einreichen = subparsers.add_parser(
+        "entwurf-einreichen",
+        help="Anschreiben-Entwurf fuer eine Bewerbung einreichen (vertritt bis Meilenstein 4 den Agenten)",
+    )
+    einreichen.add_argument("application_id")
+    einreichen.add_argument("anschreiben", help="anschreiben.txt mit Markup")
+    einreichen.add_argument("--brief", required=True, help="brief.json")
+    einreichen.add_argument("--database", default=_standard_datenbank())
+    # Ohne Angabe loest cmd_entwurf_einreichen den Ordner ueber
+    # pruefung.profilverzeichnis_aus_umgebung auf (BEWERBUNG_PROFILE, sonst profil/);
+    # erst dort, damit nicht jeder Aufruf von `bewerbung` docx und pypdf importiert.
+    einreichen.add_argument(
+        "--profil-verzeichnis",
+        dest="profil_verzeichnis",
+        default=None,
+        help="Ordner mit master.yaml (Vorgabe: Ordner von BEWERBUNG_PROFILE, sonst profil/ im Repo)",
+    )
+
+    zentrale_tick = subparsers.add_parser(
+        "zentrale-tick",
+        help="Tick-Schleife der Zentrale: Kommandos abarbeiten, Freigaben zustellen",
+    )
+    zentrale_tick.add_argument("--einmal", action="store_true")
+
+    archivieren = subparsers.add_parser(
+        "bewerbung-archivieren",
+        help="Blockierte oder unzustellbar wartende Bewerbung ohne Versand beenden",
+    )
+    archivieren.add_argument("application_id")
+    archivieren.add_argument("--grund", required=True, help="Warum (steht im Ereignis)")
+    archivieren.add_argument("--database", default=_standard_datenbank())
+
+    reaktivieren = subparsers.add_parser(
+        "bewerbung-reaktivieren",
+        help="Archivierte, nie versendete Bewerbung nach 'neu' zurueckholen",
+    )
+    reaktivieren.add_argument("application_id")
+    reaktivieren.add_argument("--database", default=_standard_datenbank())
+
+    durchsicht_senden = subparsers.add_parser(
+        "durchsicht-senden",
+        help="Durchsicht-Mail mit ZIP (erneut) an BENACHRICHTIGUNG_DURCHSICHT_AN senden",
+    )
+    durchsicht_senden.add_argument("application_id")
+    durchsicht_senden.add_argument(
+        "--fassung", type=int, default=None, help="Vorgabe: die aktuelle Fassung"
+    )
+
     profil_cli.registriere(subparsers, profil_dir=ROOT / "profil")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -411,6 +749,18 @@ def main(argv: list[str] | None = None) -> int:
     ergebnis = profil_cli.ausfuehren(args)
     if ergebnis is not None:
         return ergebnis
+    if args.command == "stelle-aufnehmen":
+        return cmd_stelle_aufnehmen(args)
+    if args.command == "entwurf-einreichen":
+        return cmd_entwurf_einreichen(args)
+    if args.command == "zentrale-tick":
+        return cmd_zentrale_tick(args)
+    if args.command == "bewerbung-archivieren":
+        return cmd_bewerbung_archivieren(args)
+    if args.command == "bewerbung-reaktivieren":
+        return cmd_bewerbung_reaktivieren(args)
+    if args.command == "durchsicht-senden":
+        return cmd_durchsicht_senden(args)
     return 2
 
 

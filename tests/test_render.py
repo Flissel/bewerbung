@@ -1,4 +1,6 @@
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,9 @@ from bewerbung import render
 from bewerbung.render import RenderError, docx_to_pdf, word_available
 
 needs_word = pytest.mark.skipif(not word_available(), reason="Word ist nicht installiert")
+needs_libreoffice = pytest.mark.skipif(
+    render.libreoffice_binary() is None, reason="LibreOffice ist nicht installiert"
+)
 
 
 def _make_fake_run(pdf_path: Path):
@@ -153,3 +158,161 @@ def test_an_unreadable_pdf_does_not_break_a_successful_conversion(tmp_path, monk
 
     assert docx_to_pdf(docx_path, pdf_path) == pdf_path
     assert pdf_path.exists()
+
+
+class _FakeProzess:
+    """Ersetzt das Popen-Objekt von soffice: liefert Exit-Code und Ausgabe, die
+    _mit_libreoffice liest, und merkt sich das Timeout von communicate()."""
+
+    returncode = 0
+
+    def __init__(self, captured: dict | None = None, stderr: str = ""):
+        self._captured = captured
+        self._stderr = stderr
+
+    def communicate(self, timeout=None):
+        if self._captured is not None:
+            self._captured["timeout"] = timeout
+        return "", self._stderr
+
+
+def _fake_soffice(captured: dict):
+    """Faengt den soffice-Aufruf ab und legt das PDF dort ab, wo LibreOffice
+    es hinschreiben wuerde: <outdir>/<stamm>.pdf."""
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        outdir = Path(args[args.index("--outdir") + 1])
+        (outdir / f"{Path(args[-1]).stem}.pdf").write_bytes(b"%PDF-fake")
+        return _FakeProzess(captured)
+
+    return fake_popen
+
+
+def test_ohne_word_wandelt_libreoffice_headless_mit_eigenem_profil(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"irrelevant, nur Existenzpruefung")
+    pdf_path = tmp_path / "ziel" / "brief.pdf"
+    captured: dict = {}
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(render.subprocess, "Popen", _fake_soffice(captured))
+
+    assert docx_to_pdf(docx_path, pdf_path) == pdf_path.resolve()
+
+    args = captured["args"]
+    assert args[0] == "/usr/bin/soffice"
+    assert "--headless" in args
+    assert args[args.index("--convert-to") + 1] == "pdf"
+    assert any(arg.startswith("-env:UserInstallation=file:") for arg in args)
+    assert "powershell" not in args
+    assert captured["timeout"] == render.LIBREOFFICE_TIMEOUT_S
+    # HOME zeigt auf das wegwerfbare Arbeitsverzeichnis des Aufrufs, nie auf das echte Profil.
+    assert Path(captured["kwargs"]["env"]["HOME"]).name.startswith("bewerbung-lo-")
+    assert pdf_path.read_bytes() == b"%PDF-fake"
+
+
+def test_libreoffice_erbt_nur_eine_erlaubte_umgebung(tmp_path, monkeypatch):
+    """M2: LibreOffice bekam {**os.environ}: jedes Geheimnis der Tick-Schleife
+    (heute nur entfernt, weil cli.py das Passwort vorher herausnimmt) laege im
+    Kindprozess."""
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"irrelevant")
+    captured: dict = {}
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(render.subprocess, "Popen", _fake_soffice(captured))
+    monkeypatch.setenv("BENACHRICHTIGUNG_SMTP_PASSWORT", "app-passwort-geheim")
+    monkeypatch.setenv("IRGENDEIN_API_TOKEN", "token-geheim")
+    monkeypatch.setenv("HOME", "/home/echt")
+    monkeypatch.setenv("LANG", "de_DE.UTF-8")
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    monkeypatch.setenv("SAL_USE_VCLPLUGIN", "svp")
+
+    docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    env = captured["kwargs"]["env"]
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in env
+    assert "IRGENDEIN_API_TOKEN" not in env
+    assert not {"app-passwort-geheim", "token-geheim"} & set(env.values())
+    assert env["PATH"] == os.environ["PATH"]
+    assert (env["LANG"], env["LC_ALL"], env["TZ"], env["SAL_USE_VCLPLUGIN"]) == (
+        "de_DE.UTF-8",
+        "de_DE.UTF-8",
+        "Europe/Berlin",
+        "svp",
+    )
+    assert Path(env["HOME"]).name.startswith("bewerbung-lo-")
+    # Unter Windows startet ohne SYSTEMROOT & Co. kein Prozess; sonst nichts.
+    erlaubt = {"PATH", "HOME", "LANG", "TZ"} | (
+        {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT"} if os.name == "nt" else set()
+    )
+    assert {n for n in env if not n.startswith(("LC_", "SAL_"))} <= erlaubt
+
+
+def test_libreoffice_ohne_pdf_ist_ein_fehler_auch_bei_exit_null(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"x")
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(
+        render.subprocess,
+        "Popen",
+        lambda args, **kwargs: _FakeProzess(stderr="Error: source file could not be loaded"),
+    )
+
+    with pytest.raises(RenderError) as excinfo:
+        docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert "LibreOffice-Konvertierung fehlgeschlagen" in str(excinfo.value)
+    assert "could not be loaded" in str(excinfo.value)
+
+
+def test_ohne_word_und_ohne_libreoffice_nennt_der_fehler_beide(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"x")
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: None)
+
+    with pytest.raises(RenderError) as excinfo:
+        docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert "Word" in str(excinfo.value) and "LibreOffice" in str(excinfo.value)
+
+
+def test_libreoffice_ueber_das_timeout_hinaus_fuehrt_zu_einem_renderfehler(tmp_path, monkeypatch):
+    docx_path = tmp_path / "brief.docx"
+    docx_path.write_bytes(b"x")
+    echtes_popen = subprocess.Popen
+    # Stellvertreter fuer soffice: ein echter Kindprozess, der nie antwortet. Er
+    # laeuft mit denselben Argumenten (Sitzung, Pipes, Umgebung) wie soffice.
+    schlafend = [sys.executable, "-c", "import time; time.sleep(60)"]
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    monkeypatch.setattr(render, "libreoffice_binary", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(render, "LIBREOFFICE_TIMEOUT_S", 1)
+    monkeypatch.setattr(
+        render.subprocess, "Popen", lambda args, **kwargs: echtes_popen(schlafend, **kwargs)
+    )
+
+    with pytest.raises(RenderError) as excinfo:
+        docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert "LibreOffice-Konvertierung nach 1 s abgebrochen" in str(excinfo.value)
+
+
+@needs_libreoffice
+def test_libreoffice_wandelt_ein_echtes_docx_in_eine_lesbare_seite(tmp_path, monkeypatch):
+    from pypdf import PdfReader
+
+    monkeypatch.setattr(render, "word_available", lambda: False)
+    docx_path = tmp_path / "brief.docx"
+    document = Document()
+    document.add_paragraph("Sehr geehrte Damen und Herren,")
+    document.save(docx_path)
+
+    pdf_path = docx_to_pdf(docx_path, tmp_path / "brief.pdf")
+
+    assert pdf_path.read_bytes().startswith(b"%PDF")
+    assert len(PdfReader(str(pdf_path)).pages) == 1

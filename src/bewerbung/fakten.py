@@ -1,7 +1,7 @@
 """Faktenkorpus und verbotene Formulierungen aus ganz profil/.
 
 Ein Anschreiben darf nur enthalten, was hier belegt ist. Quellen:
-- profil/master.yaml (wie bisher über profil.fact_corpus)
+- profil/master.yaml (dieselben Werte wie profil.fact_corpus)
 - bestätigte Projekte mit darf_ins_anschreiben: true — nur Name, Technik,
   Ergebnisse, Belege und die Pflichtabschnitte. Interne Abschnitte
   ("Quellen der Messwerte", nicht öffentliche Links) belegen nichts.
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from bewerbung import portfolio, profil
+from bewerbung import portfolio, profil, verify
 
 
 def _sichtbare_werte(profil_dir: Path) -> list[str]:
@@ -27,12 +27,34 @@ def _sichtbare_werte(profil_dir: Path) -> list[str]:
     return werte
 
 
+def _belegte_werte(profil_dir: Path) -> list[str]:
+    """Die eine Quellenliste für korpus und zahl_kontexte: Werte aus
+    master.yaml (ohne private Kontaktfelder) und aus den sichtbaren Projekten."""
+    master = profil.load(profil_dir / "master.yaml")
+    return profil.fact_werte(master) + _sichtbare_werte(profil_dir)
+
+
 def korpus(profil_dir: Path) -> set[str]:
     """Alle belegten Zeichenketten aus master.yaml und den sichtbaren Projekten.
 
     Wirft profil.ProfileError (dazu gehört portfolio.PortfolioError) oder OSError."""
-    master = profil.load(profil_dir / "master.yaml")
-    return profil.fact_corpus(master) | profil.korpus_aus_werten(_sichtbare_werte(profil_dir))
+    return profil.korpus_aus_werten(_belegte_werte(profil_dir))
+
+
+def zahl_kontexte(profil_dir: Path) -> set[tuple[str, str]]:
+    """(Zahl, Stamm des Folgeworts) für jede belegte Zahl mit einem Wort
+    dahinter — aus genau denselben Werten wie korpus ("42 Agenten im Betrieb"
+    -> ("42", "agent"), "20 — Spaces" -> ("20", "space")). Die Pflichtprüfung
+    zählt eine Zahl im Entwurf nur dann als belegt, wenn ihr Paar hier steht;
+    so belegt "20 — Spaces" kein erfundenes "20 Jahre".
+
+    Wirft profil.ProfileError (dazu gehört portfolio.PortfolioError) oder OSError."""
+    return {
+        (zahl, stamm)
+        for wert in _belegte_werte(profil_dir)
+        for zahl, stamm in verify.zahlen_mit_kontext(str(wert))
+        if stamm is not None
+    }
 
 
 def verbotene_formulierungen(profil_dir: Path) -> tuple[str, ...]:

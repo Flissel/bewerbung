@@ -1,0 +1,503 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import yaml
+
+_REPO = Path(__file__).resolve().parents[1]
+BOT = _REPO / "deploy" / "bot"
+ZENTRALE = ("zentrale-ui", "zentrale-tick")
+
+
+def _compose() -> dict:
+    return yaml.safe_load((BOT / "docker-compose.yml").read_text(encoding="utf-8"))
+
+
+def _regeln(pfad: Path) -> list[str]:
+    return [
+        zeile.strip()
+        for zeile in pfad.read_text(encoding="utf-8").splitlines()
+        if zeile.strip() and not zeile.lstrip().startswith("#")
+    ]
+
+
+def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
+    compose = _compose()
+    dienste = compose["services"]
+
+    assert compose["name"] == "bewerbung-bot"
+    # job-scraper (Meilenstein 2) bleibt; seine Definition prueft
+    # deploy/bot/job-scraper/test/betrieb.test.mjs.
+    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "job-scraper"}
+    for name in ZENTRALE:
+        dienst = dienste[name]
+        assert dienst["container_name"].startswith("bewerbung-")
+        assert dienst["restart"] == "unless-stopped"
+        assert dienst["read_only"] is True
+        assert dienst["cap_drop"] == ["ALL"]
+        assert dienst["security_opt"] == ["no-new-privileges:true"]
+        # init raeumt per SIGKILL beendete soffice.bin-Prozesse ab (render.py).
+        assert dienst["init"] is True
+        # Kein Profil: `up -d` startet beide; kein user-Eintrag: es gilt USER
+        # aus dem Dockerfile (nie root).
+        assert "profiles" not in dienst
+        assert "user" not in dienst
+        # read_only-Wurzel: /tmp ist der einzige beschreibbare Ort neben /daten
+        # (LibreOffice-Profil und HOME je Aufruf, render.py).
+        assert "/tmp" in [str(eintrag).split(":")[0] for eintrag in dienst["tmpfs"]]
+        for port in dienst.get("ports", []):
+            assert str(port).startswith("127.0.0.1:")
+    assert dienste["zentrale-ui"]["ports"] == ["127.0.0.1:18765:8765"]
+    assert "ports" not in dienste["zentrale-tick"]
+    # Das Image entsteht nur lokal (build bei zentrale-ui), nie aus einer Registry.
+    assert dienste["zentrale-tick"]["pull_policy"] == "never"
+    assert dienste["zentrale-ui"]["networks"] == ["bewerbung-ui"]
+    assert dienste["zentrale-tick"]["networks"] == ["bewerbung-tick"]
+    assert compose["networks"] == {
+        "bewerbung-scraper": {"name": "bot-scraper-netz"},
+        "bewerbung-ui": {"name": "bewerbung-ui"},
+        "bewerbung-tick": {"name": "bewerbung-tick"},
+    }
+    assert compose["volumes"] == {"zentrale-daten": {"name": "bewerbung-zentrale-daten"}}
+
+
+def test_tick_darf_eine_libreoffice_umwandlung_zu_ende_bringen() -> None:
+    tick = _compose()["services"]["zentrale-tick"]
+
+    # render.LIBREOFFICE_TIMEOUT_S = 180; SIGTERM wartet auf den laufenden Tick.
+    sekunden = re.fullmatch(r"(\d+)s", tick["stop_grace_period"])
+    assert sekunden is not None
+    assert int(sekunden.group(1)) >= 200
+
+
+def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
+    dienste = _compose()["services"]
+    tick = dienste["zentrale-tick"]
+    ui = dienste["zentrale-ui"]
+
+    # Langform: nur lesend, und ein fehlender Ordner auf der VM laesst den Start
+    # scheitern, statt dass Docker ihn leer und root-eigen anlegt.
+    assert tick["volumes"] == [
+        "zentrale-daten:/daten",
+        {
+            "type": "bind",
+            "source": "/home/debian/bewerbung-bot/profil",
+            "target": "/profil",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        },
+        {
+            "type": "bind",
+            "source": "/home/debian/bewerbung-bot/vorlagen",
+            "target": "/vorlagen",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        },
+    ]
+    assert ui["volumes"] == ["zentrale-daten:/daten"]
+    for name in (
+        "BEWERBUNG_BASIS_URL",
+        "BENACHRICHTIGUNG_SMTP_USER",
+        "BENACHRICHTIGUNG_SMTP_PASSWORT",
+        "BENACHRICHTIGUNG_DURCHSICHT_AN",
+    ):
+        # Leer statt Pflicht: fehlt der Wert, beendet sich zentrale-tick mit
+        # Exit 2 (Betriebsumgebung.aus_umgebung). ${VAR:?} braeche dagegen jeden
+        # Compose-Aufruf ohne --env-file, auch den Lauf des Job-Scrapers.
+        assert tick["environment"][name] == "${" + name + ":-}"
+    assert tick["environment"]["BEWERBUNG_PROFILE"] == "/profil/master.yaml"
+    assert tick["environment"]["BEWERBUNG_LEBENSLAUF_VORLAGE"] == "/vorlagen/lebenslauf_de.docx"
+    assert tick["environment"]["BEWERBUNG_BRIEF_VORLAGE"] == "/vorlagen/briefbasis.docx"
+    assert ui["environment"] == {"BEWERBUNG_IM_CONTAINER": "1"}
+    assert "env_file" not in ui and "env_file" not in tick
+    assert ui["command"] == [
+        "bewerbung", "zentrale-start", "--host", "0.0.0.0", "--port", "8765",
+        "--database", "/daten/zentrale.sqlite3", "--artifacts", "/daten/applications",
+    ]
+    assert tick["command"] == ["bewerbung", "zentrale-tick"]
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert re.search(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?\?", text) is None
+
+
+def test_image_baut_libreoffice_mit_systemweiten_schriften_und_ohne_root() -> None:
+    datei = (BOT / "zentrale" / "Dockerfile").read_text(encoding="utf-8")
+
+    assert datei.splitlines()[0].startswith("#")
+    assert "FROM python:3.11-slim-bookworm" in datei
+    assert "libreoffice-writer-nogui" in datei
+    # Systemweit, nicht unter HOME: render.py setzt HOME je Aufruf um.
+    assert "COPY deploy/bot/zentrale/fonts/ /usr/share/fonts/bewerbung/" in datei
+    assert "fc-cache -f" in datei
+    assert 'fc-list : family | grep -q "Montserrat"' in datei
+    assert 'fc-list : family | grep -q "Source Sans"' in datei
+    assert "--extra ui" in datei and "--extra processing" not in datei
+    # Genau die Fassungen aus uv.lock, ohne pytest & Co.
+    sync = [zeile for zeile in datei.splitlines() if "uv sync" in zeile]
+    assert len(sync) == 1
+    assert "--frozen" in sync[0].split() and "--no-dev" in sync[0].split()
+    assert "ARG UID=1000" in datei and "ARG GID=1000" in datei
+    assert "USER ${UID}:${GID}" in datei
+    assert "HOME=/tmp" in datei
+
+
+def test_pii_und_schriften_bleiben_ausserhalb_von_git_und_build_kontext() -> None:
+    ignoriert = _regeln(_REPO / ".gitignore")
+    assert "deploy/bot/zentrale/fonts/" in ignoriert
+    assert "deploy/bot/.env" in ignoriert
+    assert "state/" in ignoriert
+    # Kein .dockerignore im Wurzelverzeichnis: ein "*" dort braeche den Bau
+    # von container/compose.yml. BuildKit liest <Dockerfile>.dockerignore.
+    assert not (_REPO / ".dockerignore").exists()
+    kontext = _regeln(BOT / "zentrale" / "Dockerfile.dockerignore")
+    assert kontext[0] == "*"
+    for erlaubt in ("!pyproject.toml", "!uv.lock", "!src/", "!deploy/bot/zentrale/"):
+        assert erlaubt in kontext
+    assert not any(
+        regel.startswith(("!profil", "!templates", "!state", "!.env", "!deploy/bot/.env"))
+        for regel in kontext
+    )
+    beispiel = (BOT / ".env.beispiel").read_text(encoding="utf-8")
+    zeilen = beispiel.splitlines()
+    assert [z for z in zeilen if z.startswith("BENACHRICHTIGUNG_SMTP_PASSWORT=")] == [
+        "BENACHRICHTIGUNG_SMTP_PASSWORT="
+    ]
+    # Leer: ein vergessener Wert endet in "Umgebungsvariable fehlt" (Exit 2),
+    # nicht in Freigabe-Links ins Leere.
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_BASIS_URL=")] == ["BEWERBUNG_BASIS_URL="]
+    # Der Platzhalter steht nur in einem Kommentar; ein echter Tailnet-Name
+    # steht nirgends (das Repo liegt auf GitHub).
+    platzhalter = "https://<rechner>.<tailnet>.ts.net:8444"
+    assert [z.lstrip("# ").strip() for z in zeilen if platzhalter in z] == [platzhalter]
+    assert all(z.lstrip().startswith("#") for z in zeilen if platzhalter in z)
+    assert re.findall(r"\S+\.ts\.net", beispiel) == [platzhalter.removesuffix(":8444")]
+    compose = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert ".ts.net" not in compose
+
+
+def test_betriebsdateien_haben_lf_zeilenenden() -> None:
+    for pfad in (
+        BOT / "docker-compose.yml",
+        BOT / ".env.beispiel",
+        BOT / "zentrale" / "Dockerfile",
+        BOT / "zentrale" / "Dockerfile.dockerignore",
+    ):
+        assert b"\r" not in pfad.read_bytes(), pfad
+
+
+def test_sicherung_nutzt_online_backup_und_prueft_vor_dem_ablegen() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    assert skript.startswith("#!/bin/bash\n")
+    for teil in (
+        "set -euo pipefail",
+        "umask 077",
+        "docker exec -i bewerbung-zentrale-tick python -",
+        "quelle.backup(kopie)",
+        "PRAGMA integrity_check",
+        "SQLite format 3",
+        "-mtime +60 -delete",
+    ):
+        assert teil in skript, teil
+    timer = (BOT / "bewerbung-bot-sicherung.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* 06,18:30:00 Europe/Berlin" in timer
+    assert "Persistent=true" in timer
+    dienst = (BOT / "bewerbung-bot-sicherung.service").read_text(encoding="utf-8")
+    assert "User=debian" in dienst
+    assert "ExecStart=/home/debian/bewerbung-bot/sichere_db.sh" in dienst
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+    assert "E:\\Backup\\bewerbung-bot" in holen
+    assert "SQLite format 3" in holen
+    assert "offload-vm" in holen
+
+
+def test_linux_dateien_haben_lf_zeilenenden() -> None:
+    for name in (
+        "sichere_db.sh",
+        "bewerbung-bot-sicherung.service",
+        "bewerbung-bot-sicherung.timer",
+        "zentrale/Dockerfile",
+    ):
+        assert b"\r\n" not in (BOT / name).read_bytes(), name
+
+
+COMPOSE_FEST = (
+    "-p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml"
+)
+
+
+def _befehle(pfad: Path) -> list[str]:
+    """Skriptzeilen ohne Kommentare und Leerzeilen."""
+    return [
+        zeile.strip()
+        for zeile in pfad.read_text(encoding="utf-8").splitlines()
+        if zeile.strip() and not zeile.lstrip().startswith("#")
+    ]
+
+
+def test_sicherung_holt_die_kopie_per_exec_cat_und_nicht_per_docker_cp() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sichere_db.sh")
+
+    # /tmp im Tick-Container ist ein tmpfs; `docker cp` liest daraus nichts.
+    # Die Kopie wird darum als Strom aus dem Container geholt.
+    assert not any(zeile.startswith("docker cp") or " docker cp " in zeile for zeile in befehle)
+    assert 'docker exec bewerbung-zentrale-tick cat "$im_container" > "$teil"' in skript
+    # Der Strom wird gegen den Hash der im Container geprueften Kopie gehalten.
+    assert "sha256sum" in skript
+    # Nie eine Kopie der Lebenden: die Quelle wird nur lesend geoeffnet.
+    assert "mode=ro" in skript
+    # Der Daemon ist gepinnt, auch bei Aufruf von Hand (rootloser Daemon fuer uid 1000).
+    assert "DOCKER_HOST" in skript and "unix:///run/docker.sock" in skript
+    # Nie Verwaltung, die Fremdes anfasst; Compose nur mit festem Projekt und Pfad.
+    for verboten in ("--remove-orphans", "prune", "compose down", "docker rm", "docker stop"):
+        assert verboten not in "\n".join(befehle), verboten
+    for zeile in befehle:
+        if "docker compose" in zeile:
+            assert COMPOSE_FEST in zeile, zeile
+
+
+def test_sicherung_archiviert_scraper_daten_unter_der_lauf_sperre() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
+
+    # Dieselbe Sperrdatei, die lauf.sh des Job-Scrapers mit `flock -n` haelt.
+    assert "scraper-daten" in skript
+    assert ".lauf.sperre" in skript
+    assert "flock -w 600" in befehle
+    # Ausgang 75 bei Zeitueberschreitung wie lauf.sh; tar laeuft unter der Sperre.
+    assert "-E 75" in befehle
+    sperre = [zeile for zeile in _befehle(BOT / "sichere_db.sh") if "flock -w 600" in zeile]
+    assert len(sperre) == 1
+    assert "tar" in sperre[0]
+    # Genau die Ordner und Dateien aus der Absprache.
+    for teil in ("data", "portals.yml", "config", "kandidaten", "laeufe"):
+        assert re.search(rf"(?<![\w./-]){re.escape(teil)}(?![\w/-])", skript), teil
+    assert "scraper-daten-$stempel.tar.gz" in skript
+    # Pruefung: abgeschnittenes gzip und kaputtes tar fallen auf.
+    assert "gzip -t" in skript
+    assert "tar -tzf" in skript
+    # 60 Tage auf der VM, auch fuer die Archive.
+    assert re.search(r"-name 'scraper-daten-\*\.tar\.gz' -mtime \+60 -delete", skript)
+    assert re.search(r"-name 'zentrale-\*\.sqlite3\.gz' -mtime \+60 -delete", skript)
+    # Personenbezogen: Rechte 600/700.
+    assert "chmod 700 sicherung" in skript
+    assert "chmod 600" in skript
+
+
+def test_sicherung_legt_pruefsummen_vor_dem_artefakt_ab() -> None:
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+
+    # Die Windows-Seite vergleicht gegen <datei>.sha256; die Datei muss da sein,
+    # sobald das Artefakt sichtbar wird.
+    assert ".sha256" in skript
+    ablage = skript[skript.index("lege_ab()"):]
+    assert ablage.index(".sha256") < ablage.index('mv "$1" "$2"')
+    assert "-name '*.sha256' -mtime +60 -delete" in skript
+
+
+def test_dienst_pinnt_den_docker_daemon_und_hat_eine_obergrenze() -> None:
+    dienst = (BOT / "bewerbung-bot-sicherung.service").read_text(encoding="utf-8")
+    zeilen = [z.strip() for z in dienst.splitlines()]
+
+    # Auf der VM laeuft neben dem System-Daemon ein rootloser fuer uid 1000.
+    assert "Environment=DOCKER_HOST=unix:///run/docker.sock" in zeilen
+    assert "Type=oneshot" in zeilen
+    assert "Requires=docker.service" in zeilen and "After=docker.service" in zeilen
+    # flock wartet bis 10 Minuten; ein haengendes docker exec darf nicht ewig laufen.
+    assert any(z.startswith("TimeoutStartSec=") for z in zeilen)
+    for verboten in ("--remove-orphans", "prune", "compose down"):
+        assert verboten not in dienst, verboten
+    for zeile in zeilen:
+        if "docker compose" in zeile:
+            assert COMPOSE_FEST in zeile, zeile
+
+
+def test_timer_liegt_hinter_dem_scraper_und_bleibt_persistent() -> None:
+    timer = (BOT / "bewerbung-bot-sicherung.timer").read_text(encoding="utf-8")
+    scraper = (BOT / "job-scraper" / "bewerbung-scraper.timer").read_text(encoding="utf-8")
+
+    assert "OnCalendar=*-*-* 06:00:00 Europe/Berlin" in scraper
+    assert "OnCalendar=*-*-* 06,18:30:00 Europe/Berlin" in timer
+    assert "WantedBy=timers.target" in timer
+    assert re.search(r"^RandomizedDelaySec=\d+min$", timer, re.MULTILINE)
+
+
+def test_windows_abholung_holt_beide_artefakte_und_prueft_pruefsummen() -> None:
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+
+    assert "zentrale-*.sqlite3.gz" in holen
+    assert "scraper-daten-*.tar.gz" in holen
+    # Pruefsumme der VM gegen die geholte Datei.
+    assert ".sha256" in holen
+    assert "Get-FileHash" in holen and "SHA256" in holen
+    # Der Kopf der Datenbank und der eines tar-Archivs.
+    assert "SQLite format 3" in holen
+    assert "ustar" in holen
+    # Nie etwas auf der VM loeschen: ssh/scp lesen nur (ls/find/cat-artige Aufrufe).
+    aufrufe = re.findall(r"& (?:ssh|scp)[^\n]*", holen)
+    assert aufrufe
+    for aufruf in aufrufe:
+        assert not re.search(r"\brm\b|\bunlink\b|-delete|\bmv\b", aufruf), aufruf
+    # Ein Jahr lokal.
+    assert "AddDays(-365)" in holen
+
+
+def test_pull_skript_ist_reines_ascii() -> None:
+    # Windows PowerShell 5.1 liest eine Datei ohne BOM als ANSI; darum nur ASCII.
+    holen = (BOT / "sicherung_holen.ps1").read_bytes()
+    assert all(byte < 128 for byte in holen)
+
+
+def test_tick_meldet_seine_gesundheit_ueber_den_herzschlag() -> None:
+    """M3: Ohne Healthcheck bleibt ein haengender oder dauernd scheiternder
+    Tick unsichtbar; die Schleife schreibt dazu nach jedem Tick einen
+    Herzschlag unter /tmp (zentrale/herzschlag.py)."""
+    tick = _compose()["services"]["zentrale-tick"]
+    pruefung = tick["healthcheck"]
+
+    assert pruefung["test"] == ["CMD", "python", "-m", "bewerbung.zentrale.herzschlag"]
+    assert pruefung["retries"] >= 1
+    for schluessel in ("interval", "timeout", "start_period"):
+        assert re.fullmatch(r"\d+s", pruefung[schluessel]), schluessel
+    # Der erste Herzschlag kommt nach dem ersten Tick - mit LibreOffice-Erststart
+    # (render.LIBREOFFICE_TIMEOUT_S = 180 s) und Zustellung.
+    assert int(pruefung["start_period"][:-1]) >= 240
+    # Schleife und Pruefung nutzen denselben Standardpfad unter /tmp (tmpfs).
+    assert "BEWERBUNG_HERZSCHLAG" not in tick["environment"]
+
+
+# --- I3 und Task-20-Punkte (finale Fix-Runde M3) -------------------------------------
+
+
+def test_sicherung_archiviert_die_artefakte_der_zentrale_als_strom() -> None:
+    """I3: /daten/applications (PDFs, Verarbeitungsergebnisse) fehlte in der
+    Sicherung; die Datenbank bindet beide per Hash, neu bauen geht nicht."""
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
+
+    # Ohne die Bauordner der Werkstatt (.anschreiben-*): sie entstehen und
+    # verschwinden waehrend eines Ticks.
+    assert (
+        "docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' "
+        '-C /daten -czf - applications > "$art_teil"'
+        in befehle
+    )
+    assert 'ziel_art="sicherung/artefakte-$stempel.tar.gz"' in befehle
+    # Wie die anderen Arten: erst vollstaendig lesen, dann mit .sha256 ablegen.
+    assert 'gzip -t "$art_teil" && tar -tzf "$art_teil"' in befehle
+    assert "grep -qx 'applications/'" in befehle
+    assert 'lege_ab "$art_teil" "$ziel_art"' in befehle
+    assert re.search(r"-name 'artefakte-\*\.tar\.gz' -mtime \+60 -delete", befehle)
+    # Der falsche Kommentar ("PDFs lassen sich neu bauen") ist weg.
+    assert "bleiben aussen vor" not in skript
+    assert "lassen sich aus den" not in skript
+
+
+def test_artefakt_archiv_versucht_es_nach_tar_exit_1_genau_einmal_neu() -> None:
+    """Re-Review: Schreibt ein Tick waehrend des Archivs (neue Fassung,
+    Anschreiben.pdf, processing.json), endet GNU tar mit Exit 1 ("file changed
+    as we read it"). Dann ein zweiter Versuch, erst danach scheitert die Stufe;
+    jeder andere Exit-Code scheitert sofort."""
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sichere_db.sh")
+    funktion = skript[skript.index("sichere_artefakte() {"):skript.index("sichere_scraper_daten() {")]
+    zeilen = [z for z in befehle if z in funktion]
+
+    assert "for versuch in 1 2; do" in zeilen
+    assert any(z.endswith('> "$art_teil" || rc=$?') and "tar --exclude=" in z for z in zeilen)
+    assert 'if [ "$rc" -eq 1 ] && [ "$versuch" -eq 1 ]; then' in zeilen
+    assert sum("docker exec bewerbung-zentrale-tick tar" in z for z in zeilen) == 1
+    # Der falsche Kommentar ("fuegt hoechstens einen Ordner hinzu") ist weg.
+    assert "hoechstens einen Ordner" not in skript
+
+
+def test_sicherung_stempelt_mit_sekunden() -> None:
+    befehle = _befehle(BOT / "sichere_db.sh")
+
+    assert "stempel=$(date -u +%Y-%m-%dT%H%M%SZ)" in befehle
+
+
+def test_sicherung_laeuft_alle_stufen_und_endet_mit_dem_ersten_fehler() -> None:
+    """Task 20: eine gescheiterte Stufe (etwa die Datenbank) darf die Archive
+    nicht verhindern; der Ausgang nennt die erste gescheiterte Stufe."""
+    befehle = _befehle(BOT / "sichere_db.sh")
+    text = "\n".join(befehle)
+
+    stufen = [z for z in befehle if z.startswith("stufe ")]
+    assert stufen == [
+        "stufe sichere_datenbank",
+        "stufe sichere_artefakte",
+        "stufe sichere_scraper_daten",
+    ]
+    assert befehle[-1] == 'exit "$erster_fehler"'
+    # Eigene Subshell mit eigenem errexit, nicht in einer ||-Liste (dort
+    # schaltet bash errexit auch in der Subshell ab).
+    assert '( set -e; "$1" )' in befehle
+    assert not re.search(r'\( set -e; "\$1" \)\s*\|\|', text)
+    assert "set +e" in befehle and befehle.count("set -e") == 1
+    # 75 (Sperre) kommt aus der Scraper-Stufe, nicht als sofortiges Ende des Skripts.
+    funktion = text[text.index("sichere_scraper_daten() {"):text.index("stufe() {")]
+    assert "exit 75" in funktion
+
+
+def test_windows_abholung_holt_auch_die_artefakte_mit_sekundenstempel() -> None:
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+
+    assert "-name 'artefakte-*.tar.gz'" in holen
+    assert r"$stempelMuster = '\d{4}-\d{2}-\d{2}T\d{6}Z'" in holen
+    assert r'Muster = "^artefakte-($stempelMuster)\.tar\.gz$"' in holen
+    assert r"artefakte-.+\.tar\.gz" in holen  # Aufbewahrung ein Jahr
+
+
+def test_windows_abholung_beschraenkt_die_rechte_des_zielordners() -> None:
+    """Task 20: der Zielordner auf E: erbte die Rechte der Datenplatte."""
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sicherung_holen.ps1")
+
+    (icacls,) = [z for z in befehle if z.startswith("& icacls")]
+    assert "/inheritance:r" in icacls and "/grant:r" in icacls
+    gewaehrt = re.findall(r"\*(\$\{ich\}|S-1-[0-9-]+):\(OI\)\(CI\)F", icacls)
+    assert gewaehrt == ["${ich}", "S-1-5-18", "S-1-5-32-544"]
+    assert "/grant " not in icacls and "/remove" not in icacls
+    assert "WindowsIdentity]::GetCurrent().User.Value" in holen
+    # Vor dem ersten Zugriff auf die VM, im try: ein Fehler landet in holen.log.
+    rumpf = holen[holen.index("\ntry {"):]
+    assert rumpf.index("Set-NurEigeneRechte $Ziel") < rumpf.index("& ssh")
+
+
+def test_windows_abholung_meldet_veraltete_sicherungen() -> None:
+    """Task 20: Exit 1, wenn die neueste Sicherung einer Art aelter als 36
+    Stunden ist - auch wenn das Abholen selbst gelang."""
+    holen = (BOT / "sicherung_holen.ps1").read_text(encoding="utf-8")
+
+    assert "$hoechstalterStunden = 36" in holen
+    assert "[DateTime]::UtcNow.AddHours(-$hoechstalterStunden)" in holen
+    assert "\"yyyy-MM-dd'T'HHmmss'Z'\"" in holen
+    for art in ("Datenbank", "Artefakt", "Scraper"):
+        assert f"Name = '{art}'" in holen
+    rumpf = holen[holen.index("\ntry {"):]
+    assert rumpf.index("$probleme += @(Get-Veraltet)") < rumpf.index("if ($probleme.Count)")
+    assert "Veraltet: neueste" in holen
+
+
+def test_durchsicht_adresse_ist_leer_und_steht_nirgends_im_repo() -> None:
+    """Task 24: Die Pruefadresse steht nur in ~/bewerbung-bot/bot.env auf der
+    VM. Im Repo bleibt der Wert leer (= Durchsicht aus), und nur zentrale-tick
+    bekommt die Variable."""
+    dienste = _compose()["services"]
+    assert dienste["zentrale-tick"]["environment"]["BENACHRICHTIGUNG_DURCHSICHT_AN"] == (
+        "${BENACHRICHTIGUNG_DURCHSICHT_AN:-}"
+    )
+    assert "BENACHRICHTIGUNG_DURCHSICHT_AN" not in dienste["zentrale-ui"]["environment"]
+    beispiel = (BOT / ".env.beispiel").read_text(encoding="utf-8")
+    zeilen = beispiel.splitlines()
+    assert [z for z in zeilen if z.startswith("BENACHRICHTIGUNG_DURCHSICHT_AN")] == [
+        "BENACHRICHTIGUNG_DURCHSICHT_AN="
+    ]
+    # Ein Kommentar erklaert die Variable, nennt aber keine Adresse.
+    index = zeilen.index("BENACHRICHTIGUNG_DURCHSICHT_AN=")
+    assert zeilen[index - 1].startswith("#")
+    kommentar = "\n".join(zeilen[max(0, index - 8) : index])
+    assert "Durchsicht" in kommentar
+    for text in (beispiel, (BOT / "docker-compose.yml").read_text(encoding="utf-8")):
+        assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", text) is None

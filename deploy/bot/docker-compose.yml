@@ -7,7 +7,7 @@
 # nie angefasst.
 #
 # Immer mit festem Projektnamen und Pfad aufrufen:
-#   docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml ...
+#   docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml ...
 #
 #   Bauen:  ... --profile job build job-scraper
 #   Lauf:   ... --profile job run --rm job-scraper      (macht bewerbung-scraper.timer)
@@ -55,6 +55,145 @@ services:
     shm_size: "1gb"
     networks: [bewerbung-scraper]
 
+  # ---- Zentrale (Meilenstein 3) ---------------------------------------------
+  #
+  # Zwei Dienste aus EINEM Image (deploy/bot/zentrale/Dockerfile):
+  #
+  #   zentrale-ui    Web-UI mit den Freigabe-Routen. Host-Port nur auf
+  #                  127.0.0.1:18765; ins Tailnet holt ihn `tailscale serve`
+  #                  auf 8444 (kein Funnel). Kein Zugriffsprotokoll - der
+  #                  Freigabe-Token steht in der URL.
+  #   zentrale-tick  Tick-Schleife: Pruefen, Rendern mit LibreOffice,
+  #                  Freigabe-Mails an die eigene Adresse. Kein Port. Einziger
+  #                  Dienst mit dem Benachrichtigungs-Passwort.
+  #
+  # Getrennte Netze: Meilenstein 4 bringt die Agenten-API auf ein drittes Netz;
+  # die Freigabe-Routen bleiben aus dem Bot-Container unerreichbar.
+  #
+  # Ab Meilenstein 3 liegt diese Datei im Repo-Checkout auf der VM:
+  # /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml.
+  # Werte und Geheimnisse stehen nur in ~/bewerbung-bot/bot.env (Vorlage:
+  # .env.beispiel):
+  #
+  #   cd ~/bewerbung-bot/repo/deploy/bot
+  #   Bauen:  docker compose --env-file ~/bewerbung-bot/bot.env build
+  #   Start:  docker compose --env-file ~/bewerbung-bot/bot.env up -d
+  #   Stopp:  docker compose --env-file ~/bewerbung-bot/bot.env down   (Daten bleiben)
+  #
+  # Keine Pflichtvariablen (Form mit :?) in dieser Datei: Compose setzt die
+  # GANZE Datei ein, bevor Profile wirken, und der Timer des Job-Scrapers ruft
+  # ohne --env-file auf. Fehlt ein Wert, kommt er leer an; zentrale-tick
+  # beendet sich dann mit Exit 2 und nennt nur den Variablennamen.
+
+  zentrale-ui:
+    build:
+      context: ../..
+      dockerfile: deploy/bot/zentrale/Dockerfile
+      args:
+        UID: ${BOT_UID:-1000}
+        GID: ${BOT_GID:-1000}
+    image: bewerbung-bot/zentrale:m3
+    container_name: bewerbung-zentrale-ui
+    restart: unless-stopped
+    # init raeumt Waisen ab (Prozess 1 im Container ist sonst Python).
+    init: true
+    # zentrale-start, nie uvicorn direkt: nur so ohne Zugriffsprotokoll.
+    command: ["bewerbung", "zentrale-start", "--host", "0.0.0.0", "--port", "8765",
+              "--database", "/daten/zentrale.sqlite3", "--artifacts", "/daten/applications"]
+    environment:
+      # Erlaubt 0.0.0.0 - gemeint ist die Schnittstelle IM Container. Nach
+      # aussen bindet der ports-Eintrag ausschliesslich an 127.0.0.1.
+      BEWERBUNG_IM_CONTAINER: "1"
+    ports:
+      - "127.0.0.1:18765:8765"
+    volumes:
+      - zentrale-daten:/daten
+    networks: [bewerbung-ui]
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  zentrale-tick:
+    image: bewerbung-bot/zentrale:m3
+    pull_policy: never
+    container_name: bewerbung-zentrale-tick
+    restart: unless-stopped
+    # init raeumt soffice.bin ab, den render.py nach einem Zeitlimit per
+    # SIGKILL auf die Prozessgruppe beendet.
+    init: true
+    depends_on: [zentrale-ui]
+    command: ["bewerbung", "zentrale-tick"]
+    environment:
+      BEWERBUNG_DATABASE: /daten/zentrale.sqlite3
+      BEWERBUNG_ARTIFACTS: /daten/applications
+      BEWERBUNG_PROFILE: /profil/master.yaml
+      BEWERBUNG_LEBENSLAUF_VORLAGE: /vorlagen/lebenslauf_de.docx
+      # Basis des Briefs (Schriften, Seitenformat), getrennt vom Lebenslauf:
+      # der Lebenslauf darf anders gestaltet sein als der Brief.
+      BEWERBUNG_BRIEF_VORLAGE: /vorlagen/briefbasis.docx
+      # Aus --env-file ~/bewerbung-bot/bot.env; fehlen sie, kommen sie leer an.
+      BEWERBUNG_BASIS_URL: ${BEWERBUNG_BASIS_URL:-}
+      BENACHRICHTIGUNG_SMTP_USER: ${BENACHRICHTIGUNG_SMTP_USER:-}
+      BENACHRICHTIGUNG_SMTP_PASSWORT: ${BENACHRICHTIGUNG_SMTP_PASSWORT:-}
+      # Pruefadresse fuer die Durchsicht-Mail (Task 24); leer = aus.
+      BENACHRICHTIGUNG_DURCHSICHT_AN: ${BENACHRICHTIGUNG_DURCHSICHT_AN:-}
+    volumes:
+      - zentrale-daten:/daten
+      # Nur lesend. create_host_path: false - fehlt ein Ordner, scheitert der
+      # Start, statt dass Docker ihn leer und root-eigen anlegt.
+      - type: bind
+        source: /home/debian/bewerbung-bot/profil
+        target: /profil
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/debian/bewerbung-bot/vorlagen
+        target: /vorlagen
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [bewerbung-tick]
+    read_only: true
+    tmpfs: ["/tmp:size=512m"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # docker stop (SIGTERM) laesst den laufenden Tick zu Ende kommen. Gedeckt
+    # sind die LibreOffice-Umwandlung des Kommandos (render.LIBREOFFICE_TIMEOUT_S
+    # = 180 s) und die Zustellung (SMTP-Zeitlimit 30 s). Mit den 10 s Standard
+    # kaeme SIGKILL mitten in diese Umwandlung, und das Kommando wartete auf
+    # das Ende der Lease (900 s). Die zweite Umwandlung eines Ticks (Lebenslauf
+    # fuer die Durchsicht, Task 24) darf SIGKILL treffen: ohne Ereignis
+    # durchsicht.zugestellt holt der naechste Tick die Durchsicht nach.
+    stop_grace_period: 240s
+    # Nach jedem Tick schreibt die Schleife einen Herzschlag nach /tmp
+    # (zentrale/herzschlag.py). Ungesund, wenn er aelter als 510 s ist
+    # (3 x Pause + 2 x LibreOffice-Zeitlimit fuer Anschreiben und Lebenslauf
+    # + 60 s Zustellung) oder 5 Ticks in Folge scheiterten. start_period: der
+    # erste Herzschlag kommt erst nach dem ersten Tick, womoeglich mit
+    # LibreOffice-Erststart.
+    healthcheck:
+      test: ["CMD", "python", "-m", "bewerbung.zentrale.herzschlag"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+volumes:
+  zentrale-daten:
+    name: bewerbung-zentrale-daten
+
 networks:
   bewerbung-scraper:
     name: bot-scraper-netz
+  bewerbung-ui:
+    name: bewerbung-ui
+  bewerbung-tick:
+    name: bewerbung-tick

@@ -202,8 +202,14 @@ def test_korpus_enthaelt_jede_behauptung_die_die_pruefung_aus_demselben_text_zie
     text = "1,234 Nutzer, geprüft 2026-08-05, 12:34"
     korpus = schema.korpus_aus_werten([text])
     behauptungen = {claim.text.casefold() for claim in extract_claims(text)}
-    assert {"1,234", "2026", "08", "05", "12", "34"} <= behauptungen
+    assert {"1,234", "2026"} <= behauptungen
     assert behauptungen <= korpus
+    # M3 Task 4 (M1-Ruling): Monat, Tag, Stunde und Minute aus ISO-Datum und
+    # Uhrzeit sind keine Behauptungen mehr - und damit auch nicht im Korpus,
+    # wo sie sonst "12 Jahre Erfahrung" belegen wuerden.
+    bruchstuecke = {"08", "05", "12", "34"}
+    assert bruchstuecke.isdisjoint(behauptungen)
+    assert bruchstuecke.isdisjoint(korpus)
 
 
 def test_korpus_deckt_dezimalzahl_und_datum_gegen_die_pruefung():

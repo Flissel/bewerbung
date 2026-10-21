@@ -17,7 +17,7 @@ Environment=DOCKER_HOST=unix:///run/docker.sock
 # Container wird nie angefasst. Fehlt der Container, sorgt das Minus dafuer,
 # dass der Fehler von `docker rm` den Lauf nicht verhindert.
 ExecStartPre=-/usr/bin/docker rm bot-job-scraper
-ExecStart=/usr/bin/docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/docker-compose.yml --profile job run --rm job-scraper
+ExecStart=/usr/bin/docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml --profile job run --rm job-scraper
 # Obergrenze fuer einen haengenden Lauf. lauf.sh begrenzt jede Stufe selbst
 # (Scan 30 min, Online-Pruefung 90 min, Anreicherung 30 min).
 TimeoutStartSec=3h

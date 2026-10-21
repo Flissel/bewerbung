@@ -1,0 +1,312 @@
+"""Gemeinsame Bausteine fuer die Tests von Meilenstein 3 (Bewerbungs-Bot).
+
+Alle Personendaten hier sind erfunden. Das echte profil/ und die echte
+Lebenslauf-Vorlage sind gitignored und kommen in keinem Test vor. Spaetere
+Tasks haengen ihre Bausteine unten an.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+PROFIL_YAML = """\
+kontakt:
+  name: Erika Muster
+  email: erika@example.org
+  telefon: "0170 0000000"
+  adresse: Musterweg 2, 80331 München
+  geburtsdatum: "1990-01-01"
+position: Automation | Python
+ausbildung:
+  - abschluss: Mechatronikerin
+stationen:
+  - rolle: Entwicklerin
+    firma: Beispiel AG
+    von: "2020-01"
+projekte:
+  - name: Agentenplattform
+skills: [Python, Automatisierung]
+sprachen: [Deutsch]
+zeugnisse: [Abschlusszeugnis]
+stimme: sachlich
+"""
+
+
+def profil_anlegen(verzeichnis: Path) -> Path:
+    verzeichnis.mkdir(parents=True, exist_ok=True)
+    pfad = verzeichnis / "master.yaml"
+    pfad.write_text(PROFIL_YAML, encoding="utf-8")
+    return pfad
+
+
+# --- Stelle -> Bewerbung (Task 5) ---------------------------------------------
+
+from bewerbung.zentrale.aufnahme import Kandidat, nimm_auf  # noqa: E402
+from bewerbung.zentrale.datenbank import ZentraleRepository  # noqa: E402
+
+ANZEIGE = (
+    "Automation Engineer (m/w/d) gesucht: Python, Automatisierung, KI-Tools. "
+    "Über 400 Mitarbeitende in 50 Teams."
+)
+
+
+def kandidat(**werte: object) -> Kandidat:
+    daten: dict[str, object] = {
+        "url": "https://jobs.example.test/stelle/1",
+        "firma": "Beispiel GmbH",
+        "rolle": "Automation Engineer (m/w/d)",
+        "ort": "München",
+        "score": 4.2,
+        "report": "reports/001-beispiel.md",
+        "kanal": "email",
+        "anzeigentext": ANZEIGE,
+    }
+    daten.update(werte)
+    return Kandidat(**daten)  # type: ignore[arg-type]
+
+
+def neue_bewerbung(repository: ZentraleRepository, **werte: object) -> str:
+    ergebnis = nimm_auf(repository, kandidat(**werte))
+    assert ergebnis.application_id is not None, ergebnis
+    return ergebnis.application_id
+
+
+# --- Entwuerfe (Task 7) ------------------------------------------------------------
+
+from bewerbung.anschreiben import Brief  # noqa: E402
+
+KORPUS = frozenset({"python", "automatisierung", "agenten", "12", "erika", "muster"})
+# Zahl + Stamm des Folgeworts, wie fakten.zahl_kontexte sie liefert: "12 Agenten" ist belegt.
+ZAHL_KONTEXTE = frozenset({("12", "agent")})
+VERBOTEN = ("leidenschaftlich", " CTO")
+BRIEF = Brief(
+    empfaenger=("Beispiel GmbH", "Musterstraße 1", "80331 München"),
+    datum="München, 09.10.2026",
+    betreff="Bewerbung als Automation Engineer (m/w/d)",
+    anrede="Sehr geehrte Damen und Herren,",
+    gruss="Mit freundlichen Grüßen",
+)
+TEXT_GUT = (
+    "Mit Python habe ich 12 Agenten für die Automatisierung gebaut.\n\n"
+    "> **Python** im Alltag\n"
+    "> Automatisierung mit Augenmaß\n\n"
+    "Ich freue mich auf ein Gespräch."
+)
+TEXT_ZWEI = TEXT_GUT.replace("Gespräch", "Kennenlernen")
+TEXT_ERFUNDEN = "Mit Python habe ich 400 Agenten gebaut."
+
+
+# --- Werkstatt (Task 10) -----------------------------------------------------------
+
+import asyncio  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+from pypdf import PdfWriter  # noqa: E402
+
+from bewerbung.anschreiben import Absender  # noqa: E402
+from bewerbung.control.approvals import ApprovalEnvelope  # noqa: E402
+from bewerbung.control.contracts import ExecutionReceiptV1  # noqa: E402
+from bewerbung.control.runtime import ControlRuntime, TickResult  # noqa: E402
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen  # noqa: E402
+from bewerbung.zentrale.werkstatt import (  # noqa: E402
+    KorpusQuelle,
+    PdfBauer,
+    WerkstattVerarbeitung,
+    eingabe_anbieter,
+)
+
+
+def einseitiges_pdf(pfad: Path) -> Path:
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    with pfad.open("wb") as handle:
+        writer.write(handle)
+    return pfad
+
+
+def pdf_attrappe(_text: str, _brief: Brief, _absender: Absender, ausgabe: Path) -> Path:
+    return einseitiges_pdf(Path(ausgabe))
+
+
+def _test_korpus(_verzeichnis: Path) -> set[str]:
+    return set(KORPUS)
+
+
+class _Gesperrt:
+    def prepare(self, _bindung: object) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+    def send_once(self, _bindung: object, _schluessel: str) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+
+def _kein_portal(*_werte: object) -> object:
+    raise ValueError("kein Portal in diesem Test")
+
+
+def werkstatt_attrappe(
+    repository: ZentraleRepository,
+    artefakte: Path,
+    profil_pfad: Path,
+    *,
+    verboten: tuple[str, ...] = VERBOTEN,
+    zahl_kontexte: frozenset[tuple[str, str]] = ZAHL_KONTEXTE,
+    korpus: KorpusQuelle = _test_korpus,
+    pdf_bauen: PdfBauer = pdf_attrappe,
+) -> WerkstattVerarbeitung:
+    # Ruling 1 (Task 10): die Werkstatt prueft wie die Annahme — mit Korpus,
+    # Zahl-Kontexten und verbotenen Formulierungen aus dem Profilverzeichnis.
+    return WerkstattVerarbeitung(
+        repository=repository,
+        output_root=artefakte,
+        profil_verzeichnis=profil_pfad.parent,
+        korpus=korpus,
+        zahl_kontexte=lambda _verzeichnis: set(zahl_kontexte),
+        verboten=lambda _verzeichnis: tuple(verboten),
+        pdf_bauen=pdf_bauen,
+    )
+
+
+def werkstatt_runtime(
+    repository: ZentraleRepository, artefakte: Path, profil_pfad: Path, **optionen: object
+) -> ControlRuntime:
+    gesperrt = _Gesperrt()
+    return ControlRuntime(
+        repository=repository,
+        processing_service=werkstatt_attrappe(repository, artefakte, profil_pfad, **optionen),  # type: ignore[arg-type]
+        portal_port=gesperrt,
+        send_port=gesperrt,
+        clock=lambda: datetime.now(timezone.utc),
+        lease_seconds=600,
+        processing_input_provider=eingabe_anbieter(repository, profil_pfad),
+        portal_binding_provider=_kein_portal,  # type: ignore[arg-type]
+    )
+
+
+def tick(runtime: ControlRuntime) -> TickResult:
+    return asyncio.run(runtime.tick("test-worker"))
+
+
+def bis_zur_unterlagenfreigabe(
+    repository: ZentraleRepository, artefakte: Path, profil_pfad: Path
+) -> tuple[str, TickResult]:
+    application_id = neue_bewerbung(repository)
+    quittung = entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    )
+    assert quittung.angenommen, quittung
+    ergebnis = tick(werkstatt_runtime(repository, artefakte, profil_pfad))
+    assert ergebnis.code == "awaiting_documents_approval", ergebnis
+    return application_id, ergebnis
+
+
+def umschlag(ergebnis: TickResult, decision: str) -> ApprovalEnvelope:
+    return next(e for e in ergebnis.approvals if e.decision == decision)
+
+
+# --- Benachrichtigung (Task 11) ---------------------------------------------------
+
+
+class FakeSMTP:
+    """Attrappe fuer smtplib.SMTP_SSL — kein Netz, nichts verlaesst den Test."""
+
+    instanzen: list["FakeSMTP"] = []
+    fehler_beim_login: BaseException | None = None
+
+    def __init__(
+        self, host: str, port: int, timeout: float | None = None, context: object = None
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.context = context
+        self.login_daten: tuple[str, str] | None = None
+        self.gesendet: list[tuple[object, str | None, list[str]]] = []
+        FakeSMTP.instanzen.append(self)
+
+    def login(self, benutzer: str, passwort: str) -> None:
+        if FakeSMTP.fehler_beim_login is not None:
+            raise FakeSMTP.fehler_beim_login
+        self.login_daten = (benutzer, passwort)
+
+    def send_message(self, nachricht, from_addr=None, to_addrs=None) -> None:
+        self.gesendet.append((nachricht, from_addr, list(to_addrs or [])))
+
+    def quit(self) -> None:
+        return None
+
+
+def smtp_attrappe(monkeypatch) -> type[FakeSMTP]:
+    from bewerbung.zentrale import benachrichtigung
+
+    FakeSMTP.instanzen = []
+    FakeSMTP.fehler_beim_login = None
+    monkeypatch.setattr(benachrichtigung.smtplib, "SMTP_SSL", FakeSMTP)
+    return FakeSMTP
+
+
+def gesendete_nachrichten(smtp: type[FakeSMTP]) -> list[tuple[object, str | None, list[str]]]:
+    return [eintrag for instanz in smtp.instanzen for eintrag in instanz.gesendet]
+
+
+# --- Betrieb (Task 13) --------------------------------------------------------------
+
+
+def betriebsumgebung(tmp_path: Path):
+    from bewerbung.zentrale.betrieb import Betriebsumgebung
+
+    return Betriebsumgebung(
+        datenbank=tmp_path / "zentrale.sqlite3",
+        artefakte=tmp_path / "applications",
+        profil=profil_anlegen(tmp_path / "profil"),
+        basis_url="https://zentrale.example.test:8444",
+        smtp_benutzer="bot@example.org",
+        smtp_passwort="app-passwort-geheim",
+        herzschlag=tmp_path / "herzschlag",
+    )
+
+
+def umgebungsvariablen(umgebung) -> dict[str, str]:
+    return {
+        "BEWERBUNG_DATABASE": str(umgebung.datenbank),
+        "BEWERBUNG_ARTIFACTS": str(umgebung.artefakte),
+        "BEWERBUNG_PROFILE": str(umgebung.profil),
+        "BEWERBUNG_BASIS_URL": umgebung.basis_url,
+        "BENACHRICHTIGUNG_SMTP_USER": umgebung.smtp_benutzer,
+        "BENACHRICHTIGUNG_SMTP_PASSWORT": umgebung.smtp_passwort,
+        "BEWERBUNG_HERZSCHLAG": str(umgebung.herzschlag),
+        # Task 24: leer = Durchsicht aus (wie Compose ohne Eintrag in bot.env).
+        "BENACHRICHTIGUNG_DURCHSICHT_AN": umgebung.durchsicht_an or "",
+    }
+
+
+# --- Finale Fix-Runde M3 -------------------------------------------------------------
+
+
+def entwurf_ablegen(repository: ZentraleRepository, application_id: str) -> None:
+    """Ein angenommener Entwurf fuer die naechste Fassung, wie entwurf_einreichen
+    ihn ablegt (Ereignis `entwurf.eingereicht`), aber ohne Pruefung und ohne
+    Start-Kommando."""
+    from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_sha256
+
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None
+    repository.append_event(
+        application_id,
+        bewerbung.run_id,
+        EINGEREICHT,
+        "test",
+        {
+            "basis_version": bewerbung.artifact_version,
+            "entwurf_sha256": entwurf_sha256(TEXT_GUT, BRIEF),
+            "anschreiben": TEXT_GUT,
+            "brief": BRIEF.als_dict(),
+        },
+    )

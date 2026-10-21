@@ -57,6 +57,9 @@ _RESERVED_CONTROL_EVENT_TYPES = frozenset(
         _PROCESSING_PUBLICATION_EVENT,
     }
 )
+# Gerenderte Unterlagen, die an eine Verarbeitungsfassung gebunden werden.
+# Meilenstein 3 kennt nur das Anschreiben-PDF.
+_DOCUMENT_ARTIFACT_KINDS = frozenset({"anschreiben-pdf"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +374,10 @@ class ZentraleRepository:
         ``remove_artifact_evidence``.
         """
 
+        if kind in _DOCUMENT_ARTIFACT_KINDS:
+            raise ValueError(
+                "document artifacts are bound only through record_document_artifact"
+            )
         if self.connection.in_transaction:
             raise RuntimeError("artifact publication requires no active transaction")
         try:
@@ -614,6 +621,101 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
+
+    def record_document_artifact(
+        self,
+        permit: ProcessingPublicationPermit,
+        *,
+        kind: str,
+        path: str,
+        digest: str,
+    ) -> None:
+        """Bind one rendered document to the running processing version.
+
+        Only the runtime's live publication permit may write it, only while
+        the application is processing exactly that version, and only once:
+        the same bytes are idempotent, different bytes are a conflict. Mail
+        attachment, preview and the later dispatcher check files against it.
+        """
+
+        if not isinstance(permit, ProcessingPublicationPermit):
+            raise ControlPreconditionError(
+                "document artifact requires a processing publication permit"
+            )
+        if kind not in _DOCUMENT_ARTIFACT_KINDS:
+            raise ValueError("document artifact kind is not allowed")
+        if not isinstance(path, str) or not path:
+            raise ValueError("document artifact path is required")
+        # String-level only (no filesystem access): readers resolve the path
+        # again under the artifact root, but a relative or ".." path must not
+        # even be recorded.
+        if not Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("document artifact path must be absolute without '..'")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError("document artifact digest is invalid")
+        if self.connection.in_transaction:
+            raise RuntimeError("document artifact requires no active transaction")
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            registered = self._require_current_processing_permit(permit)
+            created_at = _control_timestamp(registered.lease_clock())
+            self._require_live_control_claim(registered.claim, created_at)
+            self._require_artifact_publication_precondition(
+                application_id=permit.application_id,
+                run_id=permit.run_id,
+                expected_status=ApplicationStatus.VERARBEITUNG_LAEUFT,
+                version=permit.artifact_version,
+            )
+            self._require_processing_call_started_event(
+                registered.claim.application_id,
+                registered.claim.run_id,
+                permit.artifact_version,
+                registered.claim.command_id,
+                permit.input_sha256,
+            )
+            existing = self.connection.execute(
+                """
+                SELECT path, sha256 FROM artifacts
+                WHERE application_id = ? AND kind = ? AND version = ?
+                """,
+                (permit.application_id, kind, permit.artifact_version),
+            ).fetchone()
+            if existing is None:
+                self.connection.execute(
+                    """
+                    INSERT INTO artifacts (
+                        application_id, kind, version, path, sha256, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        permit.application_id,
+                        kind,
+                        permit.artifact_version,
+                        path,
+                        digest,
+                        created_at,
+                    ),
+                )
+            elif (existing["path"], existing["sha256"]) != (path, digest):
+                raise ArtifactPublicationConflictError(
+                    "document artifact is already bound to different bytes"
+                )
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
+    def document_artifact(
+        self, application_id: str, kind: str, version: int
+    ) -> tuple[str, str] | None:
+        row = self.connection.execute(
+            """
+            SELECT path, sha256 FROM artifacts
+            WHERE application_id = ? AND kind = ? AND version = ?
+            """,
+            (application_id, kind, version),
+        ).fetchone()
+        return (row["path"], row["sha256"]) if row is not None else None
 
     def get_application(self, application_id: str) -> ApplicationRecord | None:
         row = self.connection.execute(
@@ -2670,19 +2772,7 @@ class ZentraleRepository:
                 raise ControlPreconditionError(
                     "processing start application is not new"
                 )
-            pending = self.connection.execute(
-                """
-                SELECT 1
-                FROM commands
-                WHERE application_id = ?
-                  AND run_id = ?
-                  AND command_type = 'processing.start'
-                  AND consumed_at IS NULL
-                LIMIT 1
-                """,
-                (application_id, application["run_id"]),
-            ).fetchone()
-            if pending is not None:
+            if self._start_ansteht(application_id, application["run_id"]):
                 raise ControlPreconditionError(
                     "processing start command is already pending"
                 )
@@ -2698,6 +2788,25 @@ class ZentraleRepository:
         except BaseException:
             self.connection.rollback()
             raise
+
+    def _start_ansteht(self, application_id: str, run_id: str) -> bool:
+        """Whether an unconsumed processing.start command exists for the run —
+        the one definition of "a start is pending"."""
+        return (
+            self.connection.execute(
+                """
+                SELECT 1
+                FROM commands
+                WHERE application_id = ?
+                  AND run_id = ?
+                  AND command_type = 'processing.start'
+                  AND consumed_at IS NULL
+                LIMIT 1
+                """,
+                (application_id, run_id),
+            ).fetchone()
+            is not None
+        )
 
     def list_pending_commands(self) -> list[CommandRecord]:
         rows = self.connection.execute(

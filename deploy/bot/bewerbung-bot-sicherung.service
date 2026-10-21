@@ -1,0 +1,16 @@
+[Unit]
+Description=Bewerbungs-Bot: Datenbank und Artefakte der Zentrale, Scraper-Daten sichern
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+User=debian
+# Auf der VM laeuft auch ein rootloser Docker-Daemon fuer uid 1000. Ohne diese
+# Zeile entschiede ~/.docker/config.json (`docker context use`), welcher
+# Daemon antwortet - der rootlose kennt den Container der Zentrale nicht.
+Environment=DOCKER_HOST=unix:///run/docker.sock
+ExecStart=/home/debian/bewerbung-bot/sichere_db.sh
+# Obergrenze fuer ein haengendes docker exec. Das Skript wartet auf die Sperre
+# des Job-Scrapers selbst hoechstens 10 Minuten (flock -w 600).
+TimeoutStartSec=30min

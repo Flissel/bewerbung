@@ -1,0 +1,335 @@
+"""Betrieb der Zentrale im Container (Compose-Dienst zentrale-tick).
+
+Ersetzt den OpenFang-Tick (Spec §13): Eine Schleife claimt je Durchlauf
+hoechstens ein Kommando ueber ControlRuntime, stellt die dabei ausgestellten
+Freigaben per E-Mail zu und holt nicht zugestellte nach.
+
+Verarbeitung: die Werkstatt (Pruefen, Rendern mit LibreOffice).
+Portal und Versand: bis Meilenstein 5 gesperrt. Eine Unterlagen-Freigabe
+endet deshalb erwartungsgemaess in `blockiert` (Grund `portal_blocked`). Die
+Bindung zeigt auf ein `.invalid`-Ziel — sichtbar, dass hier nichts hinausgeht.
+
+Fail closed: Ohne Benachrichtiger (Profil, Basis-URL, Zugangsdaten) startet
+keine Schleife. Ein Tick ohne Zustellung erzeugte Tokens, die niemand
+erreicht. Zugangsdaten kommen nur aus der Umgebung; Meldungen nennen nur
+Variablennamen, nie Werte.
+
+Durchsicht (Task 24): Ist BENACHRICHTIGUNG_DURCHSICHT_AN gesetzt, geht nach
+der Zustellung je zugestellter Unterlagen-Fassung ein ZIP an diese
+Pruefadresse (durchsicht.py, mindestens einmal) — ohne Freigabe-Links.
+Leer = aus.
+
+Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
+zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
+zugestellt/fehlgeschlagen) — nie Tokens, Links, Adressen oder Mailrumpf.
+Eine Ausnahme im Tick erscheint nur mit ihrem Typnamen.
+Danach schreibt die Schleife den Herzschlag fuer den Healthcheck
+(herzschlag.py: Zeitpunkt und Fehler in Folge).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import TextIO
+
+from bewerbung import fakten
+from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
+from bewerbung.control.runtime import ControlRuntime
+from bewerbung.zentrale import durchsicht
+from bewerbung.zentrale import herzschlag as _herzschlag
+from bewerbung.zentrale import zustellung
+from bewerbung.zentrale.benachrichtigung import (
+    DURCHSICHT_VARIABLE,
+    Benachrichtiger,
+    durchsicht_adresse,
+)
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.werkstatt import WerkstattVerarbeitung, eingabe_anbieter
+
+WORKER_ID = "bewerbung-zentrale-tick"
+# Die Lease muss eine komplette Verarbeitung samt LibreOffice-Erststart
+# (render.LIBREOFFICE_TIMEOUT_S) ueberdauern: die Veroeffentlichung prueft die
+# lebende Lease, eine abgelaufene machte aus einem fertigen Anschreiben einen
+# blockierten Lauf. Ein Tick claimt hoechstens ein Kommando, und eine
+# Verarbeitung rendert genau ein Dokument (Anschreiben.pdf) mit hoechstens
+# einem LibreOffice-Aufruf, der nach LIBREOFFICE_TIMEOUT_S (180 s) abgebrochen
+# wird. 900 s sind das Fuenffache davon. Die Zustellung per E-Mail laeuft
+# erst nach dem Abschluss des Kommandos und zaehlt nicht gegen die Lease.
+LEASE_SEKUNDEN = 900
+PAUSE_SEKUNDEN = 30.0
+_PAUSENSCHRITT_S = 1.0
+_GESPERRTES_PORTAL = "https://versand-gesperrt.invalid/meilenstein-5"
+
+
+@dataclass(frozen=True)
+class Betriebsumgebung:
+    datenbank: Path
+    artefakte: Path
+    profil: Path
+    basis_url: str
+    smtp_benutzer: str
+    smtp_passwort: str = field(repr=False)
+    herzschlag: Path = _herzschlag.PFAD
+    # Pruefadresse fuer die Durchsicht (Task 24); None = aus. Nur in bot.env.
+    durchsicht_an: str | None = field(default=None, repr=False)
+
+    @classmethod
+    def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
+        def wert(name: str) -> str:
+            # Compose setzt eine fehlende Variable (ohne ${VAR:?}) als leeren Text.
+            inhalt = (environ.get(name) or "").strip()
+            if not inhalt:
+                raise ValueError(f"Umgebungsvariable fehlt: {name}")
+            return inhalt
+
+        return cls(
+            datenbank=Path(wert("BEWERBUNG_DATABASE")),
+            artefakte=Path(wert("BEWERBUNG_ARTIFACTS")),
+            profil=Path(wert("BEWERBUNG_PROFILE")),
+            basis_url=zustellung.basis_url_pruefen(wert("BEWERBUNG_BASIS_URL")),
+            smtp_benutzer=wert("BENACHRICHTIGUNG_SMTP_USER"),
+            smtp_passwort=wert("BENACHRICHTIGUNG_SMTP_PASSWORT"),
+            herzschlag=_herzschlag.pfad_aus(environ),
+            # Optional: leer oder fehlend schaltet die Durchsicht ab; ungueltig ->
+            # ValueError mit dem Variablennamen (Tick-Start endet mit Exit 2).
+            durchsicht_an=durchsicht_adresse(environ.get(DURCHSICHT_VARIABLE)),
+        )
+
+    def benachrichtiger(self) -> Benachrichtiger:
+        return Benachrichtiger(
+            self.profil,
+            benutzer=self.smtp_benutzer,
+            passwort=self.smtp_passwort,
+            durchsicht_an=self.durchsicht_an,
+        )
+
+
+class GesperrterVersand:
+    """Portal- und Versand-Port bis Meilenstein 5: wirkt nie."""
+
+    def prepare(self, _binding: PortalBindingV1) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+    def send_once(self, _binding: PortalBindingV1, _effect_key: str) -> ExecutionReceiptV1:
+        return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+
+
+def gesperrte_portalbindung(
+    application_id: str, run_id: str, artifact_version: int, processing_binding: str
+) -> PortalBindingV1:
+    return PortalBindingV1(
+        application_id=application_id,
+        run_id=run_id,
+        artifact_version=artifact_version,
+        portal_url=_GESPERRTES_PORTAL,
+        portal_host="versand-gesperrt.invalid",
+        screenshot_version=0,
+        field_fingerprint="sha256:" + sha256(processing_binding.encode("utf-8")).hexdigest(),
+        open_required_fields=(),
+    )
+
+
+def werkstatt(umgebung: Betriebsumgebung, repository: ZentraleRepository) -> WerkstattVerarbeitung:
+    # Korpus, Zahl-Kontexte und verbotene Formulierungen liest die Werkstatt je
+    # Verarbeitung frisch aus dem Profilverzeichnis — wie bei der Annahme.
+    return WerkstattVerarbeitung(
+        repository=repository,
+        output_root=umgebung.artefakte,
+        profil_verzeichnis=umgebung.profil.parent,
+        korpus=fakten.korpus,
+        zahl_kontexte=fakten.zahl_kontexte,
+        verboten=fakten.verbotene_formulierungen,
+    )
+
+
+def baue_runtime(
+    umgebung: Betriebsumgebung,
+    repository: ZentraleRepository,
+    *,
+    verarbeitung: WerkstattVerarbeitung | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> ControlRuntime:
+    gesperrt = GesperrterVersand()
+    port = verarbeitung if verarbeitung is not None else werkstatt(umgebung, repository)
+    return ControlRuntime(
+        repository=repository,
+        processing_service=port,  # type: ignore[arg-type]
+        portal_port=gesperrt,
+        send_port=gesperrt,
+        clock=clock or (lambda: datetime.now(timezone.utc)),
+        lease_seconds=LEASE_SEKUNDEN,
+        processing_input_provider=eingabe_anbieter(repository, umgebung.profil),
+        portal_binding_provider=gesperrte_portalbindung,
+    )
+
+
+@dataclass(frozen=True)
+class TickBericht:
+    """Was ein Tick nach aussen meldet: Code und Anzahlen, nie Tokens.
+
+    fehlgeschlagen (wird nachgestellt) und unterlage_fehlt (endgueltig, diese
+    Fassung wird nicht neu versucht) machen haengende Zustellungen sichtbar.
+    durchsicht / durchsicht_fehlgeschlagen zaehlen die Durchsicht-Mails
+    (Task 24; 0, wenn keine Pruefadresse eingerichtet ist)."""
+
+    code: str
+    processed: int
+    zugestellt: int
+    nachgestellt: int
+    fehlgeschlagen: int
+    unterlage_fehlt: int
+    durchsicht: int = 0
+    durchsicht_fehlgeschlagen: int = 0
+
+    def als_json(self) -> str:
+        return json.dumps(
+            {
+                "code": self.code,
+                "processed": self.processed,
+                "zugestellt": self.zugestellt,
+                "nachgestellt": self.nachgestellt,
+                "fehlgeschlagen": self.fehlgeschlagen,
+                "unterlage_fehlt": self.unterlage_fehlt,
+                "durchsicht": self.durchsicht,
+                "durchsicht_fehlgeschlagen": self.durchsicht_fehlgeschlagen,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+
+async def tick_und_zustellen(
+    runtime: ControlRuntime,
+    repository: ZentraleRepository,
+    benachrichtiger: Benachrichtiger,
+    *,
+    basis_url: str,
+    artifact_root: Path,
+    worker_id: str = WORKER_ID,
+    jetzt: datetime | None = None,
+) -> TickBericht:
+    """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
+    (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
+
+    artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
+    Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen.
+    Die Durchsicht bekommt keine Freigaben und keine Tokens, nur Repository,
+    Pfad und Zeit — sie liest, was die Zustellung protokolliert hat."""
+    ergebnis = await runtime.tick(worker_id)
+    neu = zustellung.zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=basis_url,
+        artifact_root=artifact_root,
+    )
+    zeitpunkt = jetzt or datetime.now(timezone.utc)
+    nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
+    nachgeholt = zustellung.zustellen_mit_bilanz(
+        repository,
+        nachzustellen,
+        benachrichtiger,
+        basis_url=basis_url,
+        artifact_root=artifact_root,
+    )
+    durchgesehen = durchsicht.durchsichten_zustellen(
+        repository, benachrichtiger, artifact_root=artifact_root, jetzt=zeitpunkt
+    )
+    return TickBericht(
+        code=ergebnis.code,
+        processed=ergebnis.processed,
+        zugestellt=neu.zugestellt,
+        nachgestellt=nachgeholt.zugestellt,
+        fehlgeschlagen=neu.fehlgeschlagen + nachgeholt.fehlgeschlagen,
+        unterlage_fehlt=neu.unterlage_fehlt + nachgeholt.unterlage_fehlt,
+        durchsicht=durchgesehen.zugestellt,
+        durchsicht_fehlgeschlagen=durchgesehen.fehlgeschlagen,
+    )
+
+
+class _Halt:
+    """SIGTERM-Merker (docker stop). Der Handler setzt nur ein Attribut: Er
+    laeuft im Hauptthread zwischen zwei Bytecodes, auch mitten in der
+    Buchfuehrung von threading.Event.wait — Event.set() naehme dort eine
+    Sperre, die der Hauptthread gerade haelt, und verklemmte sich mit sich
+    selbst."""
+
+    def __init__(self) -> None:
+        self.gesetzt = False
+
+    def setzen(self, _nummer: int, _rahmen: object) -> None:
+        self.gesetzt = True
+
+
+def _schlafen(sekunden: float) -> None:
+    time.sleep(sekunden)
+
+
+def _pausieren(halt: _Halt, pause_s: float) -> None:
+    """Wartet pause_s in Schritten von hoechstens _PAUSENSCHRITT_S und endet
+    nach SIGTERM spaetestens mit dem laufenden Schritt (time.sleep schlaeft
+    nach dem Handler weiter, PEP 475)."""
+    rest = pause_s
+    while rest > 0 and not halt.gesetzt:
+        schritt = min(_PAUSENSCHRITT_S, rest)
+        _schlafen(schritt)
+        rest -= schritt
+
+
+def schleife(
+    umgebung: Betriebsumgebung,
+    *,
+    einmal: bool = False,
+    pause_s: float = PAUSE_SEKUNDEN,
+    ausgabe: TextIO | None = None,
+) -> int:
+    ziel = ausgabe or sys.stdout
+    benachrichtiger = umgebung.benachrichtiger()
+    umgebung.artefakte.mkdir(parents=True, exist_ok=True)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    try:
+        runtime = baue_runtime(umgebung, repository)
+        halt = _Halt()
+        if not einmal:
+            signal.signal(signal.SIGTERM, halt.setzen)
+        fehler_in_folge = 0
+        while True:
+            bericht: TickBericht | None
+            try:
+                bericht = asyncio.run(
+                    tick_und_zustellen(
+                        runtime,
+                        repository,
+                        benachrichtiger,
+                        basis_url=umgebung.basis_url,
+                        artifact_root=umgebung.artefakte,
+                    )
+                )
+                ziel.write(bericht.als_json() + "\n")
+                fehler_in_folge = 0
+            except Exception as fehler:  # noqa: BLE001 - die Schleife meldet nur die Art
+                bericht = None
+                fehler_in_folge += 1
+                ziel.write(json.dumps({"code": "fehler", "art": type(fehler).__name__}) + "\n")
+            ziel.flush()
+            # Healthcheck von zentrale-tick (herzschlag.py): nach jedem Tick.
+            _herzschlag.schreiben(umgebung.herzschlag, fehler_in_folge=fehler_in_folge)
+            if einmal:
+                return 0 if bericht is not None else 1
+            if halt.gesetzt:
+                return 0
+            if bericht is None or bericht.processed == 0:
+                _pausieren(halt, pause_s)
+                if halt.gesetzt:
+                    return 0
+    finally:
+        repository.connection.close()

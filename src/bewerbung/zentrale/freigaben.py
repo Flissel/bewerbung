@@ -42,6 +42,11 @@ class ApprovalError(ValueError):
     pass
 
 
+class NeuerEntwurfFehlt(ApprovalError):
+    """"Ueberarbeiten" ohne Entwurf fuer die naechste Fassung: die Verarbeitung
+    endete in `blockiert` (entwurf_fehlt). Die Freigabe bleibt unverbraucht."""
+
+
 def current_binding_exists_sql(
     application_id_sql: str,
     run_id_sql: str,
@@ -78,6 +83,69 @@ def issue_approval(
     if envelope.token is None:
         raise ApprovalError("Current approval exists; plaintext token is unavailable")
     return envelope.approval_id, envelope.token
+
+
+def approval_binding_by_id(
+    repository: ZentraleRepository, approval_id: str
+) -> ApprovalBinding | None:
+    """Die gespeicherte Bindung einer Freigabe — Grundlage fuer die Link-Freigabe,
+    bei der der Nutzer nur approval_id und Token mitbringt."""
+    if not isinstance(approval_id, str) or not 1 <= len(approval_id) <= 128:
+        return None
+    row = repository.connection.execute(
+        """
+        SELECT application_id, run_id, stage, artifact_version, binding_sha256,
+               approved_decision
+        FROM approvals WHERE approval_id = ?
+        """,
+        (approval_id,),
+    ).fetchone()
+    if (
+        row is None
+        or row["stage"] not in _COMMAND_TYPES
+        or row["approved_decision"] not in _COMMAND_TYPES[row["stage"]]
+    ):
+        return None
+    return ApprovalBinding(
+        row["application_id"],
+        row["run_id"],
+        row["stage"],
+        row["artifact_version"],
+        row["binding_sha256"],
+        row["approved_decision"],
+    )
+
+
+def approval_token_matches(
+    repository: ZentraleRepository, approval_id: str, token: str
+) -> bool:
+    """Prueft einen Link-Token, ohne ihn zu verbrauchen: lebendige Freigabe,
+    aktuelle Bindung, passender Zustand, Token-Hash im konstanten Vergleich."""
+    if not isinstance(token, str) or not 20 <= len(token) <= 300:
+        return False
+    row = repository.connection.execute(
+        f"""
+        SELECT approvals.token_sha256
+        FROM approvals
+        JOIN applications ON applications.application_id = approvals.application_id
+        WHERE approvals.approval_id = ?
+          AND approvals.consumed_at IS NULL
+          AND approvals.revoked_at IS NULL
+          AND applications.run_id = approvals.run_id
+          AND applications.artifact_version = approvals.artifact_version
+          AND applications.status = CASE approvals.stage WHEN 'documents' THEN ? ELSE ? END
+          AND {current_binding_exists_sql(
+              'approvals.application_id',
+              'approvals.run_id',
+              'approvals.artifact_version',
+              'approvals.binding_sha256',
+          )}
+        """,
+        (approval_id, _REQUIRED_STATUS["documents"], _REQUIRED_STATUS["send"]),
+    ).fetchone()
+    return row is not None and secrets.compare_digest(
+        row["token_sha256"], _token_digest(token)
+    )
 
 
 def consume_approval(
@@ -159,6 +227,14 @@ def consume_approval(
         )
         if cursor.rowcount != 1:
             raise ApprovalError("Approval is no longer consumable")
+        if decision == "revise":
+            # In derselben Schreibtransaktion wie der Verbrauch: Fehlt der
+            # Entwurf, rollt `with` die Freigabe zurueck. Hier statt in einer
+            # Route, damit JSON-Route, Link-Route und jeder kuenftige Weg sie teilen.
+            from bewerbung.zentrale.entwuerfe import neuer_entwurf_liegt_vor
+
+            if not neuer_entwurf_liegt_vor(repository, binding.application_id):
+                raise NeuerEntwurfFehlt("Revision requires a new draft for the next version")
         command = repository._enqueue_command(
             binding.application_id,
             binding.run_id,
