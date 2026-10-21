@@ -820,6 +820,41 @@ def go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_v
     return False
 
 
+def freigabe_wartet_auf_durchsicht(
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    *,
+    durchsicht_aktiv: bool = False,
+) -> bool:
+    """Ob die Unterlagen-Freigabe dieser Fassung auf das GO wartet. Nie, wenn
+    fuer genau diese Fassung `durchsicht.go` vorliegt. Sonst ja, wenn ihr
+    letztes Zustellereignis (Stufe documents) ZURUECKGEHALTEN ist.
+
+    Mit `durchsicht_aktiv` (Pruefadresse eingerichtet) auch dann, wenn ihre
+    Freigabe-Mail nie zugestellt wurde (kein ZUGESTELLT der Stufe documents
+    fuer diese Fassung): Zwischen dem Ausstellen im Tick und dem Ereignis
+    ZURUECKGEHALTEN gibt es kein Halte-Ereignis, und nach einem Absturz oder
+    einem nicht gespeicherten Ereignis bleibt es aus — im Zweifel wartet die
+    Fassung (fail closed). Eine schon zugestellte Fassung (vor dem GO-Tor
+    ausgestellt) bleibt ohne GO entscheidbar.
+
+    Die eine Stelle, die "wartet auf Durchsicht" bestimmt — fuer
+    `zurueckgehaltene_fassungen` (ohne `durchsicht_aktiv`) und das Pult
+    (freigaben.entscheiden_ohne_token, Pult-Karten). Nur lesend."""
+    if go_liegt_vor(repository, application_id, artifact_version):
+        return False
+    ereignisse = zustellung._zustellereignisse(repository, application_id)
+    if zustellung._zuletzt_zurueckgehalten(ereignisse, "documents", artifact_version):
+        return True
+    return durchsicht_aktiv and not any(
+        typ == zustellung.ZUGESTELLT
+        and nutzlast.get("stage") == "documents"
+        and nutzlast.get("artifact_version") == artifact_version
+        for typ, nutzlast, _zeit in ereignisse
+    )
+
+
 def _entscheidung(
     repository: ZentraleRepository, application_id: str, run_id: str, artifact_version: int
 ) -> str | None:
@@ -981,13 +1016,12 @@ def zurueckgehaltene_fassungen(
     for zeile in zeilen:
         application_id = zeile["application_id"]
         version = zeile["artifact_version"]
-        ereignisse = zustellung._zustellereignisse(repository, application_id)
         if (
-            not zustellung._zuletzt_zurueckgehalten(ereignisse, "documents", version)
-            or go_liegt_vor(repository, application_id, version)
+            not freigabe_wartet_auf_durchsicht(repository, application_id, version)
             or _entscheidung(repository, application_id, zeile["run_id"], version) is not None
         ):
             continue
+        ereignisse = zustellung._zustellereignisse(repository, application_id)
         stand, grund, versuche, zugestellt_am = _durchsicht_stand(
             repository, application_id, version
         )

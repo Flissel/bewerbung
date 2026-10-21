@@ -110,7 +110,13 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
     assert tick["environment"]["BEWERBUNG_PROFILE"] == "/profil/master.yaml"
     assert tick["environment"]["BEWERBUNG_LEBENSLAUF_VORLAGE"] == "/vorlagen/lebenslauf_de.docx"
     assert tick["environment"]["BEWERBUNG_BRIEF_VORLAGE"] == "/vorlagen/briefbasis.docx"
-    assert ui["environment"] == {"BEWERBUNG_IM_CONTAINER": "1"}
+    assert ui["environment"] == {
+        "BEWERBUNG_IM_CONTAINER": "1",
+        # H1 (Pult-API): Schluessel aus bot.env, nur hier; leer = Pult geschlossen.
+        "BEWERBUNG_PULT_KEY": "${BEWERBUNG_PULT_KEY:-}",
+        # Nur der Schalter "1" oder leer; die Pruefadresse selbst kommt nie in die UI.
+        "BEWERBUNG_DURCHSICHT_AKTIV": "${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}",
+    }
     assert "env_file" not in ui and "env_file" not in tick
     assert ui["command"] == [
         "bewerbung", "zentrale-start", "--host", "0.0.0.0", "--port", "8765",
@@ -503,6 +509,36 @@ def test_durchsicht_adresse_ist_leer_und_steht_nirgends_im_repo() -> None:
     assert "Durchsicht" in kommentar
     for text in (beispiel, (BOT / "docker-compose.yml").read_text(encoding="utf-8")):
         assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", text) is None
+
+
+def test_pult_schluessel_nur_in_der_ui_und_leer_im_beispiel() -> None:
+    """H1, Task 3: Die Pult-API (/api/pult) laeuft in zentrale-ui. Der Schluessel
+    steht nur in bot.env auf der VM; das Beispiel zeigt ihn leer (= Pult
+    geschlossen), erklaert ihn und nennt keinen echten Wert. zentrale-tick
+    braucht ihn nicht und bekommt ihn nicht."""
+    dienste = _compose()["services"]
+    assert dienste["zentrale-ui"]["environment"]["BEWERBUNG_PULT_KEY"] == (
+        "${BEWERBUNG_PULT_KEY:-}"
+    )
+    assert "BEWERBUNG_PULT_KEY" not in dienste["zentrale-tick"]["environment"]
+    assert "BEWERBUNG_DURCHSICHT_AKTIV" not in dienste["zentrale-tick"]["environment"]
+    assert "BEWERBUNG_PULT_KEY" not in dienste["job-scraper"]["environment"]
+    # Der Schalter erbt nur "gesetzt oder nicht": ${VAR:+1} liefert 1 oder leer.
+    assert dienste["zentrale-ui"]["environment"]["BEWERBUNG_DURCHSICHT_AKTIV"] == (
+        "${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}"
+    )
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_PULT_KEY")] == ["BEWERBUNG_PULT_KEY="]
+    index = zeilen.index("BEWERBUNG_PULT_KEY=")
+    assert zeilen[index - 1].startswith("#")
+    kommentar = "\n".join(zeilen[max(0, index - 10) : index])
+    assert "sales-claw" in kommentar and "BEWERBUNG_PULT_KEY" in kommentar
+    assert "Zufall" in kommentar and "leer" in kommentar.lower()
+    assert "zentrale-tick" in kommentar
+    # Der Kopf zaehlt auf, was zentrale-tick liest (leer = Exit 2, ausser ...). Den
+    # Pult-Schluessel liest der Tick nicht; er steht dort nicht.
+    kopf = zeilen[: next(i for i, z in enumerate(zeilen) if z and not z.startswith("#"))]
+    assert "BEWERBUNG_PULT_KEY" not in "\n".join(kopf)
 
 
 def test_eingang_ist_optional_und_nur_im_tick() -> None:

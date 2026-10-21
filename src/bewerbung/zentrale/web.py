@@ -30,6 +30,7 @@ from .freigaben import (
     consume_approval,
     current_binding_exists_sql,
 )
+from .pult import pult_router
 from .schema import SCHEMA_VERSION
 
 
@@ -148,7 +149,13 @@ def create_app(
     database_path: Path,
     *,
     artifact_root: Path | None = None,
+    pult_schluessel: str = "",
+    durchsicht_aktiv: bool = False,
 ) -> FastAPI:
+    """`pult_schluessel` schaltet die Pult-API unter /api/pult frei (Kopf
+    `X-Pult-Key`); leer heisst: jede Pult-Route antwortet 503. `durchsicht_aktiv`
+    ist die Sperre der Durchsicht (BEWERBUNG_DURCHSICHT_AKTIV) fuer Karten und
+    Entscheidungen im Pult."""
     module_directory = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(module_directory / "templates"))
     app = FastAPI(title="Bewerbungszentrale")
@@ -480,6 +487,17 @@ def create_app(
             media_type="application/pdf",
             headers={**_FREIGABE_KOPFZEILEN, "Content-Disposition": _PDF_ANZEIGE},
         )
+
+    app.include_router(
+        pult_router(
+            open_repository,
+            artifact_root=artifact_root,
+            schluessel=pult_schluessel,
+            durchsicht_aktiv=durchsicht_aktiv,
+            pdf_kopfzeilen={**_FREIGABE_KOPFZEILEN, "Content-Disposition": _PDF_ANZEIGE},
+        ),
+        prefix="/api/pult",
+    )
 
     return app
 

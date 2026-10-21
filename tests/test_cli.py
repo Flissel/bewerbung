@@ -1,9 +1,12 @@
 import io
 import json
+import os
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+
+import pytest
 
 from bewerbung import cli
 from bewerbung.models import Job
@@ -589,7 +592,7 @@ def test_zentrale_start_passes_explicit_trusted_artifact_root(
     monkeypatch.setattr(
         web,
         "create_app",
-        lambda database, *, artifact_root: calls.append(
+        lambda database, *, artifact_root, **_pult: calls.append(
             (database, artifact_root)
         )
         or fake_app,
@@ -627,7 +630,7 @@ def test_zentrale_start_default_artifact_root_is_absolute_and_under_state(
     monkeypatch.setattr(
         web,
         "create_app",
-        lambda database, *, artifact_root: calls.append(artifact_root)
+        lambda database, *, artifact_root, **_pult: calls.append(artifact_root)
         or SimpleNamespace(title="Bewerbungszentrale"),
     )
     monkeypatch.setitem(
@@ -644,6 +647,102 @@ def test_zentrale_start_default_artifact_root_is_absolute_and_under_state(
     assert calls == [default_root]
     assert calls[0].is_absolute()
     assert calls[0].parent.name == "state"
+
+
+def _create_app_aufzeichnen(monkeypatch):
+    """Ersetzt create_app und uvicorn.run; liefert die Aufrufe von create_app."""
+    from bewerbung.zentrale import web
+
+    aufrufe = []
+    monkeypatch.setattr(
+        web,
+        "create_app",
+        lambda database, **optionen: aufrufe.append(optionen)
+        or SimpleNamespace(title="Bewerbungszentrale"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda app, **options: None)
+    )
+    return aufrufe
+
+
+def test_zentrale_start_reicht_pult_schluessel_weiter_und_entfernt_ihn_aus_der_umgebung(
+    monkeypatch, tmp_path
+):
+    """Wie das SMTP-Passwort in zentrale-tick: Der Schluessel lebt nach dem Start
+    nur noch im App-Objekt, kein spaeterer Kindprozess erbt ihn."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    # Schon beim Start des Servers (nicht erst danach) ist die Variable weg.
+    beim_start: list[bool] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            run=lambda app, **options: beim_start.append("BEWERBUNG_PULT_KEY" in os.environ)
+        ),
+    )
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", "  geheimer-testwert  ")
+
+    exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
+
+    assert exit_code == 0
+    assert aufrufe[0]["pult_schluessel"] == "geheimer-testwert"
+    assert beim_start == [False]
+    assert "BEWERBUNG_PULT_KEY" not in os.environ
+
+
+def test_zentrale_start_ohne_pult_schluessel_uebergibt_leer(monkeypatch, tmp_path):
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.delenv("BEWERBUNG_PULT_KEY", raising=False)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert aufrufe[0]["pult_schluessel"] == ""
+
+
+def test_zentrale_start_pult_schluessel_wird_auch_bei_fehlstart_nicht_geloggt(
+    monkeypatch, tmp_path, capsys
+):
+    """Ein unerlaubter Host beendet den Start vor dem Lesen: kein Schluessel in den Meldungen."""
+    _create_app_aufzeichnen(monkeypatch)
+    # Im Container waere 0.0.0.0 erlaubt; der Test meint den Fehlstart.
+    monkeypatch.delenv("BEWERBUNG_IM_CONTAINER", raising=False)
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", "geheimer-testwert")
+
+    exit_code = cli.main(
+        ["zentrale-start", "--database", str(tmp_path / "z.sqlite3"), "--host", "0.0.0.0"]
+    )
+
+    assert exit_code == 1
+    ausgabe = capsys.readouterr()
+    assert "geheimer-testwert" not in ausgabe.out + ausgabe.err
+
+
+@pytest.mark.parametrize(
+    ("wert", "erwartet"),
+    [
+        (None, False),
+        ("", False),
+        ("  ", False),
+        ("0", False),
+        (" 0 ", False),
+        ("1", True),
+        (" 1 ", True),
+        ("ja", True),
+    ],
+)
+def test_zentrale_start_durchsicht_aktiv_aus_der_umgebung(monkeypatch, tmp_path, wert, erwartet):
+    """Compose setzt BEWERBUNG_DURCHSICHT_AKTIV aus ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}:
+    leer = aus, jeder andere Wert ausser "0" = an."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    if wert is None:
+        monkeypatch.delenv("BEWERBUNG_DURCHSICHT_AKTIV", raising=False)
+    else:
+        monkeypatch.setenv("BEWERBUNG_DURCHSICHT_AKTIV", wert)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert aufrufe[0]["durchsicht_aktiv"] is erwartet
 
 
 def test_notiere_writes_only_sqlite_and_feeds_duplicate_and_follow_up_reads(

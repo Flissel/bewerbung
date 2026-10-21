@@ -1,0 +1,831 @@
+"""Pult-API (H1, Task 3): /api/pult mit Schluessel.
+
+Die Bewerbung kommt wie im Betrieb zustande (Aufnahme, Entwurf, Werkstatt-Tick bis
+`wartet_auf_unterlagenfreigabe`, tests/bot_hilfen.py). Alle Personendaten sind
+erfunden; der Schluessel ist ein Testwert.
+"""
+
+import json
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from bot_hilfen import (
+    BRIEF,
+    KORPUS,
+    TEXT_ZWEI,
+    VERBOTEN,
+    ZAHL_KONTEXTE,
+    bis_zur_unterlagenfreigabe,
+    profil_anlegen,
+    tick,
+    werkstatt_runtime,
+)
+from fastapi.testclient import TestClient
+
+from bewerbung.control.runtime import TickResult
+from bewerbung.zentrale import pult as pult_modul
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.freigaben import ApprovalError, ueberarbeitung_ausloesen
+from bewerbung.zentrale.web import _FREIGABE_KOPFZEILEN, create_app
+
+SCHLUESSEL = "t3st-schluessel-nur-fuer-tests-0123456789abcdef"
+K = {"X-Pult-Key": SCHLUESSEL}
+BASIS = "/api/pult/bewerbungen"
+
+
+@dataclass
+class _Pult:
+    client: TestClient
+    datenbank: Path
+    artefakte: Path
+    profil: Path
+    application_id: str
+    ergebnis: TickResult
+
+
+def _client(datenbank: Path, artefakte: Path | None, **optionen: object) -> TestClient:
+    optionen.setdefault("pult_schluessel", SCHLUESSEL)
+    return TestClient(
+        create_app(datenbank, artifact_root=artefakte, **optionen)  # type: ignore[arg-type]
+    )
+
+
+@pytest.fixture
+def pult(tmp_path: Path) -> _Pult:
+    """Fassung 1 einer Bewerbung wartet auf die Unterlagenfreigabe."""
+    datenbank = tmp_path / "zentrale.sqlite3"
+    artefakte = tmp_path / "applications"
+    repository = ZentraleRepository.open(datenbank)
+    profil = profil_anlegen(tmp_path / "profil")
+    try:
+        application_id, ergebnis = bis_zur_unterlagenfreigabe(repository, artefakte, profil)
+    finally:
+        repository.connection.close()
+    return _Pult(
+        _client(datenbank, artefakte), datenbank, artefakte, profil, application_id, ergebnis
+    )
+
+
+@pytest.fixture
+def leer(tmp_path: Path) -> TestClient:
+    """Pult mit Schluessel, aber ohne Bewerbung: fuer alles, was vor jedem
+    Datenbankzugriff scheitert (faellt die Pruefung weg, kaeme 404 statt 4xx)."""
+    return _client(tmp_path / "zentrale.sqlite3", tmp_path / "applications")
+
+
+def _lesen(pult: _Pult, sql: str, parameter: tuple = ()) -> list[tuple]:
+    repository = ZentraleRepository.open(pult.datenbank)
+    try:
+        return [tuple(zeile) for zeile in repository.connection.execute(sql, parameter)]
+    finally:
+        repository.connection.close()
+
+
+def _ereignisse(pult: _Pult, art: str) -> list[tuple[str, dict]]:
+    zeilen = _lesen(
+        pult,
+        "SELECT actor, payload_json FROM events WHERE event_type = ? ORDER BY event_id",
+        (art,),
+    )
+    return [(akteur, json.loads(nutzlast)) for akteur, nutzlast in zeilen]
+
+
+def _kommandos(pult: _Pult) -> list[tuple[str, str]]:
+    """(Kommandoart, Akteur) aller verbuchten Entscheidungen, aelteste zuerst. Das
+    Startkommando der Verarbeitung (`processing.start`) gehoert zur Vorlage."""
+    return [
+        (nutzlast["command_type"], akteur)
+        for akteur, nutzlast in _ereignisse(pult, "approval.consumed")
+    ]
+
+
+def _karte(pult: _Pult) -> dict:
+    antwort = pult.client.get(f"{BASIS}?status=offen", headers=K)
+    assert antwort.status_code == 200, antwort.text
+    (karte,) = antwort.json()["bewerbungen"]
+    return karte
+
+
+def _pfad(pult: _Pult, aktion: str, application_id: str | None = None) -> str:
+    return f"{BASIS}/{application_id or pult.application_id}/{aktion}"
+
+
+def _entscheidung(karte: dict, **werte: object) -> dict:
+    return {"fassung": karte["fassung"], "bindung": karte["bindung"], "von": "felix", **werte}
+
+
+def _zweite_fassung(pult: _Pult) -> None:
+    """Wie im Betrieb: neuer Entwurf, "Ueberarbeiten", Tick -> Fassung 2 wartet."""
+    repository = ZentraleRepository.open(pult.datenbank)
+    try:
+        quittung = entwurf_einreichen(
+            repository,
+            pult.application_id,
+            TEXT_ZWEI,
+            BRIEF,
+            korpus=set(KORPUS),
+            zahl_kontexte=set(ZAHL_KONTEXTE),
+            verboten=VERBOTEN,
+        )
+        assert quittung.angenommen, quittung
+        ueberarbeitung_ausloesen(repository, pult.application_id)
+        ergebnis = tick(werkstatt_runtime(repository, pult.artefakte, pult.profil))
+        assert ergebnis.code == "awaiting_documents_approval", ergebnis
+        assert repository.get_application(pult.application_id).artifact_version == 2
+    finally:
+        repository.connection.close()
+
+
+# --- Schluessel ------------------------------------------------------------------------
+
+_ROUTEN = [
+    ("get", f"{BASIS}?status=offen"),
+    ("get", f"{BASIS}/x/anschreiben.pdf?fassung=1"),
+    ("post", f"{BASIS}/x/freigeben"),
+    ("post", f"{BASIS}/x/nicht-bewerben"),
+    ("post", f"{BASIS}/x/feedback"),
+]
+
+
+@pytest.mark.parametrize(("methode", "url"), _ROUTEN)
+def test_ohne_schluessel_konfiguriert_ist_alles_503(tmp_path: Path, methode: str, url: str) -> None:
+    # Weder Datenbank noch Artefakte noetig: die Sperre greift vor jedem Zugriff.
+    client = _client(tmp_path / "db.sqlite3", tmp_path / "a", pult_schluessel="")
+    # Mit, ohne und mit leerem Schluessel im Kopf, mit unlesbarem Rumpf: immer 503.
+    for kopf in ({"X-Pult-Key": "x"}, {}, {"X-Pult-Key": ""}):
+        antwort = client.request(methode.upper(), url, headers=kopf, content=b"{kaputt")
+        assert antwort.status_code == 503, (methode, url, kopf)
+        assert antwort.json() == {"detail": "misconfigured: BEWERBUNG_PULT_KEY"}
+    assert not (tmp_path / "db.sqlite3").exists()
+
+
+@pytest.mark.parametrize(("methode", "url"), _ROUTEN)
+@pytest.mark.parametrize(
+    "kopf",
+    [
+        {},
+        {"X-Pult-Key": ""},
+        {"X-Pult-Key": "falsch"},
+        {"X-Pult-Key": SCHLUESSEL + "x"},
+        {"X-Pult-Key": SCHLUESSEL[:-1]},
+        {"X-Pult-Key": SCHLUESSEL.upper()},
+        {"X-Pult-Key": "schlüssel".encode()},  # Nicht-ASCII darf nie ein 500 werden
+    ],
+)
+def test_falscher_schluessel_401(leer: TestClient, methode: str, url: str, kopf: dict) -> None:
+    # Auch mit unlesbarem Rumpf: erst der Schluessel, dann der Rumpf.
+    antwort = leer.request(methode.upper(), url, headers=kopf, content=b"{kaputt")
+    assert antwort.status_code == 401
+    assert antwort.json() == {"detail": "unauthorized"}
+    assert SCHLUESSEL not in antwort.text
+
+
+def test_schluessel_wird_mit_compare_digest_auf_bytes_verglichen(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aufrufe: list[tuple[object, object]] = []
+    echt = pult_modul.compare_digest
+
+    def aufzeichnen(a: bytes, b: bytes) -> bool:
+        aufrufe.append((a, b))
+        return echt(a, b)
+
+    monkeypatch.setattr(pult_modul, "compare_digest", aufzeichnen)
+    assert pult.client.get(f"{BASIS}?status=offen", headers=K).status_code == 200
+    assert aufrufe == [(SCHLUESSEL.encode(), SCHLUESSEL.encode())]
+
+
+def test_fremde_herkunft_bleibt_trotz_schluessel_am_waechter_haengen(pult: _Pult) -> None:
+    # Ein Browser von aussen (Origin/Sec-Fetch-Site) bleibt am Waechter haengen,
+    # auch mit richtigem Schluessel.
+    karte = _karte(pult)
+    fremd = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers={**K, "Sec-Fetch-Site": "cross-site", "Origin": "https://boese.example"},
+        json=_entscheidung(karte),
+    )
+    assert fremd.status_code == 403
+    assert _kommandos(pult) == []
+
+
+# --- Liste, Freigeben, Ablehnen ----------------------------------------------------------
+
+
+def test_liste_und_freigeben(pult: _Pult) -> None:
+    karte = _karte(pult)
+    assert karte["application_id"] == pult.application_id
+    assert karte["fassung"] == 1 and karte["bindung"].startswith("sha256:")
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    ((command_id,),) = _lesen(
+        pult, "SELECT command_id FROM commands WHERE command_type = 'documents.approve'"
+    )
+    assert antwort.json() == {"status": "freigegeben", "kommando": command_id}
+    assert _kommandos(pult) == [("documents.approve", "sales-ui:felix")]
+    # Danach ist die Karte weg und die Entscheidung steht im Verlauf.
+    assert pult.client.get(f"{BASIS}?status=offen", headers=K).json() == {"bewerbungen": []}
+    (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
+    assert verlauf["application_id"] == pult.application_id
+    assert (verlauf["entscheidung"], verlauf["von"], verlauf["fassung"]) == ("approve", "felix", 1)
+    # Fuers Einreichen von Hand (Versand gesperrt bis H4): der Link zur Anzeige.
+    assert verlauf["anzeige_url"] == karte["anzeige_url"] == "https://jobs.example.test/stelle/1"
+
+
+def test_status_ist_standardmaessig_offen_und_nur_offen_oder_entschieden(pult: _Pult) -> None:
+    standard = pult.client.get(BASIS, headers=K)
+    assert standard.status_code == 200
+    assert [k["application_id"] for k in standard.json()["bewerbungen"]] == [pult.application_id]
+    assert pult.client.get(BASIS, params={"status": "alle"}, headers=K).status_code == 422
+
+
+def test_doppelt_freigeben_409(pult: _Pult) -> None:
+    karte = _karte(pult)
+    erste = pult.client.post(_pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte))
+    zweite = pult.client.post(_pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte))
+
+    assert erste.status_code == 200
+    assert zweite.status_code == 409
+    assert zweite.json() == {"detail": "schon_entschieden"}
+    assert len(_kommandos(pult)) == 1
+
+
+def test_zwei_tabs_freigeben_und_nicht_bewerben_genau_ein_kommando(pult: _Pult) -> None:
+    karte = _karte(pult)
+    erste = pult.client.post(_pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte))
+    zweite = pult.client.post(_pfad(pult, "nicht-bewerben"), headers=K, json=_entscheidung(karte))
+
+    assert (erste.status_code, zweite.status_code) == (200, 409)
+    assert zweite.json() == {"detail": "schon_entschieden"}
+    assert _kommandos(pult) == [("documents.approve", "sales-ui:felix")]
+
+
+def test_nicht_bewerben_mit_grund_schreibt_das_ereignis(pult: _Pult) -> None:
+    karte = _karte(pult)
+    antwort = pult.client.post(
+        _pfad(pult, "nicht-bewerben"),
+        headers=K,
+        json=_entscheidung(karte, grund="Passt nicht zu meinem Standort"),
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    ((command_id,),) = _lesen(
+        pult, "SELECT command_id FROM commands WHERE command_type = 'application.archive'"
+    )
+    assert antwort.json() == {"status": "abgelehnt", "kommando": command_id}
+    assert _kommandos(pult) == [("application.archive", "sales-ui:felix")]
+    assert _ereignisse(pult, "entscheidung.grund") == [
+        (
+            "sales-ui:felix",
+            {"fassung": 1, "grund": "Passt nicht zu meinem Standort", "von": "felix"},
+        )
+    ]
+
+
+@pytest.mark.parametrize("grund", [None, "", "   \n"])
+def test_nicht_bewerben_ohne_grund_schreibt_kein_ereignis(pult: _Pult, grund: object) -> None:
+    karte = _karte(pult)
+    koerper = _entscheidung(karte) if grund is None else _entscheidung(karte, grund=grund)
+    antwort = pult.client.post(_pfad(pult, "nicht-bewerben"), headers=K, json=koerper)
+
+    assert antwort.status_code == 200, antwort.text
+    assert antwort.json()["status"] == "abgelehnt"
+    assert _ereignisse(pult, "entscheidung.grund") == []
+
+
+def test_freigeben_mit_grund_ist_422_und_verbraucht_nichts(pult: _Pult) -> None:
+    # `grund` gibt es nur beim Ablehnen: ein Tippfehler im Feldnamen wird nicht verschluckt.
+    karte = _karte(pult)
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte, grund="x")
+    )
+    assert antwort.status_code == 422
+    assert _kommandos(pult) == []
+
+
+def test_grund_zu_lang_ist_422_vor_der_entscheidung(pult: _Pult) -> None:
+    karte = _karte(pult)
+    zu_lang = pult.client.post(
+        _pfad(pult, "nicht-bewerben"), headers=K, json=_entscheidung(karte, grund="g" * 501)
+    )
+    assert zu_lang.status_code == 422
+    assert zu_lang.json() == {"detail": "eingabe_ungueltig"}
+    # Nichts verbraucht: die Karte steht noch da, und die Grenze selbst geht durch.
+    assert _kommandos(pult) == []
+    assert len(pult.client.get(f"{BASIS}?status=offen", headers=K).json()["bewerbungen"]) == 1
+    genau = pult.client.post(
+        _pfad(pult, "nicht-bewerben"), headers=K, json=_entscheidung(karte, grund="g" * 500)
+    )
+    assert genau.status_code == 200
+
+
+def test_grund_mit_einzelnem_surrogat_ist_422_vor_der_entscheidung(pult: _Pult) -> None:
+    karte = _karte(pult)
+    roh = json.dumps(_entscheidung(karte, grund="a\ud800b")).encode("ascii")
+    antwort = pult.client.post(
+        _pfad(pult, "nicht-bewerben"), headers={**K, "Content-Type": "application/json"}, content=roh
+    )
+    assert antwort.status_code == 422
+    assert _kommandos(pult) == []
+
+
+_UNGUELTIGE_VON = ["<script>", "", "a b", "felix\n", "x" * 61, "fe:lix", "fé", "sales-ui:felix"]
+
+
+def _koerper_mit_von(aktion: str, von: str) -> dict:
+    koerper = {"fassung": 1, "von": von}
+    if aktion == "feedback":
+        koerper["kommentar"] = "Bitte kuerzer"
+    else:
+        koerper["bindung"] = "sha256:" + "0" * 64
+    return koerper
+
+
+@pytest.mark.parametrize("aktion", ["freigeben", "nicht-bewerben", "feedback"])
+@pytest.mark.parametrize("von", _UNGUELTIGE_VON)
+def test_ungueltiger_von_422(leer: TestClient, aktion: str, von: str) -> None:
+    antwort = leer.post(
+        f"{BASIS}/x/{aktion}", headers=K, json=_koerper_mit_von(aktion, von)
+    )
+
+    assert antwort.status_code == 422, antwort.text
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+
+
+@pytest.mark.parametrize("aktion", ["freigeben", "nicht-bewerben", "feedback"])
+def test_ungueltiger_von_wird_vor_der_entscheidung_abgewiesen(pult: _Pult, aktion: str) -> None:
+    karte = _karte(pult)
+    koerper = _koerper_mit_von(aktion, "<script>")
+    koerper.update(fassung=karte["fassung"])
+    if aktion != "feedback":
+        koerper.update(bindung=karte["bindung"])
+    antwort = pult.client.post(_pfad(pult, aktion), headers=K, json=koerper)
+
+    assert antwort.status_code == 422, antwort.text
+    assert _kommandos(pult) == [] and _ereignisse(pult, "feedback.erfasst") == []
+    assert len(pult.client.get(f"{BASIS}?status=offen", headers=K).json()["bewerbungen"]) == 1
+
+
+@pytest.mark.parametrize("von", ["Felix.M", "f@example.org", "x" * 60])
+def test_gueltiger_von_geht_durch(pult: _Pult, von: str) -> None:
+    karte = _karte(pult)
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte, von=von)
+    )
+    assert antwort.status_code == 200, antwort.text
+    assert _kommandos(pult) == [("documents.approve", f"sales-ui:{von}")]
+
+
+@pytest.mark.parametrize(
+    "aenderung",
+    [
+        {"fassung": "1"},
+        {"fassung": True},
+        {"fassung": 1.0},
+        {"fassung": None},
+        {"fassung": -1},
+        {"fassung": 2**70},
+        {"bindung": 7},
+        {"bindung": None},
+        {"bindung": "s" * 129},
+        {"von": 7},
+        {"unbekannt": 1},
+    ],
+)
+def test_ungueltige_eingabe_ist_422_mit_textdetail(leer: TestClient, aenderung: dict) -> None:
+    koerper = {"fassung": 1, "bindung": "sha256:" + "0" * 64, "von": "felix", **aenderung}
+    antwort = leer.post(f"{BASIS}/x/freigeben", headers=K, json=koerper)
+
+    assert antwort.status_code == 422, antwort.text
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+
+
+@pytest.mark.parametrize("fehlt", ["fassung", "bindung", "von"])
+def test_fehlendes_feld_ist_422(leer: TestClient, fehlt: str) -> None:
+    koerper = {"fassung": 1, "bindung": "sha256:" + "0" * 64, "von": "felix"}
+    del koerper[fehlt]
+    antwort = leer.post(f"{BASIS}/x/freigeben", headers=K, json=koerper)
+    assert antwort.status_code == 422
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+
+
+@pytest.mark.parametrize("roh", [b"", b"{kaputt", b"[]", b'"x"', b"null"])
+def test_rumpf_ohne_objekt_ist_422(leer: TestClient, roh: bytes) -> None:
+    antwort = leer.post(
+        f"{BASIS}/x/freigeben", headers={**K, "Content-Type": "application/json"}, content=roh
+    )
+    assert antwort.status_code == 422
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+
+
+def test_falsche_bindung_ist_fassung_veraltet(pult: _Pult) -> None:
+    karte = _karte(pult)
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte, bindung="sha256:" + "0" * 64)
+    )
+    assert antwort.status_code == 409
+    assert antwort.json() == {"detail": "fassung_veraltet"}
+    assert _kommandos(pult) == []
+
+
+def test_veraltete_fassung_409_und_nichts_verbraucht(pult: _Pult) -> None:
+    alte_karte = _karte(pult)
+    _zweite_fassung(pult)
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(alte_karte)
+    )
+    assert antwort.status_code == 409
+    assert antwort.json() == {"detail": "fassung_veraltet"}
+    assert _kommandos(pult) == [("documents.revise", "operator")]
+
+    # Die neue Karte geht durch; die alte Fassung kam nie dazwischen.
+    neue_karte = _karte(pult)
+    assert neue_karte["fassung"] == 2
+    ok = pult.client.post(_pfad(pult, "freigeben"), headers=K, json=_entscheidung(neue_karte))
+    assert ok.status_code == 200, ok.text
+
+
+def test_unbekannte_bewerbung_404(pult: _Pult) -> None:
+    karte = _karte(pult)
+    freigeben = pult.client.post(
+        _pfad(pult, "freigeben", "gibt-es-nicht"), headers=K, json=_entscheidung(karte)
+    )
+    ablehnen = pult.client.post(
+        _pfad(pult, "nicht-bewerben", "gibt-es-nicht"), headers=K, json=_entscheidung(karte)
+    )
+    feedback = pult.client.post(
+        _pfad(pult, "feedback", "gibt-es-nicht"),
+        headers=K,
+        json={"fassung": 1, "von": "felix", "kommentar": "x"},
+    )
+    pdf = pult.client.get(
+        _pfad(pult, "anschreiben.pdf", "gibt-es-nicht"), params={"fassung": 1}, headers=K
+    )
+    for antwort in (freigeben, ablehnen, feedback, pdf):
+        assert antwort.status_code == 404
+        assert antwort.json() == {"detail": "unbekannt"}
+
+
+# --- Durchsicht-Sperre -------------------------------------------------------------------
+
+
+def test_durchsicht_aktiv_karte_und_entscheidung_zeigen_dieselbe_sperre(pult: _Pult) -> None:
+    client = _client(pult.datenbank, pult.artefakte, durchsicht_aktiv=True)
+
+    karte = client.get(f"{BASIS}?status=offen", headers=K).json()["bewerbungen"][0]
+    assert karte["wartet_auf_durchsicht"] is True
+    # Ohne `durchsicht_aktiv` (Standard) ist dieselbe Karte frei.
+    assert _karte(pult)["wartet_auf_durchsicht"] is False
+
+    sperre = client.post(_pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte))
+    assert sperre.status_code == 409
+    assert sperre.json() == {"detail": "wartet_auf_durchsicht"}
+    sperre = client.post(_pfad(pult, "nicht-bewerben"), headers=K, json=_entscheidung(karte))
+    assert (sperre.status_code, sperre.json()) == (409, {"detail": "wartet_auf_durchsicht"})
+    assert _kommandos(pult) == []
+    # Feedback ist Datum, keine Entscheidung: auch waehrend der Durchsicht erlaubt.
+    feedback = client.post(
+        _pfad(pult, "feedback"),
+        headers=K,
+        json={"fassung": 1, "von": "felix", "kommentar": "Bitte kuerzer"},
+    )
+    assert feedback.status_code == 200
+
+
+# --- Feedback ----------------------------------------------------------------------------
+
+
+def test_feedback_wird_als_ereignis_erfasst(pult: _Pult) -> None:
+    antwort = pult.client.post(
+        _pfad(pult, "feedback"),
+        headers=K,
+        json={"fassung": 1, "von": "felix", "kommentar": "Zu lang", "text": "Neuer Brief"},
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    assert antwort.json() == {"status": "erfasst"}
+    assert _ereignisse(pult, "feedback.erfasst") == [
+        (
+            "sales-ui:felix",
+            {"fassung": 1, "kommentar": "Zu lang", "text": "Neuer Brief", "von": "felix"},
+        )
+    ]
+    assert _kommandos(pult) == []
+    karte = _karte(pult)  # die Karte bleibt offen und sagt, seit wann Feedback offen ist
+    ((erfasst_am,),) = _lesen(
+        pult, "SELECT created_at FROM events WHERE event_type = 'feedback.erfasst'"
+    )
+    assert karte["feedback_offen_seit"] == erfasst_am
+
+
+@pytest.mark.parametrize(
+    "koerper",
+    [
+        {},
+        {"kommentar": ""},
+        {"kommentar": "  \n", "text": None},
+        {"kommentar": "k" * 2001},
+        {"text": "t" * 15001},
+        {"kommentar": 5},
+    ],
+)
+def test_feedback_grenzen_422(leer: TestClient, koerper: dict) -> None:
+    antwort = leer.post(
+        f"{BASIS}/x/feedback", headers=K, json={"fassung": 1, "von": "felix", **koerper}
+    )
+    assert antwort.status_code == 422, antwort.text
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+
+
+def test_feedback_grenzen_gehen_durch(pult: _Pult) -> None:
+    antwort = pult.client.post(
+        _pfad(pult, "feedback"),
+        headers=K,
+        json={"fassung": 1, "von": "felix", "kommentar": "k" * 2000, "text": "t" * 15000},
+    )
+    assert antwort.status_code == 200, antwort.text
+
+
+def test_feedback_auf_alte_fassung_409(pult: _Pult) -> None:
+    antwort = pult.client.post(
+        _pfad(pult, "feedback"),
+        headers=K,
+        json={"fassung": 0, "von": "felix", "kommentar": "x"},
+    )
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "fassung_veraltet"})
+
+
+def test_feedback_nach_der_entscheidung_409(pult: _Pult) -> None:
+    karte = _karte(pult)
+    assert pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
+    ).status_code == 200
+    antwort = pult.client.post(
+        _pfad(pult, "feedback"),
+        headers=K,
+        json={"fassung": 1, "von": "felix", "kommentar": "x"},
+    )
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "schon_entschieden"})
+
+
+# --- PDF ---------------------------------------------------------------------------------
+
+
+def _pdf_beleg(pult: _Pult, fassung: int = 1) -> tuple[Path, str]:
+    ((pfad, digest),) = _lesen(
+        pult,
+        "SELECT path, sha256 FROM artifacts WHERE application_id = ? "
+        "AND kind = 'anschreiben-pdf' AND version = ?",
+        (pult.application_id, fassung),
+    )
+    return Path(pfad), digest
+
+
+def test_pdf_nur_aktuelle_fassung(pult: _Pult) -> None:
+    pfad, _digest = _pdf_beleg(pult)
+    antwort = pult.client.get(_pfad(pult, "anschreiben.pdf"), params={"fassung": 1}, headers=K)
+
+    assert antwort.status_code == 200
+    assert antwort.headers["content-type"] == "application/pdf"
+    assert antwort.content == pfad.read_bytes() and antwort.content.startswith(b"%PDF")
+    # Dieselben Kopfzeilen wie das PDF der Link-Seite.
+    for name, wert in _FREIGABE_KOPFZEILEN.items():
+        assert antwort.headers[name] == wert
+    assert antwort.headers["content-disposition"] == 'inline; filename="Anschreiben.pdf"'
+
+    for fassung in (0, 2):
+        veraltet = pult.client.get(
+            _pfad(pult, "anschreiben.pdf"), params={"fassung": fassung}, headers=K
+        )
+        assert veraltet.status_code == 409, fassung
+        assert veraltet.json() == {"detail": "fassung_veraltet"}
+
+
+def test_pdf_nach_neuer_fassung_nur_die_neue(pult: _Pult) -> None:
+    _zweite_fassung(pult)
+    alt = pult.client.get(_pfad(pult, "anschreiben.pdf"), params={"fassung": 1}, headers=K)
+    neu = pult.client.get(_pfad(pult, "anschreiben.pdf"), params={"fassung": 2}, headers=K)
+
+    assert (alt.status_code, alt.json()) == (409, {"detail": "fassung_veraltet"})
+    assert neu.status_code == 200
+    assert neu.content == _pdf_beleg(pult, 2)[0].read_bytes()
+
+
+@pytest.mark.parametrize("fassung", [None, "x", "-1", str(2**70)])
+def test_pdf_fassung_muss_eine_ganze_zahl_sein(leer: TestClient, fassung: str | None) -> None:
+    parameter = {} if fassung is None else {"fassung": fassung}
+    antwort = leer.get(f"{BASIS}/x/anschreiben.pdf", params=parameter, headers=K)
+    assert antwort.status_code == 422
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+
+
+def test_pdf_datei_fehlt_404(pult: _Pult) -> None:
+    _pdf_beleg(pult)[0].unlink()
+    antwort = pult.client.get(_pfad(pult, "anschreiben.pdf"), params={"fassung": 1}, headers=K)
+    assert (antwort.status_code, antwort.json()) == (404, {"detail": "unbekannt"})
+
+
+def test_pdf_mit_abweichendem_hash_wird_nicht_ausgeliefert(
+    pult: _Pult, caplog: pytest.LogCaptureFixture
+) -> None:
+    pfad, _digest = _pdf_beleg(pult)
+    pfad.write_bytes(b"%PDF-1.4 vertauscht")
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.pult"):
+        antwort = pult.client.get(
+            _pfad(pult, "anschreiben.pdf"), params={"fassung": 1}, headers=K
+        )
+
+    assert (antwort.status_code, antwort.json()) == (404, {"detail": "unbekannt"})
+    assert b"vertauscht" not in antwort.content
+    assert str(pfad) not in caplog.text  # der Betreiber sieht den Fall, aber nie den Pfad
+    assert any("UnterlageFehlt" in r.getMessage() for r in caplog.records)
+
+
+def test_pdf_ausserhalb_der_artefaktwurzel_wird_nicht_ausgeliefert(
+    pult: _Pult, tmp_path: Path
+) -> None:
+    (tmp_path / "anderswo").mkdir()
+    anderswo = _client(pult.datenbank, tmp_path / "anderswo")
+    antwort = anderswo.get(_pfad(pult, "anschreiben.pdf"), params={"fassung": 1}, headers=K)
+    assert (antwort.status_code, antwort.json()) == (404, {"detail": "unbekannt"})
+
+
+def test_ohne_artefaktwurzel_404_und_karte_ohne_pruefhinweise(pult: _Pult) -> None:
+    ohne = _client(pult.datenbank, None)
+
+    karte = ohne.get(f"{BASIS}?status=offen", headers=K)
+    assert karte.status_code == 200, karte.text
+    assert karte.json()["bewerbungen"][0]["pruefhinweise"] == ["Prüfhinweise nicht lesbar"]
+    pdf = ohne.get(_pfad(pult, "anschreiben.pdf"), params={"fassung": 1}, headers=K)
+    assert (pdf.status_code, pdf.json()) == (404, {"detail": "unbekannt"})
+
+
+# --- Nichts Geheimes in den Antworten ------------------------------------------------------
+
+
+def test_antworten_enthalten_keine_tokens(pult: _Pult) -> None:
+    text = pult.client.get(f"{BASIS}?status=offen", headers=K).text
+    assert "token" not in text.lower() and "?t=" not in text
+
+    karte = _karte(pult)
+    texte = [
+        text,
+        pult.client.post(
+            _pfad(pult, "feedback"),
+            headers=K,
+            json={"fassung": 1, "von": "felix", "kommentar": "x"},
+        ).text,
+        pult.client.post(
+            _pfad(pult, "nicht-bewerben"), headers=K, json=_entscheidung(karte, grund="nein")
+        ).text,
+        pult.client.post(
+            _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
+        ).text,  # 409
+        pult.client.get(f"{BASIS}?status=entschieden", headers=K).text,
+    ]
+    echte_tokens = [e.token for e in pult.ergebnis.approvals if e.token]
+    freigabe_ids = [e.approval_id for e in pult.ergebnis.approvals]
+    assert echte_tokens and freigabe_ids
+    for antwort in texte:
+        assert "token" not in antwort.lower() and "?t=" not in antwort
+        assert SCHLUESSEL not in antwort
+        for geheim in echte_tokens + freigabe_ids:
+            assert geheim not in antwort
+
+
+# --- Unerwartete Fehler, Ablehnung ohne Wortlaut ------------------------------------------
+
+
+def test_unerwartete_ausnahme_ist_500_ohne_ausnahmetext(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("GEHEIM /pfad/zur/datenbank token=abc")
+
+    monkeypatch.setattr(pult_modul, "entscheiden_ohne_token", kaputt)
+    karte = _karte(pult)
+    with caplog.at_level(logging.ERROR, logger="bewerbung.zentrale.pult"):
+        antwort = pult.client.post(
+            _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
+        )
+
+    assert antwort.status_code == 500
+    assert antwort.json() == {"detail": "fehler"}
+    assert "GEHEIM" not in antwort.text and "RuntimeError" not in antwort.text
+    # Der Betreiber sieht es im Protokoll, mit Stapel, aber ohne den Schluessel.
+    (eintrag,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert eintrag.exc_info is not None and eintrag.exc_info[0] is RuntimeError
+    assert SCHLUESSEL not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "funktion"),
+    [("offen", "offene_bewerbungen"), ("entschieden", "entschiedene_bewerbungen")],
+)
+def test_keyerror_in_der_liste_ist_500_nicht_unbekannt(
+    pult: _Pult,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status: str,
+    funktion: str,
+) -> None:
+    """404 `unbekannt` heisst "diese Bewerbung gibt es nicht" und gehoert nur zu
+    Routen mit einer Kennung. Ein KeyError beim Lesen der Liste ist ein Fehler im
+    Code: 500 und ins Protokoll, mit Stapel."""
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise KeyError("GEHEIM-spalte")
+
+    monkeypatch.setattr(pult_modul, funktion, kaputt)
+    with caplog.at_level(logging.ERROR, logger="bewerbung.zentrale.pult"):
+        antwort = pult.client.get(BASIS, params={"status": status}, headers=K)
+
+    assert (antwort.status_code, antwort.json()) == (500, {"detail": "fehler"})
+    assert "GEHEIM" not in antwort.text
+    (eintrag,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert eintrag.exc_info is not None and eintrag.exc_info[0] is KeyError
+
+
+def test_keyerror_auf_routen_mit_kennung_bleibt_unbekannt(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fehlt(*_args: object, **_kwargs: object) -> None:
+        raise KeyError("gibt-es-nicht")
+
+    monkeypatch.setattr(pult_modul, "entscheiden_ohne_token", fehlt)
+    monkeypatch.setattr(pult_modul, "feedback_erfassen", fehlt)
+    karte = _karte(pult)
+    for aktion, koerper in (
+        ("freigeben", _entscheidung(karte)),
+        ("nicht-bewerben", _entscheidung(karte)),
+        ("feedback", {"fassung": 1, "von": "felix", "kommentar": "x"}),
+    ):
+        antwort = pult.client.post(_pfad(pult, aktion), headers=K, json=koerper)
+        assert (antwort.status_code, antwort.json()) == (404, {"detail": "unbekannt"}), aktion
+
+
+def test_fehler_in_der_abhaengigkeit_ist_500_ohne_text(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def kaputt(_pfad: Path) -> None:
+        raise OSError("GEHEIM: Datenbank nicht lesbar")
+
+    monkeypatch.setattr(ZentraleRepository, "open", staticmethod(kaputt))
+    antwort = pult.client.get(f"{BASIS}?status=offen", headers=K)
+
+    assert antwort.status_code == 500
+    assert antwort.json() == {"detail": "fehler"}
+
+
+def test_approval_error_ohne_pult_grund_ist_409_nicht_offen_ohne_text(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def verweigert(*_args: object, **_kwargs: object) -> None:
+        raise ApprovalError("GEHEIM: intern")
+
+    monkeypatch.setattr(pult_modul, "entscheiden_ohne_token", verweigert)
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(_karte(pult))
+    )
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "nicht_offen"})
+
+
+def test_grund_ereignis_schlaegt_fehl_die_entscheidung_steht(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("GEHEIM: Platte voll")
+
+    karte = _karte(pult)
+    monkeypatch.setattr(ZentraleRepository, "append_event", kaputt)
+    with caplog.at_level(logging.ERROR, logger="bewerbung.zentrale.pult"):
+        antwort = pult.client.post(
+            _pfad(pult, "nicht-bewerben"),
+            headers=K,
+            json=_entscheidung(karte, grund="Passt nicht"),
+        )
+
+    assert antwort.status_code == 200, antwort.text
+    assert antwort.json()["status"] == "abgelehnt"
+    assert _kommandos(pult) == [("application.archive", "sales-ui:felix")]
+    assert _ereignisse(pult, "entscheidung.grund") == []
+    (eintrag,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert eintrag.exc_info is not None
+    assert "Passt nicht" not in caplog.text and SCHLUESSEL not in caplog.text
+    assert "GEHEIM" not in antwort.text
+
+
+def test_bestehende_routen_laufen_ohne_pult_schluessel_weiter(tmp_path: Path) -> None:
+    # Ohne Pult-Schluessel (die Voreinstellung) bleibt der Rest der Zentrale wie er war.
+    ZentraleRepository.open(tmp_path / "db.sqlite3").connection.close()
+    client = TestClient(create_app(tmp_path / "db.sqlite3", artifact_root=tmp_path / "a"))
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/api/applications").json() == []
+    assert client.get(f"{BASIS}?status=offen", headers=K).status_code == 503
