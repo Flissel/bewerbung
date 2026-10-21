@@ -67,6 +67,38 @@ _UNTERTYPEN = frozenset({"pdf", "zip"})
 # Zeichen begrenzt (echte Links: rund 60), damit fremder Anzeigentext ohne
 # Leerraum die Suche nicht quadratisch macht.
 _FREIGABE_LINK = re.compile(r"/freigabe/[^\s#]{0,300}?[?&]t=")
+# Fuer eingehende Mails (eingang.py, Final-Review M7): der ganze Link samt
+# Token wird ersetzt. Er reicht vom Stolperdraht aus bis zum naechsten Leerraum
+# oder Begrenzer davor und danach.
+FREIGABE_LINK_ERSATZ = "[Freigabe-Link entfernt]"
+_LINK_BEGRENZER = frozenset("<>\"'")
+
+
+def _link_grenze(zeichen: str) -> bool:
+    return zeichen.isspace() or zeichen in _LINK_BEGRENZER
+
+
+def ohne_freigabe_links(text: str) -> str:
+    """Ersetzt jeden Freigabe-Link (Form wie _FREIGABE_LINK, erweitert auf die
+    ganze Adresse bis zum Leerraum bzw. bis "<", ">", Anfuehrungszeichen) durch
+    FREIGABE_LINK_ERSATZ. Ein Pfad "/freigabe/..." ohne Token-Parameter bleibt.
+    Linear: jedes Zeichen wird hoechstens einmal rueckwaerts und einmal
+    vorwaerts angesehen."""
+    teile: list[str] = []
+    gelesen = 0
+    for treffer in _FREIGABE_LINK.finditer(text):
+        if treffer.start() < gelesen:
+            continue  # liegt im schon ersetzten Link
+        anfang = treffer.start()
+        while anfang > gelesen and not _link_grenze(text[anfang - 1]):
+            anfang -= 1
+        ende = treffer.end()
+        while ende < len(text) and not _link_grenze(text[ende]):
+            ende += 1
+        teile += [text[gelesen:anfang], FREIGABE_LINK_ERSATZ]
+        gelesen = ende
+    teile.append(text[gelesen:])
+    return "".join(teile)
 
 
 class BenachrichtigungsFehler(RuntimeError):
@@ -97,6 +129,25 @@ class Anhang:
 
 def _einzeilig(text: object) -> str:
     return " ".join(str(text).split())
+
+
+def betreff_mit_fassung(kopf: str, fassung: int, *, maxlaenge: int = BETREFF_MAXLAENGE) -> str:
+    """`{kopf} (Fassung {fassung})`, hoechstens `maxlaenge` Zeichen lang.
+
+    `_bauen` schneidet jeden zu langen Betreff von hinten ab; bei einer langen
+    Rolle ginge dabei "(Fassung N)" verloren — und die Fassung sagt, welche
+    Unterlagen gemeint sind. Darum kuerzt diese Funktion den Kopf, hinten auf
+    "…", und laesst die Fassung stehen. Die Fassung geht der Laengengrenze
+    vor: ist schon "(Fassung N)" allein laenger als `maxlaenge`, bleibt nur sie.
+    """
+    anhang = f" (Fassung {fassung})"
+    betreff = f"{kopf}{anhang}"
+    if len(betreff) <= maxlaenge:
+        return betreff
+    platz = maxlaenge - len(anhang) - 1  # ein Zeichen fuer die Ellipse
+    if platz < 0:
+        return anhang.lstrip()
+    return f"{kopf[:platz].rstrip()}…{anhang}"
 
 
 def _adresse(wert: object, feld: str) -> str:

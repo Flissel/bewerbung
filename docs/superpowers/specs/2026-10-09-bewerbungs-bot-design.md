@@ -26,6 +26,7 @@ als Material zu liefern und freizugeben.
 | 2026-10-09 | Bedienung über **VibeMind** — wird als Letztes angebunden |
 | 2026-10-09 | Job-Scraper und Bewerbungs-Agent sind **getrennte Bausteine** |
 | 2026-10-09 | Lebenslauf und Portfolio (kommen) sind die **einzige Datenquelle** über ihn |
+| 2026-10-19 | **Hermes Agent statt OpenClaw** für den Bot, wegen der Anpassung der Skills über die Zeit. Schreiber und Lerner getrennt, Modellzugang offen: siehe `plans/2026-10-19-was-fehlt.md` §2 |
 
 Weiter gültig aus `Desktop\Bewerbung\PLAN_career-ops_fuer_Claude_Code.md`:
 nichts erfinden, Lücken offen benennen, keine Zugangsdaten in Dateien, Sprache

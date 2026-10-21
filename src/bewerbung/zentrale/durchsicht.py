@@ -1,8 +1,9 @@
-"""Durchsicht: jede zugestellte Fassung geht einmal an eine zweite Person
-(Task 24, Erweiterung vom 14.10.2026).
+"""Durchsicht: jede Fassung geht einmal an eine zweite Person (Task 24,
+Erweiterung vom 14.10.2026), und erst nach ihrem GO an den Nutzer (M4 Teil 1).
 
 Fuer jede Fassung eines Anschreibens, deren Unterlagen-Freigabe-Mail an den
-Nutzer zugestellt wurde (Ereignis `benachrichtigung.zugestellt`, Stufe
+Nutzer zugestellt oder bis zum GO zurueckgehalten wurde (Ereignis
+`benachrichtigung.zugestellt` bzw. `benachrichtigung.zurueckgehalten`, Stufe
 `documents`), schickt die Zentrale eine Mail "Zur Durchsicht" an die fest
 konfigurierte Pruefadresse (BENACHRICHTIGUNG_DURCHSICHT_AN,
 Benachrichtiger.durchsicht_senden). Archivierte Bewerbungen bekommen keine
@@ -16,6 +17,14 @@ Sie traegt ein ZIP mit allem, was die Zentrale zur Bewerbung hat:
   Stellenanzeige.txt  der vollstaendige Anzeigentext (jobs.description)
   Anschreiben.txt     der eingereichte Entwurf dieser Fassung als Text
   Steckbrief.txt      Eckdaten, Bewertung, Pruefhinweise, Datum
+
+Der Mailtext traegt die Kennung der Bewerbung (`Kennung: <application_id>`;
+Antworten der zweiten Person lassen sich darueber zuordnen) und ab Fassung 2
+den Block "Was ist neu gegenueber Fassung N-1" (aenderungen.was_ist_neu: die
+Briefangaben und die Saetze, die sich gegenueber der Vorfassung geaendert
+haben). Fehlt der Entwurf einer der beiden Fassungen oder scheitert der
+Vergleich, steht dort, dass er nicht verfuegbar ist; die Mail geht trotzdem raus.
+Die Dateien im ZIP bleiben dieselben fuenf.
 
 Keine Freigabe-Links, keine Tokens: Diese Bausteine bekommen nie
 ApprovalEnvelopes oder Tokens, nur Repository, Pfade und Zeiten. Freigeben
@@ -39,7 +48,22 @@ Ereignis raus. Scheitert danach das Schreiben von `durchsicht.zugestellt`
 (Datenbank gesperrt, Prozess beendet), gilt die Fassung als nicht
 zugestellt, und ein spaeterer Tick schickt die Durchsicht ein weiteres Mal.
 
-Ohne Pruefadresse (Variable leer) tut dieses Modul nichts.
+GO (M4 Teil 1, Task 5): Mit Pruefadresse haelt der Tick die Freigabe-Mail der
+Unterlagen zurueck, bis fuer genau diese Fassung `durchsicht.go` vorliegt
+(`go_erfassen`, CLI `bewerbung durchsicht-go`). Kein neuer Zustand: "wartet auf
+Durchsicht" ist `wartet_auf_unterlagenfreigabe` mit einem
+`benachrichtigung.zurueckgehalten` als letztem Zustellereignis. Nach dem GO
+widerruft die Nachzustellung die nie versandten Tokens und stellt die Mail mit
+frischen zu. Ein GO fuer eine aeltere Fassung wird abgelehnt.
+
+Sichtbarkeit (Final-Review I1): `bewerbung durchsicht-offen`
+(zurueckgehaltene_fassungen) listet jede Fassung, deren Freigabe-Mail auf das
+GO wartet, mit dem Stand ihrer Durchsicht-Mail. Scheitert die Durchsicht
+endgueltig, sieht die Pruefende die Fassung nie — die Tick-Zeile nennt das
+einmal mit festem Grund und HINWEIS_ENDGUELTIG (Durchsichtbilanz.endgueltig).
+
+Ohne Pruefadresse (Variable leer) tut dieses Modul nichts; die Freigabe-Mail
+geht sofort.
 """
 
 from __future__ import annotations
@@ -58,13 +82,21 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 from bewerbung import anschreiben, render
-from bewerbung.zentrale import entwuerfe, zustellung
-from bewerbung.zentrale.benachrichtigung import Anhang, Benachrichtiger, InhaltGesperrt
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale import aenderungen, entwuerfe, zustellung
+from bewerbung.zentrale.benachrichtigung import (
+    Anhang,
+    Benachrichtiger,
+    InhaltGesperrt,
+    betreff_mit_fassung,
+)
+from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.modelle import ApplicationStatus
 
 ZUGESTELLT = "durchsicht.zugestellt"
 FEHLGESCHLAGEN = "durchsicht.fehlgeschlagen"
+GO = "durchsicht.go"
+_QUELLE_MAX = 100
+_ENTSCHEIDUNG = {"approve": "Freigeben", "revise": "Überarbeiten", "reject": "Ablehnen"}
 # Groesser geht die Mail nicht raus; zuerst faellt der Lebenslauf weg.
 MAX_ZIP_BYTES = 20 * 1024 * 1024
 ZU_GROSS = "zu_gross"
@@ -124,6 +156,40 @@ class Durchsicht:
 class Durchsichtbilanz:
     zugestellt: int = 0
     fehlgeschlagen: int = 0
+    # (application_id, Fassung, Grund) jeder Durchsicht, die in diesem Durchlauf
+    # endgueltig scheiterte (ENDGUELTIG): die Pruefende sieht diese Fassung nie
+    # und gibt kein GO — die Tick-Zeile nennt sie (Final-Review I1).
+    endgueltig: tuple[tuple[str, int, str], ...] = ()
+
+
+# Fester Hinweis der Tick-Zeile zu einer endgueltig gescheiterten Durchsicht.
+HINWEIS_ENDGUELTIG = (
+    "Durchsicht endgueltig gescheitert: die Pruefende sieht diese Fassung nicht, "
+    "die Freigabe-Mail wartet. Unterlagen pruefen und `bewerbung durchsicht-senden`, "
+    "oder ohne Durchsicht `bewerbung durchsicht-go`; Ueberblick: `bewerbung durchsicht-offen`."
+)
+# Stand der Durchsicht-Mail einer zurueckgehaltenen Fassung (zurueckgehaltene_fassungen).
+STAND_ZUGESTELLT = "zugestellt"
+STAND_FEHLGESCHLAGEN = "fehlgeschlagen"
+STAND_ENDGUELTIG = "endgueltig"
+STAND_AUSSTEHEND = "ausstehend"
+
+
+@dataclass(frozen=True)
+class ZurueckgehalteneFassung:
+    """Eine Unterlagen-Fassung, deren Freigabe-Mail auf das GO wartet, mit dem
+    Stand ihrer Durchsicht-Mail. Texte einzeilig und entschaerft; `grund` ist
+    ein fester Code oder Typname."""
+
+    application_id: str
+    firma: str
+    rolle: str
+    fassung: int
+    seit: datetime | None
+    durchsicht: str
+    grund: str | None = None
+    versuche: int = 0
+    zugestellt_am: datetime | None = None
 
 
 # --- Texte ---------------------------------------------------------------------------
@@ -339,12 +405,34 @@ def _zip(dateien: dict[str, bytes], jetzt: datetime) -> bytes:
     return puffer.getvalue()
 
 
+def _was_neu(
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    entwurf: entwuerfe.Entwurf | None,
+) -> list[str] | None:
+    """Die Zeilen fuer "Was ist neu" oder None, wenn es nichts zu vergleichen
+    gibt: Fassung 1 hat keine Vorfassung; fehlt oder bricht einer der beiden
+    Entwuerfe, steht in der Mail "nicht verfuegbar" (siehe _mailtext)."""
+    if artifact_version < 2 or entwurf is None:
+        return None
+    try:
+        vorher = entwuerfe.entwurf_fuer_version(repository, application_id, artifact_version - 1)
+        if vorher is None:
+            return None
+        return aenderungen.was_ist_neu(vorher, entwurf)
+    except Exception:  # noqa: BLE001 - ein kaputter Vergleich haelt die Durchsicht nicht auf
+        return None
+
+
 def _mailtext(
     angaben: _Angaben,
     fassung: int,
     name: str,
     dateien: list[str],
     ohne_lebenslauf: str | None,
+    was_neu: list[str] | None,
+    application_id: str,
 ) -> tuple[str, str]:
     zeilen = [
         f"Zur Durchsicht: Bewerbung bei {angaben.firma} (Fassung {fassung})",
@@ -352,9 +440,20 @@ def _mailtext(
         f"Firma:    {angaben.firma}",
         f"Stelle:   {angaben.rolle}",
         f"Anzeige:  {angaben.link}",
+        # Antworten der zweiten Person werden ueber diese Zeile zugeordnet: Wortlaut
+        # und Schreibweise ("Kennung: " + application_id) nicht aendern.
+        f"Kennung: {zustellung._anzeigetext(application_id)}",
         "",
-        f"Im Anhang ({name}):",
     ]
+    if fassung >= 2:
+        zeilen.append(f"Was ist neu gegenüber Fassung {fassung - 1}:")
+        if was_neu is None:
+            zeilen.append(f"  (Vergleich mit Fassung {fassung - 1} nicht verfügbar)")
+        else:
+            # Wie jeder Wert im Rumpf: einzeilig, Adressen entschaerft.
+            zeilen.extend(f"  {zustellung._anzeigetext(zeile)}" for zeile in was_neu)
+        zeilen.append("")
+    zeilen.append(f"Im Anhang ({name}):")
     zeilen.extend(f"  - {datei}: {_DATEIEN[datei]}" for datei in dateien)
     if ohne_lebenslauf is not None:
         zeilen.append(f"  - {LEBENSLAUF_PDF} fehlt diesmal ({ohne_lebenslauf})")
@@ -364,7 +463,7 @@ def _mailtext(
         "",
         "Diese Nachricht kommt von der Bewerbungszentrale.",
     ]
-    betreff = f"Zur Durchsicht: {angaben.firma} – {angaben.rolle} (Fassung {fassung})"
+    betreff = betreff_mit_fassung(f"Zur Durchsicht: {angaben.firma} – {angaben.rolle}", fassung)
     return betreff, "\n".join(zeilen) + "\n"
 
 
@@ -447,7 +546,15 @@ def durchsicht_bauen(
     if len(paket) > MAX_ZIP_BYTES:
         raise DurchsichtFehler(ZU_GROSS)
     name = zip_name(angaben.firma, artifact_version)
-    betreff, text = _mailtext(angaben, artifact_version, name, namen, ohne_lebenslauf)
+    betreff, text = _mailtext(
+        angaben,
+        artifact_version,
+        name,
+        namen,
+        ohne_lebenslauf,
+        _was_neu(repository, application_id, artifact_version, entwurf),
+        application_id,
+    )
     return Durchsicht(betreff, text, Anhang(name, paket, untertyp="zip"), ohne_lebenslauf)
 
 
@@ -548,10 +655,11 @@ def faellige_durchsichten(
     nach: timedelta = zustellung.NACHZUSTELLEN_NACH,
 ) -> tuple[tuple[str, str, int], ...]:
     """(application_id, run_id, Fassung) jeder nicht archivierten Bewerbung,
-    deren aktuelle Fassung per Freigabe-Mail (Stufe documents) zugestellt
-    wurde, noch keine zugestellte Durchsicht hat, nicht endgueltig gescheitert
-    ist (ENDGUELTIG) und deren Wartezeit nach Fehlschlaegen um ist. Aeltere
-    Fassungen zaehlen nicht: eine neuere beendet die Wiederholung."""
+    deren aktuelle Fassung per Freigabe-Mail (Stufe documents) zugestellt oder
+    bis zum GO zurueckgehalten wurde, noch keine zugestellte Durchsicht hat,
+    nicht endgueltig gescheitert ist (ENDGUELTIG) und deren Wartezeit nach
+    Fehlschlaegen um ist. Aeltere Fassungen zaehlen nicht: eine neuere beendet
+    die Wiederholung."""
     if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
         raise ValueError("jetzt braucht eine Zeitzone")
     zeilen = repository.connection.execute(
@@ -560,10 +668,16 @@ def faellige_durchsichten(
                a.run_id, a.artifact_version AS aktuell
         FROM events AS e
         JOIN applications AS a ON a.application_id = e.application_id
-        WHERE e.event_type IN (?, ?, ?) AND a.status <> ?
+        WHERE e.event_type IN (?, ?, ?, ?) AND a.status <> ?
         ORDER BY e.event_id
         """,
-        (zustellung.ZUGESTELLT, ZUGESTELLT, FEHLGESCHLAGEN, _ARCHIVIERT),
+        (
+            zustellung.ZUGESTELLT,
+            zustellung.ZURUECKGEHALTEN,
+            ZUGESTELLT,
+            FEHLGESCHLAGEN,
+            _ARCHIVIERT,
+        ),
     ).fetchall()
     stand: dict[str, _Stand] = {}
     for zeile in zeilen:
@@ -573,7 +687,7 @@ def faellige_durchsichten(
             continue
         eintrag = stand.setdefault(zeile["application_id"], _Stand(zeile["run_id"], version))
         typ = zeile["event_type"]
-        if typ == zustellung.ZUGESTELLT:
+        if typ in (zustellung.ZUGESTELLT, zustellung.ZURUECKGEHALTEN):
             eintrag.angefragt = eintrag.angefragt or nutzlast.get("stage") == "documents"
         elif typ == ZUGESTELLT:
             eintrag.erledigt = True
@@ -615,6 +729,7 @@ def durchsichten_zustellen(
         return Durchsichtbilanz()
     lebenslauf = _Lebenslauf(lebenslauf_vorlage or anschreiben.vorlage_pfad())
     zugestellt = fehlgeschlagen = 0
+    endgueltig: list[tuple[str, int, str]] = []
     for application_id, run_id, version in faellig:
         ereignis, angaben = _eine_zustellen(
             repository,
@@ -629,8 +744,11 @@ def durchsichten_zustellen(
             zugestellt += 1
         else:
             fehlgeschlagen += 1
+            grund = angaben.get("grund")
+            if isinstance(grund, str) and grund in ENDGUELTIG:
+                endgueltig.append((application_id, version, grund))
         _festhalten(repository, application_id, run_id, ereignis, angaben)
-    return Durchsichtbilanz(zugestellt, fehlgeschlagen)
+    return Durchsichtbilanz(zugestellt, fehlgeschlagen, tuple(endgueltig))
 
 
 def manuell_senden(
@@ -684,3 +802,237 @@ def manuell_senden(
         actor="operator",
     )
     return version, None
+
+
+# --- GO der Pruefenden (M4 Teil 1, Task 5) -------------------------------------------
+
+
+def go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_version: int) -> bool:
+    """Ob fuer genau diese Fassung ein `durchsicht.go` im Protokoll steht. Die
+    Fassung steigt je Bewerbung nur an, die Nummer allein ist eindeutig."""
+    for (roh,) in repository.connection.execute(
+        "SELECT payload_json FROM events WHERE application_id = ? AND event_type = ?",
+        (application_id, GO),
+    ):
+        version = _nutzlast(roh).get("artifact_version")
+        if type(version) is int and version == artifact_version:
+            return True
+    return False
+
+
+def _entscheidung(
+    repository: ZentraleRepository, application_id: str, run_id: str, artifact_version: int
+) -> str | None:
+    """Die zuletzt verbrauchte Entscheidung ("approve", "revise", "reject") ueber
+    die Unterlagen dieser Fassung, sonst None."""
+    zeile = repository.connection.execute(
+        """
+        SELECT approved_decision FROM approvals
+        WHERE application_id = ? AND run_id = ? AND stage = 'documents'
+          AND artifact_version = ? AND consumed_at IS NOT NULL
+        ORDER BY consumed_at DESC
+        LIMIT 1
+        """,
+        (application_id, run_id, artifact_version),
+    ).fetchone()
+    return None if zeile is None else str(zeile["approved_decision"])
+
+
+def go_erfassen(
+    repository: ZentraleRepository,
+    application_id: str,
+    artifact_version: int,
+    *,
+    quelle: str,
+    actor: str = "operator",
+) -> bool:
+    """Haelt das GO der Pruefenden fuer eine Fassung fest: `durchsicht.go` mit
+    {"artifact_version": N, "quelle": quelle}. Der naechste Tick stellt dann die
+    zurueckgehaltene Freigabe-Mail dieser Fassung mit frischen Tokens zu.
+
+    Nur fuer eine Bewerbung in `wartet_auf_unterlagenfreigabe`, nur fuer ihre
+    aktuelle Fassung und nur, solange ueber sie nicht entschieden ist (etwa
+    Ueberarbeiten eingereiht) — sonst ValueError mit Grund; ein GO fuer eine
+    aeltere Fassung bewirkt also nie eine Freigabe-Mail fuer die neue.
+    KeyError fuer eine unbekannte Bewerbung. Liegt das GO fuer diese Fassung
+    schon vor, schreibt es nichts und gibt False zurueck. Pruefen und Schreiben
+    laufen unter einer Schreibsperre."""
+    if type(artifact_version) is not int:
+        raise ValueError("Fassung muss eine ganze Zahl sein.")
+    if not isinstance(quelle, str) or not quelle.strip() or len(quelle) > _QUELLE_MAX:
+        raise ValueError(f"Quelle des GO fehlt oder ist länger als {_QUELLE_MAX} Zeichen.")
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("GO erfassen braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
+            raise ValueError(
+                f"Bewerbung ist im Zustand '{bewerbung.status.value}'; ein GO gilt nur für "
+                "eine Bewerbung, die auf die Unterlagenfreigabe wartet."
+            )
+        if artifact_version != bewerbung.artifact_version:
+            raise ValueError(
+                f"GO für Fassung {artifact_version} abgelehnt: aktuell ist Fassung "
+                f"{bewerbung.artifact_version}."
+            )
+        if go_liegt_vor(repository, application_id, artifact_version):
+            verbindung.rollback()
+            return False
+        entschieden = _entscheidung(repository, application_id, bewerbung.run_id, artifact_version)
+        if entschieden is not None:
+            wort = _ENTSCHEIDUNG.get(entschieden, "entschieden")
+            raise ValueError(
+                f"GO für Fassung {artifact_version} abgelehnt: über diese Fassung ist "
+                f"schon entschieden ({wort})."
+            )
+        repository._insert_event(
+            application_id,
+            bewerbung.run_id,
+            GO,
+            actor,
+            {"artifact_version": artifact_version, "quelle": quelle},
+            _utc_now(),
+        )
+        verbindung.commit()
+        return True
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
+# --- Zurueckgehaltene Freigabe-Mails (Final-Review I1) --------------------------------
+
+
+def _seit_zurueckgehalten(
+    ereignisse: list[tuple[str, dict[str, object], datetime | None]], version: int
+) -> datetime | None:
+    """Beginn der letzten Folge von ZURUECKGEHALTEN (Stufe documents, diese
+    Fassung) am Ende ihrer Zustellereignisse."""
+    seit: datetime | None = None
+    for typ, nutzlast, zeit in ereignisse:
+        if nutzlast.get("stage") != "documents" or nutzlast.get("artifact_version") != version:
+            continue
+        if typ != zustellung.ZURUECKGEHALTEN:
+            seit = None
+        elif seit is None:
+            seit = zeit
+    return seit
+
+
+def _durchsicht_stand(
+    repository: ZentraleRepository, application_id: str, version: int
+) -> tuple[str, str | None, int, datetime | None]:
+    """(Stand, Grund, Fehlversuche, erste Zustellung) der Durchsicht-Mail dieser
+    Fassung: zugestellt vor endgueltig vor fehlgeschlagen vor ausstehend."""
+    zugestellt_am: datetime | None = None
+    versuche = 0
+    letzter_grund: str | None = None
+    endgueltig: str | None = None
+    for zeile in repository.connection.execute(
+        """
+        SELECT event_type, payload_json, created_at FROM events
+        WHERE application_id = ? AND event_type IN (?, ?)
+        ORDER BY event_id
+        """,
+        (application_id, ZUGESTELLT, FEHLGESCHLAGEN),
+    ):
+        nutzlast = _nutzlast(zeile["payload_json"])
+        fassung = nutzlast.get("artifact_version")
+        if type(fassung) is not int or fassung != version:
+            continue
+        if zeile["event_type"] == ZUGESTELLT:
+            zugestellt_am = zugestellt_am or zustellung._zeitpunkt(zeile["created_at"])
+            continue
+        versuche += 1
+        grund = nutzlast.get("grund")
+        letzter_grund = zustellung._anzeigetext(grund) if isinstance(grund, str) else None
+        if isinstance(grund, str) and grund in ENDGUELTIG and endgueltig is None:
+            endgueltig = grund
+    if zugestellt_am is not None:
+        return STAND_ZUGESTELLT, None, versuche, zugestellt_am
+    if endgueltig is not None:
+        return STAND_ENDGUELTIG, endgueltig, versuche, None
+    if versuche:
+        return STAND_FEHLGESCHLAGEN, letzter_grund, versuche, None
+    return STAND_AUSSTEHEND, None, 0, None
+
+
+def zurueckgehaltene_fassungen(
+    repository: ZentraleRepository,
+) -> tuple[ZurueckgehalteneFassung, ...]:
+    """Jede Bewerbung in `wartet_auf_unterlagenfreigabe`, deren aktuelle Fassung
+    auf das GO wartet: letztes Zustellereignis der Unterlagen ist
+    ZURUECKGEHALTEN, kein `durchsicht.go`, noch nicht entschieden (sonst nimmt
+    `durchsicht-go` sie nicht mehr an). Dazu der Stand ihrer Durchsicht-Mail.
+    Nur lesend — fuer `bewerbung durchsicht-offen`."""
+    zeilen = repository.connection.execute(
+        """
+        SELECT application_id, run_id, company, role, artifact_version FROM applications
+        WHERE status = ?
+        ORDER BY updated_at, application_id
+        """,
+        (ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE.value,),
+    ).fetchall()
+    gefunden: list[ZurueckgehalteneFassung] = []
+    for zeile in zeilen:
+        application_id = zeile["application_id"]
+        version = zeile["artifact_version"]
+        ereignisse = zustellung._zustellereignisse(repository, application_id)
+        if (
+            not zustellung._zuletzt_zurueckgehalten(ereignisse, "documents", version)
+            or go_liegt_vor(repository, application_id, version)
+            or _entscheidung(repository, application_id, zeile["run_id"], version) is not None
+        ):
+            continue
+        stand, grund, versuche, zugestellt_am = _durchsicht_stand(
+            repository, application_id, version
+        )
+        gefunden.append(
+            ZurueckgehalteneFassung(
+                application_id=application_id,
+                firma=zustellung._anzeigetext(zeile["company"]),
+                rolle=zustellung._anzeigetext(zeile["role"]),
+                fassung=version,
+                seit=_seit_zurueckgehalten(ereignisse, version),
+                durchsicht=stand,
+                grund=grund,
+                versuche=versuche,
+                zugestellt_am=zugestellt_am,
+            )
+        )
+    return tuple(gefunden)
+
+
+def _zeit_text(zeit: datetime | None) -> str:
+    return "?" if zeit is None else zeit.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def zurueckgehalten_zeilen(eintrag: ZurueckgehalteneFassung) -> list[str]:
+    """Die Zeilen fuer `bewerbung durchsicht-offen` (nie Adressen oder Tokens)."""
+    kennung = zustellung._anzeigetext(eintrag.application_id)
+    go = f"bewerbung durchsicht-go {kennung} --fassung {eintrag.fassung}"
+    if eintrag.durchsicht == STAND_ZUGESTELLT:
+        stand = f"zugestellt ({_zeit_text(eintrag.zugestellt_am)})"
+    elif eintrag.durchsicht == STAND_ENDGUELTIG:
+        stand = (
+            f"endgültig gescheitert ({eintrag.grund}) – die Prüfende sieht diese Fassung "
+            f"nicht: Unterlagen prüfen und `bewerbung durchsicht-senden {kennung} "
+            f"--fassung {eintrag.fassung}`, oder ohne Durchsicht `{go}`"
+        )
+    elif eintrag.durchsicht == STAND_FEHLGESCHLAGEN:
+        stand = (
+            f"fehlgeschlagen, wird wiederholt ({eintrag.versuche} "
+            f"{'Versuch' if eintrag.versuche == 1 else 'Versuche'}, zuletzt {eintrag.grund or '?'})"
+        )
+    else:
+        stand = "noch nicht versucht (Prüfadresse im Tick eingerichtet?)"
+    return [
+        f"{kennung}  {eintrag.firma} – {eintrag.rolle}  Fassung {eintrag.fassung}",
+        f"    zurückgehalten seit: {_zeit_text(eintrag.seit)}",
+        f"    Durchsicht-Mail: {stand}",
+        f"    Freigabe-Mail nach dem GO: {go}",
+    ]

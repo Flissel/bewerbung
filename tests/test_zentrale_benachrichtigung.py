@@ -15,11 +15,13 @@ import pytest
 
 from bot_hilfen import PROFIL_YAML, gesendete_nachrichten, profil_anlegen, smtp_attrappe
 from bewerbung.zentrale.benachrichtigung import (
+    BETREFF_MAXLAENGE,
     Anhang,
     Benachrichtiger,
     BenachrichtigungsFehler,
     EmpfaengerGesperrt,
     InhaltGesperrt,
+    betreff_mit_fassung,
 )
 
 PASSWORT = "app-passwort-geheim"
@@ -732,3 +734,54 @@ def test_durchsicht_mit_freigabe_pfad_ohne_token_parameter_wird_unveraendert_zug
     assert an == [PRUEFER]
     assert pfad in nachricht["Subject"]
     assert next(nachricht.iter_attachments()).get_content() == paket
+
+
+# --- Fassung im Betreff, auch bei langem Titel -------------------------------------
+
+
+def test_kurzer_betreff_bekommt_die_fassung_unveraendert_angehaengt() -> None:
+    assert (
+        betreff_mit_fassung("Zur Durchsicht: Beispiel GmbH – Engineer", 2)
+        == "Zur Durchsicht: Beispiel GmbH – Engineer (Fassung 2)"
+    )
+
+
+def test_langer_titel_behaelt_die_fassung() -> None:
+    b = betreff_mit_fassung("Zur Durchsicht: " + "x" * 400, 3)
+
+    assert b.endswith("(Fassung 3)") and len(b) <= BETREFF_MAXLAENGE and "…" in b
+    assert b.startswith("Zur Durchsicht: xxx")
+
+
+def test_betreff_passt_auf_das_zeichen_genau_und_wird_erst_darueber_gekuerzt() -> None:
+    suffix = " (Fassung 12)"
+    genau = "k" * (BETREFF_MAXLAENGE - len(suffix))
+
+    assert betreff_mit_fassung(genau, 12) == genau + suffix
+    assert len(betreff_mit_fassung(genau, 12)) == BETREFF_MAXLAENGE
+
+    ein_zeichen_zu_lang = betreff_mit_fassung(genau + "k", 12)
+    assert len(ein_zeichen_zu_lang) == BETREFF_MAXLAENGE
+    assert ein_zeichen_zu_lang == "k" * (len(genau) - 1) + "…" + suffix
+
+
+def test_betreff_mit_fassung_kuerzt_auch_auf_eine_andere_maxlaenge() -> None:
+    b = betreff_mit_fassung("Freigabe Unterlagen: " + "y" * 100, 1, maxlaenge=50)
+
+    assert len(b) == 50 and b.endswith("… (Fassung 1)")
+
+
+def test_die_fassung_geht_der_laengengrenze_vor() -> None:
+    assert betreff_mit_fassung("Kopf", 4, maxlaenge=5) == "(Fassung 4)"
+    assert betreff_mit_fassung("Kopf", 4, maxlaenge=13) == "… (Fassung 4)"
+
+
+def test_gekuerzter_betreff_geht_unbeschnitten_durch_die_mail(tmp_path: Path) -> None:
+    """Der Betreff, den betreff_mit_fassung liefert, ist kurz genug, dass _bauen
+    ihn nicht noch einmal von hinten abschneidet."""
+    betreff = betreff_mit_fassung("Freigabe Unterlagen: " + "z" * 500, 7)
+
+    nachricht = _benachrichtiger(tmp_path).nachricht_bauen(betreff, "Text\n")
+
+    assert nachricht["Subject"] == betreff
+    assert nachricht["Subject"].endswith("(Fassung 7)")

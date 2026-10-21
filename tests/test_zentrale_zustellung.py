@@ -26,24 +26,44 @@ from bot_hilfen import (
     werkstatt_runtime,
 )
 from bewerbung.control.approvals import ensure_current_approval
-from bewerbung.zentrale.benachrichtigung import Benachrichtiger
+from bewerbung.zentrale import durchsicht
+from bewerbung.zentrale.benachrichtigung import BETREFF_MAXLAENGE, Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
-from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
+from bewerbung.zentrale.freigaben import (
+    ApprovalBinding,
+    ApprovalError,
+    approval_token_matches,
+    consume_approval,
+)
 from bewerbung.zentrale.zustellung import (
     FEHLGESCHLAGEN,
     UNTERLAGE_FEHLT,
     ZUGESTELLT,
+    ZURUECKGEHALTEN,
     Zustellbilanz,
     basis_url_pruefen,
     nachricht,
     nachzustellende_freigaben,
     pakete,
-    zustellen,
     zustellen_mit_bilanz,
 )
 
 BASIS = "https://zentrale.example.test:8444"
+
+
+def _zustellen(repository, envelopes, benachrichtiger, *, basis_url: str, artifact_root: Path) -> int:
+    """Anzahl versendeter Mails ueber zustellen_mit_bilanz ohne GO-Tor (Tests
+    ohne Pruefadresse, bewusst `zurueckhalten=None`); `zustellung.zustellen`
+    gibt es nicht mehr (M5)."""
+    return zustellen_mit_bilanz(
+        repository,
+        envelopes,
+        benachrichtiger,
+        basis_url=basis_url,
+        artifact_root=artifact_root,
+        zurueckhalten=None,
+    ).zugestellt
 
 
 def _bereit(tmp_path: Path, monkeypatch):
@@ -78,7 +98,7 @@ def test_freigabe_mail_traegt_links_und_pdf_aber_kein_token_landet_in_der_datenb
     smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -117,6 +137,42 @@ def test_freigabe_mail_traegt_links_und_pdf_aber_kein_token_landet_in_der_datenb
     assert set(zugestellt[0].payload["approval_ids"]) == {e.approval_id for e in ergebnis.approvals}
 
 
+def test_freigabe_betreff_nennt_die_fassung(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    (paket,) = pakete(ergebnis.approvals)
+
+    betreff, _text, _anhaenge = nachricht(
+        repository, paket, basis_url=BASIS, artifact_root=tmp_path / "applications"
+    )
+
+    assert betreff == "Freigabe Unterlagen: Beispiel GmbH – Automation Engineer (m/w/d) (Fassung 1)"
+
+
+def test_langer_rollentitel_schneidet_die_fassung_im_freigabe_betreff_nicht_ab(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rollen duerfen bis 300 Zeichen lang sein. Der Betreff haelt die Grenze
+    von 200 selbst ein und kuerzt den Titel, nicht die Fassung; benachrichtigung
+    schneidet danach nichts mehr ab."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET role = ? WHERE application_id = ?",
+            ("R" * 300, application_id),
+        )
+    (paket,) = pakete(ergebnis.approvals)
+    wurzel = tmp_path / "applications"
+
+    betreff, _text, _anhaenge = nachricht(repository, paket, basis_url=BASIS, artifact_root=wurzel)
+
+    assert betreff.startswith("Freigabe Unterlagen: Beispiel GmbH – RRR")
+    assert betreff.endswith("… (Fassung 1)")
+    assert len(betreff) <= BETREFF_MAXLAENGE
+    assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    ((mail, _von, _an),) = gesendete_nachrichten(smtp)
+    assert mail["Subject"] == betreff
+
+
 def test_gescheiterte_zustellung_wird_mit_neuen_tokens_nachgeholt(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -127,7 +183,7 @@ def test_gescheiterte_zustellung_wird_mit_neuen_tokens_nachgeholt(
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
 
     assert (
-        zustellen(
+        _zustellen(
             repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel
         )
         == 0
@@ -139,7 +195,7 @@ def test_gescheiterte_zustellung_wird_mit_neuen_tokens_nachgeholt(
     neu = nachzustellende_freigaben(repository, jetzt=jetzt + timedelta(minutes=16))
     assert {e.decision for e in neu} == {"approve", "revise", "reject"}
     assert all(e.token for e in neu)
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
 
     alt = umschlag(ergebnis, "approve")
     with pytest.raises(ApprovalError):
@@ -165,7 +221,7 @@ def test_veraenderte_unterlage_wird_nicht_verschickt_und_nicht_endlos_nachgestel
     Path(pdf_pfad).write_bytes(b"%PDF-1.4 verfaelscht")
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -248,7 +304,7 @@ def test_anschreiben_ausserhalb_der_wurzel_wird_nicht_verschickt_und_nicht_nachg
         )
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -299,7 +355,7 @@ def test_fehlende_oder_unlesbare_datei_gilt_als_voruebergehend_und_wird_nachgest
         wurzel = tmp_path / "nicht-eingehaengt"
 
     assert (
-        zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel)
+        _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel)
         == 0
     )
 
@@ -324,7 +380,7 @@ def test_kaputte_unterlage_haelt_die_zustellung_anderer_bewerbungen_nicht_auf(
     Path(pdf_pfad).write_bytes(b"%PDF-1.4 verfaelscht")
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             (*ergebnis.approvals, *zweites.approvals),
             benachrichtiger,
@@ -359,6 +415,7 @@ def test_bilanz_zaehlt_jeden_ausgang_eines_aufrufs(tmp_path: Path, monkeypatch) 
         benachrichtiger,
         basis_url=BASIS,
         artifact_root=tmp_path / "applications",
+        zurueckhalten=None,
     )
 
     assert bilanz == Zustellbilanz(zugestellt=1, fehlgeschlagen=1, unterlage_fehlt=1)
@@ -394,6 +451,7 @@ def test_bilanz_uebergeht_einen_unbekannten_ausgang(tmp_path: Path, monkeypatch)
         benachrichtiger,
         basis_url=BASIS,
         artifact_root=tmp_path / "applications",
+        zurueckhalten=None,
     )
 
     assert ausgaenge == ["benachrichtigung.kuenftig", ZUGESTELLT]
@@ -419,7 +477,7 @@ def test_absturz_zwischen_tick_und_mail_wird_erst_nach_der_schonfrist_nachgestel
     alt = umschlag(ergebnis, "approve")
     with pytest.raises(ApprovalError):
         consume_approval(repository, alt.approval_id, alt.token, _bindung(alt), "approve")
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     frisch = next(e for e in neu if e.decision == "approve")
     text = gesendet.get_body(preferencelist=("plain",)).get_content()
@@ -459,9 +517,9 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
     wurzel = tmp_path / "applications"
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
     # Ein Fehlschlag der Unterlagen-Stufe zaehlt nicht fuer die Versand-Stufe.
-    assert zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     versand = _zur_versandfreigabe(repository, ergebnis)
-    assert zustellen(repository, versand, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    assert _zustellen(repository, versand, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
     smtp.fehler_beim_login = None
 
     neu = nachzustellende_freigaben(
@@ -469,7 +527,7 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
     )
 
     assert [(e.stage, e.decision) for e in neu] == [("send", "approve"), ("send", "reject")]
-    assert zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
     ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
     assert gesendet["Subject"].startswith("Freigabe Versand: Beispiel GmbH")
     text = gesendet.get_body(preferencelist=("plain",)).get_content()
@@ -513,7 +571,7 @@ def test_wiederholte_fehlschlaege_verdoppeln_die_wartezeit_bis_16_stunden(
 
     for fehlschlag, minuten in enumerate((15, 30, 60, 120, 240, 480, 960, 960), start=1):
         assert (
-            zustellen(
+            _zustellen(
                 repository,
                 umschlaege,
                 benachrichtiger,
@@ -554,7 +612,7 @@ def test_firmenname_mit_einzelnem_surrogat_wird_ersetzt_und_verraet_kein_token(
     )
     assert betreff.startswith("Freigabe Unterlagen: Beispiel \ufffd GmbH")
 
-    gesendet = zustellen(
+    gesendet = _zustellen(
         repository,
         ergebnis.approvals,
         benachrichtiger,
@@ -598,7 +656,7 @@ def test_ausnahme_beim_bauen_der_mail_wird_ohne_token_und_rumpf_gemeldet(
         benachrichtiger.senden(betreff, text, anhaenge)
     assert any(token in repr(roh.value.args) for token in tokens)
 
-    gesendet = zustellen(
+    gesendet = _zustellen(
         repository,
         ergebnis.approvals,
         benachrichtiger,
@@ -635,7 +693,7 @@ def test_ein_nicht_speicherbares_ereignis_haelt_die_uebrigen_pakete_nicht_auf(
     monkeypatch.setattr(repository, "append_event", gesperrt)
     tokens = [e.token for e in (*ergebnis.approvals, *zweites.approvals)]
 
-    gesendet = zustellen(
+    gesendet = _zustellen(
         repository,
         (*ergebnis.approvals, *zweites.approvals),
         benachrichtiger,
@@ -673,7 +731,7 @@ def test_zeilenumbruch_und_formatzeichen_im_firmennamen_erzeugen_keinen_weiteren
         )
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -705,7 +763,7 @@ def test_adressen_in_angezeigten_werten_sind_nicht_klickbar(tmp_path: Path, monk
         )
 
     assert (
-        zustellen(
+        _zustellen(
             repository,
             ergebnis.approvals,
             benachrichtiger,
@@ -787,3 +845,272 @@ def test_basis_url_pruefen_weist_rechnernamen_ausserhalb_rfc_1123_ab(wert: str) 
     # Die Meldung nennt nur den Variablennamen, nie den Wert.
     assert wert not in str(fehler.value)
     assert "<" not in str(fehler.value) and "example" not in str(fehler.value)
+
+
+# --- Zurueckhalten bis zum GO der Pruefadresse (M4 Teil 1, Task 5) ---------------------
+
+
+def _zurueckgehalten(repository: ZentraleRepository, application_id: str) -> list:
+    return [e for e in repository.list_events(application_id) if e.event_type == ZURUECKGEHALTEN]
+
+
+def test_zurueckgehaltene_unterlagen_gehen_nicht_raus_und_stehen_im_protokoll(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    gefragt: list[tuple[str, int]] = []
+
+    def zurueckhalten(bewerbung: str, fassung: int) -> bool:
+        gefragt.append((bewerbung, fassung))
+        return True
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=zurueckhalten,
+    )
+
+    assert bilanz == Zustellbilanz(
+        zugestellt=0, fehlgeschlagen=0, unterlage_fehlt=0, zurueckgehalten=1
+    )
+    assert gefragt == [(application_id, 1)]
+    assert smtp.instanzen == []
+    (ereignis,) = _zurueckgehalten(repository, application_id)
+    assert ereignis.actor == "control-plane"
+    assert (ereignis.payload["stage"], ereignis.payload["artifact_version"]) == ("documents", 1)
+    assert set(ereignis.payload["approval_ids"]) == {e.approval_id for e in ergebnis.approvals}
+    assert _ereignisse(repository, application_id) == [ZURUECKGEHALTEN]
+    protokoll = "".join(z[0] for z in repository.connection.execute("SELECT payload_json FROM events"))
+    _geheimnisfrei([e.token for e in ergebnis.approvals], protokoll)
+
+
+def test_nein_beim_zurueckhalten_stellt_wie_bisher_zu(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=lambda _bewerbung, _fassung: False,
+    )
+
+    assert bilanz == Zustellbilanz(zugestellt=1, fehlgeschlagen=0, unterlage_fehlt=0)
+    assert bilanz.zurueckgehalten == 0
+    assert len(gesendete_nachrichten(smtp)) == 1
+    assert _ereignisse(repository, application_id) == [ZUGESTELLT]
+
+
+def test_zurueckhalten_gilt_nur_fuer_die_unterlagen_stufe(tmp_path: Path, monkeypatch) -> None:
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    versand = _zur_versandfreigabe(repository, ergebnis)
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        versand,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=lambda _bewerbung, _fassung: True,
+    )
+
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (1, 0)
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    assert gesendet["Subject"].startswith("Freigabe Versand:")
+
+
+def test_fehler_beim_zurueckhalten_haelt_zurueck_und_nennt_nur_den_typ(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Fail closed: Laesst sich das GO nicht pruefen, geht die Freigabe-Mail
+    nicht raus; Log und Ereignis tragen keinen Ausnahmetext."""
+    caplog.set_level(logging.DEBUG)
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+
+    def kaputt(_bewerbung: str, _fassung: int) -> bool:
+        raise sqlite3.OperationalError("database is locked: geheimer Text")
+
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=kaputt,
+    )
+
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
+    assert smtp.instanzen == []
+    assert _ereignisse(repository, application_id) == [ZURUECKGEHALTEN]
+    assert "OperationalError" in caplog.text
+    protokoll = "".join(z[0] for z in repository.connection.execute("SELECT payload_json FROM events"))
+    assert "geheimer Text" not in caplog.text + protokoll
+
+
+def _halten_bis_zum_go(repository: ZentraleRepository):
+    """Das Tor aus betrieb.tick_und_zustellen bei eingerichteter Pruefadresse."""
+
+    def zurueckhalten(bewerbung: str, fassung: int) -> bool:
+        return not durchsicht.go_liegt_vor(repository, bewerbung, fassung)
+
+    return zurueckhalten
+
+
+def _zurueckhalten_ohne_go(tmp_path: Path, monkeypatch):
+    """Die Freigabe-Mail von Fassung 1 ist zurueckgehalten, ein GO fehlt noch."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    bilanz = zustellen_mit_bilanz(
+        repository,
+        ergebnis.approvals,
+        benachrichtiger,
+        basis_url=BASIS,
+        artifact_root=tmp_path / "applications",
+        zurueckhalten=_halten_bis_zum_go(repository),
+    )
+    assert bilanz.zurueckgehalten == 1
+    return smtp, repository, application_id, ergebnis, benachrichtiger
+
+
+def test_zurueckgehaltene_fassung_wird_nur_nach_dem_go_und_dann_ohne_wartezeit_nachgestellt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Zwei Fehlschlaege vor dem Einschalten der Durchsicht: die Wartezeit
+    waere 30 Minuten. Zurueckgehalten gilt sie nicht mehr — ohne GO nie, mit
+    GO sofort; die beim Zurueckhalten lebenden Tokens werden widerrufen."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    wurzel = tmp_path / "applications"
+    tor = _halten_bis_zum_go(repository)
+    smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
+    assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    erneut = nachzustellende_freigaben(
+        repository, jetzt=_letzter_fehlschlag(repository, application_id) + timedelta(minutes=15)
+    )
+    assert _zustellen(repository, erneut, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
+    smtp.fehler_beim_login = None
+    letzter = _letzter_fehlschlag(repository, application_id)
+    gehalten = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=30))
+    assert len(gehalten) == 3
+    bilanz = zustellen_mit_bilanz(
+        repository, gehalten, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=tor
+    )
+    assert (bilanz.zugestellt, bilanz.zurueckgehalten) == (0, 1)
+    assert gesendete_nachrichten(smtp) == []
+
+    # Ohne GO nie faellig, auch nicht nach Wochen.
+    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=30)) == ()
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
+
+    # Mit GO sofort, obwohl die Wartezeit nach dem zweiten Fehlschlag nicht um ist.
+    neu = nachzustellende_freigaben(repository, jetzt=letzter + timedelta(minutes=1))
+
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+    assert all(e.token for e in neu)
+    for alt in gehalten:
+        assert not approval_token_matches(repository, alt.approval_id, alt.token)
+    gruende = {
+        z[0]
+        for z in repository.connection.execute(
+            "SELECT revocation_reason FROM approvals WHERE approval_id IN (?, ?, ?)",
+            tuple(e.approval_id for e in gehalten),
+        )
+    }
+    assert gruende == {"neu_zugestellt"}
+    assert zustellen_mit_bilanz(
+        repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel, zurueckhalten=tor
+    ) == Zustellbilanz(zugestellt=1, fehlgeschlagen=0, unterlage_fehlt=0)
+    ((gesendet, _von, _an),) = gesendete_nachrichten(smtp)
+    frisch = next(e for e in neu if e.decision == "approve")
+    text = gesendet.get_body(preferencelist=("plain",)).get_content()
+    assert _links(text)["Freigeben"] == f"{BASIS}/freigabe/{frisch.approval_id}?t={frisch.token}"
+    assert approval_token_matches(repository, frisch.approval_id, frisch.token)
+    assert nachzustellende_freigaben(repository, jetzt=letzter + timedelta(days=1)) == ()
+
+
+def test_ohne_go_stellt_die_nachzustellung_auch_ohne_tor_nichts_nach(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ruling (Fix-Runde 1): Nur das GO gibt eine zurueckgehaltene Fassung frei,
+    nie ein fehlendes Tor (Durchsicht abgeschaltet). Danach gibt das GO sie frei,
+    und die Mail geht auch ohne Tor raus."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _zurueckhalten_ohne_go(
+        tmp_path, monkeypatch
+    )
+    wurzel = tmp_path / "applications"
+
+    spaeter = datetime.now(timezone.utc) + timedelta(days=30)
+    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
+
+    assert gesendete_nachrichten(smtp) == []
+    for alt in ergebnis.approvals:
+        assert approval_token_matches(repository, alt.approval_id, alt.token)
+    assert _ereignisse(repository, application_id) == [ZURUECKGEHALTEN]
+
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
+    neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc))
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+    assert _zustellen(repository, neu, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 1
+
+
+def test_fehler_beim_go_pruefen_stellt_nichts_nach(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    smtp, repository, application_id, ergebnis, benachrichtiger = _zurueckhalten_ohne_go(
+        tmp_path, monkeypatch
+    )
+    assert durchsicht.go_erfassen(repository, application_id, 1, quelle="operator")
+
+    def kaputt(*_werte: object) -> bool:
+        raise sqlite3.OperationalError("database is locked: geheimer Text")
+
+    monkeypatch.setattr(durchsicht, "go_liegt_vor", kaputt)
+
+    spaeter = datetime.now(timezone.utc) + timedelta(days=1)
+    assert nachzustellende_freigaben(repository, jetzt=spaeter) == ()
+    for alt in ergebnis.approvals:
+        assert approval_token_matches(repository, alt.approval_id, alt.token)
+    assert "OperationalError" in caplog.text
+    assert "geheimer Text" not in caplog.text
+
+
+def test_jeder_oeffentliche_zustellweg_kennt_das_go_tor() -> None:
+    """Final-Review M5: `zustellung._zustellen()` stellte ohne `zurueckhalten`
+    zu — ein spaeterer Aufrufer haette das GO-Tor umgangen. Der einzige
+    oeffentliche Weg zum Benachrichtiger ist zustellen_mit_bilanz."""
+    import inspect
+
+    from bewerbung.zentrale import zustellung
+
+    wege = sorted(
+        name
+        for name, funktion in vars(zustellung).items()
+        if inspect.isfunction(funktion)
+        and not name.startswith("_")
+        and funktion.__module__ == zustellung.__name__
+        and "benachrichtiger" in inspect.signature(funktion).parameters
+    )
+
+    assert wege == ["zustellen_mit_bilanz"]
+    assert "zurueckhalten" in inspect.signature(zustellung.zustellen_mit_bilanz).parameters
+    assert not hasattr(zustellung, "zustellen")
+
+
+def test_zurueckhalten_ist_pflicht_ohne_standardwert() -> None:
+    """Vor Task 7, K3: Mit `zurueckhalten=None` als Standardwert umginge ein
+    kuenftiger Aufrufer, der den Parameter vergisst, das GO-Tor still. Er ist
+    ein Pflicht-Schluesselwortargument; `None` steht nur ausdruecklich dort, wo
+    bewusst ohne Durchsicht zugestellt wird."""
+    import inspect
+
+    with pytest.raises(TypeError, match="zurueckhalten"):
+        zustellen_mit_bilanz(  # type: ignore[call-arg]
+            None, (), None, basis_url=BASIS, artifact_root=Path("unbenutzt")
+        )
+
+    parameter = inspect.signature(zustellen_mit_bilanz).parameters["zurueckhalten"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty

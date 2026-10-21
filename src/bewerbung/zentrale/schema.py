@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -146,6 +146,28 @@ CREATE TABLE effects (
 );
 """
 
+# Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1, Task 6): nur Daten.
+# Eigene Tabelle statt events: events.application_id ist NOT NULL mit
+# Fremdschluessel, eine Antwort ohne Kennung hat aber keine Bewerbung.
+# ausgewertet_am setzt erst der spaetere Agent (oder der Betreiber).
+_MIGRATION_6_EINGANG = """
+CREATE TABLE durchsicht_eingang (
+    eingang_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    empfangen_am TEXT NOT NULL,
+    absender TEXT NOT NULL,
+    betreff TEXT NOT NULL,
+    text TEXT NOT NULL CHECK (length(text) <= 50000),
+    authentifiziert INTEGER NOT NULL CHECK (authentifiziert IN (0, 1)),
+    application_id TEXT NULL REFERENCES applications(application_id),
+    artifact_version INTEGER NULL,
+    zuordnung TEXT NOT NULL CHECK (zuordnung IN ('kennung', 'keine')),
+    anhaenge_json TEXT NOT NULL,
+    eingelesen_am TEXT NOT NULL,
+    ausgewertet_am TEXT NULL
+)
+"""
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,6 +227,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         )
     _initialize_v4(connection)
     _initialize_v5(connection)
+    _initialize_v6(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -267,6 +290,24 @@ def _initialize_v5(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (5,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _initialize_v6(connection: sqlite3.Connection) -> None:
+    """Eingang fuer Antworten der Pruefenden (durchsicht_eingang), atomar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if not _table_exists(connection, "durchsicht_eingang"):
+            connection.execute(_MIGRATION_6_EINGANG)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (6,),
         )
         connection.commit()
     except BaseException:

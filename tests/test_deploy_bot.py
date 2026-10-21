@@ -101,6 +101,7 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         "BENACHRICHTIGUNG_SMTP_USER",
         "BENACHRICHTIGUNG_SMTP_PASSWORT",
         "BENACHRICHTIGUNG_DURCHSICHT_AN",
+        "BEWERBUNG_EINGANG",
     ):
         # Leer statt Pflicht: fehlt der Wert, beendet sich zentrale-tick mit
         # Exit 2 (Betriebsumgebung.aus_umgebung). ${VAR:?} braeche dagegen jeden
@@ -376,10 +377,11 @@ def test_sicherung_archiviert_die_artefakte_der_zentrale_als_strom() -> None:
     befehle = "\n".join(_befehle(BOT / "sichere_db.sh"))
 
     # Ohne die Bauordner der Werkstatt (.anschreiben-*): sie entstehen und
-    # verschwinden waehrend eines Ticks.
+    # verschwinden waehrend eines Ticks. Die Ordner stehen in "$ordner[@]"
+    # (applications, dazu eingang, sobald es ihn gibt; siehe unten).
     assert (
         "docker exec bewerbung-zentrale-tick tar --exclude='.anschreiben-*' "
-        '-C /daten -czf - applications > "$art_teil"'
+        '-C /daten -czf - "${ordner[@]}" > "$art_teil"'
         in befehle
     )
     assert 'ziel_art="sicherung/artefakte-$stempel.tar.gz"' in befehle
@@ -501,3 +503,54 @@ def test_durchsicht_adresse_ist_leer_und_steht_nirgends_im_repo() -> None:
     assert "Durchsicht" in kommentar
     for text in (beispiel, (BOT / "docker-compose.yml").read_text(encoding="utf-8")):
         assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", text) is None
+
+
+def test_eingang_ist_optional_und_nur_im_tick() -> None:
+    """M4 Teil 1, Task 6: Die Eingangswurzel fuer Antworten der Pruefenden.
+    Leer = Eingang aus; nur zentrale-tick liest das Postfach. Der Wert gehoert
+    in bot.env (Task 7: /daten/eingang, ausserhalb von /daten/applications)."""
+    dienste = _compose()["services"]
+    assert dienste["zentrale-tick"]["environment"]["BEWERBUNG_EINGANG"] == (
+        "${BEWERBUNG_EINGANG:-}"
+    )
+    assert "BEWERBUNG_EINGANG" not in dienste["zentrale-ui"]["environment"]
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_EINGANG")] == ["BEWERBUNG_EINGANG="]
+    index = zeilen.index("BEWERBUNG_EINGANG=")
+    kommentar = "\n".join(zeilen[max(0, index - 8) : index])
+    assert zeilen[index - 1].startswith("#")
+    assert "/daten/eingang" in kommentar and "IMAP" in kommentar
+
+
+def test_beide_zentrale_dienste_nutzen_das_image_von_meilenstein_4() -> None:
+    """Final-Review I2: Task 7 baut `bewerbung-bot/zentrale:m4`. Stuende in
+    Compose noch `:m3`, startete `up -d` das alte Image (pull_policy: never)
+    oder der Bau ueberschriebe den Tag des Rueckfall-Images."""
+    dienste = _compose()["services"]
+
+    for name in ZENTRALE:
+        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m4", name
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "zentrale:m3" not in text
+
+
+def test_sicherung_archiviert_auch_die_anhaenge_aus_dem_eingang() -> None:
+    """Final-Review M4: Die Anhaenge der Pruefenden liegen unter /daten/eingang
+    (BEWERBUNG_EINGANG, Task 7). Nach einer Wiederherstellung staenden ihre
+    Zeilen in der Datenbank, die Dateien fehlten, und bekannte Message-IDs holt
+    der Eingang nie wieder. Den Ordner gibt es erst nach dem ersten Abruf: ein
+    fehlender ist kein Fehler, ein archivierter wird wie applications/ geprueft."""
+    skript = (BOT / "sichere_db.sh").read_text(encoding="utf-8")
+    befehle = _befehle(BOT / "sichere_db.sh")
+    funktion = skript[skript.index("sichere_artefakte() {"):skript.index("sichere_scraper_daten() {")]
+    zeilen = [z for z in befehle if z in funktion]
+
+    assert "ordner=(applications)" in zeilen
+    assert "if docker exec bewerbung-zentrale-tick test -d /daten/eingang; then" in zeilen
+    assert "ordner+=(eingang)" in zeilen
+    assert zeilen.index("ordner=(applications)") < next(
+        index for index, z in enumerate(zeilen) if "docker exec bewerbung-zentrale-tick tar" in z
+    )
+    # Archiviert, dann auch vorhanden: sonst nichts ablegen.
+    assert any("grep -qx 'eingang/'" in z for z in zeilen)
+    assert "/daten/eingang" in skript[: skript.index("set -euo pipefail")]

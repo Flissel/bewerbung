@@ -284,6 +284,8 @@ def umgebungsvariablen(umgebung) -> dict[str, str]:
         "BEWERBUNG_HERZSCHLAG": str(umgebung.herzschlag),
         # Task 24: leer = Durchsicht aus (wie Compose ohne Eintrag in bot.env).
         "BENACHRICHTIGUNG_DURCHSICHT_AN": umgebung.durchsicht_an or "",
+        # M4 Teil 1, Task 6: leer = Eingang aus.
+        "BEWERBUNG_EINGANG": str(umgebung.eingang) if umgebung.eingang is not None else "",
     }
 
 
@@ -310,3 +312,189 @@ def entwurf_ablegen(repository: ZentraleRepository, application_id: str) -> None
             "brief": BRIEF.als_dict(),
         },
     )
+
+
+# --- Eingang (M4 Teil 1, Task 6) -----------------------------------------------------
+
+
+class FakeUhr:
+    """Monotone Uhr fuer das Zeitlimit des Eingangs; FakeIMAP stellt sie vor."""
+
+    def __init__(self, start: float = 1_000.0) -> None:
+        self.jetzt = start
+
+    def __call__(self) -> float:
+        return self.jetzt
+
+    def vorstellen(self, sekunden: float) -> None:
+        self.jetzt += sekunden
+
+
+class FakeSocket:
+    """Merkt sich jedes settimeout des Lesers."""
+
+    def __init__(self) -> None:
+        self.zeitlimits: list[float | None] = []
+
+    def settimeout(self, wert: float | None) -> None:
+        self.zeitlimits.append(wert)
+
+
+def kopfzeilen(roh: bytes, namen: set[str]) -> bytes:
+    """Wie BODY.PEEK[HEADER.FIELDS (...)]: nur diese Kopfzeilen (gefaltet wie
+    im Original), dann eine Leerzeile."""
+    import re
+
+    kopf = re.split(rb"\r?\n\r?\n", roh, maxsplit=1)[0]
+    zeilen = [
+        zeile
+        for zeile in re.split(rb"\r?\n(?![ \t])", kopf)
+        if zeile.split(b":", 1)[0].strip().decode("ascii", "replace").lower() in namen
+    ]
+    return b"\r\n".join(zeilen) + b"\r\n\r\n"
+
+
+class FakeIMAP:
+    """Attrappe fuer imaplib.IMAP4_SSL — liefert echte Mails als Bytes, kein Netz.
+
+    Nur UID-Befehle (SEARCH, FETCH); die UIDs (101, 102, ...) unterscheiden
+    sich absichtlich von den Sequenznummern. Die Suche liefert jede Nachricht:
+    Der Server vergleicht FROM nur als Teilzeichenkette, der Leser muss selbst
+    pruefen. FETCH kennt `BODY.PEEK[HEADER.FIELDS (...)]` und `BODY.PEEK[]`;
+    `uid_hinten` stellt die UID hinter das Literal, wie manche Server antworten.
+    `fehler_bei` wirft beim genannten Befehl (login, select, search, fetch,
+    logout); `abruf_fehler` gilt nur fuer den ganzen Abruf (BODY.PEEK[]) einer
+    UID: eine Ausnahme wird geworfen, ein Text ist die Antwort ohne Tag — Typ
+    und Rest ("NO [UNAVAILABLE] Temporary System Error"), wie imaplib sie fuer
+    NO liefert (BAD wirft imaplib als IMAP4.error). `dauer` stellt `uhr` je
+    Befehl vor. Befehle ohne Gegenstueck hier
+    (store, expunge, copy, search/fetch ohne UID, ...) gibt es nicht — ein
+    Leser, der sie aufriefe, scheiterte mit AttributeError."""
+
+    def __init__(
+        self,
+        nachrichten: list[bytes] | tuple[bytes, ...] = (),
+        *,
+        fehler_bei: dict[str, BaseException] | None = None,
+        uid_hinten: bool = False,
+        uhr: FakeUhr | None = None,
+        dauer: dict[str, float] | None = None,
+        abruf_fehler: dict[str, BaseException | str] | None = None,
+    ) -> None:
+        self.nachrichten = list(nachrichten)
+        self._abruf_fehler = dict(abruf_fehler or {})
+        self.uids = [str(101 + index) for index in range(len(self.nachrichten))]
+        self.befehle: list[tuple[object, ...]] = []
+        self.login_daten: tuple[str, str] | None = None
+        self.abgemeldet = False
+        self.sock = FakeSocket()
+        self._fehler = dict(fehler_bei or {})
+        self._uid_hinten = uid_hinten
+        self._uhr = uhr
+        self._dauer = dict(dauer or {})
+
+    def _befehl(self, schluessel: str, *eintrag: object) -> None:
+        self.befehle.append(eintrag)
+        if self._uhr is not None:
+            self._uhr.vorstellen(self._dauer.get(schluessel, 0.0))
+        if schluessel in self._fehler:
+            raise self._fehler[schluessel]
+
+    def login(self, benutzer: str, passwort: str) -> tuple[str, list[bytes]]:
+        self._befehl("login", "login", benutzer)
+        self.login_daten = (benutzer, passwort)
+        return "OK", [b"angemeldet"]
+
+    def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
+        self._befehl("select", "select", mailbox, readonly)
+        return "OK", [str(len(self.nachrichten)).encode()]
+
+    def uid(self, befehl: str, *werte: object) -> tuple[str, list[object]]:
+        befehl = befehl.upper()
+        self._befehl(befehl.lower(), "uid", befehl, *werte)
+        if befehl == "SEARCH":
+            return "OK", [" ".join(self.uids).encode()]
+        if befehl != "FETCH":
+            raise AssertionError(f"unerwarteter UID-Befehl {befehl}")
+        menge, teile = str(werte[0]), str(werte[1])
+        if "HEADER.FIELDS (" not in teile and menge in self._abruf_fehler:
+            fehler = self._abruf_fehler[menge]
+            if isinstance(fehler, BaseException):
+                raise fehler
+            typ, _leer, rest = fehler.partition(" ")
+            return typ, [(rest or "nicht abrufbar").encode()]
+        antwort: list[object] = []
+        for uid in menge.split(","):
+            if uid not in self.uids:
+                continue
+            nummer = self.uids.index(uid) + 1
+            roh = self.nachrichten[nummer - 1]
+            if "HEADER.FIELDS (" in teile:
+                anfang = teile.index("HEADER.FIELDS (") + len("HEADER.FIELDS (")
+                namen = teile[anfang : teile.index(")", anfang)]
+                inhalt = kopfzeilen(roh, set(namen.lower().split()))
+                element = f"BODY[HEADER.FIELDS ({namen})]"
+            else:
+                inhalt, element = roh, "BODY[]"
+            if self._uid_hinten:
+                antwort += [
+                    (f"{nummer} ({element} {{{len(inhalt)}}}".encode(), inhalt),
+                    f" UID {uid})".encode(),
+                ]
+            else:
+                antwort += [
+                    (f"{nummer} (UID {uid} {element} {{{len(inhalt)}}}".encode(), inhalt),
+                    b")",
+                ]
+        return "OK", antwort
+
+    def logout(self) -> tuple[str, list[bytes]]:
+        self._befehl("logout", "logout")
+        self.abgemeldet = True
+        return "BYE", [b"abgemeldet"]
+
+
+def volle_abrufe(imap: FakeIMAP) -> list[str]:
+    """Die UIDs, deren ganze Nachricht (BODY.PEEK[]) abgerufen wurde."""
+    return [
+        str(befehl[2])
+        for befehl in imap.befehle
+        if befehl[:2] == ("uid", "FETCH") and befehl[3] == "(BODY.PEEK[])"
+    ]
+
+
+def antwort_mail(
+    von: str,
+    betreff: str,
+    text: str,
+    *,
+    message_id: str | None = None,
+    anhaenge: tuple[tuple[str, bytes], ...] = (),
+    authentifizierung: str | tuple[str, ...] = (),
+    datum: str | None = "Mon, 19 Oct 2026 10:00:00 +0200",
+    html: bool = False,
+) -> bytes:
+    """Eine echte Mail als Bytes, wie IMAP sie mit BODY.PEEK[] liefert."""
+    from email.message import EmailMessage
+    from email.utils import make_msgid
+
+    nachricht = EmailMessage()
+    kopf = (authentifizierung,) if isinstance(authentifizierung, str) else authentifizierung
+    for zeile in kopf:
+        # Gmail setzt seine Zeile oben an; spaetere stammen vom Absender.
+        nachricht["Authentication-Results"] = zeile
+    nachricht["From"] = von
+    nachricht["To"] = "bot@example.org"
+    nachricht["Subject"] = betreff
+    if datum is not None:
+        nachricht["Date"] = datum
+    nachricht["Message-ID"] = message_id or make_msgid(domain="example.org")
+    if html:
+        nachricht.set_content(text, subtype="html")
+    else:
+        nachricht.set_content(text)
+    for name, daten in anhaenge:
+        nachricht.add_attachment(
+            daten, maintype="application", subtype="octet-stream", filename=name
+        )
+    return nachricht.as_bytes()

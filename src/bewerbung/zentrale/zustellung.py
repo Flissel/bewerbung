@@ -22,7 +22,12 @@ Fehlertexten heraus:
     damit ueber den echten Links kein fremder klickbarer Link steht.
   - Jede Ausnahme aus dem Senden wird zu einem Grund ohne Token und Rumpf
     (BenachrichtigungsFehler: sein Text, Tokens geschwaerzt; alles andere:
-    nur der Typname). Keine Ausnahme verlaesst `zustellen` mit dem Rumpf.
+    nur der Typname). Keine Ausnahme verlaesst `zustellen_mit_bilanz` mit dem
+    Rumpf.
+
+Einziger oeffentlicher Zustellweg ist `zustellen_mit_bilanz` (mit dem GO-Tor
+`zurueckhalten`); einen Weg ohne dieses Tor gibt es nicht (Final-Review M5),
+und `zurueckhalten` muss jeder Aufrufer ausdruecklich uebergeben (K3).
 
 Ausgang je Paket (Bewerbung + Stufe), jedes Paket fuer sich — eine kaputte
 Bewerbung haelt die anderen nicht auf, auch kein gescheitertes Ereignis
@@ -34,6 +39,10 @@ Bewerbung haelt die anderen nicht auf, auch kein gescheitertes Ereignis
   - `benachrichtigung.unterlage_fehlt` (endgueltig): Unterlage weicht vom
     Beleg ab, liegt ausserhalb des Artefaktverzeichnisses oder ist nicht an
     die Fassung gebunden. Diese Stufe und Fassung wird nicht neu versucht.
+  - `benachrichtigung.zurueckgehalten` (M4 Teil 1, Task 5): Die Unterlagen-
+    Fassung wartet auf das GO der Pruefadresse (`zurueckhalten`, siehe
+    betrieb.tick_und_zustellen). Keine Mail, nichts gebaut; die Tokens
+    verfallen ungesehen.
 
 Nachzustellung: Geht eine Mail nicht raus oder stirbt der Prozess zwischen
 Tick und Mail, sind die Tokens verloren. Dann widerruft die Zentrale die
@@ -44,7 +53,11 @@ offen ist, nie nach `unterlage_fehlt` fuer diese Fassung, und erst:
   - nach dem n-ten Fehlschlag seit der letzten Zustellung dieser Stufe
     `nach * 2**min(n-1, 6)` nach dem juengsten (15 min bis 16 h);
   - fuer Freigaben ohne jedes Zustellereignis (Absturz) `nach` nach ihrer
-    Ausstellung — ein paralleler Tick koennte sie gerade noch zustellen.
+    Ausstellung — ein paralleler Tick koennte sie gerade noch zustellen;
+  - war das letzte Zustellereignis dieser Stufe und Fassung `zurueckgehalten`:
+    sofort (ohne Wartezeit), sobald fuer genau diese Fassung `durchsicht.go`
+    vorliegt, sonst nie — auch nicht, wenn die Durchsicht inzwischen aus ist
+    (dann gibt `bewerbung durchsicht-go` sie frei).
 """
 
 from __future__ import annotations
@@ -54,7 +67,7 @@ import logging
 import re
 import secrets
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -70,6 +83,7 @@ from bewerbung.zentrale.benachrichtigung import (
     Anhang,
     Benachrichtiger,
     BenachrichtigungsFehler,
+    betreff_mit_fassung,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository, _control_sha256, _utc_now
 from bewerbung.zentrale.freigaben import _COMMAND_TYPES, _REQUIRED_STATUS, ApprovalBinding
@@ -78,6 +92,10 @@ from bewerbung.zentrale.werkstatt import ANSCHREIBEN_PDF
 ZUGESTELLT = "benachrichtigung.zugestellt"
 FEHLGESCHLAGEN = "benachrichtigung.fehlgeschlagen"
 UNTERLAGE_FEHLT = "benachrichtigung.unterlage_fehlt"
+ZURUECKGEHALTEN = "benachrichtigung.zurueckgehalten"
+# (application_id, Fassung) -> True, solange die Freigabe-Mail der Unterlagen
+# auf das GO der Pruefadresse wartet (betrieb.tick_und_zustellen).
+Zurueckhalten = Callable[[str, int], bool]
 NACHZUSTELLEN_NACH = timedelta(minutes=15)
 _MAX_VERDOPPLUNGEN = 6
 # Entscheidungen und Wartezustand je Stufe kommen aus freigaben — eine Quelle.
@@ -322,7 +340,9 @@ def nachricht(
     if anhaenge:
         zeilen += ["", f"Anhang: {anhaenge[0].dateiname}"]
     zeilen += ["", "Diese Nachricht kommt von der Bewerbungszentrale, nicht vom Agenten."]
-    betreff = f"Freigabe {_STUFE[paket.stage]}: {firma} – {rolle}"
+    betreff = betreff_mit_fassung(
+        f"Freigabe {_STUFE[paket.stage]}: {firma} – {rolle}", paket.artifact_version
+    )
     return betreff, "\n".join(zeilen) + "\n", anhaenge
 
 
@@ -415,11 +435,35 @@ def _festhalten(
 @dataclass(frozen=True)
 class Zustellbilanz:
     """Ausgang je Paket, nur Anzahlen (fuer die Tick-Ausgabe): zugestellt,
-    voruebergehend fehlgeschlagen, Unterlage endgueltig nicht zustellbar."""
+    voruebergehend fehlgeschlagen, Unterlage endgueltig nicht zustellbar,
+    zurueckgehalten bis zum GO der Pruefadresse."""
 
     zugestellt: int
     fehlgeschlagen: int
     unterlage_fehlt: int
+    zurueckgehalten: int = 0
+
+
+def _halten(
+    zurueckhalten: Zurueckhalten | None, stage: str, application_id: str, artifact_version: int
+) -> bool:
+    """Ob die Freigabe-Mail dieser Fassung auf das GO wartet: nur Stufe
+    documents, ohne `zurueckhalten` nie. Laesst sich das nicht pruefen
+    (Datenbank gesperrt), wird zurueckgehalten — im Zweifel geht keine
+    Freigabe-Mail raus; geloggt wird nur der Typname."""
+    if zurueckhalten is None or stage != "documents":
+        return False
+    try:
+        return bool(zurueckhalten(application_id, artifact_version))
+    except Exception as fehler:  # noqa: BLE001 - fail closed, nur der Typname
+        art = type(fehler).__name__
+    _LOG.warning(
+        "GO fuer %s (Fassung %s) nicht pruefbar (%s); Freigabe-Mail zurueckgehalten",
+        application_id,
+        artifact_version,
+        art,
+    )
+    return True
 
 
 def zustellen_mit_bilanz(
@@ -429,17 +473,28 @@ def zustellen_mit_bilanz(
     *,
     basis_url: str,
     artifact_root: Path,
+    zurueckhalten: Zurueckhalten | None,
 ) -> Zustellbilanz:
     """Stellt je Bewerbung und Stufe eine Mail zu und zaehlt den Ausgang je
     Paket. Jedes Paket fuer sich: Weder eine kaputte Unterlage noch ein nicht
     speicherbares Ereignis haelt die anderen auf. Nur eine ungueltige
-    basis_url bricht vorher ab (ValueError, ohne Token)."""
+    basis_url bricht vorher ab (ValueError, ohne Token).
+
+    Ist `zurueckhalten(application_id, Fassung)` fuer ein Paket der Stufe
+    documents wahr, geht keine Mail raus; stattdessen steht ZURUECKGEHALTEN im
+    Protokoll. Die Tokens verfallen ungesehen, nach dem GO stellt die
+    Nachzustellung neue aus (nachzustellende_freigaben). `zurueckhalten` hat
+    keinen Standardwert (K3): wer es vergisst, scheitert mit TypeError, statt
+    das GO-Tor still zu umgehen; `None` heisst ausdruecklich ohne Durchsicht."""
     basis = basis_url_pruefen(basis_url)
-    anzahl = {ZUGESTELLT: 0, FEHLGESCHLAGEN: 0, UNTERLAGE_FEHLT: 0}
+    anzahl = {ZUGESTELLT: 0, FEHLGESCHLAGEN: 0, UNTERLAGE_FEHLT: 0, ZURUECKGEHALTEN: 0}
     for paket in pakete(envelopes):
-        ereignis, angaben = _paket_zustellen(
-            repository, paket, benachrichtiger, basis_url=basis, artifact_root=artifact_root
-        )
+        if _halten(zurueckhalten, paket.stage, paket.application_id, paket.artifact_version):
+            ereignis, angaben = ZURUECKGEHALTEN, {}
+        else:
+            ereignis, angaben = _paket_zustellen(
+                repository, paket, benachrichtiger, basis_url=basis, artifact_root=artifact_root
+            )
         if ereignis in anzahl:  # ein kuenftiger Ausgang zaehlt nicht, bricht aber nichts ab
             anzahl[ereignis] += 1
         _festhalten(repository, paket, ereignis, angaben)
@@ -447,25 +502,8 @@ def zustellen_mit_bilanz(
         zugestellt=anzahl[ZUGESTELLT],
         fehlgeschlagen=anzahl[FEHLGESCHLAGEN],
         unterlage_fehlt=anzahl[UNTERLAGE_FEHLT],
+        zurueckgehalten=anzahl[ZURUECKGEHALTEN],
     )
-
-
-def zustellen(
-    repository: ZentraleRepository,
-    envelopes: Iterable[ApprovalEnvelope],
-    benachrichtiger: Benachrichtiger,
-    *,
-    basis_url: str,
-    artifact_root: Path,
-) -> int:
-    """Wie zustellen_mit_bilanz; liefert nur die Anzahl versendeter Mails."""
-    return zustellen_mit_bilanz(
-        repository,
-        envelopes,
-        benachrichtiger,
-        basis_url=basis_url,
-        artifact_root=artifact_root,
-    ).zugestellt
 
 
 def _zeitpunkt(wert: object) -> datetime | None:
@@ -489,10 +527,10 @@ def _zustellereignisse(
     for zeile in repository.connection.execute(
         """
         SELECT event_type, payload_json, created_at FROM events
-        WHERE application_id = ? AND event_type IN (?, ?, ?)
+        WHERE application_id = ? AND event_type IN (?, ?, ?, ?)
         ORDER BY event_id
         """,
-        (application_id, ZUGESTELLT, FEHLGESCHLAGEN, UNTERLAGE_FEHLT),
+        (application_id, ZUGESTELLT, FEHLGESCHLAGEN, UNTERLAGE_FEHLT, ZURUECKGEHALTEN),
     ):
         try:
             nutzlast = json.loads(zeile["payload_json"])
@@ -535,12 +573,47 @@ def _wartezeit_um(
     return naechster_versuch_faellig(fehlschlaege, letzter, jetzt=jetzt, nach=nach)
 
 
+def _zuletzt_zurueckgehalten(
+    ereignisse: list[tuple[str, dict[str, object], datetime | None]],
+    stage: str,
+    version: int,
+) -> bool:
+    """Ob das letzte Zustellereignis dieser Stufe und Fassung ZURUECKGEHALTEN ist."""
+    letztes: str | None = None
+    for typ, nutzlast, _zeit in ereignisse:
+        if nutzlast.get("stage") == stage and nutzlast.get("artifact_version") == version:
+            letztes = typ
+    return letztes == ZURUECKGEHALTEN
+
+
+def _go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_version: int) -> bool:
+    """durchsicht.go_liegt_vor; laesst es sich nicht pruefen, gilt: kein GO
+    (geloggt wird nur der Typname)."""
+    # durchsicht importiert dieses Modul; darum erst beim Aufruf.
+    from bewerbung.zentrale import durchsicht
+
+    try:
+        return durchsicht.go_liegt_vor(repository, application_id, artifact_version)
+    except Exception as fehler:  # noqa: BLE001 - fail closed, nur der Typname
+        art = type(fehler).__name__
+    _LOG.warning(
+        "GO fuer %s (Fassung %s) nicht pruefbar (%s); nicht nachgestellt",
+        application_id,
+        artifact_version,
+        art,
+    )
+    return False
+
+
 def nachzustellende_freigaben(
     repository: ZentraleRepository,
     *,
     jetzt: datetime,
     nach: timedelta = NACHZUSTELLEN_NACH,
 ) -> tuple[ApprovalEnvelope, ...]:
+    """Neue Freigaben fuer jede Bewerbung, deren Freigabe-Mail nachzustellen
+    ist (Modultext). Eine zurueckgehaltene Unterlagen-Fassung ist nur faellig,
+    wenn fuer sie `durchsicht.go` vorliegt — dann sofort, ohne Wartezeit."""
     if not isinstance(jetzt, datetime) or jetzt.utcoffset() is None:
         raise ValueError("jetzt braucht eine Zeitzone")
     kandidaten = repository.connection.execute(
@@ -654,7 +727,13 @@ def _neu_ausstellen_in_transaktion(
         for typ, nutzlast, _zeit in ereignisse
     ):
         return []
-    if not _wartezeit_um(ereignisse, stage, jetzt=jetzt, nach=nach):
+    if _zuletzt_zurueckgehalten(ereignisse, stage, version):
+        # Wartet auf das GO: dann ohne Wartezeit, sonst nie. Nur das GO gibt sie
+        # frei, nie eine abgeschaltete Durchsicht. Die zurueckgehaltenen Freigaben
+        # stehen im Ereignis (versucht), (d) haelt sie also nicht auf.
+        if not _go_liegt_vor(repository, application_id, version):
+            return []
+    elif not _wartezeit_um(ereignisse, stage, jetzt=jetzt, nach=nach):
         return []
     versucht = {
         approval_id for _typ, nutzlast, _zeit in ereignisse for approval_id in _approval_ids(nutzlast)
