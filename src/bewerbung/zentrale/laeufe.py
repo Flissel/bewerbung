@@ -56,7 +56,8 @@ _BEGRUENDUNG_UNVOLLSTAENDIG = f"Auswahl nicht abgeschlossen ({MAX_FEHLVERSUCHE} 
 
 class LaufFehler(Exception):
     """Der Aufruf passt nicht zum Zustand. `code`: `lauf_laeuft`, `lauf_unbekannt`,
-    `lauf_nicht_offen`, `schritt_unbekannt` oder `nicht_neu`."""
+    `lauf_nicht_offen`, `schritt_unbekannt`, `schritt_nicht_offen`,
+    `pruefrunden_erschoepft` oder `nicht_neu`."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -433,20 +434,29 @@ def offener_schritt(repository: ZentraleRepository, application_id: str) -> int 
     return None if zeile is None else int(zeile["schritt_id"])
 
 
-def pruefrunde_zaehlen(repository: ZentraleRepository, schritt_id: int) -> int:
-    """Zaehlt eine Pruefrunde des Schritts hoch (`entwurf_pruefen`) und liefert den
-    neuen Stand, in einer Transaktion. Die Grenze (`MAX_PRUEFRUNDEN`) setzt das
-    Werkzeug; hier wird nur gezaehlt. Unbekannter Schritt: `schritt_unbekannt`."""
+def pruefrunde_zaehlen(
+    repository: ZentraleRepository, schritt_id: int, *, hoechstens: int | None = None
+) -> int:
+    """Zaehlt eine Pruefrunde des Schritts hoch und liefert den neuen Stand, in einer
+    Transaktion. Gezaehlt wird nur in einem offenen Schritt: ein unbekannter ist
+    `schritt_unbekannt`, ein beendeter `schritt_nicht_offen`. Mit `hoechstens` steigt der
+    Stand nie darueber: ist er schon dort, wird nichts gezaehlt und es gibt
+    `pruefrunden_erschoepft`. Die Grenzen (`MAX_PRUEFRUNDEN`) setzt das Werkzeug."""
     with schreibtransaktion(repository) as verbindung:
         aenderung = verbindung.execute(
-            "UPDATE lauf_schritte SET pruefrunden = pruefrunden + 1 WHERE schritt_id = ?",
-            (schritt_id,),
+            "UPDATE lauf_schritte SET pruefrunden = pruefrunden + 1 "
+            "WHERE schritt_id = ? AND beendet_am IS NULL AND (? IS NULL OR pruefrunden < ?)",
+            (schritt_id, hoechstens, hoechstens),
         )
-        if aenderung.rowcount != 1:
-            raise LaufFehler("schritt_unbekannt")
         zeile = verbindung.execute(
-            "SELECT pruefrunden FROM lauf_schritte WHERE schritt_id = ?", (schritt_id,)
+            "SELECT pruefrunden, beendet_am FROM lauf_schritte WHERE schritt_id = ?", (schritt_id,)
         ).fetchone()
+        if aenderung.rowcount != 1:
+            if zeile is None:
+                raise LaufFehler("schritt_unbekannt")
+            if zeile["beendet_am"] is not None:
+                raise LaufFehler("schritt_nicht_offen")
+            raise LaufFehler("pruefrunden_erschoepft")
         return int(zeile["pruefrunden"])
 
 

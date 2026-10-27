@@ -784,6 +784,41 @@ def test_pruefrunde_zaehlen_kennt_nur_vorhandene_schritte(repo: ZentraleReposito
     assert not repo.connection.in_transaction
 
 
+def test_pruefrunde_zaehlen_zaehlt_nur_in_einem_offenen_schritt(repo: ZentraleRepository) -> None:
+    _bis_zur_fertigen_auswahl(repo, [4.5])
+    aufgabe = aufgabe_holen(repo)
+    assert aufgabe.schritt_id is not None
+    assert pruefrunde_zaehlen(repo, aufgabe.schritt_id) == 1
+    _beenden(repo, aufgabe.schritt_id)
+
+    with pytest.raises(LaufFehler) as fehler:
+        pruefrunde_zaehlen(repo, aufgabe.schritt_id)
+
+    assert fehler.value.code == "schritt_nicht_offen"
+    schritt = schritt_lesen(repo, aufgabe.schritt_id)
+    assert schritt is not None and schritt.pruefrunden == 1
+    assert not repo.connection.in_transaction
+
+
+def test_pruefrunde_zaehlen_steigt_nie_ueber_die_grenze(repo: ZentraleRepository) -> None:
+    _bis_zur_fertigen_auswahl(repo, [4.5])
+    aufgabe = aufgabe_holen(repo)
+    assert aufgabe.schritt_id is not None
+
+    gezaehlt = [pruefrunde_zaehlen(repo, aufgabe.schritt_id, hoechstens=2) for _ in range(2)]
+    with pytest.raises(LaufFehler) as fehler:
+        pruefrunde_zaehlen(repo, aufgabe.schritt_id, hoechstens=2)
+
+    assert gezaehlt == [1, 2]
+    assert fehler.value.code == "pruefrunden_erschoepft"
+    schritt = schritt_lesen(repo, aufgabe.schritt_id)
+    assert schritt is not None and schritt.pruefrunden == 2
+    # Eine hoehere Grenze oder keine zaehlt weiter.
+    assert pruefrunde_zaehlen(repo, aufgabe.schritt_id, hoechstens=3) == 3
+    assert pruefrunde_zaehlen(repo, aufgabe.schritt_id) == 4
+    assert not repo.connection.in_transaction
+
+
 def test_zeitpunkte_brauchen_eine_zeitzone(repo: ZentraleRepository) -> None:
     lauf_anfordern(repo, von="felix")
 

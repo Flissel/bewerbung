@@ -18,12 +18,15 @@ Alles, was Hermes anlegt, steht als Bewerbung im Zustand `neu` (Akteur
 
 Schreiben (`bewerbung_lesen`, `entwurf_pruefen`, `entwurf_vorlegen`,
 `bewerbung_aufgeben`): Sie gelten nur fuer eine Bewerbung "in Arbeit" (`_in_arbeit`:
-ihr Lauf laeuft, sie selbst ist `neu`). `entwurf_pruefen` ist die Pflichtpruefung der
-Zentrale samt einer Seite (Probe-Rendern), ohne etwas zu speichern; es zaehlt nur die
-Runde des Schreib-Schritts hoch (`MAX_PRUEFRUNDEN`). `entwurf_vorlegen` wiederholt
-dieselbe Pruefung und reicht den Entwurf nur ein, wenn sie besteht: nichts
+ihr Lauf laeuft, sie selbst ist `neu`). Die drei schreibenden gelten ausserdem nur fuer
+die Bewerbung des offenen Schreib-Schritts (`kein_schritt` fuer jede Schwester im Lauf);
+`bewerbung_lesen` liest nur und ist daran nicht gebunden. `entwurf_pruefen` ist die
+Pflichtpruefung der Zentrale samt einer Seite (Probe-Rendern), ohne etwas zu speichern;
+es zaehlt nur die Runde des Schreib-Schritts hoch (`MAX_PRUEFRUNDEN`). `entwurf_vorlegen`
+wiederholt dieselbe Pruefung und reicht den Entwurf nur ein, wenn sie besteht: nichts
 Ungeprueftes erreicht die Karte, ein durchgefallener Entwurf hinterlaesst weder
-Notiz noch Ziel noch `entwurf.abgelehnt`. Die Bewerbungsadresse nimmt die Zentrale
+Notiz noch Ziel noch `entwurf.abgelehnt` und zaehlt als Pruefrunde (keine freie Probe).
+Die Bewerbungsadresse nimmt die Zentrale
 nur, wenn sie als ganze Adresse in der Anzeige steht (Felix bestaetigt sie mit der
 Freigabe). Keines dieser Werkzeuge gibt frei oder versendet.
 """
@@ -102,6 +105,11 @@ _ORT_HINTER_PLZ = re.compile(r"\b\d{5}\s+([^,\n]+?)\s*$")
 _SEITEN_IM_FEHLER = re.compile(r"(\d+) Seiten")
 # Wie WerkstattVerarbeitung: das PDF heisst so, im eigenen Bauordner.
 _PDF_NAME = "Anschreiben.pdf"
+_RUNDEN_VERBRAUCHT_VORLEGEN = (
+    f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht; auch ein "
+    "durchgefallenes entwurf_vorlegen zaehlt als Runde. Gib die Bewerbung mit "
+    "bewerbung_aufgeben auf"
+)
 
 
 class AgentFehler(Exception):
@@ -728,6 +736,30 @@ def bewerbung_lesen(
     }
 
 
+def _offener_schritt(repository: ZentraleRepository, application_id: str) -> int:
+    """Der offene Schreib-Schritt dieser Bewerbung, sonst `kein_schritt`. Der Treiber vergibt
+    je Schritt genau eine Bewerbung: Wer schreibt, prueft oder aufgibt, tut es an der
+    Bewerbung seines Schritts und an keiner Schwester im selben Lauf (eine Anzeige kann
+    Hermes nicht dazu bringen, eine andere Bewerbung zu archivieren oder vorzulegen)."""
+    schritt_id = laeufe.offener_schritt(repository, application_id)
+    if schritt_id is None:
+        raise AgentFehler("kein_schritt", "Zu dieser Bewerbung gibt es keinen offenen Schreib-Schritt")
+    return schritt_id
+
+
+def _runde_zaehlen(
+    repository: ZentraleRepository, schritt_id: int, hoechstens: int, erschoepft: str
+) -> int:
+    """Zaehlt eine Pruefrunde des Schritts (der Stand steigt nie ueber `hoechstens`).
+    Ist die Grenze erreicht: `runden_erschoepft` mit der Meldung `erschoepft`."""
+    try:
+        return laeufe.pruefrunde_zaehlen(repository, schritt_id, hoechstens=hoechstens)
+    except laeufe.LaufFehler as fehler:
+        if fehler.code == "pruefrunden_erschoepft":
+            raise AgentFehler("runden_erschoepft", erschoepft) from fehler
+        raise AgentFehler("kein_schritt", "Der Schreib-Schritt ist nicht mehr offen") from fehler
+
+
 def entwurf_pruefen(
     repository: ZentraleRepository,
     umgebung: AgentUmgebung,
@@ -739,23 +771,19 @@ def entwurf_pruefen(
     """Probe der Pflichtpruefung: dieselbe wie bei der Annahme, dazu Datum und genau eine
     Seite. Speichert nichts und lehnt nichts ab; zaehlt nur die Runde des offenen
     Schreib-Schritts hoch. Hoechstens `MAX_PRUEFRUNDEN` je Schritt, danach
-    `runden_erschoepft`. `bestanden` heisst: keine Meldung."""
+    `runden_erschoepft` (ohne weiterzuzaehlen: der Stand bleibt `MAX_PRUEFRUNDEN`, ein
+    bestandener Entwurf bleibt so vorlegbar). `bestanden` heisst: keine Meldung."""
     text = _anschreiben(anschreiben)
     bewerbung = _in_arbeit(repository, application_id)
-    schritt_id = laeufe.offener_schritt(repository, bewerbung.application_id)
-    if schritt_id is None:
-        raise AgentFehler("kein_schritt", "Zu dieser Bewerbung gibt es keinen offenen Schreib-Schritt")
-    try:
-        runde = laeufe.pruefrunde_zaehlen(repository, schritt_id)
-    except laeufe.LaufFehler as fehler:
-        raise AgentFehler("kein_schritt", "Der Schreib-Schritt ist nicht mehr offen") from fehler
-    if runde > MAX_PRUEFRUNDEN:
-        raise AgentFehler(
-            "runden_erschoepft",
-            f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
-            "Hat der letzte Entwurf bestanden, lege ihn mit entwurf_vorlegen vor; sonst gib "
-            "die Bewerbung mit bewerbung_aufgeben auf",
-        )
+    schritt_id = _offener_schritt(repository, bewerbung.application_id)
+    runde = _runde_zaehlen(
+        repository,
+        schritt_id,
+        MAX_PRUEFRUNDEN,
+        f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
+        "Hat der letzte Entwurf bestanden, lege ihn mit entwurf_vorlegen vor; sonst gib "
+        "die Bewerbung mit bewerbung_aufgeben auf",
+    )
     pruefung = _pruefen(repository, umgebung, bewerbung.application_id, text, brief)
     return {
         "bestanden": not pruefung.meldungen,
@@ -801,9 +829,14 @@ def entwurf_vorlegen(
     pruefnotiz: dict[str, object],
     bewerbungsadresse: str | None = None,
 ) -> dict[str, object]:
-    """Legt den Entwurf der Zentrale vor, wenn er die Pruefung von `entwurf_pruefen` besteht
-    (ohne Rundenzaehlung). Durchgefallen: `{vorgelegt: False, meldungen}` und nichts
-    gespeichert, auch kein `entwurf.abgelehnt`.
+    """Legt den Entwurf der Zentrale vor, wenn er die Pruefung von `entwurf_pruefen` besteht.
+    Nur fuer die Bewerbung des offenen Schreib-Schritts (`kein_schritt`).
+
+    Runden: Ein bestandener Entwurf zaehlt keine Runde, ein durchgefallener schon (sonst
+    waere `entwurf_vorlegen` eine unbegrenzte Probe samt Rendern). Durchgefallen:
+    `{vorgelegt: False, meldungen}` und nichts gespeichert, auch kein `entwurf.abgelehnt`;
+    verbraucht das die letzte Runde, gibt es stattdessen `runden_erschoepft`. Ist der Stand
+    schon ueber `MAX_PRUEFRUNDEN`, wird gar nicht mehr geprueft.
 
     Danach, in dieser Reihenfolge: die Pruefnotiz zum Hash des Entwurfs
     (`pruefnotiz_ungueltig`), das Versandziel aus `bewerbungsadresse` (nur eine Adresse, die
@@ -813,8 +846,19 @@ def entwurf_vorlegen(
     text = _anschreiben(anschreiben)
     bewerbung = _in_arbeit(repository, application_id)
     kennung = bewerbung.application_id
+    schritt_id = _offener_schritt(repository, kennung)
+    schritt = laeufe.schritt_lesen(repository, schritt_id)
+    if schritt is not None and schritt.pruefrunden > MAX_PRUEFRUNDEN:
+        raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_VORLEGEN)
     pruefung = _pruefen(repository, umgebung, kennung, text, brief)
     if pruefung.meldungen:
+        # Der durchgefallene Versuch ist eine Runde wie bei `entwurf_pruefen` (hier darf der
+        # Stand einmal ueber die Grenze steigen: das ist die Runde, die nichts mehr zeigt).
+        runde = _runde_zaehlen(
+            repository, schritt_id, MAX_PRUEFRUNDEN + 1, _RUNDEN_VERBRAUCHT_VORLEGEN
+        )
+        if runde > MAX_PRUEFRUNDEN:
+            raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_VORLEGEN)
         return {"vorgelegt": False, "meldungen": list(pruefung.meldungen)}
     assert pruefung.brief is not None and pruefung.fakten is not None
     try:
@@ -865,8 +909,8 @@ def bewerbung_aufgeben(
     repository: ZentraleRepository, umgebung: AgentUmgebung, *, application_id: str, grund: str
 ) -> dict[str, object]:
     """Hermes gibt die Bewerbung auf (sie wird archiviert, `hermes.aufgegeben` haelt den
-    Grund fest). `grund`: 1 bis `MAX_GRUND` Zeichen, Leerraum zusammengefasst, ohne
-    Steuerzeichen."""
+    Grund fest). Nur die Bewerbung des offenen Schreib-Schritts (`kein_schritt`). `grund`:
+    1 bis `MAX_GRUND` Zeichen, Leerraum zusammengefasst, ohne Steuerzeichen."""
     if not isinstance(grund, str):
         raise _ungueltig("grund muss ein Text sein")
     text = " ".join(grund.split())
@@ -879,6 +923,7 @@ def bewerbung_aufgeben(
     except AnschreibenFehler as fehler:
         raise _ungueltig(str(fehler)) from None
     bewerbung = _in_arbeit(repository, application_id)
+    _offener_schritt(repository, bewerbung.application_id)
     try:
         laeufe.bewerbung_aufgeben(repository, bewerbung.application_id, grund=text, von=AKTEUR)
     except (laeufe.LaufFehler, KeyError) as fehler:

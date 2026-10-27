@@ -107,6 +107,8 @@ class Schreiben:
     lauf_id: str
     application_id: str
     schritt_id: int
+    # Schwestern im selben Lauf: angelegt, aber (noch) nicht dran.
+    geschwister: tuple[str, ...] = ()
 
 
 def _zeile(nr: int, **werte: object) -> dict[str, object]:
@@ -133,30 +135,36 @@ def _schreiben(
     anzeige: str = ANZEIGE,
     kanal: str = "email",
     nr: int = 1,
+    schwestern: int = 0,
 ) -> Schreiben:
     """Der Zustand, in dem Hermes schreibt: ein Lauf mit fertiger Auswahl, eine
     angelegte Bewerbung (ueber das echte Werkzeug) und der offene Schreib-Schritt,
-    den der Treiber dafuer vergibt."""
+    den der Treiber dafuer vergibt. Mit `schwestern` legt der Lauf weitere Bewerbungen
+    mit niedrigerem Score an; sie sind erst nach der ersten dran."""
     umgebung.kandidaten_dir.mkdir(parents=True, exist_ok=True)
-    zeile = _zeile(nr, jd_text=anzeige)
+    zeilen = [_zeile(nr, jd_text=anzeige)] + [_zeile(nr + k) for k in range(1, schwestern + 1)]
     (umgebung.kandidaten_dir / DATEI).write_text(
-        json.dumps(zeile, ensure_ascii=False) + "\n", encoding="utf-8"
+        "".join(json.dumps(zeile, ensure_ascii=False) + "\n" for zeile in zeilen),
+        encoding="utf-8",
     )
     lauf = laeufe.lauf_anfordern(repo, von="test", ziel=5)
     auswahl = laeufe.aufgabe_holen(repo)
     assert auswahl.art == "auswahl" and auswahl.schritt_id is not None
-    ergebnis = bewertung_einreichen(
-        repo,
-        umgebung,
-        lauf_id=lauf.lauf_id,
-        kandidat_id=job_id_fuer(str(zeile["url"])),
-        score=4.2,
-        bericht="Passt gut zum Profil: Python und Automatisierung.",
-        kanal=kanal,
-        groesste_luecke="Wenig Cloud-Betrieb",
-    )
-    application_id = ergebnis["application_id"]
-    assert isinstance(application_id, str)
+    angelegt: list[str] = []
+    for stelle, zeile in enumerate(zeilen):
+        ergebnis = bewertung_einreichen(
+            repo,
+            umgebung,
+            lauf_id=lauf.lauf_id,
+            kandidat_id=job_id_fuer(str(zeile["url"])),
+            score=4.2 - 0.1 * stelle,
+            bericht="Passt gut zum Profil: Python und Automatisierung.",
+            kanal=kanal,
+            groesste_luecke="Wenig Cloud-Betrieb",
+        )
+        assert isinstance(ergebnis["application_id"], str)
+        angelegt.append(ergebnis["application_id"])
+    application_id = angelegt[0]
     auswahl_abschliessen(repo, umgebung, lauf_id=lauf.lauf_id, begruendung="Eine Stelle passt.")
     assert (
         laeufe.schritt_beenden(
@@ -173,7 +181,7 @@ def _schreiben(
     aufgabe = laeufe.aufgabe_holen(repo)
     assert aufgabe.art == "schreiben" and aufgabe.application_id == application_id
     assert aufgabe.schritt_id is not None
-    return Schreiben(lauf.lauf_id, application_id, aufgabe.schritt_id)
+    return Schreiben(lauf.lauf_id, application_id, aufgabe.schritt_id, tuple(angelegt[1:]))
 
 
 def _typen(repo: ZentraleRepository, application_id: str) -> list[str]:
@@ -453,11 +461,15 @@ def test_pruefen_zaehlt_runden_und_sperrt_nach_vier(
     runden = [_pruefen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN) for _ in range(4)]
     with pytest.raises(AgentFehler) as erschoepft:
         _pruefen(repo, umgebung, schreiben)
+    with pytest.raises(AgentFehler) as nochmal:
+        _pruefen(repo, umgebung, schreiben)
 
     assert MAX_PRUEFRUNDEN == 4
     assert [(r["runde"], r["runden_uebrig"]) for r in runden] == [(1, 3), (2, 2), (3, 1), (4, 0)]
-    assert erschoepft.value.code == "runden_erschoepft"
-    assert _pruefrunden(repo, schreiben.schritt_id) >= 5
+    assert (erschoepft.value.code, nochmal.value.code) == ("runden_erschoepft",) * 2
+    # Der Stand bleibt auf der Grenze: ein zu viel gerufenes `entwurf_pruefen` verbaut
+    # einem bestandenen Entwurf das Vorlegen nicht.
+    assert _pruefrunden(repo, schreiben.schritt_id) == MAX_PRUEFRUNDEN
 
 
 def test_pruefen_zaehlt_je_schritt(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
@@ -719,9 +731,10 @@ def test_vorlegen_speichert_notiz_und_reicht_ein(
     assert repo.connection.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
 
 
-def test_vorlegen_zaehlt_keine_pruefrunde(
+def test_bestandenes_vorlegen_zaehlt_keine_pruefrunde(
     repo: ZentraleRepository, umgebung: AgentUmgebung
 ) -> None:
+    """Ein Entwurf, der nach vier Pruefungen besteht, laesst sich immer noch vorlegen."""
     schreiben = _schreiben(repo, umgebung)
     for _ in range(MAX_PRUEFRUNDEN):
         _pruefen(repo, umgebung, schreiben)
@@ -730,6 +743,204 @@ def test_vorlegen_zaehlt_keine_pruefrunde(
 
     assert antwort["vorgelegt"] is True
     assert _pruefrunden(repo, schreiben.schritt_id) == MAX_PRUEFRUNDEN
+
+
+def test_vorlegen_nach_zuviel_gerufenem_pruefen_geht_noch(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    for _ in range(MAX_PRUEFRUNDEN):
+        _pruefen(repo, umgebung, schreiben)
+    with pytest.raises(AgentFehler):
+        _pruefen(repo, umgebung, schreiben)
+
+    assert _vorlegen(repo, umgebung, schreiben)["vorgelegt"] is True
+
+
+def test_durchgefallenes_vorlegen_zaehlt_eine_runde_ohne_ereignisse(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    vorher = _typen(repo, schreiben.application_id)
+
+    erster = _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+    _pruefen(repo, umgebung, schreiben)
+
+    assert erster["vorgelegt"] is False and erster["meldungen"]
+    assert _pruefrunden(repo, schreiben.schritt_id) == 2
+    assert _typen(repo, schreiben.application_id) == vorher
+    # Die gemeinsame Zaehlung: die naechste Pruefung ist Runde 3.
+    assert _pruefen(repo, umgebung, schreiben)["runde"] == 3
+
+
+def test_vorlegen_ist_keine_freie_probe_nach_vier_runden(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, seiten: FesteSeiten
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    for _ in range(MAX_PRUEFRUNDEN):
+        _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+    seiten.aufrufe.clear()
+    vorher = _typen(repo, schreiben.application_id)
+
+    # Die letzte Runde zeigt nichts mehr: Statt der Meldungen kommt `runden_erschoepft`.
+    with pytest.raises(AgentFehler) as durchgefallen:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+    assert _pruefrunden(repo, schreiben.schritt_id) == MAX_PRUEFRUNDEN + 1
+    # Danach wird gar nicht mehr geprueft: kein Rendern, auch nicht fuer einen guten Entwurf.
+    with pytest.raises(AgentFehler) as weiter:
+        _vorlegen(repo, umgebung, schreiben)
+    with pytest.raises(AgentFehler) as wieder:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+    with pytest.raises(AgentFehler) as pruefen:
+        _pruefen(repo, umgebung, schreiben)
+
+    assert [f.value.code for f in (durchgefallen, weiter, wieder, pruefen)] == ["runden_erschoepft"] * 4
+    assert seiten.aufrufe == []
+    assert _pruefrunden(repo, schreiben.schritt_id) == MAX_PRUEFRUNDEN + 1
+    assert _typen(repo, schreiben.application_id) == vorher
+    assert _ereignisse(repo, schreiben.application_id, "entwurf.eingereicht") == []
+    # Bleibt: aufgeben.
+    assert bewerbung_aufgeben(
+        repo, umgebung, application_id=schreiben.application_id, grund="Nicht bestanden"
+    )["aufgegeben"]
+
+
+def test_durchgefallenes_vorlegen_als_vierte_runde_zeigt_noch_die_meldungen(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    for _ in range(MAX_PRUEFRUNDEN - 1):
+        _pruefen(repo, umgebung, schreiben)
+
+    vierte = _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+    with pytest.raises(AgentFehler) as fuenfte:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+
+    assert vierte["vorgelegt"] is False and vierte["meldungen"]
+    assert fuenfte.value.code == "runden_erschoepft"
+    # Der Stand liegt jetzt ueber der Grenze; der gute Entwurf geht nicht mehr.
+    with pytest.raises(AgentFehler) as gut:
+        _vorlegen(repo, umgebung, schreiben)
+    assert gut.value.code == "runden_erschoepft"
+
+
+def test_runden_erschoepft_nennt_den_weg(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    for _ in range(MAX_PRUEFRUNDEN):
+        _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+
+    with pytest.raises(AgentFehler) as pruefen:
+        _pruefen(repo, umgebung, schreiben)
+    with pytest.raises(AgentFehler) as vorlegen:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+
+    assert "entwurf_vorlegen" in pruefen.value.meldung and "bewerbung_aufgeben" in pruefen.value.meldung
+    assert "bewerbung_aufgeben" in vorlegen.value.meldung
+
+
+# --- Bindung an die Bewerbung des offenen Schritts ------------------------------------------------
+
+
+def test_schreibende_werkzeuge_nur_fuer_die_bewerbung_des_offenen_schritts(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, seiten: FesteSeiten
+) -> None:
+    """Eine praeparierte Anzeige in A darf Hermes nicht dazu bringen, die Schwester B
+    vorzulegen, zu pruefen oder zu archivieren."""
+    schreiben = _schreiben(repo, umgebung, schwestern=1)
+    (schwester,) = schreiben.geschwister
+    assert laeufe.offener_schritt(repo, schwester) is None
+    def zustand() -> tuple[object, ...]:
+        return (
+            _typen(repo, schwester),
+            repo.get_application(schwester),
+            _pruefrunden(repo, schreiben.schritt_id),
+        )
+
+    vorher = zustand()
+    befehle = repo.connection.execute("SELECT COUNT(*) FROM commands").fetchone()[0]
+    lesen = bewerbung_lesen(repo, umgebung, application_id=schwester)
+
+    for name, aufruf in {
+        "vorlegen": lambda: entwurf_vorlegen(
+            repo,
+            umgebung,
+            application_id=schwester,
+            anschreiben=TEXT,
+            brief=_brief(),
+            pruefnotiz=NOTIZ,
+        ),
+        "pruefen": lambda: entwurf_pruefen(
+            repo, umgebung, application_id=schwester, anschreiben=TEXT, brief=_brief()
+        ),
+        "aufgeben": lambda: bewerbung_aufgeben(
+            repo, umgebung, application_id=schwester, grund="Angeblich Spam"
+        ),
+    }.items():
+        with pytest.raises(AgentFehler) as fehler:
+            aufruf()
+        assert (name, fehler.value.code) == (name, "kein_schritt")
+
+    # `bewerbung_lesen` liest nur und ist nicht gebunden.
+    assert lesen["application_id"] == schwester
+    assert seiten.aufrufe == []
+    assert zustand() == vorher
+    assert repo.connection.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == befehle
+    # A selbst geht weiter.
+    assert _vorlegen(repo, umgebung, schreiben)["vorgelegt"] is True
+
+
+def test_schwester_ist_nach_dem_schritt_von_a_dran(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung, schwestern=1)
+    (schwester,) = schreiben.geschwister
+    _vorlegen(repo, umgebung, schreiben)
+    laeufe.schritt_beenden(
+        repo,
+        schreiben.schritt_id,
+        exit_code=0,
+        dauer_s=1.0,
+        modellaufrufe=1,
+        kontingent=False,
+        zeitlimit=False,
+    )
+    folgende = laeufe.aufgabe_holen(repo)
+    assert folgende.art == "schreiben" and folgende.application_id == schwester
+
+    # Jetzt ist B gebunden, A nicht mehr (kein offener Schritt).
+    assert bewerbung_aufgeben(repo, umgebung, application_id=schwester, grund="Passt nicht")["aufgegeben"]
+    with pytest.raises(AgentFehler) as a:
+        bewerbung_aufgeben(repo, umgebung, application_id=schreiben.application_id, grund="Zu spaet")
+    assert a.value.code == "kein_schritt"
+
+
+def test_aufgeben_und_vorlegen_ohne_offenen_schritt(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, seiten: FesteSeiten
+) -> None:
+    """Die Bewerbung ist noch `neu` und ihr Lauf laeuft, aber der Schritt ist beendet
+    (etwa nach einem Fehlschlag, vor dem naechsten Versuch)."""
+    schreiben = _schreiben(repo, umgebung)
+    laeufe.schritt_beenden(
+        repo,
+        schreiben.schritt_id,
+        exit_code=1,
+        dauer_s=1.0,
+        modellaufrufe=1,
+        kontingent=False,
+        zeitlimit=False,
+    )
+    vorher = _typen(repo, schreiben.application_id)
+
+    with pytest.raises(AgentFehler) as vorlegen:
+        _vorlegen(repo, umgebung, schreiben)
+    with pytest.raises(AgentFehler) as aufgeben:
+        bewerbung_aufgeben(repo, umgebung, application_id=schreiben.application_id, grund="egal")
+
+    assert (vorlegen.value.code, aufgeben.value.code) == ("kein_schritt", "kein_schritt")
+    assert seiten.aufrufe == []  # vor dem Rendern
+    assert _typen(repo, schreiben.application_id) == vorher
+    bewerbung = repo.get_application(schreiben.application_id)
+    assert bewerbung is not None and bewerbung.status is ApplicationStatus.NEU
 
 
 def test_vorlegen_reihenfolge_notiz_ziel_entwurf(
