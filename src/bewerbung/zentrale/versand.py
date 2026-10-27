@@ -39,16 +39,27 @@ geschehen). Eine Ausnahme des Dienst-Clients geht an die Runtime weiter (sie
 macht daraus `effect_uncertain`). Der Client ist injiziert (`VersandDienst`).
 
 Meldungen und Protokoll nennen nur feste Codes oder Typnamen, nie Adressen.
+
+Der echte Dienst-Client (`DienstClient`, nur urllib) spricht den Versanddienst
+(`bewerbung.versanddienst`, POST /senden mit Kopf X-Versand-Key). Jeder Fehler
+auf dem Weg dorthin — Netz, Zeit, HTTP-Status ab 300, unbrauchbare Antwort —
+ist ein `VersandDienstFehler` ohne Schluessel im Text; die Runtime macht daraus
+`effect_uncertain`, denn die Mail kann angenommen sein.
 """
 
 from __future__ import annotations
 
+import base64
+import http.client
 import json
 import logging
 import re
 import secrets
 import string
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -369,6 +380,15 @@ def versandauftrag_bauen(
     return _mit_anhaengen(gelesen) if mit_anhaengen else gelesen.auftrag
 
 
+def verarbeitungsbindung(
+    repository: ZentraleRepository, application_id: str, artifact_version: int
+) -> str | None:
+    """Die Bindung der Fassung, die die Runtime in den Fingerabdruck gibt
+    (`sha256:<hex>` des Verarbeitungsergebnisses); None, wenn es keins gibt."""
+    verarbeitung = repository.document_artifact(application_id, _VERARBEITUNG, artifact_version)
+    return f"sha256:{verarbeitung[1]}" if verarbeitung is not None else None
+
+
 def mail_adresse(application_id: str) -> str:
     """Die Pseudo-Adresse der Mail-Bindung (kein echtes Ziel)."""
     return f"https://{MAIL_HOST}/{application_id}"
@@ -439,8 +459,8 @@ class MailVersand:
         Fingerabdruck zum heutigen Stand passt."""
         if not _ist_mail_bindung(binding):
             raise VersandNichtMoeglich(KEIN_EMAIL_WEG)
-        verarbeitung = self._repository.document_artifact(
-            binding.application_id, _VERARBEITUNG, binding.artifact_version
+        verarbeitung = verarbeitungsbindung(
+            self._repository, binding.application_id, binding.artifact_version
         )
         if verarbeitung is None:
             raise VersandNichtMoeglich(BINDUNG_VERALTET)
@@ -449,7 +469,7 @@ class MailVersand:
             binding.application_id,
             binding.artifact_version,
             self._quellen,
-            processing_binding=f"sha256:{verarbeitung[1]}",
+            processing_binding=verarbeitung,
         )
         if not secrets.compare_digest(gelesen.auftrag.fingerabdruck, binding.field_fingerprint):
             raise VersandNichtMoeglich(BINDUNG_VERALTET)
@@ -483,7 +503,7 @@ class MailVersand:
         return _abbilden(antwort, auftrag.application_id, effect_key)
 
 
-def _code(wert: object) -> str:
+def grund_code(wert: object) -> str:
     """Ein Grund des Dienstes fuers Log: nur ein fester Code, sonst `unbekannt`
     (nie Adresse oder Text)."""
     return wert if isinstance(wert, str) and _CODE.fullmatch(wert) else "unbekannt"
@@ -501,7 +521,7 @@ def _abbilden(antwort: object, application_id: str, effect_key: str) -> Executio
             and _MAIL_BELEG.fullmatch(antwort.beleg) is not None
         ):
             return ExecutionReceiptV1(outcome="sent", receipt_ref=antwort.beleg)
-        ergebnis, grund = _code(antwort.ergebnis), _code(antwort.grund)
+        ergebnis, grund = grund_code(antwort.ergebnis), grund_code(antwort.grund)
     else:
         ergebnis, grund = "keine_antwort", type(antwort).__name__
     if ergebnis == "nicht_gesendet":
@@ -509,3 +529,124 @@ def _abbilden(antwort: object, application_id: str, effect_key: str) -> Executio
         return _BLOCKIERT
     _LOG.warning("Versanddienst %s: %s -> unklar (grund=%s)", application_id, ergebnis, grund)
     return ExecutionReceiptV1(outcome="effect_uncertain", receipt_ref="unklar-" + effect_key[:24])
+
+
+class VersandDienstFehler(Exception):
+    """Der Versanddienst ist nicht (brauchbar) erreicht worden: Netz, Zeit,
+    HTTP-Status oder Antwort. Die Mail kann trotzdem angenommen sein — die
+    Runtime behandelt den Versand daher als unklar. Der Text nennt nur feste
+    Worte, den Status oder einen Typnamen, nie Schluessel, Adresse oder Inhalt."""
+
+
+class _KeineWeiterleitung(urllib.request.HTTPRedirectHandler):
+    """Eine Weiterleitung wuerde den Schluessel-Kopf an ein anderes Ziel tragen."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_ERGEBNISSE = frozenset({"gesendet", "nicht_gesendet", "unklar"})
+_ANTWORT_MAX = 64 * 1024
+
+
+class DienstClient:
+    """Der Client des Versanddienstes (Protokoll `VersandDienst`).
+
+    `url` ist die Basis (etwa `http://versand:8790`), `schluessel` geht im Kopf
+    `X-Versand-Key`, `zeitlimit` gilt je Netzschritt in Sekunden. Der Rumpf ist
+    JSON `{effect_key, application_id, an, betreff, text, von_name,
+    anhaenge: [{name, sha256, inhalt_b64}], probe}`. Keine Weiterleitungen,
+    kein Proxy.
+    """
+
+    def __init__(self, url: str, schluessel: str, zeitlimit: float = 60) -> None:
+        teile = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        if teile is None or teile.scheme not in ("http", "https") or not teile.netloc:
+            raise ValueError("URL des Versanddienstes muss mit http:// oder https:// beginnen")
+        if not (
+            isinstance(schluessel, str)
+            and schluessel
+            and schluessel == schluessel.strip()
+            and schluessel.isascii()
+            and schluessel.isprintable()
+        ):
+            raise ValueError("Schluessel des Versanddienstes fehlt oder ist unbrauchbar")
+        if not zeitlimit > 0:
+            raise ValueError("Zeitlimit des Versanddienstes muss positiv sein")
+        self._ziel = url.rstrip("/") + "/senden"
+        self._schluessel = schluessel
+        self._zeitlimit = float(zeitlimit)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _KeineWeiterleitung
+        )
+
+    def senden(self, auftrag: Versandauftrag, effect_key: str, *, probe: bool) -> DienstAntwort:
+        rumpf = json.dumps(
+            {
+                "effect_key": effect_key,
+                "application_id": auftrag.application_id,
+                "an": auftrag.an,
+                "betreff": auftrag.betreff,
+                "text": auftrag.text,
+                "von_name": auftrag.von_name,
+                "anhaenge": [
+                    {
+                        "name": anhang.name,
+                        "sha256": anhang.sha256,
+                        "inhalt_b64": base64.b64encode(anhang.inhalt).decode("ascii"),
+                    }
+                    for anhang in auftrag.anhaenge
+                ],
+                "probe": probe,
+            }
+        ).encode("utf-8")
+        anfrage = urllib.request.Request(
+            self._ziel,
+            data=rumpf,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Versand-Key": self._schluessel,
+            },
+        )
+        try:
+            with self._opener.open(anfrage, timeout=self._zeitlimit) as antwort:
+                status = antwort.status
+                roh = antwort.read(_ANTWORT_MAX + 1)
+        except urllib.error.HTTPError as fehler:
+            fehler.close()
+            raise VersandDienstFehler(f"Versanddienst antwortet mit HTTP {fehler.code}") from None
+        except (OSError, http.client.HTTPException) as fehler:
+            # URLError tragen die eigentliche Ursache in `reason`.
+            ursache = getattr(fehler, "reason", fehler)
+            if isinstance(ursache, TimeoutError):
+                raise VersandDienstFehler(
+                    f"Versanddienst antwortet nicht innerhalb von {self._zeitlimit:g} s"
+                ) from None
+            art = type(ursache if isinstance(ursache, BaseException) else fehler).__name__
+            raise VersandDienstFehler(f"Versanddienst nicht erreichbar ({art})") from None
+        if status != 200:
+            raise VersandDienstFehler(f"Versanddienst antwortet mit HTTP {status}")
+        return _antwort_lesen(roh)
+
+
+def _antwort_lesen(roh: bytes) -> DienstAntwort:
+    unbrauchbar = VersandDienstFehler("Versanddienst: Antwort unbrauchbar")
+    if len(roh) > _ANTWORT_MAX:
+        raise unbrauchbar
+    try:
+        daten = json.loads(roh)
+    except ValueError:  # JSONDecodeError und UnicodeDecodeError
+        raise unbrauchbar from None
+    if not isinstance(daten, dict):
+        raise unbrauchbar
+    ergebnis, beleg, grund = daten.get("ergebnis"), daten.get("beleg"), daten.get("grund")
+    if (
+        not isinstance(ergebnis, str)
+        or ergebnis not in _ERGEBNISSE
+        or not (beleg is None or isinstance(beleg, str))
+        or not (grund is None or isinstance(grund, str))
+    ):
+        raise unbrauchbar
+    return DienstAntwort(ergebnis, beleg, grund)  # type: ignore[arg-type]

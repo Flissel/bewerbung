@@ -5,6 +5,7 @@ import math
 import os
 import sqlite3
 import sys
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -920,6 +921,135 @@ def cmd_versandziel(args) -> int:
         repository.connection.close()
 
 
+def cmd_versand_dienst(args) -> int:
+    """Startet den Versanddienst (eigener Container, einziger Ort mit dem
+    Gmail-Versandpasswort). Bindet wie zentrale-start nur an Loopback, im
+    Container (BEWERBUNG_IM_CONTAINER=1) an alle Schnittstellen des Containers:
+    nach aussen gibt es keinen Port, nur das interne Netz bewerbung-versand."""
+    im_container = os.environ.get("BEWERBUNG_IM_CONTAINER") == "1"
+    erlaubt = {"127.0.0.1", "localhost"} | ({"0.0.0.0"} if im_container else set())
+    host = args.host or ("0.0.0.0" if im_container else "127.0.0.1")
+    if host not in erlaubt:
+        print(
+            "FEHLER  Der Versanddienst bindet nur an 127.0.0.1 oder localhost "
+            "(im Container mit BEWERBUNG_IM_CONTAINER=1 zusaetzlich 0.0.0.0).",
+            file=sys.stderr,
+        )
+        return 1
+
+    import uvicorn
+
+    from .versanddienst.dienst import Einstellungen, create_app
+
+    try:
+        einstellungen = Einstellungen.aus_umgebung(os.environ)
+    except ValueError as fehler:
+        # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        # Wie das SMTP-Passwort in zentrale-tick: Ab hier leben Passwort und
+        # Schluessel nur im App-Objekt, jeder Kindprozess erbte sonst os.environ.
+        os.environ.pop("VERSAND_SMTP_PASSWORT", None)
+        os.environ.pop("VERSAND_DIENST_KEY", None)
+
+    uvicorn.run(
+        create_app(einstellungen),
+        host=host,
+        port=args.port,
+        log_level="info",
+        # Kein Zugriffsprotokoll: der Dienst loggt selbst nur Bewerbung, Ergebnis, Grund.
+        access_log=False,
+    )
+    return 0
+
+
+def _umgebungswert(name: str) -> str:
+    wert = (os.environ.get(name) or "").strip()
+    if not wert:
+        raise ValueError(f"Umgebungsvariable fehlt: {name}")
+    return wert
+
+
+def cmd_versand_probe(args) -> int:
+    """Probe-Mail fuer die aktuelle Fassung: baut den Auftrag mit Anhaengen aus
+    derselben Umgebung wie zentrale-tick und laesst den Versanddienst ihn an die
+    Probeadresse senden (VERSAND_PROBE_AN im Dienst, nie die Firmenadresse).
+    Aendert keinen Zustand und schreibt kein Ereignis. Exit 0 nur bei `gesendet`."""
+    from . import anschreiben
+    from .zentrale import versand
+    from .zentrale.datenbank import ZentraleRepository
+
+    try:
+        quellen = versand.VersandQuellen(
+            artifact_root=Path(_umgebungswert("BEWERBUNG_ARTIFACTS")),
+            profil_pfad=Path(_umgebungswert("BEWERBUNG_PROFILE")),
+            mailtext_vorlage=Path(_umgebungswert("BEWERBUNG_VERSAND_VORLAGE")),
+            lebenslauf_vorlage=anschreiben.vorlage_pfad(),
+        )
+        client = versand.DienstClient(
+            _umgebungswert("VERSAND_DIENST_URL"), _umgebungswert("VERSAND_DIENST_KEY")
+        )
+    except ValueError as fehler:
+        # Die Meldungen nennen nur Variablennamen, nie Werte.
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 2
+    finally:
+        # Wie bei zentrale-tick: LibreOffice (Lebenslauf) erbt den Schluessel nicht.
+        os.environ.pop("VERSAND_DIENST_KEY", None)
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 1
+    app = args.application_id
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        bewerbung = repository.get_application(app)
+        if bewerbung is None:
+            print(f"FEHLER  Bewerbung unbekannt: {app}", file=sys.stderr)
+            return 1
+        fassung = bewerbung.artifact_version
+        try:
+            auftrag = versand.versandauftrag_bauen(
+                repository,
+                app,
+                fassung,
+                quellen,
+                # Wie die Runtime: die Bindung der Fassung; gibt es keine, "".
+                processing_binding=versand.verarbeitungsbindung(repository, app, fassung) or "",
+                mit_anhaengen=True,
+            )
+        except versand.VersandNichtMoeglich as fehler:
+            print(f"FEHLER  Probe fuer {app} nicht moeglich ({fehler.grund})", file=sys.stderr)
+            return 1
+        except Exception as fehler:  # noqa: BLE001 - nur der Typname (etwa ein Renderfehler)
+            print(
+                f"FEHLER  Probe fuer {app} nicht moeglich ({type(fehler).__name__})",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        repository.connection.close()
+    try:
+        antwort = client.senden(auftrag, "probe-" + uuid.uuid4().hex, probe=True)
+    except versand.VersandDienstFehler as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    grund = versand.grund_code(antwort.grund)
+    if antwort.ergebnis == "gesendet":
+        print(f"Probe-Mail fuer {app} (Fassung {fassung}) an die Probeadresse gesendet.")
+        return 0
+    if antwort.ergebnis == "nicht_gesendet":
+        print(f"FEHLER  Probe-Mail fuer {app} nicht gesendet ({grund})", file=sys.stderr)
+        return 1
+    print(
+        f"FEHLER  Probe-Mail fuer {app} unklar ({grund}): in Gmail unter 'Gesendet' "
+        "und im Postfach der Probeadresse pruefen",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -1116,6 +1246,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     zentrale_tick.add_argument("--einmal", action="store_true")
 
+    versand_dienst = subparsers.add_parser(
+        "versand-dienst",
+        help="Versanddienst starten (Container versand; einziger Ort mit dem Versandpasswort)",
+    )
+    versand_dienst.add_argument(
+        "--host",
+        default=None,
+        help="Vorgabe: 127.0.0.1, im Container (BEWERBUNG_IM_CONTAINER=1) 0.0.0.0",
+    )
+    versand_dienst.add_argument("--port", type=int, default=8790)
+
+    versand_probe = subparsers.add_parser(
+        "versand-probe",
+        help=(
+            "Probe-Mail der aktuellen Fassung an die Probeadresse senden "
+            "(aendert keinen Zustand der Bewerbung)"
+        ),
+    )
+    versand_probe.add_argument("application_id")
+    versand_probe.add_argument("--database", default=_standard_datenbank())
+
     archivieren = subparsers.add_parser(
         "bewerbung-archivieren",
         help="Blockierte oder unzustellbar wartende Bewerbung ohne Versand beenden",
@@ -1233,6 +1384,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_entwurf_ueberarbeiten(args)
     if args.command == "zentrale-tick":
         return cmd_zentrale_tick(args)
+    if args.command == "versand-dienst":
+        return cmd_versand_dienst(args)
+    if args.command == "versand-probe":
+        return cmd_versand_probe(args)
     if args.command == "bewerbung-archivieren":
         return cmd_bewerbung_archivieren(args)
     if args.command == "bewerbung-reaktivieren":

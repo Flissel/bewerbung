@@ -57,7 +57,7 @@ services:
 
   # ---- Zentrale (Meilenstein 3) ---------------------------------------------
   #
-  # Zwei Dienste aus EINEM Image (deploy/bot/zentrale/Dockerfile):
+  # Drei Dienste aus EINEM Image (deploy/bot/zentrale/Dockerfile):
   #
   #   zentrale-ui    Web-UI mit den Freigabe-Routen. Host-Port nur auf
   #                  127.0.0.1:18765; ins Tailnet holt ihn `tailscale serve`
@@ -66,6 +66,10 @@ services:
   #   zentrale-tick  Tick-Schleife: Pruefen, Rendern mit LibreOffice,
   #                  Freigabe-Mails an die eigene Adresse. Kein Port. Einziger
   #                  Dienst mit dem Benachrichtigungs-Passwort.
+  #   versand        Versanddienst (H4): schickt freigegebene Bewerbungen per
+  #                  E-Mail, hoechstens einmal je effect_key. Kein Host-Port.
+  #                  Einziger Dienst mit dem Versand-Passwort. Nur der Tick
+  #                  erreicht ihn, ueber das eigene Netz bewerbung-versand.
   #
   # Getrennte Netze: Meilenstein 4 bringt die Agenten-API auf ein drittes Netz;
   # die Freigabe-Routen bleiben aus dem Bot-Container unerreichbar.
@@ -92,7 +96,7 @@ services:
       args:
         UID: ${BOT_UID:-1000}
         GID: ${BOT_GID:-1000}
-    image: bewerbung-bot/zentrale:m4
+    image: bewerbung-bot/zentrale:m5
     container_name: bewerbung-zentrale-ui
     restart: unless-stopped
     # init raeumt Waisen ab (Prozess 1 im Container ist sonst Python).
@@ -128,7 +132,7 @@ services:
       start_period: 20s
 
   zentrale-tick:
-    image: bewerbung-bot/zentrale:m4
+    image: bewerbung-bot/zentrale:m5
     pull_policy: never
     container_name: bewerbung-zentrale-tick
     restart: unless-stopped
@@ -155,6 +159,13 @@ services:
       # Task 6), etwa /daten/eingang im Volume, ausserhalb von
       # /daten/applications; leer = aus.
       BEWERBUNG_EINGANG: ${BEWERBUNG_EINGANG:-}
+      # Versand per E-Mail (H4): "aus" (Vorgabe, nichts geht raus) oder "email".
+      # Der Tick ruft den Versanddienst; Versandpasswort und -konto kennt nur
+      # der Dienst, hier steht allein der Schluessel fuer den Aufruf.
+      BEWERBUNG_VERSAND: ${BEWERBUNG_VERSAND:-aus}
+      BEWERBUNG_VERSAND_VORLAGE: /vorlagen/versand_mail.txt
+      VERSAND_DIENST_URL: http://versand:8790
+      VERSAND_DIENST_KEY: ${VERSAND_DIENST_KEY:-}
     volumes:
       - zentrale-daten:/daten
       # Nur lesend. create_host_path: false - fehlt ein Ordner, scheitert der
@@ -171,7 +182,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    networks: [bewerbung-tick]
+    networks: [bewerbung-tick, bewerbung-versand]
     read_only: true
     tmpfs: ["/tmp:size=512m"]
     security_opt: ["no-new-privileges:true"]
@@ -198,9 +209,60 @@ services:
       retries: 3
       start_period: 300s
 
+  # ---- Versanddienst (H4) ---------------------------------------------------
+  #
+  # Einziger Ort mit dem Gmail-Versandpasswort (eigenes App-Passwort, getrennt
+  # vom Benachrichtigungs-Passwort; Felix traegt es selbst in bot.env ein). Er
+  # kennt weder Profil noch Artefakte noch die Datenbank der Zentrale: der
+  # Tick schickt ihm die fertige Mail samt Anhaengen. Sein eigenes Volume
+  # (versand-daten) haelt nur, welche effect_key schon einen Versuch hatten.
+  #
+  # Kein Host-Port, nur das Netz bewerbung-versand; dort haengt ausser dem Tick
+  # niemand. Es ist NICHT `internal: true`: der Dienst muss smtp.gmail.com:465
+  # erreichen, und ein internes Netz hat keinen Weg hinaus. Abgeschottet gegen
+  # UI und Bot ist er, weil nur Tick und Dienst in dieses Netz gehoeren, und
+  # durch den Schluessel (Kopf X-Versand-Key; leer = jede Anfrage 503).
+  #
+  # Probe-Mail an die eigene Adresse (aendert keinen Zustand), im Tick-Container:
+  #   docker exec bewerbung-zentrale-tick bewerbung versand-probe <application_id>
+  versand:
+    image: bewerbung-bot/zentrale:m5
+    pull_policy: never
+    container_name: bewerbung-versand
+    restart: unless-stopped
+    init: true
+    command: ["bewerbung", "versand-dienst"]
+    environment:
+      # Erlaubt 0.0.0.0 - gemeint ist die Schnittstelle IM Container (kein Host-Port).
+      BEWERBUNG_IM_CONTAINER: "1"
+      # Aus --env-file ~/bewerbung-bot/bot.env; fehlen sie, kommen sie leer an. Der
+      # Dienst startet trotzdem: ohne Schluessel antwortet er immer 503, ohne
+      # Konto oder Passwort mit nicht_gesendet. Das Passwort steht nur hier.
+      VERSAND_SMTP_USER: ${VERSAND_SMTP_USER:-}
+      VERSAND_SMTP_PASSWORT: ${VERSAND_SMTP_PASSWORT:-}
+      # Probe-Mails (versand-probe) gehen immer an diese Adresse.
+      VERSAND_PROBE_AN: ${VERSAND_PROBE_AN:-}
+      VERSAND_DIENST_KEY: ${VERSAND_DIENST_KEY:-}
+      VERSAND_DATEN: /daten
+    volumes:
+      - versand-daten:/daten
+    networks: [bewerbung-versand]
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
 volumes:
   zentrale-daten:
     name: bewerbung-zentrale-daten
+  versand-daten:
+    name: bewerbung-versand-daten
 
 networks:
   bewerbung-scraper:
@@ -209,3 +271,5 @@ networks:
     name: bewerbung-ui
   bewerbung-tick:
     name: bewerbung-tick
+  bewerbung-versand:
+    name: bewerbung-versand

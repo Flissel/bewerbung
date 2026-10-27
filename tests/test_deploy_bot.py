@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -7,7 +8,8 @@ import yaml
 
 _REPO = Path(__file__).resolve().parents[1]
 BOT = _REPO / "deploy" / "bot"
-ZENTRALE = ("zentrale-ui", "zentrale-tick")
+# Alle Dienste aus dem Image der Zentrale (H4 bringt den Versanddienst dazu).
+ZENTRALE = ("zentrale-ui", "zentrale-tick", "versand")
 
 
 def _compose() -> dict:
@@ -29,7 +31,7 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
     assert compose["name"] == "bewerbung-bot"
     # job-scraper (Meilenstein 2) bleibt; seine Definition prueft
     # deploy/bot/job-scraper/test/betrieb.test.mjs.
-    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "job-scraper"}
+    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "versand", "job-scraper"}
     for name in ZENTRALE:
         dienst = dienste[name]
         assert dienst["container_name"].startswith("bewerbung-")
@@ -50,16 +52,24 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
             assert str(port).startswith("127.0.0.1:")
     assert dienste["zentrale-ui"]["ports"] == ["127.0.0.1:18765:8765"]
     assert "ports" not in dienste["zentrale-tick"]
+    assert "ports" not in dienste["versand"]
     # Das Image entsteht nur lokal (build bei zentrale-ui), nie aus einer Registry.
     assert dienste["zentrale-tick"]["pull_policy"] == "never"
+    assert dienste["versand"]["pull_policy"] == "never"
     assert dienste["zentrale-ui"]["networks"] == ["bewerbung-ui"]
-    assert dienste["zentrale-tick"]["networks"] == ["bewerbung-tick"]
+    # Der Tick erreicht den Versanddienst ueber das eigene Netz; der Dienst sonst nichts.
+    assert dienste["zentrale-tick"]["networks"] == ["bewerbung-tick", "bewerbung-versand"]
+    assert dienste["versand"]["networks"] == ["bewerbung-versand"]
     assert compose["networks"] == {
         "bewerbung-scraper": {"name": "bot-scraper-netz"},
         "bewerbung-ui": {"name": "bewerbung-ui"},
         "bewerbung-tick": {"name": "bewerbung-tick"},
+        "bewerbung-versand": {"name": "bewerbung-versand"},
     }
-    assert compose["volumes"] == {"zentrale-daten": {"name": "bewerbung-zentrale-daten"}}
+    assert compose["volumes"] == {
+        "zentrale-daten": {"name": "bewerbung-zentrale-daten"},
+        "versand-daten": {"name": "bewerbung-versand-daten"},
+    }
 
 
 def test_tick_darf_eine_libreoffice_umwandlung_zu_ende_bringen() -> None:
@@ -110,6 +120,11 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
     assert tick["environment"]["BEWERBUNG_PROFILE"] == "/profil/master.yaml"
     assert tick["environment"]["BEWERBUNG_LEBENSLAUF_VORLAGE"] == "/vorlagen/lebenslauf_de.docx"
     assert tick["environment"]["BEWERBUNG_BRIEF_VORLAGE"] == "/vorlagen/briefbasis.docx"
+    # H4: Schalter (Vorgabe aus), Mailtext-Vorlage, Adresse und Schluessel des Versanddienstes.
+    assert tick["environment"]["BEWERBUNG_VERSAND"] == "${BEWERBUNG_VERSAND:-aus}"
+    assert tick["environment"]["BEWERBUNG_VERSAND_VORLAGE"] == "/vorlagen/versand_mail.txt"
+    assert tick["environment"]["VERSAND_DIENST_URL"] == "http://versand:8790"
+    assert tick["environment"]["VERSAND_DIENST_KEY"] == "${VERSAND_DIENST_KEY:-}"
     assert ui["environment"] == {
         "BEWERBUNG_IM_CONTAINER": "1",
         # H1 (Pult-API): Schluessel aus bot.env, nur hier; leer = Pult geschlossen.
@@ -558,16 +573,18 @@ def test_eingang_ist_optional_und_nur_im_tick() -> None:
     assert "/daten/eingang" in kommentar and "IMAP" in kommentar
 
 
-def test_beide_zentrale_dienste_nutzen_das_image_von_meilenstein_4() -> None:
-    """Final-Review I2: Task 7 baut `bewerbung-bot/zentrale:m4`. Stuende in
-    Compose noch `:m3`, startete `up -d` das alte Image (pull_policy: never)
-    oder der Bau ueberschriebe den Tag des Rueckfall-Images."""
+def test_alle_zentrale_dienste_nutzen_das_image_von_meilenstein_5() -> None:
+    """Final-Review I2: der Bau erzeugt `bewerbung-bot/zentrale:m5`. Stuende in
+    Compose noch `:m4`, startete `up -d` das alte Image (pull_policy: never)
+    oder der Bau ueberschriebe den Tag des Rueckfall-Images. UI, Tick und
+    Versanddienst teilen sich dasselbe Image."""
     dienste = _compose()["services"]
 
+    assert ZENTRALE == ("zentrale-ui", "zentrale-tick", "versand")
     for name in ZENTRALE:
-        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m4", name
+        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m5", name
     text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "zentrale:m3" not in text
+    assert "zentrale:m3" not in text and "zentrale:m4" not in text
 
 
 def test_sicherung_archiviert_auch_die_anhaenge_aus_dem_eingang() -> None:
@@ -590,3 +607,93 @@ def test_sicherung_archiviert_auch_die_anhaenge_aus_dem_eingang() -> None:
     # Archiviert, dann auch vorhanden: sonst nichts ablegen.
     assert any("grep -qx 'eingang/'" in z for z in zeilen)
     assert "/daten/eingang" in skript[: skript.index("set -euo pipefail")]
+
+
+# --- H4 Task 3: Versanddienst ------------------------------------------------------------
+
+
+def test_versandpasswort_und_konto_stehen_nur_im_versanddienst() -> None:
+    """Das Gmail-Versandpasswort (und das Versandkonto) gibt es in genau einem
+    Container: `versand`. Nicht in der UI, nicht im Tick, nicht im Scraper, und
+    im Compose-Text nur in dessen Umgebung."""
+    compose = _compose()
+    dienste = compose["services"]
+    for name in ("VERSAND_SMTP_PASSWORT", "VERSAND_SMTP_USER"):
+        for dienst, definition in dienste.items():
+            erwartet = dienst == "versand"
+            assert (name in json.dumps(definition)) is erwartet, (name, dienst)
+        assert dienste["versand"]["environment"][name] == "${" + name + ":-}"
+        # Auch kein Kommentar, keine Anker, kein zweiter Ort in der Datei.
+        zeilen = [z for z in _regeln(BOT / "docker-compose.yml") if name in z]
+        assert zeilen == [f"{name}: ${{{name}:-}}"], zeilen
+        text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+        assert text.count(name) == 2, name  # Schluessel und Verweis in derselben Zeile
+    # Das Benachrichtigungs-Passwort bleibt allein im Tick (M3) und kommt nicht in den Versand.
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in json.dumps(dienste["versand"])
+    assert "BENACHRICHTIGUNG_SMTP_PASSWORT" in json.dumps(dienste["zentrale-tick"])
+    # Probeadresse und Dienstschluessel: die Probeadresse nur im Dienst, der Schluessel
+    # in Tick und Dienst (er schuetzt den Weg dazwischen) und sonst nirgends.
+    for dienst, definition in dienste.items():
+        assert ("VERSAND_PROBE_AN" in json.dumps(definition)) is (dienst == "versand"), dienst
+        assert ("VERSAND_DIENST_KEY" in json.dumps(definition)) is (
+            dienst in {"versand", "zentrale-tick"}
+        ), dienst
+
+
+def test_versanddienst_ist_abgeschottet_und_gesund() -> None:
+    compose = _compose()
+    versand = compose["services"]["versand"]
+
+    assert versand["command"] == ["bewerbung", "versand-dienst"]
+    assert versand["environment"]["VERSAND_DATEN"] == "/daten"
+    # Mit dem Compose-Muster der anderen Dienste: Wurzel nur lesend, kein Zugriff aufs
+    # Host-Netz, keine Rechte; beschreibbar sind nur /daten (eigenes Volume) und /tmp.
+    assert versand["read_only"] is True
+    assert versand["cap_drop"] == ["ALL"]
+    assert versand["security_opt"] == ["no-new-privileges:true"]
+    assert versand["volumes"] == ["versand-daten:/daten"]
+    # Kein Host-Port und nur das Versand-Netz: dort haengt ausser dem Tick niemand.
+    assert "ports" not in versand and "expose" not in versand
+    assert versand["networks"] == ["bewerbung-versand"]
+    haengen = [
+        name
+        for name, dienst in compose["services"].items()
+        if "bewerbung-versand" in dienst.get("networks", [])
+    ]
+    assert sorted(haengen) == ["versand", "zentrale-tick"]
+    # Die Wurzel des Dienstes ist nicht das Datenvolume der Zentrale.
+    assert "zentrale-daten:/daten" not in versand["volumes"]
+    # Kein Profil, keine Vorlagen, keine Datenbank der Zentrale im Dienst.
+    for fremd in ("/profil", "/vorlagen", "BEWERBUNG_DATABASE", "BEWERBUNG_PROFILE"):
+        assert fremd not in json.dumps(versand), fremd
+    # Healthcheck ueber GET /healthz ohne Schluessel, wie bei der UI.
+    pruefung = versand["healthcheck"]
+    assert pruefung["test"][:3] == ["CMD", "python", "-c"]
+    assert "http://127.0.0.1:8790/healthz" in pruefung["test"][3]
+    assert pruefung["retries"] >= 1
+    for schluessel in ("interval", "timeout", "start_period"):
+        assert re.fullmatch(r"\d+s", pruefung[schluessel]), schluessel
+    # Der Tick findet den Dienst unter dem Namen des Compose-Dienstes und demselben Port.
+    assert compose["services"]["zentrale-tick"]["environment"]["VERSAND_DIENST_URL"] == (
+        "http://versand:8790"
+    )
+
+
+def test_versand_eintraege_im_beispiel_sind_leer_und_erklaert() -> None:
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_VERSAND=")] == ["BEWERBUNG_VERSAND=aus"]
+    for name in ("VERSAND_SMTP_USER", "VERSAND_SMTP_PASSWORT", "VERSAND_PROBE_AN", "VERSAND_DIENST_KEY"):
+        # Leer: die echten Werte stehen nur in bot.env auf der VM.
+        assert [z for z in zeilen if z.startswith(name + "=")] == [name + "="], name
+        # Jeder Eintrag steht in einem Block, der mit einem Kommentar beginnt (Konto
+        # und Passwort teilen sich einen).
+        anfang = zeilen.index(name + "=")
+        while zeilen[anfang - 1].strip():
+            anfang -= 1
+        assert zeilen[anfang].startswith("#"), name
+    kommentar = "\n".join(zeilen)
+    assert "EIGENES App-Passwort" in kommentar and "Benachrichtigungs-Passwort" in kommentar
+    assert "versand-probe" in kommentar
+    # Das Versandpasswort steht im Beispiel hoechstens als Name, nie als Wert.
+    assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", kommentar) is None
