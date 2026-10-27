@@ -1004,11 +1004,32 @@ def _umgebungswert(name: str) -> str:
     return wert
 
 
+def _absender_pruefen(profil_pfad: Path) -> None:
+    """WARNUNG, wenn das Versandkonto (VERSAND_SMTP_USER) nicht kontakt.email des
+    Profils ist: die Bewerbung kaeme von einer anderen Adresse als der im
+    Anschreiben. Nur, wenn beides hier lesbar ist (im Tick-Container steht
+    VERSAND_SMTP_USER nicht: dann still). Die Zeile nennt keine Adresse."""
+    absender = (os.environ.get("VERSAND_SMTP_USER") or "").strip()
+    if not absender:
+        return
+    try:
+        eigene = profil.load(profil_pfad)["kontakt"]["email"]
+    except (OSError, KeyError, TypeError, AttributeError, profil.ProfileError):
+        return
+    if isinstance(eigene, str) and eigene.strip().lower() != absender.lower():
+        print(
+            "WARNUNG  VERSAND_SMTP_USER ist nicht kontakt.email aus dem Profil: "
+            "Die Bewerbungen kämen von einer anderen Adresse als der im Anschreiben."
+        )
+
+
 def cmd_versand_probe(args) -> int:
     """Probe-Mail fuer die aktuelle Fassung: baut den Auftrag mit Anhaengen aus
     derselben Umgebung wie zentrale-tick und laesst den Versanddienst ihn an die
     Probeadresse senden (VERSAND_PROBE_AN im Dienst, nie die Firmenadresse).
-    Aendert keinen Zustand und schreibt kein Ereignis. Exit 0 nur bei `gesendet`."""
+    Aendert keinen Zustand und schreibt kein Ereignis. Exit 0 nur bei `gesendet`.
+    Ist VERSAND_SMTP_USER hier sichtbar und nicht kontakt.email des Profils,
+    steht vorher eine WARNUNG (`_absender_pruefen`)."""
     from . import anschreiben
     from .zentrale import versand
     from .zentrale.datenbank import ZentraleRepository
@@ -1030,6 +1051,7 @@ def cmd_versand_probe(args) -> int:
     finally:
         # Wie bei zentrale-tick: LibreOffice (Lebenslauf) erbt den Schluessel nicht.
         os.environ.pop("VERSAND_DIENST_KEY", None)
+    _absender_pruefen(quellen.profil_pfad)
     datenbank = Path(args.database)
     if not datenbank.is_file():
         print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)

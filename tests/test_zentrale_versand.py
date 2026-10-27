@@ -1431,6 +1431,40 @@ def test_versand_probe_dienst_nicht_erreichbar(tmp_path, monkeypatch, capsys):
     assert SCHLUESSEL not in ausgabe.out + ausgabe.err
 
 
+@pytest.mark.parametrize(
+    ("absender", "warnung"),
+    [
+        ("versand@example.org", True),  # ein anderes Konto als kontakt.email
+        ("Erika@Example.org", False),  # dieselbe Adresse, andere Schreibweise
+        (" erika@example.org ", False),
+        (None, False),  # im Tick-Container nicht sichtbar: still
+        ("", False),
+    ],
+    ids=["anders", "gleich_gross", "gleich_leerraum", "fehlt", "leer"],
+)
+def test_versand_probe_warnt_wenn_der_absender_nicht_kontakt_email_ist(
+    tmp_path, monkeypatch, capsys, dienst_attrappe, absender, warnung
+):
+    """Die Bewerbung kaeme sonst von einer anderen Adresse als der im Anschreiben.
+    Die Zeile nennt keine Adresse; die Probe geht trotzdem."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url, VERSAND_SMTP_USER=absender)
+
+    assert _probe(tmp_path, a.application_id) == 0
+
+    ausgabe = capsys.readouterr()
+    zeilen = [z for z in (ausgabe.out + ausgabe.err).splitlines() if z.startswith("WARNUNG")]
+    if warnung:
+        (zeile,) = zeilen
+        assert "VERSAND_SMTP_USER" in zeile and "kontakt.email" in zeile
+        assert "@" not in zeile
+    else:
+        assert zeilen == []
+    assert "erika@example.org" not in ausgabe.out + ausgabe.err
+    assert "versand@example.org" not in ausgabe.out + ausgabe.err
+    assert len(dienst_attrappe.anfragen) == 1
+
+
 def test_versand_probe_unbekannte_bewerbung_und_fehlende_datenbank(
     tmp_path, monkeypatch, capsys, dienst_attrappe
 ):
