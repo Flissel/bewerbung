@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from bot_hilfen import (
+    ANZEIGE,
     BRIEF,
     KORPUS,
     TEXT_GUT,
@@ -33,7 +34,8 @@ from bewerbung.zentrale import werkstatt as werkstatt_modul
 from bewerbung.zentrale.betrieb import baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.eingang import EingangAufruf
-from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.bewerbungsfakten import pruef_fakten
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen, pflichtpruefung
 from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.pruefnotiz import ANTWORT
@@ -740,6 +742,71 @@ def test_echte_werkstatt_liest_die_standardwerte_aus_dem_profilverzeichnis(
     ergebnis = _tick_mit_echter_werkstatt(monkeypatch, umgebung, repository)
 
     assert ergebnis.code == code
+
+
+def test_annahme_und_werkstatt_urteilen_gleich_ueber_die_fakten(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Bruch: Annahme (`pruef_fakten`, auch fuer Agent und CLI) und Werkstatt
+    vereinigen Profil und Fakten der Bewerbung verschieden — dann nimmt die eine
+    einen Entwurf an, den die andere blockiert (oder umgekehrt). Dasselbe Anschreiben
+    liegt bei zwei Bewerbungen; nur bei der einen hat Felix "12 Agenten" beantwortet
+    (das Testprofil belegt es nicht)."""
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    mit_antwort = _eingereicht(repository)
+    ohne_antwort = neue_bewerbung(
+        repository, url="https://jobs.example.test/stelle/2", firma="Andere GmbH"
+    )
+    assert entwurf_einreichen(
+        repository,
+        ohne_antwort,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    repository.append_event(
+        mit_antwort,
+        repository.get_application(mit_antwort).run_id,
+        ANTWORT,
+        "test",
+        {
+            "fassung": 1,
+            "frage_id": "f1",
+            "frage": "Wie viele?",
+            "antwort": "12 Agenten im Einsatz",
+            "von": "felix",
+        },
+    )
+
+    for _ in range(2):  # ein Tick verarbeitet ein Kommando
+        _tick_mit_echter_werkstatt(monkeypatch, umgebung, repository)
+
+    for application_id, bereit in ((mit_antwort, True), (ohne_antwort, False)):
+        pf = pruef_fakten(repository, umgebung.profil.parent, application_id)
+        annahme = pflichtpruefung(
+            TEXT_GUT,
+            BRIEF,
+            ANZEIGE,
+            korpus=pf.korpus,
+            zahl_kontexte=pf.zahl_kontexte,
+            verboten=pf.verboten,
+        ).zeilen
+        status = repository.get_application(application_id).status
+        assert (annahme == ()) is bereit
+        assert (status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE) is bereit
+        if not bereit:
+            assert status is ApplicationStatus.BLOCKIERT
+            (pfad,) = repository.connection.execute(
+                "SELECT path FROM artifacts WHERE application_id = ? "
+                "AND kind = 'processing-result'",
+                (application_id,),
+            ).fetchone()
+            befund = json.loads(Path(pfad).read_text(encoding="utf-8"))["review"]["issues"]
+            # Dieselben Befundzeilen, nicht nur dasselbe Ergebnis.
+            assert befund == list(annahme) != []
 
 
 # --- M3 (finale Fix-Runde): Herzschlag fuer den Healthcheck von zentrale-tick --------

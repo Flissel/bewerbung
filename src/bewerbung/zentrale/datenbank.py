@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import re
@@ -2926,6 +2927,24 @@ class ZentraleRepository:
             created_at=created_at,
         )
         return command
+
+
+@contextmanager
+def schreibtransaktion(repository: ZentraleRepository) -> Iterator[sqlite3.Connection]:
+    """`BEGIN IMMEDIATE` bis zum Ende des Blocks, dann Commit; jede Ausnahme rollt
+    alles zurueck. Pruefen und Schreiben im Block laufen so unter einer
+    Schreibsperre. Die Verbindung muss frei sein: Eine offene Transaktion des
+    Aufrufers wuerde sonst mitbestaetigt oder mitverworfen (RuntimeError)."""
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Schreibtransaktion braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        yield verbindung
+        verbindung.commit()
+    except BaseException:
+        verbindung.rollback()
+        raise
 
 
 def _current_asyncio_task() -> asyncio.Task[object]:

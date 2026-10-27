@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -30,7 +31,6 @@ import yaml
 from bewerbung import fakten, profil
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.pruefnotiz import antworten
-from bewerbung.zentrale.pult_daten import FEEDBACK_ERFASST
 
 STANDARDWERTE = "standardwerte.yaml"
 _ISO_DATUM = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -52,6 +52,10 @@ def fakten_texte(repository: ZentraleRepository, application_id: str) -> tuple[s
     Antworten (`pruefnotiz.antworten`, je Fassung und Frage eine) und jedes nicht
     leere `text` aus ihren `feedback.erfasst`-Ereignissen. Nicht die Fragen:
     Eine Frage belegt nichts. Unlesbare Ereignisse zaehlen nicht."""
+    # Erst hier importiert: pult_daten fuehrt ueber zustellung zur Werkstatt, und die
+    # Werkstatt braucht `vereinige` aus diesem Modul (sonst ein Importkreis).
+    from bewerbung.zentrale.pult_daten import FEEDBACK_ERFASST
+
     texte = [eintrag["antwort"] for eintrag in antworten(repository, application_id)]
     zeilen = repository.connection.execute(
         """
@@ -150,18 +154,39 @@ def zusatzwerte(
     return (*fakten_texte(repository, application_id), *standardwerte_texte(profil_dir))
 
 
+def vereinige(
+    korpus: set[str], zahl_kontexte: set[tuple[str, str]], zusatz: Iterable[str]
+) -> tuple[set[str], set[tuple[str, str]]]:
+    """Die eine Vereinigung von Profil und Fakten einer Bewerbung: der Korpus des
+    Profils mit `profil.korpus_aus_werten(zusatz)`, die Zahl-Kontexte des Profils
+    mit `fakten.zahl_kontexte_aus_werten(zusatz)`. Liefert neue Mengen; die
+    Eingaben bleiben unberuehrt.
+
+    Annahme (`pruef_fakten`, auch fuer die Werkzeuge des Agenten und die CLI) und
+    Werkstatt (Wiederholung vor dem Rendern) rufen genau diese Funktion, damit ihr
+    Urteil ueber einen Fakt nicht auseinanderlaeuft."""
+    werte = tuple(zusatz)
+    return (
+        korpus | profil.korpus_aus_werten(werte),
+        zahl_kontexte | fakten.zahl_kontexte_aus_werten(werte),
+    )
+
+
 def pruef_fakten(
     repository: ZentraleRepository, profil_dir: Path, application_id: str
 ) -> PruefFakten:
     """Korpus, Zahl-Kontexte und verbotene Formulierungen fuer die Pflichtpruefung
-    einer Bewerbung: das Profil, vereinigt mit den `zusatzwerte` (Korpus wie
-    `profil.korpus_aus_werten`, Zahl-Kontexte wie `fakten.zahl_kontexte`). Die
+    einer Bewerbung: das Profil, vereinigt mit den `zusatzwerte` (`vereinige`). Die
     verbotenen Formulierungen kommen unveraendert aus dem Profil.
 
     Wirft profil.ProfileError (dazu gehoert portfolio.PortfolioError) oder OSError."""
-    zusatz = zusatzwerte(repository, profil_dir, application_id)
+    korpus, zahl_kontexte = vereinige(
+        fakten.korpus(profil_dir),
+        fakten.zahl_kontexte(profil_dir),
+        zusatzwerte(repository, profil_dir, application_id),
+    )
     return PruefFakten(
-        korpus=fakten.korpus(profil_dir) | profil.korpus_aus_werten(zusatz),
-        zahl_kontexte=fakten.zahl_kontexte(profil_dir) | fakten.zahl_kontexte_aus_werten(zusatz),
+        korpus=korpus,
+        zahl_kontexte=zahl_kontexte,
         verboten=fakten.verbotene_formulierungen(profil_dir),
     )

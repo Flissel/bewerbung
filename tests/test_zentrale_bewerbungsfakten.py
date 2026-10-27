@@ -21,6 +21,7 @@ from bewerbung.zentrale.bewerbungsfakten import (
     fakten_texte,
     pruef_fakten,
     standardwerte_texte,
+    vereinige,
     zusatzwerte,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -316,3 +317,24 @@ def test_pruef_fakten_ohne_zusatz_gleicht_dem_profil(tmp_path: Path) -> None:
     assert ergebnis.korpus == fakten.korpus(profil_dir)
     assert ergebnis.zahl_kontexte == fakten.zahl_kontexte(profil_dir)
     assert zusatzwerte(repository, profil_dir, b) == ()
+
+
+def test_vereinige_ist_die_eine_vereinigung_und_laesst_die_eingaben_unberuehrt() -> None:
+    korpus = {"python"}
+    kontexte = {("12", "agent")}
+
+    neuer_korpus, neue_kontexte = vereinige(
+        korpus, kontexte, ("Frühester Eintritt 01.12.2026", "72.000 Euro")
+    )
+
+    assert {"python", "2026", "72.000", "frühester"} <= neuer_korpus
+    assert neue_kontexte == {("12", "agent"), ("72.000", "euro")}
+    assert (korpus, kontexte) == ({"python"}, {("12", "agent")})
+
+    gleich_korpus, gleiche_kontexte = vereinige(korpus, kontexte, ())
+    assert (gleich_korpus, gleiche_kontexte) == (korpus, kontexte)
+    assert gleich_korpus is not korpus and gleiche_kontexte is not kontexte
+
+    # Eine einmalig lesbare Folge (Generator) fuettert beide Teile.
+    aus_generator = vereinige(set(), set(), (wert for wert in ["12 Agenten"]))
+    assert "12" in aus_generator[0] and aus_generator[1] == {("12", "agent")}

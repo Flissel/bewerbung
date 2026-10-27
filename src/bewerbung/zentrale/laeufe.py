@@ -30,13 +30,11 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal, cast
 
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import EINGEREICHT
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -118,21 +116,6 @@ _NICHTS = Aufgabe("nichts")
 
 
 # --- Bausteine ----------------------------------------------------------------------
-
-
-@contextmanager
-def _transaktion(repository: ZentraleRepository) -> Iterator[sqlite3.Connection]:
-    """`BEGIN IMMEDIATE` bis zum Ende des Blocks; jede Ausnahme rollt zurueck."""
-    verbindung = repository.connection
-    if verbindung.in_transaction:
-        raise RuntimeError("Laeufe brauchen eine freie Verbindung")
-    try:
-        verbindung.execute("BEGIN IMMEDIATE")
-        yield verbindung
-        verbindung.commit()
-    except BaseException:
-        verbindung.rollback()
-        raise
 
 
 def _zeitpunkt(jetzt: datetime | None) -> datetime:
@@ -332,7 +315,7 @@ def lauf_anfordern(repository: ZentraleRepository, *, von: str, ziel: int = 5) -
     if type(ziel) is not int or not 1 <= ziel <= 5:
         raise ValueError("ziel muss eine ganze Zahl von 1 bis 5 sein")
     jetzt = _zeitpunkt(None)
-    with _transaktion(repository) as verbindung:
+    with schreibtransaktion(repository) as verbindung:
         if _offener_lauf(verbindung) is not None:
             raise LaufFehler("lauf_laeuft")
         lauf_id = f"hl-{jetzt:%Y%m%d}-{secrets.token_hex(3)}"
@@ -364,7 +347,7 @@ def lauf_abbrechen(repository: ZentraleRepository, lauf_id: str, *, von: str) ->
     offener Schritt bleibt offen: Der Treiber meldet sein Ende selbst."""
     _text(von, "von")
     stempel = _zeitpunkt(None).isoformat()
-    with _transaktion(repository) as verbindung:
+    with schreibtransaktion(repository) as verbindung:
         lauf = _lauf_lesen(verbindung, lauf_id)
         if lauf is None:
             raise LaufFehler("lauf_unbekannt")
@@ -395,7 +378,7 @@ def bewerbung_aufgeben(
     _text(grund, "grund")
     _text(von, "von")
     stempel = _zeitpunkt(None).isoformat()
-    with _transaktion(repository):
+    with schreibtransaktion(repository):
         _aufgeben(repository, application_id, grund=grund, von=von, stempel=stempel)
 
 
@@ -413,7 +396,7 @@ def bewertung_vermerken(
 ) -> None:
     """Haelt die Bewertung einer Stelle im offenen Lauf fest (je Stelle einmal)."""
     stempel = _zeitpunkt(None).isoformat()
-    with _transaktion(repository) as verbindung:
+    with schreibtransaktion(repository) as verbindung:
         lauf = _lauf_lesen(verbindung, lauf_id)
         if lauf is None:
             raise LaufFehler("lauf_unbekannt")
@@ -464,7 +447,7 @@ def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = No
     (7) bleibt nichts offen, ist der Lauf fertig."""
     zeitpunkt = _zeitpunkt(jetzt)
     stempel = zeitpunkt.isoformat()
-    with _transaktion(repository) as verbindung:
+    with schreibtransaktion(repository) as verbindung:
         lauf = _offener_lauf(verbindung)
         if lauf is None:
             return _NICHTS
@@ -548,7 +531,7 @@ def schritt_beenden(
     die Bewerbung ist archiviert), sonst `fehler`. Der Exit-Code allein
     entscheidet nichts. Ein schon beendeter Schritt bleibt, wie er ist."""
     stempel = _zeitpunkt(None).isoformat()
-    with _transaktion(repository) as verbindung:
+    with schreibtransaktion(repository) as verbindung:
         schritt = verbindung.execute(
             "SELECT * FROM lauf_schritte WHERE schritt_id = ?", (schritt_id,)
         ).fetchone()
@@ -609,7 +592,7 @@ def puls_setzen(
     if zustand not in _PULS_ZUSTAENDE:
         raise ValueError(f"zustand muss einer von {', '.join(_PULS_ZUSTAENDE)} sein")
     stempel = _zeitpunkt(jetzt).isoformat()
-    with _transaktion(repository) as verbindung:
+    with schreibtransaktion(repository) as verbindung:
         verbindung.execute(
             """
             INSERT INTO agent_puls (agent, zustand, grund, lauf_id, gesehen_am)

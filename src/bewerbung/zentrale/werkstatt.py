@@ -49,7 +49,7 @@ import shutil
 import sqlite3
 import tempfile
 
-from bewerbung import fakten, profil
+from bewerbung import profil
 from bewerbung.anschreiben import (
     Absender,
     AnschreibenFehler,
@@ -74,6 +74,7 @@ from bewerbung.processing.publish import (
 )
 from bewerbung.processing.validation import validate_outcome
 from bewerbung.render import RenderError
+from bewerbung.zentrale.bewerbungsfakten import vereinige
 from bewerbung.zentrale.datenbank import (
     ArtifactPublicationConflictError,
     ArtifactPublicationPreconditionError,
@@ -382,9 +383,8 @@ class WerkstattVerarbeitung:
             zusatz = self._zusatzfakten(request.application_id)
         except (profil.ProfileError, OSError) as fehler:
             return None, [f"profil_nicht_lesbar: {type(fehler).__name__}: {fehler}"]
-        if zusatz:
-            korpus = korpus | profil.korpus_aus_werten(zusatz)
-            zahl_kontexte = zahl_kontexte | fakten.zahl_kontexte_aus_werten(zusatz)
+        # Dieselbe Vereinigung wie bei der Annahme (`bewerbungsfakten.pruef_fakten`).
+        korpus, zahl_kontexte = vereinige(korpus, zahl_kontexte, zusatz)
         pflicht = pflichtpruefung(
             entwurf.anschreiben,
             entwurf.brief,

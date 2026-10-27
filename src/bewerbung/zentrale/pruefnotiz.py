@@ -11,7 +11,7 @@ und Frage). Eine Antwort ist ein Fakt nur dieser einen Bewerbung
 (`bewerbungsfakten`); sie erzeugt keine neue Fassung und aendert keinen Zustand.
 
 Pruefen und Schreiben der Antworten laufen in einer Transaktion
-(`BEGIN IMMEDIATE`, wie `laeufe`): Entweder gelten alle Antworten eines Aufrufs
+(`datenbank.schreibtransaktion`, `BEGIN IMMEDIATE`): Entweder gelten alle Antworten eines Aufrufs
 oder keine, und der Zustand der Bewerbung kann sich dazwischen nicht aendern.
 """
 
@@ -19,13 +19,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from bewerbung.anschreiben import AnschreibenFehler, pruefe_zeichen
-from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
+from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import _ereignisse, entwurf_fuer_version
 from bewerbung.zentrale.freigaben import AKTEUR_PRAEFIX
 from bewerbung.zentrale.modelle import ApplicationStatus
@@ -154,24 +152,6 @@ def pruefnotiz_aus_eingabe(roh: object) -> Pruefnotiz:
     return Pruefnotiz(zusammenfassung, fragen=fragen, **listen)
 
 
-# --- Transaktion -----------------------------------------------------------------------
-
-
-@contextmanager
-def _transaktion(repository: ZentraleRepository) -> Iterator[None]:
-    """`BEGIN IMMEDIATE` bis zum Ende des Blocks; jede Ausnahme rollt zurueck."""
-    verbindung = repository.connection
-    if verbindung.in_transaction:
-        raise RuntimeError("Prüfnotiz und Antworten brauchen eine freie Verbindung")
-    try:
-        verbindung.execute("BEGIN IMMEDIATE")
-        yield
-        verbindung.commit()
-    except BaseException:
-        verbindung.rollback()
-        raise
-
-
 def _von_pruefen(von: object) -> str:
     if not isinstance(von, str) or _VON.fullmatch(von) is None:
         raise ValueError("von darf nur Buchstaben, Ziffern und _ . @ - enthalten (1 bis 60 Zeichen)")
@@ -197,7 +177,7 @@ def pruefnotiz_setzen(
     if not isinstance(entwurf_sha256, str) or not entwurf_sha256.strip():
         raise ValueError("entwurf_sha256 fehlt")
     akteur = _von_pruefen(von)
-    with _transaktion(repository):
+    with schreibtransaktion(repository):
         bewerbung = repository.get_application(application_id)
         if bewerbung is None:
             raise KeyError(application_id)
@@ -340,7 +320,7 @@ def antworten_erfassen(
     unbekannte Bewerbung ist ein KeyError. Die Antwort aendert keinen Zustand."""
     akteur = f"{AKTEUR_PRAEFIX}{_von_pruefen(von)}"
     paare = list(antworten)
-    with _transaktion(repository):
+    with schreibtransaktion(repository):
         bewerbung = repository.get_application(application_id)
         if bewerbung is None:
             raise KeyError(application_id)
