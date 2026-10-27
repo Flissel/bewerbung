@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -168,6 +168,76 @@ CREATE TABLE durchsicht_eingang (
 )
 """
 
+# Hermes-Laeufe (H2, Task 1): ein Lauf, seine Bewertungen, die Schritte des
+# Treibers und der Puls des Agenten. Vier Anweisungen statt eines Skripts:
+# `executescript` wuerde die offene Transaktion der Migration beenden.
+_MIGRATION_7_LAEUFE: tuple[tuple[str, str], ...] = (
+    (
+        "laeufe",
+        """
+CREATE TABLE laeufe (
+  lauf_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL CHECK (status IN ('angefordert','laeuft','fertig','abgebrochen')),
+  ziel INTEGER NOT NULL CHECK (ziel BETWEEN 1 AND 5),
+  angefordert_am TEXT NOT NULL,
+  angefordert_von TEXT NOT NULL,
+  gestartet_am TEXT,
+  auswahl_fertig_am TEXT,
+  auswahl_begruendung TEXT,
+  beendet_am TEXT,
+  ende_grund TEXT
+)
+""",
+    ),
+    (
+        "lauf_bewertungen",
+        """
+CREATE TABLE lauf_bewertungen (
+  lauf_id TEXT NOT NULL REFERENCES laeufe(lauf_id),
+  job_id TEXT NOT NULL,
+  firma TEXT NOT NULL,
+  rolle TEXT NOT NULL,
+  score REAL NOT NULL,
+  ergebnis TEXT NOT NULL CHECK (ergebnis IN ('angelegt','unter_schwelle','sperrfrist','bewerbung_existiert','lauf_voll')),
+  absagegrund TEXT,
+  application_id TEXT REFERENCES applications(application_id),
+  bewertet_am TEXT NOT NULL,
+  PRIMARY KEY (lauf_id, job_id)
+)
+""",
+    ),
+    (
+        "lauf_schritte",
+        """
+CREATE TABLE lauf_schritte (
+  schritt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lauf_id TEXT NOT NULL REFERENCES laeufe(lauf_id),
+  art TEXT NOT NULL CHECK (art IN ('auswahl','schreiben')),
+  application_id TEXT REFERENCES applications(application_id),
+  begonnen_am TEXT NOT NULL,
+  beendet_am TEXT,
+  ausgang TEXT CHECK (ausgang IN ('ok','fehler','kontingent','zeitlimit')),
+  exit_code INTEGER,
+  dauer_s REAL,
+  modellaufrufe INTEGER,
+  pruefrunden INTEGER NOT NULL DEFAULT 0
+)
+""",
+    ),
+    (
+        "agent_puls",
+        """
+CREATE TABLE agent_puls (
+  agent TEXT PRIMARY KEY,
+  zustand TEXT NOT NULL CHECK (zustand IN ('bereit','arbeitet','pausiert')),
+  grund TEXT,
+  lauf_id TEXT,
+  gesehen_am TEXT NOT NULL
+)
+""",
+    ),
+)
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +298,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v4(connection)
     _initialize_v5(connection)
     _initialize_v6(connection)
+    _initialize_v7(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -308,6 +379,25 @@ def _initialize_v6(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (6,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _initialize_v7(connection: sqlite3.Connection) -> None:
+    """Laeufe, Bewertungen, Schritte und Agent-Puls (Hermes, H2), atomar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for name, anweisung in _MIGRATION_7_LAEUFE:
+            if not _table_exists(connection, name):
+                connection.execute(anweisung)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (7,),
         )
         connection.commit()
     except BaseException:

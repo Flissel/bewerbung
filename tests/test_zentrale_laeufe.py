@@ -1,0 +1,818 @@
+"""Hermes-Laeufe der Zentrale (H2, Task 1): Lauf anfordern und abbrechen, die
+naechste Aufgabe fuer den Treiber, Schritte beenden, Puls."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from bot_hilfen import entwurf_ablegen, neue_bewerbung
+from bewerbung.zentrale import laeufe
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.laeufe import (
+    AUFGEGEBEN,
+    MAX_FEHLVERSUCHE,
+    SCHRITT_VERFALL,
+    Aufgabe,
+    LaufFehler,
+    Puls,
+    aufgabe_holen,
+    bewerbung_aufgeben,
+    bewertung_vermerken,
+    lauf_abbrechen,
+    lauf_anfordern,
+    letzter_lauf,
+    offener_lauf,
+    offener_schritt,
+    puls_lesen,
+    puls_setzen,
+    schritt_beenden,
+    schritt_lesen,
+)
+from bewerbung.zentrale.modelle import ApplicationStatus
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Iterator[ZentraleRepository]:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    yield repository
+    repository.connection.close()
+
+
+def _beenden(
+    repo: ZentraleRepository,
+    schritt_id: int | None,
+    *,
+    exit_code: int = 0,
+    kontingent: bool = False,
+    zeitlimit: bool = False,
+) -> str:
+    assert schritt_id is not None
+    return schritt_beenden(
+        repo,
+        schritt_id,
+        exit_code=exit_code,
+        dauer_s=12.5,
+        modellaufrufe=3,
+        kontingent=kontingent,
+        zeitlimit=zeitlimit,
+    )
+
+
+def _fehlschlag(repo: ZentraleRepository, aufgabe: Aufgabe) -> str:
+    return _beenden(repo, aufgabe.schritt_id, exit_code=1)
+
+
+def _bewerbung_im_lauf(repo: ZentraleRepository, lauf_id: str, nr: int, score: float) -> str:
+    """Eine angelegte Bewerbung samt Bewertung, wie Task 3 sie anlegt."""
+    firma = f"Firma{nr} GmbH"
+    application_id = neue_bewerbung(
+        repo, url=f"https://jobs.example.test/stelle/{nr}", firma=firma, score=score
+    )
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    bewertung_vermerken(
+        repo,
+        lauf_id,
+        job_id=bewerbung.job_id,
+        firma=firma,
+        rolle=bewerbung.role,
+        score=score,
+        ergebnis="angelegt",
+        absagegrund=None,
+        application_id=application_id,
+    )
+    return application_id
+
+
+def _auswahl_abschliessen(repo: ZentraleRepository, lauf_id: str) -> None:
+    """Task 3 setzt `auswahl_fertig_am` mit dem Werkzeug `auswahl_abschliessen`."""
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE laeufe SET auswahl_fertig_am = ?, auswahl_begruendung = 'Auswahl getroffen' "
+            "WHERE lauf_id = ?",
+            (datetime.now(timezone.utc).isoformat(), lauf_id),
+        )
+
+
+def _bis_zur_fertigen_auswahl(
+    repo: ZentraleRepository, scores: list[float], *, ziel: int = 5
+) -> tuple[str, list[str]]:
+    lauf = lauf_anfordern(repo, von="felix", ziel=ziel)
+    auswahl = aufgabe_holen(repo)
+    assert auswahl.art == "auswahl"
+    bewerbungen = [
+        _bewerbung_im_lauf(repo, lauf.lauf_id, nr, score)
+        for nr, score in enumerate(scores, start=1)
+    ]
+    _auswahl_abschliessen(repo, lauf.lauf_id)
+    assert _beenden(repo, auswahl.schritt_id) == "ok"
+    return lauf.lauf_id, bewerbungen
+
+
+def _status(repo: ZentraleRepository, application_id: str) -> ApplicationStatus:
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    return bewerbung.status
+
+
+def _ereignisse(repo: ZentraleRepository, application_id: str, typ: str):
+    return [e for e in repo.list_events(application_id) if e.event_type == typ]
+
+
+# --- Lauf anfordern und lesen ------------------------------------------------------
+
+
+def test_lauf_anfordern_legt_einen_lauf_an(repo: ZentraleRepository) -> None:
+    assert offener_lauf(repo) is None
+    assert letzter_lauf(repo) is None
+
+    lauf = lauf_anfordern(repo, von="felix")
+
+    assert re.fullmatch(r"hl-\d{8}-[0-9a-f]{6}", lauf.lauf_id)
+    assert lauf.lauf_id.startswith(f"hl-{datetime.now(timezone.utc):%Y%m%d}-")
+    assert (lauf.status, lauf.ziel, lauf.angefordert_von) == ("angefordert", 5, "felix")
+    assert datetime.fromisoformat(lauf.angefordert_am).tzinfo is not None
+    assert (lauf.gestartet_am, lauf.auswahl_fertig_am, lauf.auswahl_begruendung) == (None,) * 3
+    assert (lauf.beendet_am, lauf.ende_grund) == (None, None)
+    assert offener_lauf(repo) == lauf
+    assert letzter_lauf(repo) == lauf
+    assert not repo.connection.in_transaction
+
+
+@pytest.mark.parametrize("ziel", [0, 6, -1, True, "5", 2.5])
+def test_lauf_anfordern_nimmt_nur_ziel_1_bis_5(repo: ZentraleRepository, ziel: object) -> None:
+    with pytest.raises(ValueError):
+        lauf_anfordern(repo, von="felix", ziel=ziel)  # type: ignore[arg-type]
+
+    assert letzter_lauf(repo) is None
+    assert not repo.connection.in_transaction
+
+
+def test_zweiter_offener_lauf_wird_abgelehnt(repo: ZentraleRepository) -> None:
+    erster = lauf_anfordern(repo, von="felix", ziel=2)
+
+    with pytest.raises(LaufFehler) as fehler:
+        lauf_anfordern(repo, von="felix")
+    assert fehler.value.code == "lauf_laeuft"
+
+    # Auch ein Lauf, der schon laeuft, ist offen.
+    assert aufgabe_holen(repo).art == "auswahl"
+    assert offener_lauf(repo).status == "laeuft"  # type: ignore[union-attr]
+    with pytest.raises(LaufFehler) as fehler:
+        lauf_anfordern(repo, von="felix")
+    assert fehler.value.code == "lauf_laeuft"
+    assert offener_lauf(repo).lauf_id == erster.lauf_id  # type: ignore[union-attr]
+    assert not repo.connection.in_transaction
+
+
+def test_nach_dem_ende_ist_ein_neuer_lauf_moeglich(repo: ZentraleRepository) -> None:
+    erster = lauf_anfordern(repo, von="felix")
+    lauf_abbrechen(repo, erster.lauf_id, von="felix")
+    assert offener_lauf(repo) is None
+
+    zweiter = lauf_anfordern(repo, von="felix", ziel=3)
+
+    assert zweiter.lauf_id != erster.lauf_id
+    assert offener_lauf(repo) == zweiter
+    assert letzter_lauf(repo) == zweiter
+
+    lauf_abbrechen(repo, zweiter.lauf_id, von="felix")
+    assert offener_lauf(repo) is None
+    assert letzter_lauf(repo).lauf_id == zweiter.lauf_id  # type: ignore[union-attr]
+
+
+# --- Naechste Aufgabe --------------------------------------------------------------
+
+
+def test_ohne_lauf_gibt_es_nichts(repo: ZentraleRepository) -> None:
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+
+def test_erste_aufgabe_ist_auswahl_und_lauf_laeuft(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    jetzt = datetime(2026, 10, 27, 8, 0, tzinfo=timezone.utc)
+
+    aufgabe = aufgabe_holen(repo, jetzt=jetzt)
+
+    assert aufgabe.art == "auswahl"
+    assert aufgabe.ziel == 5
+    assert aufgabe.lauf_id == lauf.lauf_id
+    assert aufgabe.application_id is None
+    schritt = schritt_lesen(repo, aufgabe.schritt_id)
+    assert schritt is not None
+    assert (schritt.lauf_id, schritt.art, schritt.application_id) == (lauf.lauf_id, "auswahl", None)
+    assert (schritt.begonnen_am, schritt.beendet_am, schritt.ausgang) == (jetzt.isoformat(), None, None)
+    assert schritt.pruefrunden == 0
+    gelaufen = offener_lauf(repo)
+    assert gelaufen is not None
+    assert (gelaufen.status, gelaufen.gestartet_am) == ("laeuft", jetzt.isoformat())
+    assert not repo.connection.in_transaction
+
+
+def test_aufgabe_holen_nimmt_das_ziel_des_laufs(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix", ziel=2)
+
+    assert aufgabe_holen(repo).ziel == 2
+
+
+def test_waehrend_offenem_schritt_nichts(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+    erste = aufgabe_holen(repo)
+    begonnen = datetime.fromisoformat(schritt_lesen(repo, erste.schritt_id).begonnen_am)  # type: ignore[union-attr]
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+    # Genau an der Grenze ist der Schritt noch nicht verfallen.
+    assert aufgabe_holen(repo, jetzt=begonnen + SCHRITT_VERFALL) == Aufgabe("nichts")
+
+    schritt = schritt_lesen(repo, erste.schritt_id)
+    assert schritt is not None and schritt.beendet_am is None and schritt.ausgang is None
+    assert offener_lauf(repo).status == "laeuft"  # type: ignore[union-attr]
+    assert repo.connection.execute("SELECT COUNT(*) FROM lauf_schritte").fetchone()[0] == 1
+
+
+def test_verfallener_schritt_wird_zeitlimit(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+    erste = aufgabe_holen(repo)
+    begonnen = datetime.fromisoformat(schritt_lesen(repo, erste.schritt_id).begonnen_am)  # type: ignore[union-attr]
+    spaeter = begonnen + timedelta(minutes=46)
+
+    zweite = aufgabe_holen(repo, jetzt=spaeter)
+
+    alt = schritt_lesen(repo, erste.schritt_id)
+    assert alt is not None
+    assert (alt.ausgang, alt.beendet_am) == ("zeitlimit", spaeter.isoformat())
+    # Ein Fehlversuch ist es noch nicht zweimal: die Auswahl wird neu angesetzt.
+    assert zweite.art == "auswahl"
+    assert zweite.schritt_id != erste.schritt_id
+    neu = schritt_lesen(repo, zweite.schritt_id)
+    assert neu is not None and neu.beendet_am is None and neu.begonnen_am == spaeter.isoformat()
+
+
+def test_kontingent_zaehlt_nicht_als_fehlversuch(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+
+    for _ in range(MAX_FEHLVERSUCHE + 1):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe.art == "auswahl"
+        assert _beenden(repo, aufgabe.schritt_id, exit_code=1, kontingent=True) == "kontingent"
+
+    assert aufgabe_holen(repo).art == "auswahl"
+    assert offener_lauf(repo).status == "laeuft"  # type: ignore[union-attr]
+
+
+def test_zwei_fehlversuche_ohne_bewerbung_bricht_ab(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    assert _fehlschlag(repo, aufgabe_holen(repo)) == "fehler"
+    zweite = aufgabe_holen(repo)
+    assert zweite.art == "auswahl"
+    # Ein Zeitlimit ist ein Fehlversuch wie ein Fehler.
+    assert _beenden(repo, zweite.schritt_id, zeitlimit=True) == "zeitlimit"
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    assert offener_lauf(repo) is None
+    ende = letzter_lauf(repo)
+    assert ende is not None and ende.lauf_id == lauf.lauf_id
+    assert (ende.status, ende.ende_grund) == ("abgebrochen", "auswahl_gescheitert")
+    assert ende.beendet_am is not None
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+
+def test_zwei_fehlversuche_mit_bewerbung_gehen_ueber_zum_schreiben(
+    repo: ZentraleRepository,
+) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    erste = aufgabe_holen(repo)
+    bewerbung = _bewerbung_im_lauf(repo, lauf.lauf_id, 1, 4.4)
+    assert _fehlschlag(repo, erste) == "fehler"
+    assert _fehlschlag(repo, aufgabe_holen(repo)) == "fehler"
+
+    aufgabe = aufgabe_holen(repo)
+
+    assert (aufgabe.art, aufgabe.application_id) == ("schreiben", bewerbung)
+    gelaufen = offener_lauf(repo)
+    assert gelaufen is not None
+    assert gelaufen.status == "laeuft"
+    assert gelaufen.auswahl_fertig_am is not None
+    assert gelaufen.auswahl_begruendung == "Auswahl nicht abgeschlossen (2 Fehlversuche)"
+
+
+def test_auswahl_ohne_geeignete_stelle_beendet_den_lauf(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo)
+    bewertung_vermerken(
+        repo,
+        lauf.lauf_id,
+        job_id="co-0000000000000001",
+        firma="Firma1 GmbH",
+        rolle="Entwickler",
+        score=3.0,
+        ergebnis="unter_schwelle",
+        absagegrund="Schichtdienst",
+        application_id=None,
+    )
+    _auswahl_abschliessen(repo, lauf.lauf_id)
+    assert _beenden(repo, auswahl.schritt_id) == "ok"
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    ende = letzter_lauf(repo)
+    assert ende is not None
+    assert (ende.status, ende.ende_grund) == ("fertig", "keine_geeigneten")
+    assert ende.beendet_am is not None
+    assert offener_lauf(repo) is None
+
+
+def test_schreiben_in_score_reihenfolge(repo: ZentraleRepository) -> None:
+    lauf_id, (mittel, hoch, tief) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.8, 4.2])
+
+    reihenfolge = []
+    for _ in range(3):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe.art == "schreiben"
+        assert aufgabe.lauf_id == lauf_id
+        assert aufgabe.ziel is None
+        reihenfolge.append(aufgabe.application_id)
+        entwurf_ablegen(repo, aufgabe.application_id)
+        assert _beenden(repo, aufgabe.schritt_id) == "ok"
+
+    assert reihenfolge == [hoch, mittel, tief]
+
+
+def test_gleicher_score_aelteste_bewertung_zuerst(repo: ZentraleRepository) -> None:
+    _, (erste, zweite) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.5])
+
+    aufgabe = aufgabe_holen(repo)
+
+    assert aufgabe.application_id == erste
+    entwurf_ablegen(repo, erste)
+    _beenden(repo, aufgabe.schritt_id)
+    assert aufgabe_holen(repo).application_id == zweite
+
+
+def test_waehrend_offenem_schreibschritt_nichts(repo: ZentraleRepository) -> None:
+    _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    aufgabe = aufgabe_holen(repo)
+    assert aufgabe.art == "schreiben"
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    assert offener_schritt(repo, aufgabe.application_id) == aufgabe.schritt_id  # type: ignore[arg-type]
+
+
+def test_schreiben_kontingent_ist_kein_fehlversuch(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+
+    for _ in range(MAX_FEHLVERSUCHE + 1):
+        aufgabe = aufgabe_holen(repo)
+        assert (aufgabe.art, aufgabe.application_id) == ("schreiben", bewerbung)
+        assert _beenden(repo, aufgabe.schritt_id, kontingent=True) == "kontingent"
+
+    assert _status(repo, bewerbung) is ApplicationStatus.NEU
+    assert aufgabe_holen(repo).application_id == bewerbung
+
+
+def test_schreiben_zwei_fehlversuche_archiviert_und_weiter(repo: ZentraleRepository) -> None:
+    lauf_id, (tief, hoch) = _bis_zur_fertigen_auswahl(repo, [4.2, 4.8])
+    for _ in range(MAX_FEHLVERSUCHE):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe.application_id == hoch
+        assert _fehlschlag(repo, aufgabe) == "fehler"
+
+    aufgabe = aufgabe_holen(repo)
+
+    assert (aufgabe.art, aufgabe.application_id) == ("schreiben", tief)
+    assert _status(repo, hoch) is ApplicationStatus.ARCHIVIERT
+    assert _status(repo, tief) is ApplicationStatus.NEU
+    (aufgegeben,) = _ereignisse(repo, hoch, AUFGEGEBEN)
+    assert aufgegeben.actor == "zentrale"
+    assert aufgegeben.payload == {
+        "lauf_id": lauf_id,
+        "grund": "Hermes: kein Entwurf nach 2 Versuchen",
+    }
+    (wechsel,) = _ereignisse(repo, hoch, "status.changed")
+    assert wechsel.actor == "zentrale"
+    assert wechsel.payload == {
+        "from": "neu",
+        "to": "archiviert",
+        "reason": "Hermes: kein Entwurf nach 2 Versuchen",
+    }
+    assert _ereignisse(repo, tief, AUFGEGEBEN) == []
+    assert offener_lauf(repo).status == "laeuft"  # type: ignore[union-attr]
+
+
+def test_aufgeben_in_aufgabe_holen_ist_eine_einzige_transaktion(
+    repo: ZentraleRepository,
+) -> None:
+    _, (tief, hoch) = _bis_zur_fertigen_auswahl(repo, [4.2, 4.8])
+    for _ in range(MAX_FEHLVERSUCHE):
+        _fehlschlag(repo, aufgabe_holen(repo))
+    anweisungen: list[str] = []
+    repo.connection.set_trace_callback(anweisungen.append)
+
+    aufgabe = aufgabe_holen(repo)
+
+    repo.connection.set_trace_callback(None)
+    assert aufgabe.application_id == tief
+    assert _status(repo, hoch) is ApplicationStatus.ARCHIVIERT
+    # Aufgeben und der neue Schreibschritt: ein BEGIN, ein COMMIT.
+    assert anweisungen[0] == "BEGIN IMMEDIATE"
+    assert anweisungen.count("COMMIT") == 1
+    assert anweisungen[-1] == "COMMIT"
+    assert not repo.connection.in_transaction
+
+
+def test_fehler_in_aufgabe_holen_rollt_alles_zurueck(
+    repo: ZentraleRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (tief, hoch) = _bis_zur_fertigen_auswahl(repo, [4.2, 4.8])
+    for _ in range(MAX_FEHLVERSUCHE):
+        _fehlschlag(repo, aufgabe_holen(repo))
+
+    def kaputt(*_args: object, **_kwargs: object) -> int:
+        raise sqlite3.OperationalError("kaputt")
+
+    monkeypatch.setattr(laeufe, "_schritt_anlegen", kaputt)
+    with pytest.raises(sqlite3.OperationalError):
+        aufgabe_holen(repo)
+
+    # Das Aufgeben der ersten Bewerbung ist mit zurueckgenommen.
+    assert not repo.connection.in_transaction
+    assert _status(repo, hoch) is ApplicationStatus.NEU
+    assert _ereignisse(repo, hoch, AUFGEGEBEN) == []
+
+
+def test_alles_vorgelegt_lauf_fertig(repo: ZentraleRepository) -> None:
+    lauf_id, bewerbungen = _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    for _ in bewerbungen:
+        aufgabe = aufgabe_holen(repo)
+        entwurf_ablegen(repo, aufgabe.application_id)  # type: ignore[arg-type]
+        assert _beenden(repo, aufgabe.schritt_id) == "ok"
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    assert offener_lauf(repo) is None
+    ende = letzter_lauf(repo)
+    assert ende is not None and ende.lauf_id == lauf_id
+    assert (ende.status, ende.ende_grund) == ("fertig", "fertig")
+    assert ende.beendet_am is not None
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+
+def test_archivierte_und_vorgelegte_werden_uebersprungen(repo: ZentraleRepository) -> None:
+    _, (a, b, c) = _bis_zur_fertigen_auswahl(repo, [4.8, 4.5, 4.2])
+    entwurf_ablegen(repo, a)  # Entwurf liegt vor, ohne dass ein Schritt ihn brachte
+    bewerbung_aufgeben(repo, b, grund="Felix streicht die Stelle", von="felix")
+
+    aufgabe = aufgabe_holen(repo)
+
+    assert (aufgabe.art, aufgabe.application_id) == ("schreiben", c)
+
+
+def test_ausgang_des_laufs_nach_fehlversuchen_aller_bewerbungen(repo: ZentraleRepository) -> None:
+    _bis_zur_fertigen_auswahl(repo, [4.5])
+    for _ in range(MAX_FEHLVERSUCHE):
+        _fehlschlag(repo, aufgabe_holen(repo))
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    ende = letzter_lauf(repo)
+    assert ende is not None and (ende.status, ende.ende_grund) == ("fertig", "fertig")
+
+
+# --- Abbrechen und Aufgeben --------------------------------------------------------
+
+
+def test_abbrechen_archiviert_neue_bewerbungen(repo: ZentraleRepository) -> None:
+    lauf_id, (neu, weiter) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    repo.transition_status(
+        weiter, ApplicationStatus.NEU, ApplicationStatus.VERARBEITUNG_LAEUFT, "test", "weiter"
+    )
+    fremde = neue_bewerbung(
+        repo, url="https://jobs.example.test/stelle/99", firma="Andere AG", score=4.5
+    )
+
+    lauf = lauf_abbrechen(repo, lauf_id, von="felix")
+
+    assert (lauf.lauf_id, lauf.status) == (lauf_id, "abgebrochen")
+    assert lauf.ende_grund == "abgebrochen_von:felix"
+    assert lauf.beendet_am is not None
+    assert offener_lauf(repo) is None
+    assert letzter_lauf(repo) == lauf
+    assert _status(repo, neu) is ApplicationStatus.ARCHIVIERT
+    (aufgegeben,) = _ereignisse(repo, neu, AUFGEGEBEN)
+    assert aufgegeben.actor == "felix"
+    assert aufgegeben.payload == {"lauf_id": lauf_id, "grund": "Lauf abgebrochen"}
+    (wechsel,) = _ereignisse(repo, neu, "status.changed")
+    assert wechsel.payload == {"from": "neu", "to": "archiviert", "reason": "Lauf abgebrochen"}
+    # Was schon in Arbeit ist, und was nicht zum Lauf gehoert, bleibt.
+    assert _status(repo, weiter) is ApplicationStatus.VERARBEITUNG_LAEUFT
+    assert _ereignisse(repo, weiter, AUFGEGEBEN) == []
+    assert _status(repo, fremde) is ApplicationStatus.NEU
+    assert not repo.connection.in_transaction
+
+
+def test_abbrechen_laesst_nicht_angelegte_bewertungen_in_ruhe(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    bewertung_vermerken(
+        repo,
+        lauf.lauf_id,
+        job_id="co-0000000000000001",
+        firma="Firma1 GmbH",
+        rolle="Entwickler",
+        score=3.0,
+        ergebnis="sperrfrist",
+        absagegrund=None,
+        application_id=None,
+    )
+
+    ergebnis = lauf_abbrechen(repo, lauf.lauf_id, von="felix")
+
+    assert ergebnis.status == "abgebrochen"
+    assert repo.connection.execute("SELECT COUNT(*) FROM lauf_bewertungen").fetchone()[0] == 1
+
+
+def test_abbrechen_meldet_unbekannt_und_nicht_offen(repo: ZentraleRepository) -> None:
+    with pytest.raises(LaufFehler) as fehler:
+        lauf_abbrechen(repo, "hl-20261027-000000", von="felix")
+    assert fehler.value.code == "lauf_unbekannt"
+
+    lauf = lauf_anfordern(repo, von="felix")
+    lauf_abbrechen(repo, lauf.lauf_id, von="felix")
+    with pytest.raises(LaufFehler) as fehler:
+        lauf_abbrechen(repo, lauf.lauf_id, von="felix")
+    assert fehler.value.code == "lauf_nicht_offen"
+    assert letzter_lauf(repo).ende_grund == "abgebrochen_von:felix"  # type: ignore[union-attr]
+    assert not repo.connection.in_transaction
+
+
+def test_bewerbung_aufgeben_archiviert_in_einer_transaktion(repo: ZentraleRepository) -> None:
+    lauf_id, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+
+    bewerbung_aufgeben(repo, bewerbung, grund="Stelle ist weg", von="hermes")
+
+    assert _status(repo, bewerbung) is ApplicationStatus.ARCHIVIERT
+    (aufgegeben,) = _ereignisse(repo, bewerbung, AUFGEGEBEN)
+    assert aufgegeben.actor == "hermes"
+    assert aufgegeben.payload == {"lauf_id": lauf_id, "grund": "Stelle ist weg"}
+    (wechsel,) = _ereignisse(repo, bewerbung, "status.changed")
+    assert (wechsel.actor, wechsel.payload) == (
+        "hermes",
+        {"from": "neu", "to": "archiviert", "reason": "Stelle ist weg"},
+    )
+    assert not repo.connection.in_transaction
+
+
+def test_bewerbung_aufgeben_nur_in_neu(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    repo.transition_status(
+        bewerbung, ApplicationStatus.NEU, ApplicationStatus.VERARBEITUNG_LAEUFT, "test", "weiter"
+    )
+
+    with pytest.raises(LaufFehler) as fehler:
+        bewerbung_aufgeben(repo, bewerbung, grund="zu spaet", von="hermes")
+
+    assert fehler.value.code == "nicht_neu"
+    assert _status(repo, bewerbung) is ApplicationStatus.VERARBEITUNG_LAEUFT
+    assert _ereignisse(repo, bewerbung, AUFGEGEBEN) == []
+    assert not repo.connection.in_transaction
+
+
+def test_bewerbung_aufgeben_zweimal_ist_nicht_neu(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    bewerbung_aufgeben(repo, bewerbung, grund="Stelle ist weg", von="hermes")
+
+    with pytest.raises(LaufFehler) as fehler:
+        bewerbung_aufgeben(repo, bewerbung, grund="Stelle ist weg", von="hermes")
+
+    assert fehler.value.code == "nicht_neu"
+    assert len(_ereignisse(repo, bewerbung, AUFGEGEBEN)) == 1
+
+
+def test_bewerbung_aufgeben_unbekannte_bewerbung(repo: ZentraleRepository) -> None:
+    with pytest.raises(KeyError):
+        bewerbung_aufgeben(repo, "bw-gibt-es-nicht", grund="x", von="hermes")
+
+    assert not repo.connection.in_transaction
+
+
+def test_bewerbung_ausserhalb_eines_laufs_wird_mit_leerem_lauf_aufgegeben(
+    repo: ZentraleRepository,
+) -> None:
+    bewerbung = neue_bewerbung(repo)
+
+    bewerbung_aufgeben(repo, bewerbung, grund="doppelt", von="felix")
+
+    (aufgegeben,) = _ereignisse(repo, bewerbung, AUFGEGEBEN)
+    assert aufgegeben.payload == {"lauf_id": None, "grund": "doppelt"}
+
+
+def test_bewertung_vermerken_prueft_den_lauf(repo: ZentraleRepository) -> None:
+    daten = dict(
+        job_id="co-0000000000000001",
+        firma="Firma1 GmbH",
+        rolle="Entwickler",
+        score=3.0,
+        ergebnis="unter_schwelle",
+        absagegrund=None,
+        application_id=None,
+    )
+    with pytest.raises(LaufFehler) as fehler:
+        bewertung_vermerken(repo, "hl-20261027-000000", **daten)  # type: ignore[arg-type]
+    assert fehler.value.code == "lauf_unbekannt"
+
+    lauf = lauf_anfordern(repo, von="felix")
+    bewertung_vermerken(repo, lauf.lauf_id, **daten)  # type: ignore[arg-type]
+    zeile = repo.connection.execute("SELECT * FROM lauf_bewertungen").fetchone()
+    assert (zeile["lauf_id"], zeile["job_id"], zeile["score"], zeile["ergebnis"]) == (
+        lauf.lauf_id,
+        "co-0000000000000001",
+        3.0,
+        "unter_schwelle",
+    )
+    assert datetime.fromisoformat(zeile["bewertet_am"]).tzinfo is not None
+
+    lauf_abbrechen(repo, lauf.lauf_id, von="felix")
+    with pytest.raises(LaufFehler) as fehler:
+        bewertung_vermerken(repo, lauf.lauf_id, **{**daten, "job_id": "co-0000000000000002"})  # type: ignore[arg-type]
+    assert fehler.value.code == "lauf_nicht_offen"
+    assert not repo.connection.in_transaction
+
+
+# --- Schritte ----------------------------------------------------------------------
+
+
+def test_schritt_beenden_ok_nur_wenn_ziel_erreicht(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo)
+
+    # Auswahl: erst mit gesetztem `auswahl_fertig_am` ist das Ziel erreicht.
+    ohne_ziel = _beenden(repo, auswahl.schritt_id, exit_code=0)
+    assert ohne_ziel == "fehler"
+    schritt = schritt_lesen(repo, auswahl.schritt_id)
+    assert schritt is not None
+    assert (schritt.ausgang, schritt.exit_code, schritt.dauer_s, schritt.modellaufrufe) == (
+        "fehler",
+        0,
+        12.5,
+        3,
+    )
+    assert schritt.beendet_am is not None
+
+    zweite = aufgabe_holen(repo)
+    bewerbung = _bewerbung_im_lauf(repo, lauf.lauf_id, 1, 4.5)
+    _auswahl_abschliessen(repo, lauf.lauf_id)
+    assert _beenden(repo, zweite.schritt_id, exit_code=1) == "ok"
+
+    # Schreiben: erst mit `entwurf.eingereicht` (oder archiviert) ist das Ziel erreicht.
+    schreiben = aufgabe_holen(repo)
+    assert schreiben.art == "schreiben"
+    assert _beenden(repo, schreiben.schritt_id, exit_code=0) == "fehler"
+    zweiter_versuch = aufgabe_holen(repo)
+    entwurf_ablegen(repo, bewerbung)
+    assert _beenden(repo, zweiter_versuch.schritt_id, exit_code=1) == "ok"
+
+
+def test_schritt_beenden_ok_auch_wenn_die_bewerbung_archiviert_ist(
+    repo: ZentraleRepository,
+) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    schreiben = aufgabe_holen(repo)
+    bewerbung_aufgeben(repo, bewerbung, grund="Stelle ist weg", von="hermes")
+
+    assert _beenden(repo, schreiben.schritt_id) == "ok"
+
+
+def test_schritt_beenden_kontingent_und_zeitlimit_gehen_vor(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    erste = aufgabe_holen(repo)
+    _bewerbung_im_lauf(repo, lauf.lauf_id, 1, 4.5)
+    _auswahl_abschliessen(repo, lauf.lauf_id)  # Das Ziel waere erreicht.
+
+    assert _beenden(repo, erste.schritt_id, kontingent=True, zeitlimit=True) == "kontingent"
+
+    zweite = aufgabe_holen(repo)
+    assert zweite.art == "schreiben"
+    assert _beenden(repo, zweite.schritt_id, zeitlimit=True) == "zeitlimit"
+
+
+def test_beendeter_schritt_bleibt_wie_er_ist(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo)
+    assert _beenden(repo, auswahl.schritt_id, kontingent=True) == "kontingent"
+    vorher = schritt_lesen(repo, auswahl.schritt_id)
+
+    nochmal = schritt_beenden(
+        repo,
+        auswahl.schritt_id,
+        exit_code=0,
+        dauer_s=99.0,
+        modellaufrufe=50,
+        kontingent=False,
+        zeitlimit=False,
+    )
+
+    assert nochmal == "kontingent"
+    assert schritt_lesen(repo, auswahl.schritt_id) == vorher
+
+
+def test_verfallener_schritt_behaelt_zeitlimit_wenn_der_treiber_spaet_meldet(
+    repo: ZentraleRepository,
+) -> None:
+    lauf_anfordern(repo, von="felix")
+    erste = aufgabe_holen(repo)
+    begonnen = datetime.fromisoformat(schritt_lesen(repo, erste.schritt_id).begonnen_am)  # type: ignore[union-attr]
+    aufgabe_holen(repo, jetzt=begonnen + timedelta(minutes=46))
+
+    assert _beenden(repo, erste.schritt_id, exit_code=0) == "zeitlimit"
+
+
+def test_schritt_beenden_unbekannter_schritt(repo: ZentraleRepository) -> None:
+    with pytest.raises(LaufFehler) as fehler:
+        _beenden(repo, 4711)
+    assert fehler.value.code == "schritt_unbekannt"
+    assert schritt_lesen(repo, 4711) is None
+    assert not repo.connection.in_transaction
+
+
+def test_offener_schritt_je_bewerbung(repo: ZentraleRepository) -> None:
+    _, (a, b) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    assert offener_schritt(repo, a) is None
+
+    aufgabe = aufgabe_holen(repo)
+    assert aufgabe.application_id == a
+
+    assert offener_schritt(repo, a) == aufgabe.schritt_id
+    assert offener_schritt(repo, b) is None
+    assert offener_schritt(repo, "bw-gibt-es-nicht") is None
+    _beenden(repo, aufgabe.schritt_id)
+    assert offener_schritt(repo, a) is None
+
+
+def test_zeitpunkte_brauchen_eine_zeitzone(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+
+    with pytest.raises(ValueError):
+        aufgabe_holen(repo, jetzt=datetime(2026, 10, 27, 8, 0))
+    with pytest.raises(ValueError):
+        puls_setzen(repo, agent="hermes", zustand="bereit", jetzt=datetime(2026, 10, 27, 8, 0))
+
+    assert not repo.connection.in_transaction
+    assert repo.connection.execute("SELECT COUNT(*) FROM lauf_schritte").fetchone()[0] == 0
+
+
+# --- Puls --------------------------------------------------------------------------
+
+
+def test_puls_upsert(repo: ZentraleRepository) -> None:
+    erster = datetime(2026, 10, 27, 8, 0, tzinfo=timezone.utc)
+    zweiter = erster + timedelta(seconds=30)
+    assert puls_lesen(repo, "hermes") is None
+
+    puls_setzen(repo, agent="hermes", zustand="bereit", jetzt=erster)
+    assert puls_lesen(repo, "hermes") == Puls("bereit", None, None, erster.isoformat())
+
+    puls_setzen(
+        repo,
+        agent="hermes",
+        zustand="pausiert",
+        grund="kontingent",
+        lauf_id="hl-20261027-a1b2c3",
+        jetzt=zweiter,
+    )
+    assert puls_lesen(repo, "hermes") == Puls(
+        "pausiert", "kontingent", "hl-20261027-a1b2c3", zweiter.isoformat()
+    )
+
+    # Der zweite Aufruf ersetzt, auch Grund und Lauf: nichts bleibt vom ersten stehen.
+    puls_setzen(repo, agent="hermes", zustand="arbeitet", jetzt=zweiter)
+    assert puls_lesen(repo, "hermes") == Puls("arbeitet", None, None, zweiter.isoformat())
+    assert repo.connection.execute("SELECT COUNT(*) FROM agent_puls").fetchone()[0] == 1
+
+    puls_setzen(repo, agent="anderer", zustand="bereit", jetzt=erster)
+    assert puls_lesen(repo, "anderer") == Puls("bereit", None, None, erster.isoformat())
+    assert puls_lesen(repo, "hermes") == Puls("arbeitet", None, None, zweiter.isoformat())
+    assert not repo.connection.in_transaction
+
+
+def test_puls_ohne_zeit_nimmt_jetzt(repo: ZentraleRepository) -> None:
+    vorher = datetime.now(timezone.utc)
+
+    puls_setzen(repo, agent="hermes", zustand="bereit")
+
+    puls = puls_lesen(repo, "hermes")
+    assert puls is not None
+    assert vorher <= datetime.fromisoformat(puls.gesehen_am) <= datetime.now(timezone.utc)
+
+
+def test_puls_nimmt_nur_bekannte_zustaende(repo: ZentraleRepository) -> None:
+    with pytest.raises(ValueError):
+        puls_setzen(repo, agent="hermes", zustand="schlaeft")  # type: ignore[arg-type]
+
+    assert puls_lesen(repo, "hermes") is None
