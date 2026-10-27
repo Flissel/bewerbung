@@ -310,6 +310,19 @@ def _lauf(datenbank: Path, *argumente: str) -> int:
     return cli.main(["versandziel", *argumente, "--database", str(datenbank)])
 
 
+def _status(repository: ZentraleRepository, status: str, *apps: str) -> None:
+    for app in apps:
+        repository.connection.execute(
+            "UPDATE applications SET status = ? WHERE application_id = ?", (status, app)
+        )
+    repository.connection.commit()
+
+
+def _wartend(repository: ZentraleRepository, *apps: str) -> None:
+    """Wie nach dem ersten Tick: die Bewerbung wartet auf die Unterlagenfreigabe."""
+    _status(repository, "wartet_auf_unterlagenfreigabe", *apps)
+
+
 def test_cli_versandziel_setzen_zeigen_vorschlag(cli_umgebung: Path, capsys) -> None:
     datenbank = cli_umgebung
     repository = ZentraleRepository.open(datenbank)
@@ -320,6 +333,7 @@ def test_cli_versandziel_setzen_zeigen_vorschlag(cli_umgebung: Path, capsys) -> 
         firma="Andere AG",
         anzeigentext=ANZEIGE_MIT_ADRESSE,
     )
+    _wartend(repository, ohne_adresse, mit_adresse)
     repository.connection.close()
 
     # Zeigen: ohne Option das aktuelle Ziel.
@@ -381,12 +395,46 @@ def test_cli_portal_und_unbekannte_bewerbung(cli_umgebung: Path, capsys) -> None
     datenbank = cli_umgebung
     repository = ZentraleRepository.open(datenbank)
     app = neue_bewerbung(repository, anzeigentext=ANZEIGE_MIT_ADRESSE)
+    _wartend(repository, app)
     repository.connection.close()
 
     assert _lauf(datenbank, app, "--portal") == 0
     assert "Portal" in capsys.readouterr().out
     assert _lauf(datenbank, "gibt-es-nicht") == 1
     assert "Bewerbung unbekannt: gibt-es-nicht" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "status", ["neu", "wartet_auf_absendefreigabe", "absenden_laeuft", "versendet", "archiviert"]
+)
+@pytest.mark.parametrize("option", [("--email", "hr@firma.example"), ("--portal",)])
+def test_cli_setzt_das_ziel_nur_solange_die_bewerbung_auf_die_unterlagenfreigabe_wartet(
+    cli_umgebung: Path, capsys, status: str, option: tuple[str, ...]
+) -> None:
+    """Nach der Freigabe (oder vor der Vorlage) aendert der Betreiber das Ziel nicht:
+    Exit 1, eine deutsche Zeile, nichts geschrieben. Zeigen geht immer."""
+    datenbank = cli_umgebung
+    repository = ZentraleRepository.open(datenbank)
+    app = neue_bewerbung(repository, anzeigentext=ANZEIGE_MIT_ADRESSE)
+    _status(repository, status, app)
+    vorher = _ziel_ereignisse(repository, app)
+    repository.connection.close()
+
+    assert _lauf(datenbank, app, *option) == 1
+
+    ausgabe = capsys.readouterr()
+    assert ausgabe.err.startswith("FEHLER  ") and "Traceback" not in ausgabe.err
+    assert "wartet nicht auf die Unterlagenfreigabe" in ausgabe.err and status in ausgabe.err
+    assert "hr@firma.example" not in ausgabe.out + ausgabe.err
+    assert ausgabe.out == ""
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        assert _ziel_ereignisse(repository, app) == vorher
+        assert repository.connection.in_transaction is False
+    finally:
+        repository.connection.close()
+    assert _lauf(datenbank, app) == 0  # zeigen
+    assert app in capsys.readouterr().out
 
 
 def test_cli_legt_keine_leere_datenbank_an(cli_umgebung: Path, capsys) -> None:

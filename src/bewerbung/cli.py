@@ -844,18 +844,44 @@ def _versandziel_zeigen(application_id: str, ziel) -> None:
         print(f"WARNUNG  {warnung}")
 
 
+def _offenes_ziel_setzen(repository, app: str, *, kanal: str, an: str | None):
+    """`--email`/`--portal`: das Ziel nur, solange die Bewerbung auf die
+    Unterlagenfreigabe wartet (danach gilt, was Felix freigegeben hat). Pruefen
+    und Schreiben unter einer Schreibsperre. ValueError (Exit 1) bei unbrauchbarer
+    Adresse oder einem anderen Zustand, KeyError bei unbekannter Bewerbung."""
+    from .zentrale import versandziel
+    from .zentrale.modelle import ApplicationStatus
+
+    versandziel.ziel_pruefen(kanal, an)
+    verbindung = repository.connection
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(app)
+        if bewerbung is None:
+            raise KeyError(app)
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE:
+            raise ValueError(
+                f"Bewerbung {app} wartet nicht auf die Unterlagenfreigabe "
+                f"(Status {bewerbung.status}): Versandziel nicht geändert"
+            )
+        ziel = versandziel.versandziel_in_transaktion_setzen(
+            repository, app, kanal=kanal, an=an, quelle="cli", von="operator"
+        )
+        verbindung.commit()
+        return ziel
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
 def _versandziel_einzeln(repository, args) -> int:
     from .zentrale import versandziel
 
     app = args.application_id
     if args.email is not None:
-        ziel = versandziel.versandziel_setzen(
-            repository, app, kanal="email", an=args.email, quelle="cli", von="operator"
-        )
+        ziel = _offenes_ziel_setzen(repository, app, kanal="email", an=args.email)
     elif args.portal:
-        ziel = versandziel.versandziel_setzen(
-            repository, app, kanal="portal", an=None, quelle="cli", von="operator"
-        )
+        ziel = _offenes_ziel_setzen(repository, app, kanal="portal", an=None)
     elif args.vorschlag:
         adresse = versandziel.vorschlag_aus_anzeige(repository, app, _eigene_adresse())
         if adresse is None:
@@ -896,7 +922,8 @@ def _versandziel_alle_offenen(repository) -> int:
 
 
 def cmd_versandziel(args) -> int:
-    """Versandziel einer Bewerbung zeigen (ohne Option) oder setzen. Legt nie
+    """Versandziel einer Bewerbung zeigen (ohne Option) oder setzen; `--email` und
+    `--portal` nur, solange sie auf die Unterlagenfreigabe wartet. Legt nie
     eine leere Datenbank an; Fehler sind eine deutsche Zeile mit Exit 1."""
     from .zentrale.datenbank import ZentraleRepository
 
