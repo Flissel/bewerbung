@@ -31,14 +31,15 @@ from bewerbung.zentrale import durchsicht, entwuerfe, zustellung
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import (
     _LEBENDIG_PARAMETER,
+    AKTEUR_PRAEFIX,
     PultAblehnung,
     _lebendig_und_aktuell_sql,
     _schon_entschieden,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus, Channel
 from bewerbung.zentrale.versandziel import (
-    EREIGNIS_BESTAETIGT,
     Versandziel,
+    bestaetigung_lesen,
     freemail_warnung,
     versandziel_in_transaktion_setzen,
     versandziel_lesen,
@@ -47,7 +48,6 @@ from bewerbung.zentrale.versandziel import (
 
 FEEDBACK_ERFASST = "feedback.erfasst"
 QUELLE_PULT = "pult"
-AKTEUR_PRAEFIX = "sales-ui:"
 MAX_KOMMENTAR = 2000
 MAX_TEXT = 15_000
 MAX_ENTSCHIEDEN = 10
@@ -402,16 +402,9 @@ def _versand_an(repository: ZentraleRepository, application_id: str, fassung: in
     juengste `versand.ziel_bestaetigt` mit dieser Fassung; beim Portal None),
     ohne Bestaetigung die Adresse des aktuellen Versandziels, bei einem nicht
     lesbaren Ziel None."""
-    bestaetigungen = repository.connection.execute(
-        "SELECT payload_json FROM events WHERE application_id = ? AND event_type = ? "
-        "ORDER BY event_id DESC",
-        (application_id, EREIGNIS_BESTAETIGT),
-    ).fetchall()
-    for zeile in bestaetigungen:
-        nutzlast = durchsicht._nutzlast(zeile["payload_json"])
-        if type(nutzlast.get("fassung")) is int and nutzlast["fassung"] == fassung:
-            an = nutzlast.get("an")
-            return an if isinstance(an, str) else None
+    bestaetigung = bestaetigung_lesen(repository, application_id, fassung)
+    if bestaetigung is not None:
+        return bestaetigung.an
     try:
         return versandziel_lesen(repository, application_id).an
     except ValueError:

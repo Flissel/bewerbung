@@ -96,6 +96,49 @@ def versandziel_lesen(repository: ZentraleRepository, application_id: str) -> Ve
     return Versandziel(cast(Channel, kanal), an, quelle, zeile["created_at"])
 
 
+@dataclass(frozen=True)
+class Bestaetigung:
+    """Ein `versand.ziel_bestaetigt`: Ereignis, Akteur und das bestaetigte Ziel
+    (`kanal` und `an` sind None, wenn sie im Ereignis kein Text sind)."""
+
+    event_id: int
+    akteur: str
+    kanal: str | None
+    an: str | None
+
+
+def bestaetigung_lesen(
+    repository: ZentraleRepository,
+    application_id: str,
+    fassung: int,
+    *,
+    run_id: str | None = None,
+) -> Bestaetigung | None:
+    """Das juengste `versand.ziel_bestaetigt` dieser Fassung (mit `run_id` nur aus
+    diesem Lauf), sonst None. Ein nicht lesbares Ereignis zaehlt nicht. Nur lesend;
+    die eine Stelle, an der Pult-Verlauf, Freigabe-Mail und die tokenlose
+    Versand-Freigabe die Bestaetigung lesen."""
+    sql = "SELECT event_id, actor, payload_json FROM events WHERE application_id = ? AND event_type = ?"
+    parameter: list[object] = [application_id, EREIGNIS_BESTAETIGT]
+    if run_id is not None:
+        sql += " AND run_id = ?"
+        parameter.append(run_id)
+    for zeile in repository.connection.execute(sql + " ORDER BY event_id DESC", parameter):
+        try:
+            nutzlast = _decode_payload(zeile["payload_json"])
+        except (TypeError, ValueError):
+            continue
+        if type(nutzlast.get("fassung")) is int and nutzlast["fassung"] == fassung:
+            kanal, an = nutzlast.get("kanal"), nutzlast.get("an")
+            return Bestaetigung(
+                event_id=zeile["event_id"],
+                akteur=zeile["actor"],
+                kanal=kanal if isinstance(kanal, str) else None,
+                an=an if isinstance(an, str) else None,
+            )
+    return None
+
+
 def ziel_pruefen(kanal: str, an: str | None) -> str | None:
     """Die Adresse, wie sie gespeichert wird (E-Mail: Kleinschreibung, Portal:
     None), oder ValueError. E-Mail verlangt eine gueltige Adresse, Portal

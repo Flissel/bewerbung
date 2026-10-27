@@ -52,6 +52,10 @@ LEERLAUF = {
     "eingang_fremd": 0,
     "eingang_code": None,
     "eingang_uebersprungen": 0,
+    # H4 Task 5: Versand-Freigaben aus dem Pult (selbst, Rueckfall, Fehler).
+    "versand_selbst": 0,
+    "versand_rueckfall": 0,
+    "versand_fehler": 0,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 

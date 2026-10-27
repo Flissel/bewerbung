@@ -338,6 +338,10 @@ class TickBericht:
     Fassung nicht, die Freigabe-Mail wartet. Die JSON-Zeile traegt den Schluessel
     nur dann, mit dem festen Hinweis durchsicht.HINWEIS_ENDGUELTIG (Final-Review
     I1); `bewerbung durchsicht-offen` zeigt alle wartenden Fassungen.
+    versand_selbst / versand_rueckfall / versand_fehler zaehlen die
+    Versand-Freigaben dieses Ticks, die eine Freigabe im Pult deckte (selbst
+    verbucht), die per Mail an Felix gingen, weil eine Bedingung fehlte, und die
+    wegen einer Ausnahme beim Verbuchen per Mail gingen (H4 Task 5).
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -354,6 +358,9 @@ class TickBericht:
     eingang_code: str | None = None
     eingang_uebersprungen: int = 0
     durchsicht_endgueltig: tuple[tuple[str, int, str], ...] = ()
+    versand_selbst: int = 0
+    versand_rueckfall: int = 0
+    versand_fehler: int = 0
 
     def als_json(self) -> str:
         daten: dict[str, object] = {
@@ -370,6 +377,9 @@ class TickBericht:
             "eingang_fremd": self.eingang_fremd,
             "eingang_code": self.eingang_code,
             "eingang_uebersprungen": self.eingang_uebersprungen,
+            "versand_selbst": self.versand_selbst,
+            "versand_rueckfall": self.versand_rueckfall,
+            "versand_fehler": self.versand_fehler,
         }
         if self.durchsicht_endgueltig:
             daten["durchsicht_endgueltig"] = [
@@ -394,43 +404,63 @@ def _bis_zum_go(repository: ZentraleRepository) -> zustellung.Zurueckhalten:
     return zurueckhalten
 
 
+@dataclass(frozen=True)
+class VersandAusDemPult:
+    """Was `pult_versand_freigeben` mit den Versand-Freigaben eines Ticks getan
+    hat: `uebersprungen` sind die approval_ids, die die Zustellung auslaesst; je
+    Fassung zaehlt genau einer von `selbst` (verbucht, keine Mail), `rueckfall`
+    (eine Bedingung fehlt, auch eine Freigabe per Mail-Link: die
+    Versand-Freigabe-Mail geht an Felix) und `fehler` (Ausnahme beim Verbuchen:
+    ebenfalls die Mail)."""
+
+    uebersprungen: frozenset[str] = frozenset()
+    selbst: int = 0
+    rueckfall: int = 0
+    fehler: int = 0
+
+
 def pult_versand_freigeben(
     repository: ZentraleRepository, approvals: Iterable[ApprovalEnvelope]
-) -> frozenset[str]:
+) -> VersandAusDemPult:
     """Eine Freigabe im Pult deckt den Versand: Geht die in diesem Tick
     ausgestellten Versand-Freigaben (mit Token) durch und verbucht die
     send/approve-Freigabe einer Fassung selbst, wenn Felix die Unterlagen dieser
-    Fassung im Pult freigegeben hat — mit demselben Akteur `sales-ui:<von>`
-    (`freigaben.versand_freigeben_ohne_token`; dort, in einer Transaktion, die
-    Pruefung von bestaetigtem und aktuellem Versandziel und lebendiger Bindung).
+    Fassung im Pult freigegeben hat — genau die Freigabe des Umschlags, mit
+    demselben Akteur `sales-ui:<von>` (`freigaben.versand_freigeben_ohne_token`;
+    dort, in einer Transaktion, die Pruefung von bestaetigtem und aktuellem
+    Versandziel und lebendiger Bindung). Unterlagen-Freigaben fasst sie nicht an.
 
-    Rueckgabe: die approval_ids, die die Zustellung ueberspringt (Freigeben und
-    Ablehnen dieser Fassung; Ablehnen ist dann widerrufen). Scheitert das Verbuchen
-    fuer eine Bewerbung — ein Grund (`versandziel_geaendert`, ...) oder eine
-    Ausnahme —, bleibt ihre Freigabe bei der Zustellung: die Versand-Freigabe-Mail
-    geht wie bisher an Felix. Das Log nennt nur den festen Grund oder den
-    Typnamen; nichts hier haelt den Tick auf."""
+    `uebersprungen` im Ergebnis: Freigeben und Ablehnen dieser Fassung (Ablehnen
+    ist dann widerrufen). Scheitert das Verbuchen fuer eine Bewerbung — ein Grund
+    (`versandziel_geaendert`, ...) oder eine Ausnahme —, bleibt ihre Freigabe bei
+    der Zustellung: die Versand-Freigabe-Mail geht wie bisher an Felix. Das Log
+    nennt nur den festen Grund oder den Typnamen; nichts hier haelt den Tick auf."""
     uebersprungen: set[str] = set()
+    selbst = rueckfall = fehler_anzahl = 0
     for paket in zustellung.pakete(approvals):
         if paket.stage != "send":
             continue
         freigeben = next((u for u in paket.envelopes if u.decision == "approve"), None)
         if freigeben is None:
+            rueckfall += 1
             continue
         try:
             akteur = _freigaben.pult_freigabe_akteur(
                 repository, paket.application_id, paket.run_id, paket.artifact_version
             )
             if akteur is None:
-                continue  # per Mail-Link oder vom Betreiber freigegeben: wie bisher
+                rueckfall += 1  # per Mail-Link oder vom Betreiber freigegeben: wie bisher
+                continue
             _freigaben.versand_freigeben_ohne_token(
                 repository,
                 paket.application_id,
                 artifact_version=paket.artifact_version,
                 binding_sha256=freigeben.binding_sha256,
                 actor=akteur,
+                approval_id=freigeben.approval_id,
             )
         except _freigaben.PultAblehnung as ablehnung:
+            rueckfall += 1
             _LOG.info(
                 "Versand-Freigabe fuer %s bleibt bei Felix (%s)",
                 paket.application_id,
@@ -438,6 +468,7 @@ def pult_versand_freigeben(
             )
             continue
         except Exception as fehler:  # noqa: BLE001 - nur der Typname, der Tick laeuft weiter
+            fehler_anzahl += 1
             _LOG.warning(
                 "Versand-Freigabe aus dem Pult fuer %s nicht verbucht (%s); "
                 "die Versand-Freigabe-Mail geht an Felix",
@@ -445,8 +476,9 @@ def pult_versand_freigeben(
                 type(fehler).__name__,
             )
             continue
+        selbst += 1
         uebersprungen.update(umschlag.approval_id for umschlag in paket.envelopes)
-    return frozenset(uebersprungen)
+    return VersandAusDemPult(frozenset(uebersprungen), selbst, rueckfall, fehler_anzahl)
 
 
 def _eingang_lesen(
@@ -513,7 +545,7 @@ async def tick_und_zustellen(
     aus_dem_pult = pult_versand_freigeben(repository, ergebnis.approvals)
     neu = zustellung.zustellen_mit_bilanz(
         repository,
-        tuple(u for u in ergebnis.approvals if u.approval_id not in aus_dem_pult),
+        tuple(u for u in ergebnis.approvals if u.approval_id not in aus_dem_pult.uebersprungen),
         benachrichtiger,
         basis_url=basis_url,
         artifact_root=artifact_root,
@@ -550,6 +582,9 @@ async def tick_und_zustellen(
         eingang_code=gelesen.code if gelesen is not None else None,
         eingang_uebersprungen=gelesen.uebersprungen if gelesen is not None else 0,
         durchsicht_endgueltig=durchgesehen.endgueltig,
+        versand_selbst=aus_dem_pult.selbst,
+        versand_rueckfall=aus_dem_pult.rueckfall,
+        versand_fehler=aus_dem_pult.fehler,
     )
 
 

@@ -47,6 +47,7 @@ from bewerbung.zentrale import betrieb, freigaben, versand, zustellung
 from bewerbung.zentrale.betrieb import (
     Betriebsumgebung,
     TickBericht,
+    VersandAusDemPult,
     baue_runtime,
     pult_versand_freigeben,
     tick_und_zustellen,
@@ -251,6 +252,12 @@ class Ablauf:
             n for n, _von, _an in nachrichten if str(n["Subject"]).startswith(f"Freigabe {stufe}")
         ]  # type: ignore[index]
 
+    def versand_zeilen(self, stufe: str) -> list[str]:
+        """Die Zeilen `Versand: ...` der juengsten Freigabe-Mail dieser Stufe."""
+        nachricht = self.mails(stufe)[-1]
+        text = nachricht.get_body(preferencelist=("plain",)).get_content()  # type: ignore[attr-defined]
+        return [zeile for zeile in text.splitlines() if zeile.startswith("Versand:")]
+
     def keine_versandfreigabe_mail_an_felix(self) -> None:
         assert self.mails("Versand") == []
         zustellungen = self.repository.connection.execute(
@@ -363,6 +370,8 @@ def test_pult_freigabe_versendet_nach_zwei_ticks_genau_einmal(ablauf):
         0,
         0,
     )
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (1, 0, 0)
+    assert json.loads(zweiter.als_json())["versand_selbst"] == 1
     assert dienst.aufrufe == []
     dritter = a.tick()
 
@@ -392,6 +401,7 @@ def test_pult_freigabe_versendet_nach_zwei_ticks_genau_einmal(ablauf):
     assert len(dienst.aufrufe) == 1
     a.keine_versandfreigabe_mail_an_felix()
     assert len(a.mails("Unterlagen")) == 1
+    assert a.versand_zeilen("Unterlagen") == []  # die Unterlagen-Mail bleibt wie sie war
     # Der Verlauf zeigt Felix' Entscheidung einmal, nicht die verbuchte Versand-Freigabe.
     (zeile,) = a.verlauf()
     assert (zeile["entscheidung"], zeile["ausgang"], zeile["versand_an"]) == (
@@ -428,7 +438,12 @@ def test_geaendertes_ziel_nach_freigabe_faellt_auf_freigabe_mail_zurueck(ablauf,
     zweiter = a.tick()
 
     assert (zweiter.code, zweiter.zugestellt) == ("awaiting_send_approval", 1)
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (0, 1, 0)
     assert len(a.mails("Versand")) == 1
+    # Die Mail nennt den Empfaenger, an den der Klick sendet, und die im Pult bestaetigte
+    # Adresse, wenn sie eine andere war.
+    hinweis = "" if erwartet == HR else f" (im Pult bestätigt: {HR})"
+    assert a.versand_zeilen("Versand") == [f"Versand:    E-Mail an {erwartet}{hinweis}"]
     assert dienst.aufrufe == []
     assert a.status() is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
     assert [verbraucht for _e, verbraucht, _w in a.versand_freigaben()] == [None, None]
@@ -460,7 +475,9 @@ def test_mail_link_freigabe_bleibt_zweistufig(ablauf, weg):
     zweiter = a.tick()
 
     assert (zweiter.code, zweiter.zugestellt) == ("awaiting_send_approval", 1)
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (0, 1, 0)
     assert len(a.mails("Versand")) == 1
+    assert a.versand_zeilen("Versand") == [f"Versand:    E-Mail an {HR}"]
     assert dienst.aufrufe == []
     assert a.status() is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
     a.link_freigeben("Versand")
@@ -488,7 +505,10 @@ def test_bestaetigung_ohne_pult_freigabe_deckt_den_versand_nicht(ablauf):
         {"fassung": 1, "kanal": "email", "an": HR},
     )
 
-    assert (a.tick().zugestellt, len(a.mails("Versand"))) == (1, 1)
+    zweiter = a.tick()
+
+    assert (zweiter.zugestellt, len(a.mails("Versand"))) == (1, 1)
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (0, 1, 0)
     assert dienst.aufrufe == []
     assert a.verbucht() == [("documents.approve", "user")]
 
@@ -507,6 +527,7 @@ def test_portal_weg_endet_handarbeit(ablauf):
     zweiter = a.tick()
 
     assert (zweiter.code, zweiter.zugestellt) == ("blocked", 0)
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (0, 0, 0)
     assert a.status() is ApplicationStatus.BLOCKIERT
     assert a.versand_freigaben() == []
     assert [b.code for b in a.spaeter_ticken()] == ["idle", "idle", "idle"]
@@ -606,7 +627,10 @@ def test_fehler_bei_der_selbst_freigabe_haelt_den_tick_nicht_auf(ablauf, monkeyp
         1,
         0,
     )
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (0, 0, 1)
+    assert json.loads(zweiter.als_json())["versand_fehler"] == 1
     assert len(a.mails("Versand")) == 1
+    assert a.versand_zeilen("Versand") == [f"Versand:    E-Mail an {HR}"]
     assert dienst.aufrufe == []
     assert "RuntimeError" in caplog.text
     assert HR not in caplog.text and "geheim" not in caplog.text
@@ -640,27 +664,44 @@ def test_selbst_freigegebene_versandfreigabe_wird_nie_nachgestellt(ablauf):
     assert dienst.aufrufe == []
 
 
-def test_pult_versand_freigeben_nimmt_nur_frische_versand_freigaben(ablauf):
-    """Unterlagen-Freigaben und Freigaben ohne Token (schon zugestellt oder
-    nachzustellen) fasst pult_versand_freigeben nicht an."""
+def test_pult_versand_freigeben_nimmt_nur_frische_versand_freigaben(ablauf, caplog):
+    """Unterlagen-Freigaben — auch die einer Fassung, die Felix im Pult freigegeben
+    hat — und Freigaben ohne Token (schon zugestellt oder nachzustellen) fasst
+    pult_versand_freigeben nicht an: kein Zaehler, kein Log, nichts verbucht. Verbucht
+    wird genau die Versand-Freigabe des Umschlags, den die Zustellung auslaesst."""
     a = ablauf(dienst=DienstAttrappe())
     erster = asyncio.run(a.runtime.tick("test-worker"))
     assert erster.code == "awaiting_documents_approval"
-    assert pult_versand_freigeben(a.repository, erster.approvals) == frozenset()
-    assert a.verbucht() == []
     a.ziel_im_pult(HR)
     a.freigeben_im_pult(versand_an=HR)
+    assert a.verbucht() == [("documents.approve", PULT_AKTEUR)]
+
+    with caplog.at_level(logging.INFO, logger="bewerbung.zentrale.betrieb"):
+        unterlagen = pult_versand_freigeben(a.repository, erster.approvals)
+
+    assert unterlagen == VersandAusDemPult()
+    assert caplog.text == ""
+    assert a.verbucht() == [("documents.approve", PULT_AKTEUR)]
     zweiter = asyncio.run(a.runtime.tick("test-worker"))
     assert {u.stage for u in zweiter.approvals} == {"send"}
     ohne_token = tuple(replace(u, token=None) for u in zweiter.approvals)
 
-    assert pult_versand_freigeben(a.repository, ohne_token) == frozenset()
-    assert pult_versand_freigeben(a.repository, zweiter.approvals) == frozenset(
-        u.approval_id for u in zweiter.approvals
+    assert pult_versand_freigeben(a.repository, ohne_token) == VersandAusDemPult()
+    assert pult_versand_freigeben(a.repository, zweiter.approvals) == VersandAusDemPult(
+        uebersprungen=frozenset(u.approval_id for u in zweiter.approvals), selbst=1
     )
+    freigeben = next(u for u in zweiter.approvals if u.decision == "approve")
+    verbraucht = a.repository.connection.execute(
+        "SELECT approval_id FROM approvals WHERE application_id = ? AND stage = 'send' "
+        "AND consumed_at IS NOT NULL",
+        (a.application_id,),
+    ).fetchall()
+    assert [z[0] for z in verbraucht] == [freigeben.approval_id]
     assert a.verbucht()[-1] == ("send.approve", PULT_AKTEUR)
-    # Ein zweiter Durchlauf mit denselben Umschlaegen verbucht nichts mehr.
-    assert pult_versand_freigeben(a.repository, zweiter.approvals) == frozenset()
+    # Ein zweiter Durchlauf mit denselben Umschlaegen verbucht nichts mehr: Rueckfall.
+    assert pult_versand_freigeben(a.repository, zweiter.approvals) == VersandAusDemPult(
+        rueckfall=1
+    )
 
 
 # --- versand_freigeben_ohne_token -------------------------------------------------------------
@@ -689,6 +730,19 @@ def _wartet_auf_versand(ablauf) -> tuple[Ablauf, str, str]:
     return a, bewerbung.run_id, bindung
 
 
+def _freigabe(a: Ablauf, entscheidung: str) -> str:
+    """Die approval_id der lebendigen Versand-Freigabe dieser Entscheidung."""
+    (approval_id,) = [
+        z[0]
+        for z in a.repository.connection.execute(
+            "SELECT approval_id FROM approvals WHERE application_id = ? AND stage = 'send' "
+            "AND approved_decision = ? AND revoked_at IS NULL",
+            (a.application_id, entscheidung),
+        )
+    ]
+    return approval_id
+
+
 def _bestaetigen(a: Ablauf, run_id: str, *, akteur: str = PULT_AKTEUR, **nutzlast: object) -> None:
     a.repository.append_event(
         a.application_id,
@@ -709,6 +763,7 @@ def test_versand_freigeben_ohne_token_verbucht_wie_der_link(ablauf):
         artifact_version=1,
         binding_sha256=bindung,
         actor=PULT_AKTEUR,
+        approval_id=_freigabe(a, "approve"),
     )
 
     assert befehl.command_type == "send.approve"
@@ -727,6 +782,7 @@ def test_versand_freigeben_ohne_token_verbucht_wie_der_link(ablauf):
             artifact_version=1,
             binding_sha256=bindung,
             actor=PULT_AKTEUR,
+            approval_id=_freigabe(a, "approve"),
         )
     assert fehler.value.grund == "schon_entschieden"
     assert a.tick().code == "completed"
@@ -761,6 +817,7 @@ def test_versand_freigeben_ohne_token_braucht_das_bestaetigte_ziel(ablauf, vorbe
             artifact_version=1,
             binding_sha256=bindung,
             actor=PULT_AKTEUR,
+            approval_id=_freigabe(a, "approve"),
         )
 
     assert fehler.value.grund == "versandziel_geaendert"
@@ -778,6 +835,10 @@ def test_versand_freigeben_ohne_token_braucht_das_bestaetigte_ziel(ablauf, vorbe
         # Die Unterlagen hat felix freigegeben, nicht anna.
         ({"actor": "sales-ui:anna"}, ApprovalError, None),
         ({"artifact_version": "1"}, ApprovalError, None),
+        # Genau die Freigabe des Umschlags: nicht die Ablehnen-Freigabe, keine fremde.
+        ({"approval_id": "ablehnen"}, PultAblehnung, "nicht_offen"),
+        ({"approval_id": "unbekannt-0123"}, PultAblehnung, "nicht_offen"),
+        ({"approval_id": 5}, ApprovalError, None),
     ],
 )
 def test_versand_freigeben_ohne_token_waechter(ablauf, aenderung, fehlerart, grund):
@@ -788,8 +849,11 @@ def test_versand_freigeben_ohne_token_waechter(ablauf, aenderung, fehlerart, gru
         "artifact_version": 1,
         "binding_sha256": bindung,
         "actor": PULT_AKTEUR,
+        "approval_id": _freigabe(a, "approve"),
         **aenderung,
     }
+    if argumente["approval_id"] == "ablehnen":
+        argumente["approval_id"] = _freigabe(a, "reject")
 
     with pytest.raises(fehlerart) as fehler:
         versand_freigeben_ohne_token(a.repository, a.application_id, **argumente)  # type: ignore[arg-type]
@@ -812,6 +876,7 @@ def test_versand_freigeben_ohne_token_nur_im_wartezustand_des_versands(ablauf):
             artifact_version=1,
             binding_sha256=bindung,
             actor=PULT_AKTEUR,
+            approval_id="noch-keine-versand-freigabe",
         )
     assert fehler.value.grund == "nicht_offen"
     with pytest.raises(KeyError):
@@ -821,6 +886,7 @@ def test_versand_freigeben_ohne_token_nur_im_wartezustand_des_versands(ablauf):
             artifact_version=1,
             binding_sha256=bindung,
             actor=PULT_AKTEUR,
+            approval_id="noch-keine-versand-freigabe",
         )
 
 
@@ -1045,8 +1111,18 @@ def test_zentrale_tick_mit_email_versendet_ueber_den_echten_dienst(tmp_path, mon
         ticken()
 
     ausgabe = capsys.readouterr()
-    codes = [json.loads(zeile)["code"] for zeile in ausgabe.out.strip().splitlines()]
-    assert codes == ["awaiting_documents_approval", "awaiting_send_approval", "completed"]
+    zeilen = [json.loads(zeile) for zeile in ausgabe.out.strip().splitlines()]
+    assert [z["code"] for z in zeilen] == [
+        "awaiting_documents_approval",
+        "awaiting_send_approval",
+        "completed",
+    ]
+    # Die Tick-Zeile zeigt, dass die Versand-Freigabe selbst verbucht wurde.
+    assert [(z["versand_selbst"], z["versand_rueckfall"], z["versand_fehler"]) for z in zeilen] == [
+        (0, 0, 0),
+        (1, 0, 0),
+        (0, 0, 0),
+    ]
     assert SCHLUESSEL not in ausgabe.out + ausgabe.err
     assert smtp.anzahl == 1 and smtp.umschlaege == [(BENUTZER, [HR])]
     assert renderer.schluessel_beim_rendern == [None]

@@ -1054,6 +1054,10 @@ def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
         "eingang_fremd": 0,
         "eingang_code": None,
         "eingang_uebersprungen": 0,
+        # H4 Task 5: Versand-Freigaben aus dem Pult (selbst, Rueckfall, Fehler).
+        "versand_selbst": 0,
+        "versand_rueckfall": 0,
+        "versand_fehler": 0,
     }
     assert "@" not in erfasst.out + erfasst.err
     assert len(_mails_an(smtp, PRUEFER)) == 1
