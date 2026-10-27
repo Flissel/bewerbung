@@ -1015,6 +1015,70 @@ def cmd_versand_dienst(args) -> int:
     return 0
 
 
+def cmd_agent_dienst(args) -> int:
+    """Startet den Agent-Dienst (Container agent): den MCP-Server fuer Hermes und die
+    Treiber-Routen. Bindet wie zentrale-start nur an Loopback, im Container
+    (BEWERBUNG_IM_CONTAINER=1) auch an 0.0.0.0: nach aussen gibt es keinen Port, nur das
+    interne Netz bewerbung-agent. Ein leerer BEWERBUNG_AGENT_KEY ist erlaubt: Der Dienst
+    startet und antwortet mit 503 (ausser /healthz)."""
+    erlaubt = {"127.0.0.1", "localhost"}
+    if os.environ.get("BEWERBUNG_IM_CONTAINER") == "1":
+        erlaubt.add("0.0.0.0")
+    if args.host not in erlaubt:
+        print(
+            "FEHLER  Der Agent-Dienst bindet nur an 127.0.0.1 oder localhost "
+            "(im Container mit BEWERBUNG_IM_CONTAINER=1 zusaetzlich 0.0.0.0).",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Wie der Pult-Schluessel in zentrale-start: Ab hier lebt der Schluessel nur im
+    # App-Objekt, jeder spaetere Kindprozess (LibreOffice beim Rendern) erbte sonst
+    # os.environ. Auch bei einem Fehlstart ist er danach weg.
+    schluessel = os.environ.pop("BEWERBUNG_AGENT_KEY", "").strip()
+    pflicht = ("BEWERBUNG_DATABASE", "BEWERBUNG_PROFILE", "BEWERBUNG_KANDIDATEN")
+    fehlend = [name for name in pflicht if not (os.environ.get(name) or "").strip()]
+    if fehlend:
+        print(f"FEHLER  Umgebungsvariable fehlt: {', '.join(fehlend)}", file=sys.stderr)
+        return 2
+
+    try:
+        import uvicorn
+
+        from .zentrale.agent_dienst import baue_app, protokoll_einrichten
+    except ModuleNotFoundError as fehler:
+        if (fehler.name or "").split(".")[0] != "mcp":
+            raise
+        print(
+            "FEHLER  Das Extra 'agent' fehlt (uv sync --extra agent): das Paket mcp ist nicht installiert.",
+            file=sys.stderr,
+        )
+        return 1
+    from .zentrale.agent_werkzeuge import AgentUmgebung
+
+    # BEWERBUNG_PROFILE zeigt auf die master.yaml, die Werkzeuge brauchen den Ordner.
+    umgebung = AgentUmgebung(
+        profil_dir=Path(os.environ["BEWERBUNG_PROFILE"].strip()).parent,
+        kandidaten_dir=Path(os.environ["BEWERBUNG_KANDIDATEN"].strip()),
+    )
+    # Ohne das bliebe die Zeile je Werkzeugaufruf unsichtbar: uvicorn konfiguriert nur
+    # seine eigenen Logger.
+    protokoll_einrichten()
+    uvicorn.run(
+        baue_app(
+            datenbank=Path(os.environ["BEWERBUNG_DATABASE"].strip()),
+            umgebung=umgebung,
+            schluessel=schluessel,
+        ),
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        # Kein Zugriffsprotokoll: der Dienst loggt selbst nur Werkzeug, Ergebnis, Dauer.
+        access_log=False,
+    )
+    return 0
+
+
 def _umgebungswert(name: str) -> str:
     wert = (os.environ.get(name) or "").strip()
     if not wert:
@@ -1332,6 +1396,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     versand_dienst.add_argument("--port", type=int, default=8790)
 
+    agent_dienst = subparsers.add_parser(
+        "agent-dienst",
+        help="Agent-Dienst starten (Container agent: MCP-Werkzeuge fuer Hermes, Treiber-Routen)",
+    )
+    agent_dienst.add_argument("--host", default="127.0.0.1")
+    agent_dienst.add_argument("--port", type=int, default=8770)
+
     versand_probe = subparsers.add_parser(
         "versand-probe",
         help=(
@@ -1461,6 +1532,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_zentrale_tick(args)
     if args.command == "versand-dienst":
         return cmd_versand_dienst(args)
+    if args.command == "agent-dienst":
+        return cmd_agent_dienst(args)
     if args.command == "versand-probe":
         return cmd_versand_probe(args)
     if args.command == "bewerbung-archivieren":

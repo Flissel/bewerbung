@@ -159,6 +159,8 @@ def test_image_baut_libreoffice_mit_systemweiten_schriften_und_ohne_root() -> No
     assert 'fc-list : family | grep -q "Montserrat"' in datei
     assert 'fc-list : family | grep -q "Source Sans"' in datei
     assert "--extra ui" in datei and "--extra processing" not in datei
+    # mcp fuer den Agent-Dienst (H2); sonst startet `bewerbung agent-dienst` im Image nicht.
+    assert "--extra agent" in datei
     # Genau die Fassungen aus uv.lock, ohne pytest & Co.
     sync = [zeile for zeile in datei.splitlines() if "uv sync" in zeile]
     assert len(sync) == 1

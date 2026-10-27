@@ -546,9 +546,9 @@ def schritt_beenden(
     repository: ZentraleRepository,
     schritt_id: int,
     *,
-    exit_code: int,
+    exit_code: int | None,
     dauer_s: float,
-    modellaufrufe: int,
+    modellaufrufe: int | None,
     kontingent: bool,
     zeitlimit: bool,
 ) -> str:

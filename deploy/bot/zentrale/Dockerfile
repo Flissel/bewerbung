@@ -43,7 +43,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.6 /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --extra ui --no-editable \
+RUN uv sync --frozen --no-dev --extra ui --extra agent --no-editable \
  && rm /usr/local/bin/uv
 
 RUN groupadd --gid "${GID}" bot \
