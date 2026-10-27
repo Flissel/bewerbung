@@ -1,10 +1,10 @@
 """Stelle -> Bewerbung.
 
 Eine bewertete Stelle wird zu Job und Ranking (fit = Score x 20). Ab der
-Schwelle (Startwert 4,0, Spec §7 Schritt 4) entsteht genau eine Bewerbung im
-Zustand `neu` — aber nur, wenn es fuer diese Stelle noch keine gibt und die
-Sperrfrist fuer dieselbe Firma nicht laeuft (Spec §7 Schritt 8, §9 "Stelle bei
-Firma mit laufender Sperrfrist").
+Schwelle (3,5; der Startwert der Spec §7 Schritt 4 war 4,0) entsteht genau eine
+Bewerbung im Zustand `neu` — aber nur, wenn es fuer diese Stelle noch keine gibt
+und die Sperrfrist fuer dieselbe Firma nicht laeuft (Spec §7 Schritt 8, §9 "Stelle
+bei Firma mit laufender Sperrfrist").
 
 Sperrfrist (180 Tage): Sie folgt dem Versand. Es zaehlen versendete
 Altbewerbungen (mit ihrem `versendet_am`) und Bewerbungen, die noch laufen
@@ -58,7 +58,7 @@ from bewerbung.zentrale.modelle import (
 )
 from bewerbung.zentrale.versandziel import versandziel_setzen, vorschlag_aus_anzeige
 
-SCHWELLE = 4.0
+SCHWELLE = 3.5
 SPERRFRIST_TAGE = 180
 MAX_ANZEIGE_ZEICHEN = 50_000
 _MAX_ROLLE = 300

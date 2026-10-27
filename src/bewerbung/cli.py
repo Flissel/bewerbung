@@ -1246,8 +1246,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     aufnehmen.add_argument("--report", required=True)
     aufnehmen.add_argument("--kanal", required=True, choices=["email", "portal"])
-    # Startwert der Spec (§7 Schritt 4); aufnahme.SCHWELLE ist derselbe Wert.
-    aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=4.0)
+    from .zentrale import aufnahme
+
+    # Vorgabe ist die Untergrenze der Zentrale (3,5); der Startwert der Spec (§7 Schritt 4) war 4,0.
+    aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=aufnahme.SCHWELLE)
     aufnehmen.add_argument("--database", default=_standard_datenbank())
 
     versandziel_parser = subparsers.add_parser(

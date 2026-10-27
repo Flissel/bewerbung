@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from bot_hilfen import ANZEIGE, kandidat, profil_anlegen
-from bewerbung.zentrale.aufnahme import job_id_fuer, nimm_auf
+from bewerbung.zentrale.aufnahme import SCHWELLE, job_id_fuer, nimm_auf
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
 
@@ -34,6 +34,19 @@ def test_unter_schwelle_legt_job_und_ranking_aber_keine_bewerbung_an(tmp_path: P
     ).fetchone()
     assert ranking["fit"] == 66 and "Score 3,3/5" in ranking["reason"]
     assert _anzahl(repository, "applications") == 0
+
+
+def test_schwelle_liegt_bei_3_5(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+
+    darunter = nimm_auf(repository, kandidat(score=3.4), heute=HEUTE)
+    genau = nimm_auf(
+        repository, kandidat(url="https://jobs.example.test/stelle/9", firma="Andere AG", score=3.5), heute=HEUTE
+    )
+
+    assert SCHWELLE == 3.5
+    assert (darunter.grund, darunter.application_id) == ("unter_schwelle", None)
+    assert (genau.grund, genau.application_id) == ("angelegt", "bw-" + genau.job_id)
 
 
 def test_ab_schwelle_entsteht_genau_eine_neue_bewerbung(tmp_path: Path) -> None:
@@ -277,7 +290,7 @@ def test_anzeigentext_wird_ohne_bewerbung_aktualisiert(tmp_path: Path) -> None:
     repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
     nimm_auf(repository, kandidat(score=3.0), heute=HEUTE)
 
-    ergebnis = nimm_auf(repository, kandidat(score=3.5, anzeigentext="Neuer Text."), heute=HEUTE)
+    ergebnis = nimm_auf(repository, kandidat(score=3.4, anzeigentext="Neuer Text."), heute=HEUTE)
 
     assert ergebnis.grund == "unter_schwelle"
     assert repository.connection.execute(
@@ -450,6 +463,28 @@ def test_kommando_stelle_aufnehmen(tmp_path: Path, capsys, monkeypatch) -> None:
         assert _anzahl(repository, "applications") == 1
     finally:
         repository.connection.close()
+
+
+def test_kommando_nimmt_standardmaessig_ab_3_5_auf(tmp_path: Path, capsys) -> None:
+    drei_vier = tmp_path / "034.md"
+    drei_vier.write_text(BERICHT.replace("4.3/5", "3.4/5"), encoding="utf-8")
+    drei_fuenf = tmp_path / "035.md"
+    drei_fuenf.write_text(BERICHT.replace("4.3/5", "3.5/5"), encoding="utf-8")
+    datenbank = tmp_path / "zentrale.sqlite3"
+
+    darunter = cli.main(
+        ["stelle-aufnehmen", "--report", str(drei_vier), "--kanal", "portal", "--database", str(datenbank)]
+    )
+    ausgabe_darunter = capsys.readouterr()
+    genau = cli.main(
+        ["stelle-aufnehmen", "--report", str(drei_fuenf), "--kanal", "portal", "--database", str(datenbank)]
+    )
+    ausgabe_genau = capsys.readouterr()
+
+    assert (darunter, genau) == (0, 0)
+    assert "Keine Bewerbung angelegt (unter_schwelle)" in ausgabe_darunter.out
+    assert "Schwelle 3.5" in ausgabe_darunter.out
+    assert "Bewerbung angelegt: bw-co-" in ausgabe_genau.out
 
 
 def test_bericht_mit_evaluation_titel_wird_gelesen(tmp_path: Path) -> None:
