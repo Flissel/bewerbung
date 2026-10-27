@@ -15,25 +15,30 @@ noch die Datenbank der Zentrale: alles Noetige steht in der Anfrage.
 Fehler haben die Form {"detail": "<code>"}: 503 `misconfigured: VERSAND_DIENST_KEY`
 (Schluessel leer: der Dienst ist geschlossen), 401 `unauthorized` (geprueft
 VOR dem Rumpf, mit hmac.compare_digest), 422 `eingabe_ungueltig`, 500 `fehler`.
+Bei 401, 422 und 503 hat der Dienst nachweislich nichts an Gmail gegeben; der
+Client der Zentrale macht daraus `nicht_gesendet` (`dienst_<status>`).
 
 Ablauf in /senden:
-  1. Rumpf pruefen (422).
+  1. Rumpf lesen (hoechstens MAX_RUMPF, beim Lesen begrenzt) und pruefen (422).
+     Ein echter Versand mit einem `effect_key`, der mit `probe-` beginnt, ist
+     ungueltig: so treffen sich echte und Probe-Schluessel nie.
   2. Ist der Schluessel schon bekannt, gilt der gespeicherte Stand: `gesendet`
      mit dem alten Beleg, `nicht_gesendet` nochmals, `reserviert`/`unklar`
      als `unklar`. Es gibt nie einen zweiten Versuch.
   3. Anhaenge gegen ihre Hashes pruefen (`anhang_hash`), Zugangsdaten und
      Probeadresse da? (`smtp_nicht_eingerichtet`, `probe_adresse_fehlt`), Mail
-     bauen (`mail_ungueltig`). Scheitert das, ist nichts geschehen und nichts
-     beansprucht: `nicht_gesendet`.
+     bauen und so serialisieren, wie smtplib es tut (`mail_ungueltig`). Scheitert
+     das, ist nichts geschehen und nichts beansprucht: `nicht_gesendet`.
   4. Den Schluessel atomar beanspruchen und committen (speicher.py). Gescheitert:
      `nicht_gesendet` / `speicher`.
   5. Gmail: Fehler beim Verbinden (`smtp_verbindung`) oder in `login`
      (`smtp_anmeldung`) heissen `nicht_gesendet` — es ging keine Mail hinaus.
      Jeder Fehler in `send_message` heisst `unklar` / `smtp_senden`: Gmail kann
      die Mail schon angenommen haben. Kehrt `send_message` zurueck, ist die
-     Mail angenommen (`gesendet`); ein Fehler beim anschliessenden Abmelden
-     aendert daran nichts.
-  6. Das Ergebnis buchen und melden.
+     Mail angenommen (`gesendet`).
+  6. Das Ergebnis buchen, DANN abmelden (QUIT mit kurzem Zeitlimit): ein
+     haengendes QUIT laesst die Zeile nie `reserviert` und haelt die Antwort
+     nicht auf; ein Fehler dabei aendert am Ergebnis nichts. Dann melden.
 
 Probe (`probe: true`): die Mail geht immer an VERSAND_PROBE_AN, egal was `an`
 sagt; `an` steht nur im Betreff (`[Probe → <an>] `). Der Schluessel wird als
@@ -45,7 +50,10 @@ Klammern, `make_msgid(domain="bewerbung.local")`.
 Geheimnisse: Passwort und Schluessel kommen einmal beim Start aus der Umgebung
 (`Einstellungen.aus_umgebung`; der Befehl entfernt sie danach aus os.environ).
 Das Protokoll nennt nur Bewerbung, Ergebnis und Grund — nie Adresse, Betreff,
-Text, Passwort oder Schluessel, auch nicht den Text einer Ausnahme.
+Text, Passwort oder Schluessel, auch nicht den Text einer Ausnahme. `gesendet`
+ist INFO, jedes andere Ergebnis (auch eine Wiederholung) WARNING. Damit die
+Zeilen ankommen, richtet der Befehl `protokoll_einrichten` ein: uvicorn
+konfiguriert nur seine eigenen Logger, die Wurzel bliebe auf WARNING.
 """
 
 from __future__ import annotations
@@ -60,6 +68,7 @@ import smtplib
 import sqlite3
 import ssl
 from collections.abc import Callable, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.headerregistry import Address
@@ -71,13 +80,22 @@ from typing import Annotated, Protocol
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from bewerbung.versanddienst.speicher import Speicher, Versuch
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT_S = 30.0
+# QUIT kommt nach dem Buchen und darf nicht an einem schweigenden Gmail haengen.
+QUIT_ZEITLIMIT_S = 5.0
 # Gmail nimmt hoechstens 25 MB an; was sich nicht mehr senden laesst, kommt
 # gar nicht erst in den Dienst.
 MAX_RUMPF = 20 * 1024 * 1024
@@ -87,6 +105,7 @@ PROBE_PRAEFIX = "probe-"
 MESSAGE_ID_DOMAIN = "bewerbung.local"
 
 _LOG = logging.getLogger("bewerbung.versanddienst")
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 # Genau eine Adresse mit ASCII-Domain (wie zentrale.versandziel.adresse_pruefen);
 # fullmatch statt "$", sonst ginge ein Zeilenumbruch am Ende durch.
@@ -94,6 +113,20 @@ _ADRESSE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _OPAK = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}")
 _ANHANG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _HASH = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def protokoll_einrichten() -> None:
+    """Haengt dem Logger des Dienstes einen StreamHandler (stderr) auf INFO an.
+
+    Unter uvicorn konfiguriert nichts das Protokoll des Dienstes: uvicorn richtet
+    nur `uvicorn*` ein, die Wurzel bliebe auf WARNING ohne Handler, und die Zeile
+    je Versand (INFO) ginge verloren. Der Befehl ruft das vor dem Start; mehrfach
+    aufgerufen bleibt es bei einem Handler."""
+    _LOG.setLevel(logging.INFO)
+    if not _LOG.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+        _LOG.addHandler(handler)
 
 
 # --- Einstellungen -------------------------------------------------------------------------
@@ -233,6 +266,14 @@ class _Senden(BaseModel):
             raise ValueError("text")
         return wert
 
+    @model_validator(mode="after")
+    def _echter_schluessel_ohne_probe_praefix(self) -> _Senden:
+        # Probe-Schluessel werden als `probe-<effect_key>` gefuehrt: ein echter Schluessel
+        # mit diesem Anfang koennte einen Probe-Eintrag treffen.
+        if not self.probe and self.effect_key.startswith(PROBE_PRAEFIX):
+            raise ValueError("effect_key")
+        return self
+
 
 # --- Antwort -------------------------------------------------------------------------------
 
@@ -309,6 +350,9 @@ def _nachricht(
     nachricht.set_content(auftrag.text, cte="quoted-printable")
     for name, inhalt in anhaenge:
         nachricht.add_attachment(inhalt, maintype="application", subtype="pdf", filename=name)
+    # So klopft smtplib die Mail flach (BytesGenerator, CRLF). Lehnt der Generator sie ab,
+    # soll das hier geschehen, vor dem Beanspruchen: `mail_ungueltig`, nicht `unklar`.
+    nachricht.as_bytes(policy=nachricht.policy.clone(linesep="\r\n"))
     beleg = "mail-" + hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:32]
     return nachricht, beleg
 
@@ -327,37 +371,52 @@ def _anhaenge(auftrag: _Senden) -> list[tuple[str, bytes]] | None:
     return ergebnis
 
 
-def _gmail(
-    fabrik: Callable[[], SmtpVerbindung],
+def _versuch(
+    verbindung: SmtpVerbindung,
     einstellungen: Einstellungen,
     nachricht: EmailMessage,
     ziel: str,
     beleg: str,
 ) -> _Ergebnis:
-    """Der Versuch bei Gmail. Die Klasse des Fehlers richtet sich nach der Phase,
-    nicht nach der Ausnahme: vor `send_message` ist nichts hinausgegangen, in
-    `send_message` weiss niemand, ob Gmail die Mail schon hat."""
+    """Anmelden und senden auf einer offenen Verbindung. Die Klasse des Fehlers
+    richtet sich nach der Phase, nicht nach der Ausnahme: vor `send_message` ist
+    nichts hinausgegangen, in `send_message` weiss niemand, ob Gmail die Mail
+    schon hat."""
     try:
-        verbindung = fabrik()
-    except Exception:  # noqa: BLE001 - jede Art Fehler heisst: nichts ging hinaus
-        return _nicht_gesendet("smtp_verbindung")
+        verbindung.login(einstellungen.smtp_benutzer, einstellungen.smtp_passwort)
+    except Exception:  # noqa: BLE001
+        return _nicht_gesendet("smtp_anmeldung")
     try:
-        try:
-            verbindung.login(einstellungen.smtp_benutzer, einstellungen.smtp_passwort)
-        except Exception:  # noqa: BLE001
-            return _nicht_gesendet("smtp_anmeldung")
-        try:
-            verbindung.send_message(
-                nachricht, from_addr=einstellungen.smtp_benutzer, to_addrs=[ziel]
-            )
-        except Exception:  # noqa: BLE001 - Gmail kann die Mail schon angenommen haben
-            return _Ergebnis("unklar", None, "smtp_senden")
-        return _Ergebnis("gesendet", beleg, None)
-    finally:
-        try:
-            verbindung.quit()
-        except Exception:  # noqa: BLE001 - das Abmelden ist Beiwerk
-            pass
+        verbindung.send_message(nachricht, from_addr=einstellungen.smtp_benutzer, to_addrs=[ziel])
+    except Exception:  # noqa: BLE001 - Gmail kann die Mail schon angenommen haben
+        return _Ergebnis("unklar", None, "smtp_senden")
+    return _Ergebnis("gesendet", beleg, None)
+
+
+def _abmelden(verbindung: SmtpVerbindung) -> None:
+    """QUIT mit kurzem Zeitlimit; ein Fehler dabei ist Beiwerk."""
+    try:
+        sock = getattr(verbindung, "sock", None)
+        if sock is not None:
+            sock.settimeout(QUIT_ZEITLIMIT_S)
+        verbindung.quit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _rumpf_lesen(request: Request, grenze: int) -> bytes | None:
+    """Der Rumpf, gelesen mit laufender Grenze: ueberschreitet er sie, wird nicht
+    weitergelesen und es gibt None. Der Kopf Content-Length zaehlt nicht (er fehlt
+    bei chunked und koennte luegen)."""
+    teile: list[bytes] = []
+    gelesen = 0
+    async with aclosing(request.stream()) as strom:
+        async for stueck in strom:
+            gelesen += len(stueck)
+            if gelesen > grenze:
+                return None
+            teile.append(stueck)
+    return b"".join(teile)
 
 
 # --- App -----------------------------------------------------------------------------------
@@ -418,8 +477,20 @@ def create_app(
         if bekannt is not None:  # ein gleichzeitiger Aufruf war schneller
             return _wiederholung(bekannt)
 
-        ergebnis = _gmail(fabrik, einstellungen, nachricht, ziel, beleg)
-        buchen(schluessel, ergebnis, auftrag.application_id)
+        verbindung: SmtpVerbindung | None = None
+        try:
+            try:
+                verbindung = fabrik()
+            except Exception:  # noqa: BLE001 - jede Art Fehler heisst: nichts ging hinaus
+                ergebnis = _nicht_gesendet("smtp_verbindung")
+            else:
+                ergebnis = _versuch(verbindung, einstellungen, nachricht, ziel, beleg)
+            # Erst buchen, dann abmelden: ein haengendes QUIT laesst die Zeile nie
+            # `reserviert` und haelt die Antwort nicht auf.
+            buchen(schluessel, ergebnis, auftrag.application_id)
+        finally:
+            if verbindung is not None:
+                _abmelden(verbindung)
         return ergebnis
 
     def bearbeiten(rumpf: bytes) -> JSONResponse:
@@ -434,8 +505,13 @@ def create_app(
                 "Versand %s: Fehler im Dienst (%s)", auftrag.application_id, type(fehler).__name__
             )
             return _antwort(500, "fehler")
-        _LOG.info(
-            "Versand %s: %s (grund=%s)", auftrag.application_id, ergebnis.ergebnis, ergebnis.grund
+        # Nur `gesendet` ist Routine; alles andere (auch eine Wiederholung) faellt auf.
+        _LOG.log(
+            logging.INFO if ergebnis.ergebnis == "gesendet" else logging.WARNING,
+            "Versand %s: %s (grund=%s)",
+            auftrag.application_id,
+            ergebnis.ergebnis,
+            ergebnis.grund,
         )
         return JSONResponse(content=ergebnis.als_dict())
 
@@ -463,11 +539,8 @@ def create_app(
             passt = False
         if not passt:
             return _antwort(401, "unauthorized")
-        laenge = request.headers.get("content-length", "0")
-        if not (laenge.isascii() and laenge.isdigit()) or int(laenge) > MAX_RUMPF:
-            return _antwort(422, "eingabe_ungueltig")
-        rumpf = await request.body()
-        if len(rumpf) > MAX_RUMPF:
+        rumpf = await _rumpf_lesen(request, MAX_RUMPF)
+        if rumpf is None:
             return _antwort(422, "eingabe_ungueltig")
         # SMTP und SQLite blockieren: nicht auf der Ereignisschleife.
         return await run_in_threadpool(bearbeiten, rumpf)

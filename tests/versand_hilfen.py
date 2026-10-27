@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from email.message import EmailMessage
+from types import SimpleNamespace
 
 from bewerbung.versanddienst.dienst import Einstellungen, create_app
 
@@ -24,8 +25,14 @@ PROBE_AN = "probe@example.org"
 class Verbindung:
     def __init__(self, smtp: SmtpAttrappe) -> None:
         self._smtp = smtp
+        # Wie bei smtplib.SMTP: der Socket, dessen Zeitlimit der Dienst vor QUIT kuerzt.
+        self.sock = SimpleNamespace(settimeout=self._zeitlimit)
+
+    def _zeitlimit(self, sekunden: float) -> None:
+        self._smtp.ablauf.append(f"settimeout:{sekunden:g}")
 
     def login(self, benutzer: str, passwort: str) -> object:
+        self._smtp.ablauf.append("login")
         self._smtp.anmeldungen.append((benutzer, passwort))
         if self._smtp.fehler_login is not None:
             raise self._smtp.fehler_login
@@ -38,6 +45,7 @@ class Verbindung:
         to_addrs: list[str] | None = None,
     ) -> object:
         # Auch ein gescheiterter Versuch zaehlt: "nie ein zweiter Versuch".
+        self._smtp.ablauf.append("send_message")
         self._smtp.nachrichten.append(nachricht)
         self._smtp.umschlaege.append((from_addr, list(to_addrs or [])))
         if self._smtp.verzoegerung:
@@ -47,7 +55,10 @@ class Verbindung:
         return {}
 
     def quit(self) -> object:
+        self._smtp.ablauf.append("quit")
         self._smtp.beendet += 1
+        if self._smtp.beim_quit is not None:
+            self._smtp.beim_quit()
         if self._smtp.fehler_quit is not None:
             raise self._smtp.fehler_quit
         return (221, b"bye")
@@ -67,6 +78,8 @@ class SmtpAttrappe:
         self.fehler_senden: BaseException | None = None
         self.fehler_quit: BaseException | None = None
         self.verzoegerung = 0.0
+        self.beim_quit: Callable[[], None] | None = None
+        self.ablauf: list[str] = []  # die Aufrufe einer Verbindung in ihrer Reihenfolge
 
     def __call__(self) -> Verbindung:
         self.verbindungen += 1

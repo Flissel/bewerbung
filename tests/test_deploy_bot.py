@@ -57,14 +57,16 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
     assert dienste["zentrale-tick"]["pull_policy"] == "never"
     assert dienste["versand"]["pull_policy"] == "never"
     assert dienste["zentrale-ui"]["networks"] == ["bewerbung-ui"]
-    # Der Tick erreicht den Versanddienst ueber das eigene Netz; der Dienst sonst nichts.
+    # Der Tick erreicht den Versanddienst ueber das interne Netz; der Dienst hat
+    # dazu ein eigenes Netz nach draussen (SMTP zu smtp.gmail.com).
     assert dienste["zentrale-tick"]["networks"] == ["bewerbung-tick", "bewerbung-versand"]
-    assert dienste["versand"]["networks"] == ["bewerbung-versand"]
+    assert dienste["versand"]["networks"] == ["bewerbung-versand", "bewerbung-versand-aus"]
     assert compose["networks"] == {
         "bewerbung-scraper": {"name": "bot-scraper-netz"},
         "bewerbung-ui": {"name": "bewerbung-ui"},
         "bewerbung-tick": {"name": "bewerbung-tick"},
-        "bewerbung-versand": {"name": "bewerbung-versand"},
+        "bewerbung-versand": {"name": "bewerbung-versand", "internal": True},
+        "bewerbung-versand-aus": {"name": "bewerbung-versand-aus"},
     }
     assert compose["volumes"] == {
         "zentrale-daten": {"name": "bewerbung-zentrale-daten"},
@@ -652,15 +654,30 @@ def test_versanddienst_ist_abgeschottet_und_gesund() -> None:
     assert versand["cap_drop"] == ["ALL"]
     assert versand["security_opt"] == ["no-new-privileges:true"]
     assert versand["volumes"] == ["versand-daten:/daten"]
-    # Kein Host-Port und nur das Versand-Netz: dort haengt ausser dem Tick niemand.
+    # Kein Host-Port, genau zwei Netze. `bewerbung-versand` ist intern (kein Weg nach
+    # draussen) und verbindet nur Tick und Dienst; `bewerbung-versand-aus` ist das
+    # einzige Netz mit Ausgang (SMTP, Port 465) und gehoert dem Dienst allein.
     assert "ports" not in versand and "expose" not in versand
-    assert versand["networks"] == ["bewerbung-versand"]
-    haengen = [
-        name
-        for name, dienst in compose["services"].items()
-        if "bewerbung-versand" in dienst.get("networks", [])
-    ]
-    assert sorted(haengen) == ["versand", "zentrale-tick"]
+    assert versand["networks"] == ["bewerbung-versand", "bewerbung-versand-aus"]
+    netze = compose["networks"]
+    assert netze["bewerbung-versand"]["internal"] is True
+    assert "internal" not in netze["bewerbung-versand-aus"]
+    for netz, erwartet in (
+        ("bewerbung-versand", ["versand", "zentrale-tick"]),
+        ("bewerbung-versand-aus", ["versand"]),
+    ):
+        haengen = [
+            name
+            for name, dienst in compose["services"].items()
+            if netz in dienst.get("networks", [])
+        ]
+        assert sorted(haengen) == erwartet, netz
+    # Der Tick hat keinen Weg ueber das Ausgangsnetz des Dienstes.
+    assert "bewerbung-versand-aus" not in compose["services"]["zentrale-tick"]["networks"]
+    # Wie der Tick: SIGTERM laesst eine laufende Mail (SMTP-Zeitlimit 30 s) zu Ende kommen,
+    # /tmp ist ein kleines tmpfs.
+    assert versand["stop_grace_period"] == "60s"
+    assert versand["tmpfs"] == ["/tmp:size=64m"]
     # Die Wurzel des Dienstes ist nicht das Datenvolume der Zentrale.
     assert "zentrale-daten:/daten" not in versand["volumes"]
     # Kein Profil, keine Vorlagen, keine Datenbank der Zentrale im Dienst.
@@ -695,5 +712,5 @@ def test_versand_eintraege_im_beispiel_sind_leer_und_erklaert() -> None:
     kommentar = "\n".join(zeilen)
     assert "EIGENES App-Passwort" in kommentar and "Benachrichtigungs-Passwort" in kommentar
     assert "versand-probe" in kommentar
-    # Das Versandpasswort steht im Beispiel hoechstens als Name, nie als Wert.
+    # Keine echte E-Mail-Adresse im Beispiel (Probe- und Versandadresse stehen nur auf der VM).
     assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", kommentar) is None

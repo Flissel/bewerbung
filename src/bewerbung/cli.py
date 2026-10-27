@@ -939,7 +939,7 @@ def cmd_versand_dienst(args) -> int:
 
     import uvicorn
 
-    from .versanddienst.dienst import Einstellungen, create_app
+    from .versanddienst.dienst import Einstellungen, create_app, protokoll_einrichten
 
     try:
         einstellungen = Einstellungen.aus_umgebung(os.environ)
@@ -953,6 +953,9 @@ def cmd_versand_dienst(args) -> int:
         os.environ.pop("VERSAND_SMTP_PASSWORT", None)
         os.environ.pop("VERSAND_DIENST_KEY", None)
 
+    # Ohne das bliebe die Zeile je Versand unsichtbar: uvicorn konfiguriert nur seine
+    # eigenen Logger, die Wurzel steht auf WARNING.
+    protokoll_einrichten()
     uvicorn.run(
         create_app(einstellungen),
         host=host,

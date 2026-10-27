@@ -11,6 +11,7 @@ oder Antwort.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -21,7 +22,9 @@ import sqlite3
 import ssl
 import sys
 import threading
+import urllib.request
 from dataclasses import dataclass
+from email.message import EmailMessage
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +36,14 @@ from bewerbung import cli
 from bewerbung.versanddienst import dienst as modul
 from bewerbung.versanddienst.dienst import Einstellungen, create_app
 from bewerbung.versanddienst.speicher import Speicher
-from versand_hilfen import BENUTZER, PASSWORT, PROBE_AN, SCHLUESSEL, SmtpAttrappe
+from versand_hilfen import (
+    BENUTZER,
+    PASSWORT,
+    PROBE_AN,
+    SCHLUESSEL,
+    SmtpAttrappe,
+    laufender_dienst,
+)
 
 PDF_ANSCHREIBEN = b"%PDF-1.4 Anschreiben"
 PDF_LEBENSLAUF = b"%PDF-1.4 Lebenslauf"
@@ -264,9 +274,15 @@ def test_gleichzeitige_aufrufe_mit_demselben_schluessel_senden_einmal(tmp_path):
         faden.start()
     for faden in faeden:
         faden.join()
-    ergebnisse = sorted(str(antwort["ergebnis"]) for antwort in antworten)
-    assert ergebnisse == ["gesendet", "unklar", "unklar", "unklar"]
+    # Genau eine Mail, genau ein Aufrufer, der sie gesendet hat. Die anderen kamen
+    # entweder vor der Buchung (unklar) oder danach (die alte Antwort, gesendet) an;
+    # welches von beiden, entscheidet nur der Zeitpunkt.
+    ergebnisse = [str(antwort["ergebnis"]) for antwort in antworten]
+    assert len(ergebnisse) == 4 and ergebnisse.count("gesendet") >= 1
+    assert set(ergebnisse) <= {"gesendet", "unklar"}
     assert smtp.anzahl == 1
+    belege = {antwort["beleg"] for antwort in antworten if antwort["ergebnis"] == "gesendet"}
+    assert len(belege) == 1  # jede gesendet-Antwort nennt dieselbe Mail
 
 
 # --- Probe ---------------------------------------------------------------------------------
@@ -376,6 +392,48 @@ def test_fehler_beim_abmelden_aendert_das_ergebnis_nicht(dienst, smtp_attrappe):
     assert antwort["ergebnis"] == "gesendet" and BELEG.fullmatch(str(antwort["beleg"]))
 
 
+@pytest.mark.parametrize(
+    ("fehler", "zustand", "grund"),
+    [
+        (None, "gesendet", None),
+        ("login", "nicht_gesendet", "smtp_anmeldung"),
+        ("senden", "unklar", "smtp_senden"),
+    ],
+)
+def test_ergebnis_ist_gebucht_bevor_abgemeldet_wird(
+    tmp_path, smtp_attrappe, fehler, zustand, grund
+):
+    """Haengt QUIT (Gmail antwortet nicht), darf die Zeile nicht 'reserviert'
+    bleiben und die Antwort nicht an QUIT haengen: gebucht wird vor dem Abmelden."""
+    dienst = baue(tmp_path, smtp_attrappe)
+    if fehler == "login":
+        smtp_attrappe.fehler_login = smtplib.SMTPAuthenticationError(535, b"abgelehnt")
+    elif fehler == "senden":
+        smtp_attrappe.fehler_senden = smtplib.SMTPServerDisconnected("weg")
+    stand: list[object] = []
+    smtp_attrappe.beim_quit = lambda: stand.append(
+        Speicher(dienst.einstellungen.daten).lesen("e1")
+    )
+    antwort = dienst.senden(effect_key="e1")
+    (gebucht,) = stand
+    assert (gebucht.zustand, gebucht.grund) == (zustand, grund)
+    assert gebucht.beleg == antwort["beleg"]
+    assert smtp_attrappe.beendet == 1
+
+
+def test_abmelden_hat_ein_kurzes_zeitlimit(dienst, smtp_attrappe):
+    """Ein QUIT, auf das Gmail nicht antwortet, wartet hoechstens QUIT_ZEITLIMIT_S
+    (nicht die 30 s der Verbindung): der Socket bekommt das Limit vor QUIT."""
+    dienst.senden()
+    assert modul.QUIT_ZEITLIMIT_S <= 5
+    assert smtp_attrappe.ablauf == [
+        "login",
+        "send_message",
+        f"settimeout:{modul.QUIT_ZEITLIMIT_S:g}",
+        "quit",
+    ]
+
+
 def test_geheimnis_in_fehlertexten_gelangt_nicht_in_antwort_oder_log(dienst, smtp_attrappe, caplog):
     caplog.set_level(logging.DEBUG)
     smtp_attrappe.fehler_login = RuntimeError(f"boom {PASSWORT} {SCHLUESSEL} hr@firma.de")
@@ -483,6 +541,109 @@ def test_zu_grosser_rumpf_ergibt_422(dienst, smtp_attrappe, monkeypatch):
     assert smtp_attrappe.verbindungen == 0
 
 
+def test_rumpf_wird_beim_lesen_begrenzt_nicht_nach_content_length(dienst, smtp_attrappe, monkeypatch):
+    """Ein Aufrufer ohne (oder mit falschem) Content-Length darf den Dienst nicht
+    beliebig fuellen: das Lesen bricht ab, sobald die Grenze ueberschritten ist."""
+    monkeypatch.setattr(modul, "MAX_RUMPF", 2000)
+
+    def stuecke():  # chunked: kein Content-Length
+        yield b'{"text": "'
+        for _ in range(100):
+            yield b"x" * 100
+
+    antwort = dienst.client.post(
+        "/senden",
+        content=stuecke(),
+        headers={"X-Versand-Key": SCHLUESSEL, "Content-Type": "application/json"},
+    )
+    assert antwort.status_code == 422 and antwort.json() == {"detail": "eingabe_ungueltig"}
+    assert smtp_attrappe.verbindungen == 0
+
+
+def test_lesen_hoert_nach_der_grenze_auf_zu_lesen():
+    class Anfrage:
+        def __init__(self) -> None:
+            self.gelesen = 0
+
+        async def stream(self):
+            for _ in range(1000):
+                self.gelesen += 1
+                yield b"x" * 100
+
+    anfrage = Anfrage()
+    assert asyncio.run(modul._rumpf_lesen(anfrage, 1000)) is None  # type: ignore[arg-type]
+    assert anfrage.gelesen == 11  # das elfte Stueck bringt es ueber 1000, danach wird nichts mehr gelesen
+    anfrage = Anfrage()
+    assert asyncio.run(modul._rumpf_lesen(anfrage, 100_000)) == b"x" * 100_000  # type: ignore[arg-type]
+    assert anfrage.gelesen == 1000
+
+
+def test_echter_versand_darf_nicht_mit_dem_probe_praefix_beginnen(dienst, smtp_attrappe):
+    """Probe-Schluessel werden als `probe-<effect_key>` gefuehrt. Ein echter
+    Schluessel mit diesem Anfang koennte einen fremden Probe-Eintrag treffen:
+    er wird abgewiesen, bevor etwas beansprucht wird."""
+    antwort = dienst.post(effect_key="probe-abc", probe=False)
+    assert antwort.status_code == 422 and antwort.json() == {"detail": "eingabe_ungueltig"}
+    assert smtp_attrappe.verbindungen == 0
+    # Die Probe selbst darf so heissen (der Client schickt "probe-<hex>") ...
+    probe = dienst.senden(effect_key="probe-abc", probe=True)
+    assert probe["ergebnis"] == "gesendet"
+    # ... und auch ein Schluessel, der nur das Wort enthaelt, ist ein echter.
+    assert dienst.senden(effect_key="xprobe-abc", probe=False)["ergebnis"] == "gesendet"
+    assert smtp_attrappe.anzahl == 2
+
+
+def test_serialisierung_scheitert_vor_dem_beanspruchen(tmp_path, smtp_attrappe, monkeypatch):
+    """Wie smtplib die Mail flachklopft, wird sie schon vor dem Beanspruchen
+    flachgeklopft: eine Ablehnung dort ist 'mail_ungueltig' (nichts geschehen),
+    nicht 'unklar' nach dem Beanspruchen."""
+    dienst = baue(tmp_path, smtp_attrappe)
+
+    class Unserialisierbar(EmailMessage):
+        def as_bytes(self, *argumente, **woerter):  # type: ignore[no-untyped-def]
+            raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr(modul, "EmailMessage", Unserialisierbar)
+    antwort = dienst.senden(effect_key="e1")
+    assert antwort == {"ergebnis": "nicht_gesendet", "beleg": None, "grund": "mail_ungueltig"}
+    assert smtp_attrappe.verbindungen == 0
+    monkeypatch.undo()
+    # Nichts beansprucht: derselbe Schluessel geht danach noch.
+    assert dienst.senden(effect_key="e1")["ergebnis"] == "gesendet"
+    assert smtp_attrappe.anzahl == 1
+
+
+def test_serialisierung_geschieht_wie_in_smtplib(dienst, smtp_attrappe, monkeypatch):
+    aufrufe: list[object] = []
+    echt = EmailMessage.as_bytes
+
+    def aufzeichnen(self, *argumente, **woerter):  # type: ignore[no-untyped-def]
+        aufrufe.append(woerter.get("policy"))
+        return echt(self, *argumente, **woerter)
+
+    monkeypatch.setattr(EmailMessage, "as_bytes", aufzeichnen)
+    dienst.senden()
+    (policy,) = aufrufe
+    assert policy is not None and policy.linesep == "\r\n"  # die Zeilenenden der Leitung
+
+
+def test_einzelner_surrogat_erreicht_den_mailbau_nie(dienst, smtp_attrappe):
+    """Ein einzelner Surrogat (`\\ud800`) ist kein gueltiges JSON fuer pydantic:
+    422, bevor ein Schluessel beansprucht wird. Direkt gebaut lehnt ihn der
+    Mailbau ab (UnicodeEncodeError, im Dienst 'mail_ungueltig')."""
+    roh = json.dumps(rumpf(betreff="Bewerbung \ud800")).encode("ascii")  # ensure_ascii: "\\ud800"
+    antwort = dienst.client.post(
+        "/senden",
+        content=roh,
+        headers={"X-Versand-Key": SCHLUESSEL, "Content-Type": "application/json"},
+    )
+    assert antwort.status_code == 422
+    assert smtp_attrappe.verbindungen == 0
+    auftrag = modul._Senden.model_construct(**{**rumpf(betreff="Bewerbung \ud800"), "anhaenge": []})
+    with pytest.raises(UnicodeEncodeError):
+        modul._nachricht(dienst.einstellungen, auftrag, "hr@firma.de", [])
+
+
 # --- Schluessel ----------------------------------------------------------------------------
 
 
@@ -580,6 +741,100 @@ def test_antworten_enthalten_nur_ergebnis_beleg_grund(dienst):
     text = json.dumps(antwort)
     for geheim in (PASSWORT, SCHLUESSEL, "hr@firma.de", BENUTZER):
         assert geheim not in text
+
+
+def test_jedes_ergebnis_ausser_gesendet_ist_eine_warnung(dienst, smtp_attrappe, caplog):
+    """Nur `gesendet` ist Routine (INFO); alles andere - auch eine Wiederholung
+    von nicht_gesendet oder unklar - faellt im Protokoll auf (WARNING)."""
+    caplog.set_level(logging.INFO)
+    dienst.senden(effect_key="e1")  # gesendet
+    smtp_attrappe.fehler_login = smtplib.SMTPAuthenticationError(535, b"abgelehnt")
+    dienst.senden(effect_key="e2")  # nicht_gesendet
+    smtp_attrappe.fehler_login = None
+    smtp_attrappe.fehler_senden = smtplib.SMTPServerDisconnected("weg")
+    dienst.senden(effect_key="e3")  # unklar
+    dienst.senden(effect_key="e3")  # Wiederholung: unklar
+    dienst.senden(effect_key="e2")  # Wiederholung: nicht_gesendet
+    dienst.senden(effect_key="e1")  # Wiederholung: gesendet
+    dienst.senden(effect_key="e4", anhaenge=[{**anhang("a.pdf", b"x"), "sha256": "sha256:" + "0" * 64}])
+    zeilen = [
+        (eintrag.levelno, eintrag.getMessage())
+        for eintrag in caplog.records
+        if eintrag.name == "bewerbung.versanddienst"
+    ]
+    kopf = "Versand bw-co-0123456789abcdef: "
+    assert zeilen == [
+        (logging.INFO, kopf + "gesendet (grund=None)"),
+        (logging.WARNING, kopf + "nicht_gesendet (grund=smtp_anmeldung)"),
+        (logging.WARNING, kopf + "unklar (grund=smtp_senden)"),
+        (logging.WARNING, kopf + "unklar (grund=smtp_senden)"),
+        (logging.WARNING, kopf + "nicht_gesendet (grund=smtp_anmeldung)"),
+        (logging.INFO, kopf + "gesendet (grund=None)"),
+        (logging.WARNING, kopf + "nicht_gesendet (grund=anhang_hash)"),
+    ]
+
+
+# --- Protokoll im laufenden Prozess --------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _protokoll_zuruecksetzen():
+    """protokoll_einrichten haengt einen Handler an den Logger des Dienstes; kein Test
+    darf ihn dem naechsten hinterlassen."""
+    yield
+    logger = logging.getLogger("bewerbung.versanddienst")
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+    logger.setLevel(logging.NOTSET)
+
+
+def _roh_senden(url: str, **abweichungen: object) -> dict[str, object]:
+    anfrage = urllib.request.Request(
+        url + "/senden",
+        data=json.dumps(rumpf(**abweichungen)).encode("utf-8"),
+        headers={"X-Versand-Key": SCHLUESSEL, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(anfrage, timeout=15) as antwort:
+        return json.loads(antwort.read())
+
+
+def test_protokoll_der_ergebnisse_erreicht_im_echten_start_den_stderr(tmp_path, capsys):
+    """Ohne Einrichtung bleibt die Wurzel auf WARNING und uvicorn richtet nur seine
+    eigenen Logger ein: die INFO-Zeile je Versand ginge verloren. Hier die echte
+    Einrichtung (dieselbe Funktion wie im Befehl), dann der echte uvicorn mit seiner
+    Logging-Konfiguration - und die Zeilen stehen auf stderr, ohne caplog."""
+    modul.protokoll_einrichten()
+    modul.protokoll_einrichten()  # beliebig oft, immer genau ein Handler
+    logger = logging.getLogger("bewerbung.versanddienst")
+    assert logger.level == logging.INFO and len(logger.handlers) == 1
+    smtp = SmtpAttrappe()
+    with laufender_dienst(einstellungen(tmp_path), smtp) as url:  # Config: dictConfig
+        assert _roh_senden(url, effect_key="e1")["ergebnis"] == "gesendet"
+        smtp.fehler_senden = smtplib.SMTPServerDisconnected("weg")
+        assert _roh_senden(url, effect_key="e2")["ergebnis"] == "unklar"
+    zeilen = capsys.readouterr().err.splitlines()
+    kopf = "bewerbung.versanddienst: Versand bw-co-0123456789abcdef: "
+    assert any(z.endswith(kopf + "gesendet (grund=None)") and " INFO " in z for z in zeilen), zeilen
+    assert any(
+        z.endswith(kopf + "unklar (grund=smtp_senden)") and " WARNING " in z for z in zeilen
+    ), zeilen
+    for geheim in (PASSWORT, SCHLUESSEL, "hr@firma.de", BETREFF, BENUTZER):
+        assert geheim not in "\n".join(zeilen)
+
+
+def test_versand_dienst_richtet_das_protokoll_vor_dem_start_ein(monkeypatch):
+    stand: list[tuple[int, int]] = []
+
+    def run(app, **optionen):
+        logger = logging.getLogger("bewerbung.versanddienst")
+        stand.append((logger.level, len(logger.handlers)))
+
+    monkeypatch.setattr(modul, "create_app", lambda werte, **o: SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=run))
+    _umgebung_setzen(monkeypatch)
+    assert cli.main(["versand-dienst"]) == 0
+    assert stand == [(logging.INFO, 1)]
 
 
 # --- Speicher ------------------------------------------------------------------------------

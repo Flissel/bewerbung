@@ -977,8 +977,28 @@ def test_client_reicht_die_antwort_des_dienstes_unveraendert_weiter(dienst_attra
     assert ergebnis == DienstAntwort(antwort["ergebnis"], antwort["beleg"], antwort["grund"])  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("status", [301, 307, 401, 404, 422, 500, 503])
-def test_client_http_fehler_wirft_versanddienstfehler_ohne_schluessel(dienst_attrappe, status):
+@pytest.mark.parametrize("status", [401, 422, 503])
+def test_client_401_422_503_heissen_nicht_gesendet(dienst_attrappe, status):
+    """Bei diesen drei Antworten hat der Dienst nachweislich nichts an Gmail gegeben
+    (falscher oder leerer Schluessel, ungueltiger Rumpf, Dienst nicht eingerichtet):
+    keine Ausnahme, sondern ein sicheres `nicht_gesendet`. Der Rumpf der Antwort
+    wird nicht gelesen und kommt nirgends hin."""
+    dienst_attrappe.status = status
+    dienst_attrappe.antwort = {"detail": f"misconfigured {SCHLUESSEL}"}
+    antwort = DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+        auftrag_von_hand(), EFFECT_KEY, probe=False
+    )
+    assert antwort == DienstAntwort("nicht_gesendet", None, f"dienst_{status}")
+    assert SCHLUESSEL not in repr(antwort)
+    assert len(dienst_attrappe.anfragen) == 1  # der Client wiederholt nie selbst
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 400, 404, 405, 413, 500, 502, 504])
+def test_client_andere_fehlerstatus_werfen_versanddienstfehler_ohne_schluessel(
+    dienst_attrappe, status
+):
+    """Alles andere als 200 und 401/422/503 sagt nicht, ob eine Mail rausging (etwa
+    500 nach dem Beanspruchen): VersandDienstFehler, die Runtime bucht 'unklar'."""
     # Selbst ein Dienst, der den Schluessel zurueckspiegelt, bringt ihn nicht in die Meldung.
     dienst_attrappe.status = status
     dienst_attrappe.antwort = {"detail": f"misconfigured {SCHLUESSEL}"}
@@ -1116,6 +1136,23 @@ def test_port_sendet_ueber_den_echten_dienst_genau_einmal(tmp_path, monkeypatch)
         "Erika_Muster_Anschreiben.pdf",
         "Erika_Muster_Lebenslauf.pdf",
     ]
+
+
+def test_port_dienst_ohne_schluessel_blockiert_statt_unklar(tmp_path, monkeypatch):
+    """Ein nicht eingerichteter Dienst (leerer Schluessel: immer 503) hat nichts
+    gesendet. Der Port meldet 'blockiert' (Handarbeit/erneut), nicht 'unklar'."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    smtp = SmtpAttrappe()
+    werte = Einstellungen(daten=tmp_path / "versand-daten", schluessel="", smtp_benutzer=BENUTZER)
+    with laufender_dienst(werte, smtp) as url:
+        port = a.versand(DienstClient(url, SCHLUESSEL))  # type: ignore[arg-type]
+        assert port.send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
+        # Und ein falscher Schluessel (401) ebenso.
+        werte2 = dienst_einstellungen(tmp_path / "zwei")
+    with laufender_dienst(werte2, smtp) as url2:
+        falsch = a.versand(DienstClient(url2, "anderer-schluessel"))  # type: ignore[arg-type]
+        assert falsch.send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
+    assert smtp.verbindungen == 0
 
 
 def test_zeitueberschreitung_nach_angenommener_mail_ist_unklar_und_nie_ein_zweiter_versand(
@@ -1299,8 +1336,12 @@ def test_versand_probe_baut_den_auftrag_aus_der_umgebung_des_ticks(
             {"ergebnis": "nicht_gesendet", "beleg": None, "grund": "Konto a@firma.de gesperrt"},
             "nicht gesendet (unbekannt)",
         ),
-        (503, {"detail": "misconfigured: VERSAND_DIENST_KEY"}, "Versanddienst antwortet mit HTTP 503"),
-        (401, {"detail": "unauthorized"}, "Versanddienst antwortet mit HTTP 401"),
+        # Der Dienst hat nachweislich nichts gesendet: wie nicht_gesendet gemeldet.
+        (503, {"detail": "misconfigured: VERSAND_DIENST_KEY"}, "nicht gesendet (dienst_503)"),
+        (401, {"detail": "unauthorized"}, "nicht gesendet (dienst_401)"),
+        (422, {"detail": "eingabe_ungueltig"}, "nicht gesendet (dienst_422)"),
+        # Ein 500 sagt es nicht: Fehler des Dienstes.
+        (500, {"detail": "fehler"}, "Versanddienst antwortet mit HTTP 500"),
         (200, b"kein json", "Versanddienst: Antwort unbrauchbar"),
     ],
 )

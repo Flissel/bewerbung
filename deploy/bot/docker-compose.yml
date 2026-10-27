@@ -69,7 +69,7 @@ services:
   #   versand        Versanddienst (H4): schickt freigegebene Bewerbungen per
   #                  E-Mail, hoechstens einmal je effect_key. Kein Host-Port.
   #                  Einziger Dienst mit dem Versand-Passwort. Nur der Tick
-  #                  erreicht ihn, ueber das eigene Netz bewerbung-versand.
+  #                  erreicht ihn, ueber das interne Netz bewerbung-versand.
   #
   # Getrennte Netze: Meilenstein 4 bringt die Agenten-API auf ein drittes Netz;
   # die Freigabe-Routen bleiben aus dem Bot-Container unerreichbar.
@@ -217,11 +217,14 @@ services:
   # Tick schickt ihm die fertige Mail samt Anhaengen. Sein eigenes Volume
   # (versand-daten) haelt nur, welche effect_key schon einen Versuch hatten.
   #
-  # Kein Host-Port, nur das Netz bewerbung-versand; dort haengt ausser dem Tick
-  # niemand. Es ist NICHT `internal: true`: der Dienst muss smtp.gmail.com:465
-  # erreichen, und ein internes Netz hat keinen Weg hinaus. Abgeschottet gegen
-  # UI und Bot ist er, weil nur Tick und Dienst in dieses Netz gehoeren, und
-  # durch den Schluessel (Kopf X-Versand-Key; leer = jede Anfrage 503).
+  # Kein Host-Port, zwei Netze:
+  #   bewerbung-versand      `internal: true`, ohne Weg nach draussen. Verbindet
+  #                          nur Tick und Dienst: der Aufruf bleibt im Projekt.
+  #   bewerbung-versand-aus  Ausgang fuer SMTP (smtp.gmail.com:465). Nur der
+  #                          Dienst haengt dort, kein anderer Container erreicht
+  #                          ihn darueber. (Ein Dienst allein auf einem internen
+  #                          Netz kaeme nie zu Gmail.)
+  # Zusaetzlich schuetzt der Schluessel (Kopf X-Versand-Key; leer = jede Anfrage 503).
   #
   # Probe-Mail an die eigene Adresse (aendert keinen Zustand), im Tick-Container:
   #   docker exec bewerbung-zentrale-tick bewerbung versand-probe <application_id>
@@ -246,11 +249,16 @@ services:
       VERSAND_DATEN: /daten
     volumes:
       - versand-daten:/daten
-    networks: [bewerbung-versand]
+    networks: [bewerbung-versand, bewerbung-versand-aus]
     read_only: true
-    tmpfs: ["/tmp"]
+    tmpfs: ["/tmp:size=64m"]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
+    # docker stop (SIGTERM) laesst eine laufende Mail zu Ende kommen: SMTP-Zeitlimit
+    # 30 s je Schritt, danach buchen und abmelden (5 s). Mit den 10 s Standard
+    # kaeme SIGKILL mitten in den Versand; die Zeile bliebe `reserviert` und der
+    # Schluessel hiesse spaeter `unklar`.
+    stop_grace_period: 60s
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=3)"]
       interval: 30s
@@ -271,5 +279,10 @@ networks:
     name: bewerbung-ui
   bewerbung-tick:
     name: bewerbung-tick
+  # Tick <-> Versanddienst; intern, kein Weg nach draussen.
   bewerbung-versand:
     name: bewerbung-versand
+    internal: true
+  # Ausgang des Versanddienstes zu Gmail; nur `versand` haengt hier.
+  bewerbung-versand-aus:
+    name: bewerbung-versand-aus

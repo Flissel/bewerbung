@@ -41,9 +41,11 @@ macht daraus `effect_uncertain`). Der Client ist injiziert (`VersandDienst`).
 Meldungen und Protokoll nennen nur feste Codes oder Typnamen, nie Adressen.
 
 Der echte Dienst-Client (`DienstClient`, nur urllib) spricht den Versanddienst
-(`bewerbung.versanddienst`, POST /senden mit Kopf X-Versand-Key). Jeder Fehler
-auf dem Weg dorthin — Netz, Zeit, HTTP-Status ab 300, unbrauchbare Antwort —
-ist ein `VersandDienstFehler` ohne Schluessel im Text; die Runtime macht daraus
+(`bewerbung.versanddienst`, POST /senden mit Kopf X-Versand-Key). HTTP 401, 422
+und 503 heissen `nicht_gesendet` (`dienst_<status>`): der Dienst hat dann
+nachweislich nichts an Gmail gegeben. Jeder andere Fehler auf dem Weg dorthin —
+Netz, Zeit, jeder andere Status ausser 200, unbrauchbare Antwort — ist ein
+`VersandDienstFehler` ohne Schluessel im Text; die Runtime macht daraus
 `effect_uncertain`, denn die Mail kann angenommen sein.
 """
 
@@ -546,6 +548,9 @@ class _KeineWeiterleitung(urllib.request.HTTPRedirectHandler):
 
 
 _ERGEBNISSE = frozenset({"gesendet", "nicht_gesendet", "unklar"})
+# Der Dienst prueft Schluessel (401, 503) und Rumpf (422), bevor er etwas beansprucht
+# oder an Gmail gibt: bei diesen Status ist nichts gesendet worden.
+_NICHTS_GESENDET = frozenset({401, 422, 503})
 _ANTWORT_MAX = 64 * 1024
 
 
@@ -557,6 +562,11 @@ class DienstClient:
     JSON `{effect_key, application_id, an, betreff, text, von_name,
     anhaenge: [{name, sha256, inhalt_b64}], probe}`. Keine Weiterleitungen,
     kein Proxy.
+
+    HTTP 401, 422 und 503 (falscher oder leerer Schluessel, ungueltiger Rumpf,
+    Dienst nicht eingerichtet) liefern `DienstAntwort("nicht_gesendet", None,
+    "dienst_<status>")`; ihr Rumpf wird nicht gelesen. Netz- und Zeitfehler und jeder
+    andere Status ausser 200 (etwa 500) werfen `VersandDienstFehler`.
     """
 
     def __init__(self, url: str, schluessel: str, zeitlimit: float = 60) -> None:
@@ -615,8 +625,11 @@ class DienstClient:
                 status = antwort.status
                 roh = antwort.read(_ANTWORT_MAX + 1)
         except urllib.error.HTTPError as fehler:
+            code = fehler.code
             fehler.close()
-            raise VersandDienstFehler(f"Versanddienst antwortet mit HTTP {fehler.code}") from None
+            if code in _NICHTS_GESENDET:
+                return DienstAntwort("nicht_gesendet", None, f"dienst_{code}")
+            raise VersandDienstFehler(f"Versanddienst antwortet mit HTTP {code}") from None
         except (OSError, http.client.HTTPException) as fehler:
             # URLError tragen die eigentliche Ursache in `reason`.
             ursache = getattr(fehler, "reason", fehler)
