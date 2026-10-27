@@ -13,6 +13,7 @@ gehören in master.yaml.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from bewerbung import portfolio, profil, verify
@@ -49,9 +50,16 @@ def zahl_kontexte(profil_dir: Path) -> set[tuple[str, str]]:
     so belegt "20 — Spaces" kein erfundenes "20 Jahre".
 
     Wirft profil.ProfileError (dazu gehört portfolio.PortfolioError) oder OSError."""
+    return zahl_kontexte_aus_werten(_belegte_werte(profil_dir))
+
+
+def zahl_kontexte_aus_werten(werte: Iterable[object]) -> set[tuple[str, str]]:
+    """(Zahl, Stamm des Folgeworts) für jeden Wert, der eine Zahl mit einem Wort
+    dahinter trägt — die Regel von zahl_kontexte, auch für Werte jenseits des
+    Profils (die Fakten einer Bewerbung: Antworten, Feedback, Standardwerte)."""
     return {
         (zahl, stamm)
-        for wert in _belegte_werte(profil_dir)
+        for wert in werte
         for zahl, stamm in verify.zahlen_mit_kontext(str(wert))
         if stamm is not None
     }

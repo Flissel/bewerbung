@@ -180,3 +180,12 @@ def test_zahl_kontexte_lesen_fett_markierte_zahlen_und_tabellenzellen(tmp_path: 
     master = dict(MASTER, projekte=[{"name": "VibeMind", "ergebnis": ["**7** Tools", "| 9 | Repos |"]}])
     (tmp_path / "master.yaml").write_text(yaml.safe_dump(master, allow_unicode=True), encoding="utf-8")
     assert fakten.zahl_kontexte(tmp_path) == {("7", "tools"), ("9", "repos")}
+
+
+def test_zahl_kontexte_aus_werten_ist_die_regel_von_zahl_kontexte():
+    """H2 Task 2: dieselbe Regel fuer Werte jenseits des Profils (Fakten einer
+    Bewerbung). Eine Zahl ohne Folgewort und Nicht-Texte tragen nichts bei."""
+    werte = ["Frühester Eintritt 01.12.2026", "42 Agenten im Betrieb", "72.000 Euro", "Summe: 7.", 5]
+
+    assert fakten.zahl_kontexte_aus_werten(werte) == {("42", "agent"), ("72.000", "euro")}
+    assert fakten.zahl_kontexte_aus_werten([]) == set()

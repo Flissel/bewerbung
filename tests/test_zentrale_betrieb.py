@@ -36,6 +36,7 @@ from bewerbung.zentrale.eingang import EingangAufruf
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.pruefnotiz import ANTWORT
 
 _FREIGABE_LINK = re.compile(
     r"^  Freigeben: https://zentrale\.example\.test:8444/freigabe/"
@@ -652,6 +653,93 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
     review = json.loads(Path(pfad).read_text(encoding="utf-8"))["review"]
     assert review["verdict"] == "blocked"
     assert any("12" in claim for claim in review["unsupported_claims"])
+
+
+def _tick_mit_echter_werkstatt(monkeypatch, umgebung, repository) -> TickResult:
+    """Ein Tick mit der Werkstatt, die `betrieb.werkstatt` verdrahtet (echtes
+    Profil, echte Fakten der Bewerbung); nur das PDF kommt aus der Attrappe."""
+    smtp_attrappe(monkeypatch)
+    monkeypatch.setattr(werkstatt_modul, "baue_pdf", pdf_attrappe)
+    runtime = baue_runtime(umgebung, repository)
+    return asyncio.run(
+        tick_und_zustellen(
+            runtime,
+            repository,
+            umgebung.benachrichtiger(),
+            basis_url=umgebung.basis_url,
+            artifact_root=umgebung.artefakte,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("antwort_an", "code"),
+    [
+        (None, "blocked"),
+        ("andere", "blocked"),
+        ("selbst", "awaiting_documents_approval"),
+    ],
+    ids=["ohne_antwort", "antwort_einer_anderen_bewerbung", "antwort_dieser_bewerbung"],
+)
+def test_echte_werkstatt_prueft_mit_den_fakten_genau_dieser_bewerbung(
+    tmp_path: Path, monkeypatch, antwort_an: str | None, code: str
+) -> None:
+    """Bruch: betrieb.werkstatt() uebergibt keine Fakten der Bewerbung — "12 Agenten"
+    blockiert in der Werkstatt, obwohl Felix es beantwortet hat — oder mischt die
+    Fakten aller Bewerbungen. Das Testprofil belegt "12 Agenten" nicht."""
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    application_id = _eingereicht(repository)
+    andere = neue_bewerbung(repository, url="https://jobs.example.test/stelle/2", firma="Andere GmbH")
+    if antwort_an is not None:
+        ziel = application_id if antwort_an == "selbst" else andere
+        repository.append_event(
+            ziel,
+            repository.get_application(ziel).run_id,
+            ANTWORT,
+            "test",
+            {
+                "fassung": 1,
+                "frage_id": "f1",
+                "frage": "Wie viele?",
+                "antwort": "12 Agenten im Einsatz",
+                "von": "felix",
+            },
+        )
+
+    ergebnis = _tick_mit_echter_werkstatt(monkeypatch, umgebung, repository)
+
+    assert ergebnis.code == code
+
+
+@pytest.mark.parametrize(
+    ("standardwerte", "code"),
+    [(None, "blocked"), ("gehaltswunsch_brutto_jahr: 72000\n", "awaiting_documents_approval")],
+    ids=["ohne_standardwerte", "mit_standardwerten"],
+)
+def test_echte_werkstatt_liest_die_standardwerte_aus_dem_profilverzeichnis(
+    tmp_path: Path, monkeypatch, standardwerte: str | None, code: str
+) -> None:
+    umgebung = betriebsumgebung(tmp_path)
+    if standardwerte is not None:
+        (umgebung.profil.parent / "standardwerte.yaml").write_text(standardwerte, encoding="utf-8")
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    application_id = neue_bewerbung(repository)
+    # Die Annahme kannte den Gehaltswunsch (hier ueber Korpus und Kontexte); das
+    # Testprofil allein belegt "72.000 Euro" nicht.
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        "Mit Python habe ich Automatisierung umgesetzt. Mein Wunsch sind 72.000 Euro.",
+        BRIEF,
+        korpus={*KORPUS, "72.000"},
+        zahl_kontexte={*ZAHL_KONTEXTE, ("72.000", "euro")},
+        verboten=VERBOTEN,
+    ).angenommen
+
+    ergebnis = _tick_mit_echter_werkstatt(monkeypatch, umgebung, repository)
+
+    assert ergebnis.code == code
 
 
 # --- M3 (finale Fix-Runde): Herzschlag fuer den Healthcheck von zentrale-tick --------

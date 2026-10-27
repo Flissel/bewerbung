@@ -359,12 +359,20 @@ def _endliche_schwelle(text: str) -> float:
 def _entwurf_eingaben(args):
     """Anschreiben, Brief und Profilwerte fuer entwurf-einreichen und
     entwurf-ueberarbeiten: (text, brief, korpus, zahl_kontexte, verboten), oder
-    None nach einer FEHLER-Zeile auf stderr."""
+    None nach einer FEHLER-Zeile auf stderr.
+
+    Korpus und Zahl-Kontexte enthalten ausser dem Profil die Fakten der einen
+    Bewerbung (Felix' Antworten, sein Feedback-Text, die Standardwerte;
+    `zentrale.bewerbungsfakten`) — dieselben wie bei den Werkzeugen des Agenten
+    und in der Werkstatt. Die Datenbank wird dafuer nur gelesen, wenn es sie
+    schon gibt: Es entsteht keine, bloss weil die Eingaben unbrauchbar sind."""
     import json as _json
 
     from . import fakten
     from .anschreiben import AnschreibenFehler, Brief
     from .pruefung import profilverzeichnis_aus_umgebung
+    from .zentrale.bewerbungsfakten import pruef_fakten
+    from .zentrale.datenbank import ZentraleRepository
 
     profil_verzeichnis = (
         Path(args.profil_verzeichnis)
@@ -385,9 +393,19 @@ def _entwurf_eingaben(args):
                 f"(Zeile {fehler.lineno}, Spalte {fehler.colno})"
             ) from None
         brief = Brief.aus_dict(brief_daten)
-        korpus = fakten.korpus(profil_verzeichnis)
-        zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
-        verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
+        datenbank = Path(args.database)
+        if datenbank.is_file():
+            repository = ZentraleRepository.open(datenbank)
+            try:
+                pruef = pruef_fakten(repository, profil_verzeichnis, args.application_id)
+            finally:
+                repository.connection.close()
+            korpus, zahl_kontexte, verboten = pruef.korpus, pruef.zahl_kontexte, pruef.verboten
+        else:
+            # Ohne Datenbank gibt es keine Bewerbung und damit keine Fakten.
+            korpus = fakten.korpus(profil_verzeichnis)
+            zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
+            verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
     except (OSError, ValueError, AnschreibenFehler, profil.ProfileError) as fehler:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return None

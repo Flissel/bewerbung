@@ -86,6 +86,7 @@ from bewerbung.zentrale.benachrichtigung import (
     Benachrichtiger,
     durchsicht_adresse,
 )
+from bewerbung.zentrale.bewerbungsfakten import zusatzwerte
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.werkstatt import WerkstattVerarbeitung, eingabe_anbieter
 
@@ -265,14 +266,22 @@ def gesperrte_portalbindung(
 
 def werkstatt(umgebung: Betriebsumgebung, repository: ZentraleRepository) -> WerkstattVerarbeitung:
     # Korpus, Zahl-Kontexte und verbotene Formulierungen liest die Werkstatt je
-    # Verarbeitung frisch aus dem Profilverzeichnis — wie bei der Annahme.
+    # Verarbeitung frisch aus dem Profilverzeichnis — wie bei der Annahme. Dazu
+    # kommen die Fakten der einen Bewerbung (Antworten, Feedback-Text) und die
+    # Standardwerte aus demselben Profilverzeichnis.
+    profil_verzeichnis = umgebung.profil.parent
+
+    def zusatzfakten(application_id: str) -> tuple[str, ...]:
+        return zusatzwerte(repository, profil_verzeichnis, application_id)
+
     return WerkstattVerarbeitung(
         repository=repository,
         output_root=umgebung.artefakte,
-        profil_verzeichnis=umgebung.profil.parent,
+        profil_verzeichnis=profil_verzeichnis,
         korpus=fakten.korpus,
         zahl_kontexte=fakten.zahl_kontexte,
         verboten=fakten.verbotene_formulierungen,
+        zusatzfakten=zusatzfakten,
     )
 
 

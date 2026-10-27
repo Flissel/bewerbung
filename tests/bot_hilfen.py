@@ -99,6 +99,7 @@ TEXT_ERFUNDEN = "Mit Python habe ich 400 Agenten gebaut."
 # --- Werkstatt (Task 10) -----------------------------------------------------------
 
 import asyncio  # noqa: E402
+from collections.abc import Callable  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 
 from pypdf import PdfWriter  # noqa: E402
@@ -154,9 +155,11 @@ def werkstatt_attrappe(
     zahl_kontexte: frozenset[tuple[str, str]] = ZAHL_KONTEXTE,
     korpus: KorpusQuelle = _test_korpus,
     pdf_bauen: PdfBauer = pdf_attrappe,
+    zusatzfakten: Callable[[str], tuple[str, ...]] = lambda _application_id: (),
 ) -> WerkstattVerarbeitung:
     # Ruling 1 (Task 10): die Werkstatt prueft wie die Annahme — mit Korpus,
     # Zahl-Kontexten und verbotenen Formulierungen aus dem Profilverzeichnis.
+    # H2 Task 2: dazu die Fakten der einen Bewerbung (`zusatzfakten`).
     return WerkstattVerarbeitung(
         repository=repository,
         output_root=artefakte,
@@ -165,6 +168,7 @@ def werkstatt_attrappe(
         zahl_kontexte=lambda _verzeichnis: set(zahl_kontexte),
         verboten=lambda _verzeichnis: tuple(verboten),
         pdf_bauen=pdf_bauen,
+        zusatzfakten=zusatzfakten,
     )
 
 
