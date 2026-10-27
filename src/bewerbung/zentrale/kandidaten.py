@@ -7,7 +7,10 @@ ohne etwas zu veraendern; die Anzeige kommt von hier und nie von Hermes.
 
 Was nicht stimmt, wird uebersprungen und gezaehlt, nicht geraten: eine Zeile
 ohne Adresse, Firma, Titel oder Anzeigentext ist keine Kandidatin (der Scraper
-setzt `jd_text` auf `null`, wenn er keinen Text fand).
+setzt `jd_text` auf `null`, wenn er keinen Text fand). Ebenso eine Zeile, die
+`aufnahme.Kandidat` nie annehmen wuerde (Titel oder Anzeige zu lang, Firma ohne
+erkennbaren Namen): Sie wird gar nicht erst angeboten, statt spaeter bei der
+Bewertung zu scheitern.
 """
 
 from __future__ import annotations
@@ -18,7 +21,12 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from bewerbung.zentrale.aufnahme import job_id_fuer
+from bewerbung.zentrale.aufnahme import (
+    _MAX_ROLLE,
+    MAX_ANZEIGE_ZEICHEN,
+    _firmenschluessel,
+    job_id_fuer,
+)
 
 # Der Stempel steht fuer den Lauf des Scrapers; andere Namen im Ordner sind fremd.
 _DATEINAME = re.compile(r"(\d{4})(\d{2})(\d{2})T\d{6}Z\.jsonl", re.ASCII)
@@ -93,6 +101,15 @@ def _zeile(roh: dict[str, object]) -> KandidatenZeile | None:
     )
 
 
+def _brauchbar(zeile: KandidatenZeile) -> bool:
+    """Ob `aufnahme.Kandidat` die Stelle annehmen wuerde - dieselben Grenzen."""
+    return (
+        len(zeile.titel) <= _MAX_ROLLE
+        and bool(_firmenschluessel(zeile.firma))
+        and len(zeile.jd_text) <= MAX_ANZEIGE_ZEICHEN
+    )
+
+
 def lesen(
     ordner: Path, *, heute: date, tage: int = 14
 ) -> tuple[list[KandidatenZeile], dict[str, int]]:
@@ -105,11 +122,15 @@ def lesen(
     - `gelesen`: Zeilen, die ein JSON-Objekt waren;
     - `ohne_pflichtfelder`: davon ohne gueltige `url` (http/https), `firma`,
       `titel` oder `jd_text`;
+    - `unbrauchbar`: davon mit allen Pflichtfeldern, aber so, dass `Kandidat` sie
+      abwiese (Titel ueber 300 Zeichen, Anzeige ueber 50 000, Firma ohne
+      erkennbaren Namen). Eine solche neuere Zeile verdraengt keine brauchbare
+      aeltere Fassung derselben Stelle;
     - `doppelt`: davon eine Stelle, die schon aus einer neueren Datei (oder
       weiter oben in derselben) vorliegt. Die erste Fundstelle gewinnt, also die
       neueste.
     """
-    zaehler = {"gelesen": 0, "ohne_pflichtfelder": 0, "doppelt": 0}
+    zaehler = {"gelesen": 0, "ohne_pflichtfelder": 0, "unbrauchbar": 0, "doppelt": 0}
     zeilen: list[KandidatenZeile] = []
     gesehen: set[str] = set()
     for datei in _dateien(ordner, heute - timedelta(days=tage)):
@@ -130,6 +151,8 @@ def lesen(
             zeile = _zeile(roh)
             if zeile is None:
                 zaehler["ohne_pflichtfelder"] += 1
+            elif not _brauchbar(zeile):
+                zaehler["unbrauchbar"] += 1
             elif zeile.kandidat_id in gesehen:
                 zaehler["doppelt"] += 1
             else:

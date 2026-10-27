@@ -32,6 +32,7 @@ from bewerbung.zentrale.aufnahme import (
     SCHWELLE,
     Kandidat,
     _bewerbung_fuer_job,
+    fit_aus_score,
     nimm_auf,
     sperrfrist_laeuft,
 )
@@ -171,10 +172,14 @@ def _kandidat_zu(umgebung: AgentUmgebung, kandidat_id: str) -> KandidatenZeile:
     raise AgentFehler("kandidat_unbekannt", f"{kandidat_id} steht in keiner Kandidatendatei")
 
 
-def _ranking_vorhanden(repository: ZentraleRepository, job_id: str) -> bool:
+def _als_schwach_bewertet(repository: ZentraleRepository, job_id: str) -> bool:
+    """Ob die Stelle ein Ranking unter der Schwelle hat. Eines darueber (etwa aus
+    einem vollen Lauf oder aus der Zeit der Schwelle 4,0) haelt sie nicht vom
+    Angebot fern: Sie war gut genug und kam nur nicht zum Zug."""
     return (
         repository.connection.execute(
-            "SELECT 1 FROM rankings WHERE job_id = ? LIMIT 1", (job_id,)
+            "SELECT 1 FROM rankings WHERE job_id = ? AND fit < ? LIMIT 1",
+            (job_id, fit_aus_score(SCHWELLE)),
         ).fetchone()
         is not None
     )
@@ -241,8 +246,9 @@ def kandidaten_holen(
     repository: ZentraleRepository, umgebung: AgentUmgebung, *, max_anzahl: int = 30
 ) -> dict[str, object]:
     """Die Kandidaten der letzten Scraper-Laeufe, neueste zuerst, ohne Stellen mit
-    Bewerbung, mit Ranking (schon bewertet) oder mit laufender Sperrfrist. Je
-    Stelle nur der Anfang der Anzeige; den ganzen Text gibt `anzeige_lesen`."""
+    Bewerbung, mit Ranking unter der Schwelle (schon als zu schwach bewertet) oder
+    mit laufender Sperrfrist. Je Stelle nur der Anfang der Anzeige; den ganzen
+    Text gibt `anzeige_lesen`."""
     if type(max_anzahl) is not int or not 1 <= max_anzahl <= MAX_ANZAHL:
         raise _ungueltig(f"max_anzahl muss eine ganze Zahl von 1 bis {MAX_ANZAHL} sein")
     heute = umgebung.heute()
@@ -253,7 +259,7 @@ def kandidaten_holen(
         # Jede Stelle zaehlt in der ersten Gruppe, die auf sie zutrifft.
         if _bewerbung_fuer_job(repository, zeile.kandidat_id):
             gezaehlt["beworben"] += 1
-        elif _ranking_vorhanden(repository, zeile.kandidat_id):
+        elif _als_schwach_bewertet(repository, zeile.kandidat_id):
             gezaehlt["bewertet"] += 1
         elif sperrfrist_laeuft(repository, zeile.firma, heute):
             gezaehlt["sperrfrist"] += 1
@@ -369,6 +375,8 @@ def bewertung_einreichen(
             quelle=zeile.quelle or _QUELLE_VORGABE,
         )
     except ValueError as fehler:
+        # kandidaten.lesen bietet nur an, was Kandidat annimmt; das hier faengt eine
+        # spaetere Abweichung der beiden ab, statt sie als Absturz durchzureichen.
         raise AgentFehler("kandidat_ungueltig", str(fehler)) from fehler
 
     heute = umgebung.heute()

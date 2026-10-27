@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from bot_hilfen import PROFIL_YAML, kandidat, profil_anlegen
-from bewerbung.zentrale import laeufe
+from bewerbung.zentrale import agent_werkzeuge, laeufe
 from bewerbung.zentrale.agent_werkzeuge import (
     FREMDER_TEXT,
     PROFIL_DATEIEN,
@@ -26,7 +26,7 @@ from bewerbung.zentrale.agent_werkzeuge import (
     lauf_lesen,
     profil_lesen,
 )
-from bewerbung.zentrale.aufnahme import SCHWELLE, job_id_fuer, nimm_auf
+from bewerbung.zentrale.aufnahme import MAX_ANZEIGE_ZEICHEN, SCHWELLE, job_id_fuer, nimm_auf
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.versandziel import versandziel_lesen
 
@@ -195,7 +195,8 @@ def test_lauf_voll_legt_nicht_mehr_an(repo: ZentraleRepository, umgebung: AgentU
     assert (erste["ergebnis"], zweite["ergebnis"]) == ("angelegt", "angelegt")
     assert dritte == {"ergebnis": "lauf_voll", "application_id": None, "angelegt": 2, "ziel": 2}
     assert _anzahl(repo, "applications") == 2
-    # Die Stelle ist trotzdem bewertet: Job und Ranking stehen, die naechste Runde sieht sie nicht mehr.
+    # Die Stelle ist trotzdem bewertet: Job und Ranking stehen. Das Ranking liegt ueber der Schwelle,
+    # daher bietet die naechste Runde sie wieder an (siehe test_lauf_voll_stelle_...).
     assert _zeilen(repo, "SELECT fit FROM rankings WHERE job_id = ?", _id(3)) == [(84,)]
     assert _zeilen(repo, "SELECT company FROM jobs WHERE job_id = ?", _id(3)) == [("Firma3 GmbH",)]
     assert _zeilen(
@@ -427,11 +428,54 @@ def test_grenzwerte_sind_gueltig(repo: ZentraleRepository, umgebung: AgentUmgebu
     assert (unten["ergebnis"], oben["ergebnis"]) == ("unter_schwelle", "angelegt")
 
 
-def test_unbrauchbarer_kandidat_aus_der_datei_wird_gemeldet(
+def test_unbrauchbare_stelle_wird_nicht_angeboten_und_nicht_bewertet(
     repo: ZentraleRepository, umgebung: AgentUmgebung
 ) -> None:
-    _stellen(umgebung, _zeile(1, titel="T" * 301))  # Kandidat verlangt eine Rolle bis 300 Zeichen
+    # Kandidat verlangt eine Rolle bis 300 Zeichen: so eine Stelle kann nie bewertet werden.
+    _stellen(umgebung, _zeile(1, titel="T" * 301), _zeile(2))
     lauf_id = _lauf(repo)
+
+    angebot = kandidaten_holen(repo, umgebung)
+    with pytest.raises(AgentFehler) as einreichen:
+        _einreichen(repo, umgebung, lauf_id, 1)
+    with pytest.raises(AgentFehler) as lesen:
+        anzeige_lesen(repo, umgebung, kandidat_id=_id(1))
+
+    assert [k["kandidat_id"] for k in angebot["kandidaten"]] == [_id(2)]
+    assert angebot["gezaehlt"]["unbrauchbar"] == 1 and angebot["gezaehlt"]["ohne_pflichtfelder"] == 0
+    assert (einreichen.value.code, lesen.value.code) == ("kandidat_unbekannt", "kandidat_unbekannt")
+    assert _anzahl(repo, "lauf_bewertungen") == 0
+    assert _anzahl(repo, "jobs") == 0
+
+
+def test_anzeige_lesen_liefert_nie_mehr_als_die_zulaessige_laenge(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(
+        umgebung,
+        _zeile(1, jd_text="A" * MAX_ANZEIGE_ZEICHEN),
+        _zeile(2, jd_text="A" * (MAX_ANZEIGE_ZEICHEN + 1)),
+    )
+
+    gerade_noch = anzeige_lesen(repo, umgebung, kandidat_id=_id(1))
+    with pytest.raises(AgentFehler) as fehler:
+        anzeige_lesen(repo, umgebung, kandidat_id=_id(2))
+
+    assert len(str(gerade_noch["anzeigentext"])) == MAX_ANZEIGE_ZEICHEN
+    assert fehler.value.code == "kandidat_unbekannt"
+    assert kandidaten_holen(repo, umgebung)["gezaehlt"]["unbrauchbar"] == 1
+
+
+def test_ungueltiger_kandidat_ist_ein_agentfehler_kein_absturz(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Netz unter der Vorpruefung in kandidaten.lesen: Weist Kandidat doch etwas ab, wird es gemeldet.
+    def abweisen(**_: object) -> None:
+        raise ValueError("rolle ist laenger als 300 Zeichen")
+
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+    monkeypatch.setattr(agent_werkzeuge, "Kandidat", abweisen)
 
     with pytest.raises(AgentFehler) as fehler:
         _einreichen(repo, umgebung, lauf_id, 1)
@@ -551,6 +595,7 @@ def test_kandidaten_holen_filtert_beworben_bewertet_sperrfrist(
     assert antwort["gezaehlt"] == {
         "gelesen": 6,
         "ohne_pflichtfelder": 1,
+        "unbrauchbar": 0,
         "doppelt": 0,
         "beworben": 1,
         "bewertet": 1,
@@ -587,6 +632,51 @@ def test_bewertete_stelle_verschwindet_aus_der_liste(
 
     assert [k["kandidat_id"] for k in antwort["kandidaten"]] == [_id(3)]
     assert antwort["gezaehlt"]["beworben"] == 1 and antwort["gezaehlt"]["bewertet"] == 1
+
+
+def test_lauf_voll_stelle_wird_im_naechsten_lauf_wieder_angeboten(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(umgebung, _zeile(1), _zeile(2), _zeile(3), _zeile(4), _zeile(5))
+    erster = _lauf(repo, ziel=1)
+    assert _einreichen(repo, umgebung, erster, 1, 4.0)["ergebnis"] == "angelegt"
+    assert _einreichen(repo, umgebung, erster, 2, 4.2)["ergebnis"] == "lauf_voll"
+    assert _einreichen(repo, umgebung, erster, 3, 3.4)["ergebnis"] == "unter_schwelle"
+    assert _einreichen(repo, umgebung, erster, 4, 4.6, absagegrund="Vermittler")["ergebnis"] == "unter_schwelle"
+    laeufe.lauf_abbrechen(repo, erster, von="test")  # der erste Lauf ist beendet
+    zweiter = _lauf(repo, ziel=2)
+
+    antwort = kandidaten_holen(repo, umgebung)
+
+    # 1: Bewerbung (archiviert, bleibt vergeben); 2: nur lauf_voll, gut genug, wieder dabei;
+    # 3: 3,4 und 4: Absagegrund (3,0) bleiben als schwach bewertet draussen; 5: nie gesehen.
+    assert [k["kandidat_id"] for k in antwort["kandidaten"]] == [_id(2), _id(5)]
+    gezaehlt = antwort["gezaehlt"]
+    assert (gezaehlt["beworben"], gezaehlt["bewertet"], gezaehlt["sperrfrist"], gezaehlt["uebrig"]) == (
+        1,
+        2,
+        0,
+        2,
+    )
+    assert _einreichen(repo, umgebung, zweiter, 2, 4.2)["ergebnis"] == "angelegt"
+
+
+def test_ranking_an_der_schwelle_gilt_nicht_als_bewertet(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(umgebung, _zeile(1), _zeile(2), _zeile(3))
+    for nr, score in ((1, 3.5), (2, 3.4), (3, 5.0)):
+        nimm_auf(
+            repo,
+            kandidat(url=_url(nr), firma=f"Firma{nr} GmbH", score=score),
+            schwelle=float("inf"),  # nur Job und Ranking, wie bei lauf_voll
+            heute=HEUTE,
+        )
+
+    antwort = kandidaten_holen(repo, umgebung)
+
+    assert [k["kandidat_id"] for k in antwort["kandidaten"]] == [_id(1), _id(3)]
+    assert antwort["gezaehlt"]["bewertet"] == 1
 
 
 def test_kandidaten_holen_begrenzt_die_anzahl(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:

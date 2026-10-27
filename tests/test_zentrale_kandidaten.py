@@ -6,7 +6,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from bewerbung.zentrale.aufnahme import job_id_fuer
+from bewerbung.zentrale.aufnahme import MAX_ANZEIGE_ZEICHEN, job_id_fuer
 from bewerbung.zentrale.kandidaten import KandidatenZeile, lesen
 
 HEUTE = date(2026, 10, 27)
@@ -61,7 +61,7 @@ def test_kandidaten_zaehlen_ohne_pflichtfelder_und_doppelte(tmp_path: Path) -> N
 
     zeilen, zaehler = lesen(tmp_path, heute=HEUTE)
 
-    assert zaehler == {"gelesen": 9, "ohne_pflichtfelder": 5, "doppelt": 1}
+    assert zaehler == {"gelesen": 9, "ohne_pflichtfelder": 5, "unbrauchbar": 0, "doppelt": 1}
     assert [zeile.url.rsplit("/", 1)[1] for zeile in zeilen] == ["1", "7", "8"]
     erste = zeilen[0]
     assert isinstance(erste, KandidatenZeile)
@@ -89,7 +89,7 @@ def test_neueste_datei_zuerst_und_fehlende_nebenfelder_sind_leer(tmp_path: Path)
     zeilen, zaehler = lesen(tmp_path, heute=HEUTE)
 
     assert [zeile.titel for zeile in zeilen] == ["Rolle 2", "Rolle 1"]
-    assert zaehler == {"gelesen": 2, "ohne_pflichtfelder": 0, "doppelt": 0}
+    assert zaehler == {"gelesen": 2, "ohne_pflichtfelder": 0, "unbrauchbar": 0, "doppelt": 0}
     assert (zeilen[0].ort, zeilen[0].quelle, zeilen[0].vermittler, zeilen[0].gefunden_am) == (
         "",
         "",
@@ -119,7 +119,7 @@ def test_alte_dateien_und_fremde_namen_werden_ignoriert(tmp_path: Path) -> None:
 def test_fehlender_ordner_ist_leer(tmp_path: Path) -> None:
     assert lesen(tmp_path / "gibt-es-nicht", heute=HEUTE) == (
         [],
-        {"gelesen": 0, "ohne_pflichtfelder": 0, "doppelt": 0},
+        {"gelesen": 0, "ohne_pflichtfelder": 0, "unbrauchbar": 0, "doppelt": 0},
     )
 
 
@@ -129,4 +129,27 @@ def test_unbrauchbare_adresse_zaehlt_als_ohne_pflichtfelder(tmp_path: Path) -> N
     zeilen, zaehler = lesen(tmp_path, heute=HEUTE)
 
     assert [zeile.titel for zeile in zeilen] == ["Rolle 2"]
-    assert zaehler == {"gelesen": 2, "ohne_pflichtfelder": 1, "doppelt": 0}
+    assert zaehler == {"gelesen": 2, "ohne_pflichtfelder": 1, "unbrauchbar": 0, "doppelt": 0}
+
+
+def test_stellen_die_kandidat_nie_annimmt_zaehlen_als_unbrauchbar(tmp_path: Path) -> None:
+    _datei(
+        tmp_path,
+        "20261026T040312Z.jsonl",
+        [
+            _zeile(1, titel="T" * 300),  # genau an der Grenze: brauchbar
+            _zeile(2, titel="T" * 301),  # Rolle zu lang
+            _zeile(3, firma="..."),  # kein erkennbarer Firmenname
+            _zeile(4, jd_text="A" * MAX_ANZEIGE_ZEICHEN),  # genau an der Grenze: brauchbar
+            _zeile(5, jd_text="A" * (MAX_ANZEIGE_ZEICHEN + 1)),  # Anzeige zu lang
+            _zeile(6, firma=None),  # fehlendes Pflichtfeld bleibt ohne_pflichtfelder
+        ],
+    )
+    _datei(tmp_path, "20261025T040312Z.jsonl", [_zeile(2, titel="Rolle 2 (alt, brauchbar)")])
+
+    zeilen, zaehler = lesen(tmp_path, heute=HEUTE)
+
+    assert zaehler == {"gelesen": 7, "ohne_pflichtfelder": 1, "unbrauchbar": 3, "doppelt": 0}
+    # Eine unbrauchbare neue Zeile verdraengt keine brauchbare aeltere Fassung.
+    assert [zeile.url.rsplit("/", 1)[1] for zeile in zeilen] == ["1", "4", "2"]
+    assert zeilen[2].titel == "Rolle 2 (alt, brauchbar)"
