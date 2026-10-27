@@ -14,6 +14,7 @@ auf 127.0.0.1 und gegen den echten Versanddienst, dazu `bewerbung versand-probe`
 from __future__ import annotations
 
 import base64
+import http.client
 import inspect
 import json
 import logging
@@ -22,6 +23,7 @@ import re
 import socket
 import threading
 import time
+import urllib.error
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1024,16 +1026,73 @@ def test_client_zeitueberschreitung_wirft_versanddienstfehler(dienst_attrappe):
     assert len(dienst_attrappe.anfragen) == 1  # der Client wiederholt nie selbst
 
 
-def test_client_dienst_nicht_erreichbar():
+def test_client_dienst_nicht_erreichbar_heisst_nicht_gesendet():
+    """Verbindung abgewiesen: Der Dienst hat die Anfrage nie gesehen, also sicher
+    nichts gesendet (wie 401/422/503) - keine Ausnahme, die zu `unklar` wuerde."""
     with socket.socket() as sperre:  # ein Port, auf dem nichts lauscht
         sperre.bind(("127.0.0.1", 0))
         port = sperre.getsockname()[1]
-    with pytest.raises(VersandDienstFehler) as fehler:
-        DienstClient(f"http://127.0.0.1:{port}", SCHLUESSEL, zeitlimit=5).senden(
-            auftrag_von_hand(), EFFECT_KEY, probe=False
-        )
-    assert "nicht erreichbar" in str(fehler.value)
-    assert SCHLUESSEL not in str(fehler.value)
+    antwort = DienstClient(f"http://127.0.0.1:{port}", SCHLUESSEL, zeitlimit=5).senden(
+        auftrag_von_hand(), EFFECT_KEY, probe=False
+    )
+    assert antwort == DienstAntwort("nicht_gesendet", None, "dienst_nicht_erreichbar")
+
+
+def _client_mit_fehler(fehler: BaseException) -> DienstClient:
+    """Ein Client, dessen Verbindungsaufbau mit `fehler` scheitert (ohne Netz)."""
+    client = DienstClient("http://versand:8790", SCHLUESSEL)
+
+    def scheitern(*_argumente: object, **_woerter: object) -> object:
+        raise fehler
+
+    client._opener.open = scheitern  # type: ignore[method-assign]
+    return client
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+        ConnectionRefusedError(111, "Connection refused"),
+        urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+        socket.gaierror(-3, "Temporary failure in name resolution"),
+    ],
+    ids=["abgewiesen", "abgewiesen_roh", "name_unbekannt", "name_unbekannt_roh"],
+)
+def test_client_abgewiesen_oder_name_unbekannt_heisst_nicht_gesendet(fehler):
+    antwort = _client_mit_fehler(fehler).senden(auftrag_von_hand(), EFFECT_KEY, probe=False)
+    assert antwort == DienstAntwort("nicht_gesendet", None, "dienst_nicht_erreichbar")
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+        ConnectionResetError(104, "Connection reset by peer"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        urllib.error.URLError(OSError(113, "No route to host")),
+        BrokenPipeError(32, "Broken pipe"),
+    ],
+    ids=["zurueckgesetzt", "zurueckgesetzt_roh", "getrennt", "kein_weg", "rohr"],
+)
+def test_client_andere_netzfehler_bleiben_unklar(fehler):
+    """Nach dem Verbindungsaufbau kann der Dienst die Mail schon abgegeben haben:
+    VersandDienstFehler (die Runtime bucht `unklar`), ohne Schluessel im Text."""
+    with pytest.raises(VersandDienstFehler) as gefangen:
+        _client_mit_fehler(fehler).senden(auftrag_von_hand(), EFFECT_KEY, probe=False)
+    assert "nicht erreichbar" in str(gefangen.value)
+    assert SCHLUESSEL not in str(gefangen.value)
+
+
+def test_port_dienst_nicht_erreichbar_blockiert_statt_unklar(tmp_path, monkeypatch):
+    """Ist der Versanddienst nicht erreichbar, ging nichts hinaus: der Port meldet
+    'blockiert' (Handarbeit), nicht 'unklar'."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    with socket.socket() as sperre:
+        sperre.bind(("127.0.0.1", 0))
+        port = sperre.getsockname()[1]
+    versand_port = a.versand(DienstClient(f"http://127.0.0.1:{port}", SCHLUESSEL, zeitlimit=5))  # type: ignore[arg-type]
+    assert versand_port.send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
 
 
 @pytest.mark.parametrize(
@@ -1368,7 +1427,7 @@ def test_versand_probe_dienst_nicht_erreichbar(tmp_path, monkeypatch, capsys):
     _probe_umgebung(monkeypatch, a, f"http://127.0.0.1:{port}")
     assert _probe(tmp_path, a.application_id) == 1
     ausgabe = capsys.readouterr()
-    assert "Versanddienst nicht erreichbar" in ausgabe.err
+    assert f"Probe-Mail fuer {a.application_id} nicht gesendet (dienst_nicht_erreichbar)" in ausgabe.err
     assert SCHLUESSEL not in ausgabe.out + ausgabe.err
 
 

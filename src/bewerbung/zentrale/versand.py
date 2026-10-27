@@ -43,8 +43,10 @@ Meldungen und Protokoll nennen nur feste Codes oder Typnamen, nie Adressen.
 Der echte Dienst-Client (`DienstClient`, nur urllib) spricht den Versanddienst
 (`bewerbung.versanddienst`, POST /senden mit Kopf X-Versand-Key). HTTP 401, 422
 und 503 heissen `nicht_gesendet` (`dienst_<status>`): der Dienst hat dann
-nachweislich nichts an Gmail gegeben. Jeder andere Fehler auf dem Weg dorthin —
-Netz, Zeit, jeder andere Status ausser 200, unbrauchbare Antwort — ist ein
+nachweislich nichts an Gmail gegeben. Ebenso eine Verbindung, die nie zustande
+kam (abgewiesen, Name nicht aufloesbar): `nicht_gesendet` /
+`dienst_nicht_erreichbar`. Jeder andere Fehler auf dem Weg dorthin —
+Zeit, jeder andere Netzfehler, jeder andere Status ausser 200, unbrauchbare Antwort — ist ein
 `VersandDienstFehler` ohne Schluessel im Text; die Runtime macht daraus
 `effect_uncertain`, denn die Mail kann angenommen sein.
 """
@@ -57,6 +59,7 @@ import json
 import logging
 import re
 import secrets
+import socket
 import string
 import tempfile
 import urllib.error
@@ -551,6 +554,10 @@ _ERGEBNISSE = frozenset({"gesendet", "nicht_gesendet", "unklar"})
 # Der Dienst prueft Schluessel (401, 503) und Rumpf (422), bevor er etwas beansprucht
 # oder an Gmail gibt: bei diesen Status ist nichts gesendet worden.
 _NICHTS_GESENDET = frozenset({401, 422, 503})
+# Ebenso sicher: Die Verbindung kam nie zustande (abgewiesen, Name nicht aufloesbar).
+# Jeder andere Netzfehler (Zeit, Abbruch, Zuruecksetzen) kann nach dem Senden liegen.
+_NIE_VERBUNDEN = (ConnectionRefusedError, socket.gaierror)
+DIENST_NICHT_ERREICHBAR = "dienst_nicht_erreichbar"
 _ANTWORT_MAX = 64 * 1024
 
 
@@ -565,8 +572,11 @@ class DienstClient:
 
     HTTP 401, 422 und 503 (falscher oder leerer Schluessel, ungueltiger Rumpf,
     Dienst nicht eingerichtet) liefern `DienstAntwort("nicht_gesendet", None,
-    "dienst_<status>")`; ihr Rumpf wird nicht gelesen. Netz- und Zeitfehler und jeder
-    andere Status ausser 200 (etwa 500) werfen `VersandDienstFehler`.
+    "dienst_<status>")`; ihr Rumpf wird nicht gelesen. Ebenso sicher nichts gesendet
+    ist, wenn die Verbindung nie zustande kam (abgewiesen oder Name nicht aufloesbar):
+    `DienstAntwort("nicht_gesendet", None, "dienst_nicht_erreichbar")`. Zeitfehler,
+    jeder andere Netzfehler und jeder andere Status ausser 200 (etwa 500) werfen
+    `VersandDienstFehler` (die Mail kann raus sein).
     """
 
     def __init__(self, url: str, schluessel: str, zeitlimit: float = 60) -> None:
@@ -637,6 +647,10 @@ class DienstClient:
                 raise VersandDienstFehler(
                     f"Versanddienst antwortet nicht innerhalb von {self._zeitlimit:g} s"
                 ) from None
+            if isinstance(ursache, _NIE_VERBUNDEN):
+                # Abgewiesen oder Name nicht aufloesbar: Der Dienst hat die Anfrage
+                # nie gesehen, also sicher nichts an Gmail gegeben.
+                return DienstAntwort("nicht_gesendet", None, DIENST_NICHT_ERREICHBAR)
             art = type(ursache if isinstance(ursache, BaseException) else fehler).__name__
             raise VersandDienstFehler(f"Versanddienst nicht erreichbar ({art})") from None
         if status != 200:

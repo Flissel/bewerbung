@@ -232,6 +232,26 @@ def test_zweiter_aufruf_nach_nicht_gesendet_bleibt_nicht_gesendet(dienst, smtp_a
     assert smtp_attrappe.verbindungen == 1 and smtp_attrappe.anzahl == 0
 
 
+@pytest.mark.parametrize(
+    ("fehler", "grund"),
+    [
+        (smtplib.SMTPRecipientsRefused({"hr@firma.example": (550, b"x")}), "smtp_empfaenger_abgelehnt"),
+        (smtplib.SMTPSenderRefused(553, b"x", BENUTZER), "smtp_absender_abgelehnt"),
+    ],
+)
+def test_vor_data_abgelehnt_ist_gebucht_und_bleibt_nicht_gesendet(
+    dienst, smtp_attrappe, fehler, grund
+):
+    smtp_attrappe.fehler_senden = fehler
+    r1 = dienst.senden(effect_key="e1")
+    assert r1 == {"ergebnis": "nicht_gesendet", "beleg": None, "grund": grund}
+    smtp_attrappe.fehler_senden = None  # kein zweiter Versuch mit demselben Schluessel
+    assert dienst.senden(effect_key="e1") == r1
+    assert smtp_attrappe.anzahl == 1
+    stand = Speicher(dienst.einstellungen.daten).lesen("e1")
+    assert stand is not None and (stand.zustand, stand.grund) == ("nicht_gesendet", grund)
+
+
 def test_zweiter_aufruf_nach_unklar_bleibt_unklar(dienst, smtp_attrappe):
     smtp_attrappe.fehler_senden = smtplib.SMTPServerDisconnected("weg")
     r1 = dienst.senden(effect_key="e1")
@@ -351,7 +371,22 @@ def test_ohne_smtp_zugang_nicht_gesendet_und_nichts_beansprucht(tmp_path, smtp_a
         ("senden", smtplib.SMTPServerDisconnected("weg"), "unklar", "smtp_senden", 1),
         ("senden", TimeoutError("zu langsam"), "unklar", "smtp_senden", 1),
         ("senden", smtplib.SMTPDataError(554, b"nein"), "unklar", "smtp_senden", 1),
-        ("senden", smtplib.SMTPRecipientsRefused({}), "unklar", "smtp_senden", 1),
+        # Vor DATA abgelehnt (RCPT TO bzw. MAIL FROM): Gmail hat die Mail sicher nicht.
+        (
+            "senden",
+            smtplib.SMTPRecipientsRefused({"hr@firma.example": (550, b"unbekannt")}),
+            "nicht_gesendet",
+            "smtp_empfaenger_abgelehnt",
+            1,
+        ),
+        (
+            "senden",
+            smtplib.SMTPSenderRefused(553, b"nicht erlaubt", BENUTZER),
+            "nicht_gesendet",
+            "smtp_absender_abgelehnt",
+            1,
+        ),
+        ("senden", smtplib.SMTPResponseException(451, b"spaeter"), "unklar", "smtp_senden", 1),
         ("senden", RuntimeError("irgendwas"), "unklar", "smtp_senden", 1),
     ],
 )

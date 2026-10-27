@@ -33,8 +33,10 @@ Ablauf in /senden:
      `nicht_gesendet` / `speicher`.
   5. Gmail: Fehler beim Verbinden (`smtp_verbindung`) oder in `login`
      (`smtp_anmeldung`) heissen `nicht_gesendet` — es ging keine Mail hinaus.
-     Jeder Fehler in `send_message` heisst `unklar` / `smtp_senden`: Gmail kann
-     die Mail schon angenommen haben. Kehrt `send_message` zurueck, ist die
+     Ebenso eine Ablehnung vor DATA in `send_message`: Empfaenger
+     (`smtp_empfaenger_abgelehnt`) oder Absender (`smtp_absender_abgelehnt`).
+     Jeder andere Fehler in `send_message` heisst `unklar` / `smtp_senden`: Gmail
+     kann die Mail schon angenommen haben. Kehrt `send_message` zurueck, ist die
      Mail angenommen (`gesendet`).
   6. Das Ergebnis buchen, DANN abmelden (QUIT mit kurzem Zeitlimit): ein
      haengendes QUIT laesst die Zeile nie `reserviert` und haelt die Antwort
@@ -381,13 +383,19 @@ def _versuch(
     """Anmelden und senden auf einer offenen Verbindung. Die Klasse des Fehlers
     richtet sich nach der Phase, nicht nach der Ausnahme: vor `send_message` ist
     nichts hinausgegangen, in `send_message` weiss niemand, ob Gmail die Mail
-    schon hat."""
+    schon hat — ausser Gmail lehnt vor DATA ab: Empfaenger (RCPT TO,
+    `SMTPRecipientsRefused`) oder Absender (MAIL FROM, `SMTPSenderRefused`). Dann
+    hat Gmail die Mail sicher nicht."""
     try:
         verbindung.login(einstellungen.smtp_benutzer, einstellungen.smtp_passwort)
     except Exception:  # noqa: BLE001
         return _nicht_gesendet("smtp_anmeldung")
     try:
         verbindung.send_message(nachricht, from_addr=einstellungen.smtp_benutzer, to_addrs=[ziel])
+    except smtplib.SMTPRecipientsRefused:
+        return _nicht_gesendet("smtp_empfaenger_abgelehnt")
+    except smtplib.SMTPSenderRefused:
+        return _nicht_gesendet("smtp_absender_abgelehnt")
     except Exception:  # noqa: BLE001 - Gmail kann die Mail schon angenommen haben
         return _Ergebnis("unklar", None, "smtp_senden")
     return _Ergebnis("gesendet", beleg, None)
