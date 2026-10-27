@@ -806,6 +806,120 @@ def cmd_durchsicht_eingang(args) -> int:
     return 0
 
 
+def _eigene_adresse() -> str:
+    """kontakt.email aus dem Profil (BEWERBUNG_PROFILE, sonst profil/ im Repo).
+    Die Adresse nimmt nur den Vorschlag aus einer Anzeige aus. Ist das Profil
+    hier nicht lesbar (etwa ein Aufruf ausserhalb des Containers), geht die
+    Arbeit weiter; der Hinweis steht auf stderr."""
+    datei = os.environ.get("BEWERBUNG_PROFILE")
+    try:
+        adresse = profil.load(Path(datei) if datei else MASTER_PROFIL_PATH)["kontakt"]["email"]
+    except (OSError, KeyError, TypeError, AttributeError, profil.ProfileError):
+        adresse = None
+    if not isinstance(adresse, str):
+        print(
+            "HINWEIS  Profil nicht lesbar (kontakt.email): "
+            "die eigene Adresse wird nicht aus dem Vorschlag ausgenommen",
+            file=sys.stderr,
+        )
+        return ""
+    return adresse
+
+
+def _versandziel_zeigen(application_id: str, ziel) -> None:
+    from .zentrale.versandziel import freemail_warnung
+
+    if ziel.kanal == "email":
+        wohin = f"E-Mail an {ziel.an}" if ziel.an else "E-Mail (Empfänger fehlt)"
+    else:
+        wohin = "Portal"
+    wann = f", gesetzt {ziel.gesetzt_am}" if ziel.gesetzt_am else ""
+    print(f"Versandziel {application_id}: {wohin} (Quelle: {ziel.quelle}{wann})")
+    warnung = freemail_warnung(ziel.an)
+    if warnung:
+        print(f"WARNUNG  {warnung}")
+
+
+def _versandziel_einzeln(repository, args) -> int:
+    from .zentrale import versandziel
+
+    app = args.application_id
+    if args.email is not None:
+        ziel = versandziel.versandziel_setzen(
+            repository, app, kanal="email", an=args.email, quelle="cli", von="operator"
+        )
+    elif args.portal:
+        ziel = versandziel.versandziel_setzen(
+            repository, app, kanal="portal", an=None, quelle="cli", von="operator"
+        )
+    elif args.vorschlag:
+        adresse = versandziel.vorschlag_aus_anzeige(repository, app, _eigene_adresse())
+        if adresse is None:
+            print("FEHLER  keine Adresse in der Anzeige", file=sys.stderr)
+            return 1
+        ziel = versandziel.versandziel_setzen(
+            repository, app, kanal="email", an=adresse, quelle="anzeige", von="operator"
+        )
+    else:
+        ziel = versandziel.versandziel_lesen(repository, app)
+    _versandziel_zeigen(app, ziel)
+    return 0
+
+
+def _versandziel_alle_offenen(repository) -> int:
+    from .zentrale import versandziel
+
+    eigene = _eigene_adresse()
+    offen = versandziel.offene_ohne_ziel(repository)
+    gesetzt = 0
+    for app in offen:
+        adresse = versandziel.vorschlag_aus_anzeige(repository, app, eigene)
+        if adresse is None:
+            print(f"{app}: keine Adresse in der Anzeige")
+            continue
+        _versandziel_zeigen(
+            app,
+            versandziel.versandziel_setzen(
+                repository, app, kanal="email", an=adresse, quelle="anzeige", von="operator"
+            ),
+        )
+        gesetzt += 1
+    print(
+        f"{gesetzt} von {len(offen)} wartenden Bewerbungen ohne Versandziel "
+        "bekamen die Adresse aus der Anzeige."
+    )
+    return 0
+
+
+def cmd_versandziel(args) -> int:
+    """Versandziel einer Bewerbung zeigen (ohne Option) oder setzen. Legt nie
+    eine leere Datenbank an; Fehler sind eine deutsche Zeile mit Exit 1."""
+    from .zentrale.datenbank import ZentraleRepository
+
+    if args.alle_offenen == (args.application_id is not None):
+        print("FEHLER  Bewerbung angeben oder --alle-offenen", file=sys.stderr)
+        return 2
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 1
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        if args.alle_offenen:
+            return _versandziel_alle_offenen(repository)
+        return _versandziel_einzeln(repository, args)
+    except KeyError as fehler:
+        if fehler.args != (args.application_id,):
+            raise
+        print(f"FEHLER  Bewerbung unbekannt: {args.application_id}", file=sys.stderr)
+        return 1
+    except ValueError as fehler:
+        print(f"FEHLER  {fehler}", file=sys.stderr)
+        return 1
+    finally:
+        repository.connection.close()
+
+
 def cmd_stelle_aufnehmen(args) -> int:
     from .zentrale.aufnahme import job_id_fuer, kandidat_aus_report, nimm_auf
     from .zentrale.datenbank import ZentraleRepository
@@ -822,9 +936,12 @@ def cmd_stelle_aufnehmen(args) -> int:
     except ValueError as fehler:
         print(f"FEHLER  {Path(args.report).name}: Adresse unbrauchbar ({fehler})", file=sys.stderr)
         return 1
+    eigene = _eigene_adresse() if kandidat.kanal == "email" else ""
     repository = ZentraleRepository.open(Path(args.database))
     try:
-        ergebnis = nimm_auf(repository, kandidat, schwelle=args.schwelle)
+        ergebnis = nimm_auf(
+            repository, kandidat, schwelle=args.schwelle, eigene_adresse=eigene
+        )
     finally:
         repository.connection.close()
     if ergebnis.application_id is not None:
@@ -929,6 +1046,33 @@ def main(argv: list[str] | None = None) -> int:
     # Startwert der Spec (§7 Schritt 4); aufnahme.SCHWELLE ist derselbe Wert.
     aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=4.0)
     aufnehmen.add_argument("--database", default=_standard_datenbank())
+
+    versandziel_parser = subparsers.add_parser(
+        "versandziel",
+        help=(
+            "Versandziel (E-Mail-Adresse oder Portal) einer Bewerbung zeigen "
+            "(ohne Option) oder setzen"
+        ),
+    )
+    versandziel_parser.add_argument("application_id", nargs="?")
+    ziel_art = versandziel_parser.add_mutually_exclusive_group()
+    ziel_art.add_argument("--email", metavar="ADRESSE", default=None, help="E-Mail an diese Adresse")
+    ziel_art.add_argument("--portal", action="store_true", help="Portal, keine Adresse")
+    ziel_art.add_argument(
+        "--vorschlag",
+        action="store_true",
+        help="die Bewerbungsadresse aus der Anzeige setzen (Quelle anzeige)",
+    )
+    ziel_art.add_argument(
+        "--alle-offenen",
+        dest="alle_offenen",
+        action="store_true",
+        help=(
+            "--vorschlag fuer alle Bewerbungen in wartet_auf_unterlagenfreigabe "
+            "ohne gesetztes Ziel (ohne Bewerbung angeben)"
+        ),
+    )
+    versandziel_parser.add_argument("--database", default=_standard_datenbank())
 
     einreichen = subparsers.add_parser(
         "entwurf-einreichen",
@@ -1081,6 +1225,8 @@ def main(argv: list[str] | None = None) -> int:
         return ergebnis
     if args.command == "stelle-aufnehmen":
         return cmd_stelle_aufnehmen(args)
+    if args.command == "versandziel":
+        return cmd_versandziel(args)
     if args.command == "entwurf-einreichen":
         return cmd_entwurf_einreichen(args)
     if args.command == "entwurf-ueberarbeiten":

@@ -24,6 +24,13 @@ Dieselbe Stelle zweimal gleichzeitig sichert der deterministische
 Primaerschluessel ab; zwei gleichzeitige Aufnahmen VERSCHIEDENER Stellen
 derselben Firma koennen die Sperrfrist dagegen beide passieren.
 
+Versandziel (H4): Bei Kanal `email` sucht die Aufnahme die Bewerbungsadresse
+in der Anzeige (ohne die eigene Adresse aus dem Profil) und setzt sie als
+Versandziel mit Quelle `anzeige`. Findet sie keine brauchbare, wird das Ziel
+`portal` mit Quelle `keine_adresse`: ein E-Mail-Kanal bleibt nie ohne
+Empfaenger. Eine Anzeige ist Fremdtext; die Adresse ist nur ein Vorschlag, den
+Felix im Pult sieht und mit der Freigabe bestaetigt (versandziel.py).
+
 Bis Meilenstein 4 ruft `bewerbung stelle-aufnehmen` diese Funktion mit einem
 career-ops-Bericht auf; danach das Werkzeug `bewertung_einreichen`.
 """
@@ -49,6 +56,7 @@ from bewerbung.zentrale.modelle import (
     NewApplication,
     RankingRecord,
 )
+from bewerbung.zentrale.versandziel import versandziel_setzen, vorschlag_aus_anzeige
 
 SCHWELLE = 4.0
 SPERRFRIST_TAGE = 180
@@ -263,7 +271,10 @@ def nimm_auf(
     *,
     schwelle: float = SCHWELLE,
     heute: date | None = None,
+    eigene_adresse: str = "",
 ) -> AufnahmeErgebnis:
+    """`eigene_adresse` (kontakt.email aus dem Profil) wird nie als
+    Versandziel vorgeschlagen."""
     jetzt = datetime.now(timezone.utc)
     stichtag = heute or jetzt.date()
     job_id = job_id_fuer(kandidat.url)
@@ -321,7 +332,25 @@ def nimm_auf(
         if vorhanden is None or vorhanden.job_id != job_id:
             raise
         return AufnahmeErgebnis(job_id, fit, "bewerbung_existiert")
+    if kandidat.kanal == "email":
+        _versandziel_aus_anzeige(repository, application_id, eigene_adresse)
     return AufnahmeErgebnis(job_id, fit, "angelegt", application_id)
+
+
+def _versandziel_aus_anzeige(
+    repository: ZentraleRepository, application_id: str, eigene_adresse: str
+) -> None:
+    """E-Mail-Kanal: die Adresse der Anzeige, sonst Portal. Nie ein E-Mail-Kanal
+    ohne Empfaenger."""
+    adresse = vorschlag_aus_anzeige(repository, application_id, eigene_adresse)
+    if adresse is not None:
+        versandziel_setzen(
+            repository, application_id, kanal="email", an=adresse, quelle="anzeige", von="aufnahme"
+        )
+    else:
+        versandziel_setzen(
+            repository, application_id, kanal="portal", an=None, quelle="keine_adresse", von="aufnahme"
+        )
 
 
 _TITEL = re.compile(r"^# (?:Bewertung|Evaluation): (?P<firma>.+?) — (?P<rolle>.+?)\s*$", re.M)
