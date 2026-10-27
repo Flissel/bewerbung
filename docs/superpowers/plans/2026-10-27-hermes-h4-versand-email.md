@@ -8,7 +8,7 @@
 - **Versandziel:** Je Bewerbung gilt das jüngste Ereignis `versand.ziel_gesetzt` (`kanal`, `an`). Gesetzt wird es aus der Anzeige bei der Aufnahme, per CLI oder auf der Pult-Karte. Keine Schema-Migration.
 - **Bindung:** Der Zustandsautomat bleibt, wie er ist. Für den E-Mail-Weg baut ein neuer `portal_binding_provider` eine Mail-Bindung. Deren `field_fingerprint` deckt Empfänger, Betreff, Mailtext-Vorlage, Anschreiben-PDF und Lebenslauf-Vorlage ab. Freigegeben ist also genau das, was rausgeht.
 - **Eine Freigabe genügt:** Wurde die Unterlagen-Freigabe im Pult erteilt, mit bestätigtem Empfänger, verbraucht die Zentrale im selben Tick die Versand-Freigabe derselben Fassung selbst. Die Freigabe-Mail „Versand“ an Felix entfällt dann. Der Mail-Link-Weg bleibt zweistufig.
-- **Versanddienst:** Ein eigener Container `versand` ist der einzige Ort mit dem Gmail-Versandpasswort. Der Tick ruft ihn über ein internes Netz und bekommt einen Beleg zurück. Jede Abgabe geht höchstens einmal raus, gesichert über `effect_key`.
+- **Versanddienst:** Ein eigener Container `versand` ist der einzige Ort mit dem Gmail-Versandpasswort. Der Tick ruft ihn über das interne Netz `bewerbung-versand` und bekommt einen Beleg zurück; zu Gmail kommt nur `versand`, über ein zweites Netz `bewerbung-versand-aus`. Jede Abgabe geht höchstens einmal raus, gesichert über `effect_key`.
 - **Schalter:** `BEWERBUNG_VERSAND=aus|email`, Vorgabe `aus` (heutiges Verhalten). Vor dem Einschalten schickt `bewerbung versand-probe` die echte Mail an Felix selbst.
 
 **Tech Stack:** Python 3.11, FastAPI (Extra `ui`), SQLite, `smtplib`/`urllib` (Standardbibliothek), pytest (`uv run --extra ui pytest`). sales-claw: Starlette, Tests im Container.
@@ -25,7 +25,7 @@
 
 **Sicherheit und Geheimnisse**
 - Das Versandpasswort (`VERSAND_SMTP_PASSWORT`, eigenes Gmail-App-Passwort) steht nur in der Umgebung des Containers `versand`, nie in Tick, UI, Repo, Logs oder Antworten. Felix trägt es selbst ein.
-- Tick und Versanddienst sprechen über ein eigenes internes Netz `bewerbung-versand`. Kopf `X-Versand-Key`, verglichen mit `hmac.compare_digest`. Ist der Schlüssel leer, antwortet der Dienst immer 503.
+- Tick und Versanddienst sprechen über ein eigenes internes Netz `bewerbung-versand`. Für SMTP zu `smtp.gmail.com` hängt nur `versand` zusätzlich am Netz `bewerbung-versand-aus` (nicht intern); ein Dienst allein auf einem internen Netz käme nie zu Gmail. Kopf `X-Versand-Key`, verglichen mit `hmac.compare_digest`. Ist der Schlüssel leer, antwortet der Dienst immer 503.
 - Je Mail genau ein Empfänger, kein Cc/Bcc. Erlaubt ist nur `^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$` mit ASCII-Domain, gespeichert in Kleinschreibung.
 - Probe-Mails (`probe: true`) gehen immer an `VERSAND_PROBE_AN`, egal was in `an` steht.
 
@@ -140,14 +140,15 @@ def test_cli_versandziel_setzen_zeigen_vorschlag(tmp_path, capsys): ...
   - `@dataclass(frozen=True) class Anhang`: `name: str`, `inhalt: bytes`, `sha256: str` (`"sha256:<hex>"`).
   - `@dataclass(frozen=True) class Versandauftrag`: `application_id`, `artifact_version`, `an`, `betreff`, `text`, `von_name`, `anhaenge: tuple[Anhang, ...]`, `fingerabdruck: str`.
   - `fingerabdruck(...) -> str`: nach der Formel aus den Global Constraints.
-  - `versandauftrag_bauen(repository, application_id, artifact_version, *, artifact_root, profil_pfad, mailtext_vorlage, lebenslauf_vorlage, processing_binding, mit_anhaengen: bool) -> Versandauftrag`:
+  - `@dataclass(frozen=True) class VersandQuellen`: `artifact_root`, `profil_pfad`, `mailtext_vorlage`, `lebenslauf_vorlage` (Pfade). Provider und Port bekommen dasselbe Objekt.
+  - `versandauftrag_bauen(repository, application_id, artifact_version, quellen: VersandQuellen, *, processing_binding, mit_anhaengen: bool) -> Versandauftrag`:
     - wirft `VersandNichtMoeglich(grund)` bei `kanal != "email"` (`kein_email_weg`), ohne Adresse (`keine_adresse`), ohne lesbaren Brief (`kein_brief`), bei abweichendem PDF-Hash (`anschreiben_fehlt`) und ohne Vorlage (`vorlage_fehlt`);
     - mit `mit_anhaengen=False` rendert er nichts. Der Fingerabdruck braucht nur die Hashes der Vorlagen und des Anschreibens.
-  - `versand_bindung(repository, *, artifact_root, profil_pfad, mailtext_vorlage, lebenslauf_vorlage) -> Callable[[str, str, int, str], PortalBindingV1]`, die Provider-Fabrik:
+  - `versand_bindung(repository, quellen: VersandQuellen) -> Callable[[str, str, int, str], PortalBindingV1]`, die Provider-Fabrik:
     - mit E-Mail-Ziel und baubarem Auftrag eine Mail-Bindung (Pseudo-Adresse, Fingerabdruck);
     - sonst `gesperrte_portalbindung(...)`;
     - deterministisch: zweimal aufgerufen, gleiche Bindung.
-  - `class MailVersand` mit `prepare(binding) -> ExecutionReceiptV1` und `send_once(binding, effect_key) -> ExecutionReceiptV1`:
+  - `class MailVersand(repository, dienst, quellen: VersandQuellen)` mit `prepare(binding) -> ExecutionReceiptV1` und `send_once(binding, effect_key) -> ExecutionReceiptV1`:
     - **`prepare`:** Mail-Bindung und Auftrag baubar → `prepared` mit `receipt_ref="vorbereitet-…"`; sonst `blocked_before_effect` (Portal-Weg und alle Fehlerfälle, wird zu „Handarbeit nötig“).
     - **`send_once`:** Den Auftrag mit Anhängen bauen. Weicht sein Fingerabdruck von `binding.field_fingerprint` ab, kommt `blocked_before_effect`. Sonst `dienst.senden(auftrag, effect_key, probe=False)` aufrufen und die Antwort abbilden: `gesendet` → `sent` mit `receipt_ref`, `nicht_gesendet` → `blocked_before_effect`, `unklar` → `effect_uncertain` mit `receipt_ref="unklar-" + effect_key[:24]`. Eine Ausnahme des Clients wird weitergereicht (die Runtime macht daraus `effect_uncertain`).
     - **Abhängigkeit:** Der Dienst-Client wird injiziert. In diesem Task ist es eine Attrappe, der echte Client kommt in Task 3. Protokoll `VersandDienst.senden(auftrag, effect_key, *, probe) -> DienstAntwort` mit `ergebnis: Literal["gesendet","nicht_gesendet","unklar"]`, `beleg: str | None`, `grund: str | None`.
@@ -215,7 +216,7 @@ def test_anhang_namen_aus_profil(tmp_path): ...                             # "F
   - **`DienstClient(url, schluessel, zeitlimit=60)`:** `.senden(auftrag, effect_key, *, probe) -> DienstAntwort`. Netz- und Zeitfehler werfen `VersandDienstFehler` ohne Schlüssel im Text.
   - **CLI `bewerbung versand-probe APP [--database]`:** baut den Auftrag der aktuellen Fassung mit Anhängen und ruft `senden(..., probe=True)` mit `effect_key = "probe-" + uuid4().hex`. Der Zustand der Bewerbung bleibt unverändert. Ausgabe: Ergebnis und Ziel „an die Probeadresse“.
   - **Compose:**
-    - Dienst `versand`: Image `bewerbung-bot/zentrale:m5`, Befehl `bewerbung versand-dienst`, Netz `bewerbung-versand` (internal), Volume `versand-daten:/daten`, `read_only`, `cap_drop: ALL`, kein Host-Port.
+    - Dienst `versand`: Image `bewerbung-bot/zentrale:m5`, Befehl `bewerbung versand-dienst`, Netze `bewerbung-versand` (internal, zum Tick) und `bewerbung-versand-aus` (Ausgang zu Gmail, nur `versand`), Volume `versand-daten:/daten`, `read_only`, `cap_drop: ALL`, kein Host-Port.
     - `zentrale-tick` bekommt zusätzlich das Netz `bewerbung-versand` und die Umgebung `BEWERBUNG_VERSAND`, `VERSAND_DIENST_URL=http://versand:8790`, `VERSAND_DIENST_KEY`, `BEWERBUNG_VERSAND_VORLAGE=/vorlagen/versand_mail.txt`.
     - Image-Tag `m5` für alle drei Zentrale-Dienste.
 
@@ -258,7 +259,11 @@ def test_versand_probe_aendert_keinen_zustand(tmp_path, dienst_attrappe): ...
     - `versendet` → `"versendet"`;
     - `versand_unklar` → `"unklar"`;
     - `blockiert` → `"handarbeit"`;
-    - `wartet_auf_absendefreigabe` oder `absenden_laeuft` → `"wird_versendet"`;
+    - `wartet_auf_absendefreigabe`:
+      - mit lebendiger, unverbrauchter send/approve-Freigabe der aktuellen Fassung → `"freigabe_per_mail"` (Felix' Klick in der Versand-Freigabe-Mail fehlt);
+      - sonst mit offenem Kommando → `"wird_versendet"` (der nächste Tick führt es aus);
+      - sonst → `"haengt"` (keine Freigabe, die noch wirkt, etwa nach einem `send.approve`, das als `invalid_command` scheiterte: von Hand einreichen oder archivieren);
+    - `absenden_laeuft` → `"wird_versendet"`;
     - `archiviert` → `"abgelehnt"`;
     - sonst `"offen"`.
   - `PultVerlauf.versand_an: str | None`.
@@ -373,12 +378,15 @@ def test_unbekannter_schalterwert_exit_2(tmp_path): ...
 Voraussetzung: Claim in `00_Meta/002_Koordination_Live.md` im secondbrain-Vault. Kein `--remove-orphans`, kein `prune`, kein `serve reset`.
 
 - [ ] **Step 1: Zugang.** Felix legt im Google-Konto ein eigenes App-Passwort „Bewerbung Versand“ an und trägt es selbst in `~/bewerbung-bot/bot.env` ein, als `VERSAND_SMTP_PASSWORT`, mit `VERSAND_SMTP_USER` = seine Gmail-Adresse und `VERSAND_PROBE_AN` = seine Adresse. Den Dienst-Schlüssel `VERSAND_DIENST_KEY` erzeugt ein Befehl auf der VM, ohne ihn anzuzeigen (wie beim Pult-Schlüssel).
-- [ ] **Step 2: Ausrollen mit Schalter `aus`.**
+- [ ] **Step 2: Ausrollen mit Schalter `aus` (nur bewerbung).**
   - Sichern: `sichere_db.sh` und `bot.env.vor-m5-*`.
   - Stand nach `~/bewerbung-bot/repo` übertragen, `versand_mail.txt` aus der Vorgabe nach `~/bewerbung-bot/vorlagen/` kopieren, Image `m5` bauen.
-  - `up -d zentrale-ui zentrale-tick versand`.
+  - `up -d zentrale-ui zentrale-tick versand` — `zentrale-tick` nur im Leerlauf ersetzen: keine Bewerbung in `absenden_laeuft` (`bewerbung-status`).
   - Prüfen: `/healthz` ok, `versand` healthy, vom Tick aus `POST /senden` ohne Schlüssel ergibt 401.
-  - sales-claw Task 6 mergen (wie in H1: auf dem PC mergen und testen), dann `update.sh`.
+  - sales-claw Task 6 noch **nicht** ausrollen: erst nach Step 4 (Step 5).
 - [ ] **Step 3: Probe.** `bewerbung versand-probe <eine echte Bewerbung mit E-Mail-Ziel>`. Felix prüft die Mail in seinem Postfach: Betreff, Text, beide PDFs, Absendername. Erst nach seinem OK kommt der nächste Schritt.
-- [ ] **Step 4: Einschalten.** `BEWERBUNG_VERSAND=email` in `bot.env`, `zentrale-tick` neu starten. Die erste echte Freigabe beobachten: Ausgang `versendet` im Verlauf, die Mail liegt in Gmail unter „Gesendet“, `bewerbung-status` zeigt `send.approve` mit Akteur `sales-ui:felix`.
-- [ ] **Step 5:** Fahrplan-Zeile H4 abhaken, Claim schließen.
+- [ ] **Step 4: Einschalten.** `BEWERBUNG_VERSAND=email` in `bot.env`, `zentrale-tick` neu starten — nur im Leerlauf: keine Bewerbung in `absenden_laeuft` (`bewerbung-status`); ein Neustart mitten im Versand kann ihn `versand_unklar` machen.
+- [ ] **Step 5: sales-claw ausrollen.** Erst jetzt, mit Schalter `email`: Task 6 mergen (wie in H1: auf dem PC mergen und testen), dann `update.sh`. Grund für die Reihenfolge: Die neue Karte bietet beim E-Mail-Weg „Freigeben und senden“ an; mit Schalter `aus` sendet der Tick nicht, so eine Freigabe endete in `blockiert`. Die erste echte Freigabe beobachten: Ausgang `versendet` im Verlauf, die Mail liegt in Gmail unter „Gesendet“, `bewerbung-status` zeigt `send.approve` mit Akteur `sales-ui:felix`.
+- [ ] **Step 6:** Fahrplan-Zeile H4 abhaken, Claim schließen.
+
+**Rückweg:** `BEWERBUNG_VERSAND=aus` in `bot.env`, `zentrale-tick` neu starten (nur im Leerlauf wie in Step 4). Bewerbungen in `wartet_auf_absendefreigabe` bleiben dann stehen: Ihre Mail-Bindung passt nicht mehr zum Schalter `aus`, `send.approve` scheitert als `invalid_command` (Pult-Verlauf: `haengt`; auch ein Klick in einer noch offenen Versand-Freigabe-Mail endet so). Diese Bewerbungen mit `bewerbung-archivieren APP --grund "…"` beenden und bei Bedarf von Hand einreichen.
