@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from bot_hilfen import ANZEIGE, kandidat
+from bot_hilfen import ANZEIGE, kandidat, profil_anlegen
 from bewerbung.zentrale.aufnahme import job_id_fuer, nimm_auf
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
@@ -421,7 +421,11 @@ def test_bericht_ohne_score_wird_abgewiesen(tmp_path: Path) -> None:
         kandidat_aus_report(pfad, kanal="email")
 
 
-def test_kommando_stelle_aufnehmen(tmp_path: Path, capsys) -> None:
+def test_kommando_stelle_aufnehmen(tmp_path: Path, capsys, monkeypatch) -> None:
+    # Der E-Mail-Kanal liest kontakt.email: aus einem erfundenen Profil, nie aus dem
+    # echten profil/ im Repo (die Rueckfallstelle zeigt ins Leere).
+    monkeypatch.setenv("BEWERBUNG_PROFILE", str(profil_anlegen(tmp_path / "profil")))
+    monkeypatch.setattr(cli, "MASTER_PROFIL_PATH", tmp_path / "kein-echtes-profil.yaml")
     pfad = tmp_path / "007.md"
     pfad.write_text(BERICHT, encoding="utf-8")
     datenbank = tmp_path / "zentrale.sqlite3"
@@ -430,15 +434,17 @@ def test_kommando_stelle_aufnehmen(tmp_path: Path, capsys) -> None:
         ["stelle-aufnehmen", "--report", str(pfad), "--kanal", "email",
          "--schwelle", "4.5", "--database", str(datenbank)]
     )
-    ausgabe_hoch = capsys.readouterr().out
+    ausgabe_hoch = capsys.readouterr()
     normal = cli.main(
         ["stelle-aufnehmen", "--report", str(pfad), "--kanal", "email", "--database", str(datenbank)]
     )
-    ausgabe_normal = capsys.readouterr().out
+    ausgabe_normal = capsys.readouterr()
 
     assert (hoch, normal) == (0, 0)
-    assert "Keine Bewerbung angelegt (unter_schwelle)" in ausgabe_hoch
-    assert "Bewerbung angelegt: bw-co-" in ausgabe_normal
+    assert "Keine Bewerbung angelegt (unter_schwelle)" in ausgabe_hoch.out
+    assert "Bewerbung angelegt: bw-co-" in ausgabe_normal.out
+    # Das Profil war lesbar: es kam aus BEWERBUNG_PROFILE, kein Hinweis.
+    assert "HINWEIS" not in ausgabe_hoch.err + ausgabe_normal.err
     repository = ZentraleRepository.open(datenbank)
     try:
         assert _anzahl(repository, "applications") == 1
