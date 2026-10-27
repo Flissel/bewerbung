@@ -621,17 +621,19 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         "/freigabe/{approval_id}/anschreiben.pdf",
         "/healthz",
         # Pult-API (H1): Lesen, Freigeben/Ablehnen mit Bindung und Schluessel,
-        # Feedback. Kein Ausstellen, kein Zustandswechsel, keine Ausfuehrung.
+        # Feedback, Versandziel (H4). Kein Ausstellen, kein Zustandswechsel, keine
+        # Ausfuehrung.
         "/api/pult/bewerbungen",
         "/api/pult/bewerbungen/{application_id}/anschreiben.pdf",
         "/api/pult/bewerbungen/{application_id}/freigeben",
         "/api/pult/bewerbungen/{application_id}/nicht-bewerben",
         "/api/pult/bewerbungen/{application_id}/feedback",
+        "/api/pult/bewerbungen/{application_id}/versandziel",
     }
     pult = "/api/pult/bewerbungen"
     assert set(schema["paths"][pult]) == {"get"}
     assert set(schema["paths"][f"{pult}/{{application_id}}/anschreiben.pdf"]) == {"get"}
-    for aktion in ("freigeben", "nicht-bewerben", "feedback"):
+    for aktion in ("freigeben", "nicht-bewerben", "feedback", "versandziel"):
         assert set(schema["paths"][f"{pult}/{{application_id}}/{aktion}"]) == {"post"}
     assert set(schema["paths"]["/freigabe/{approval_id}"]) == {"get", "post"}
     assert set(schema["paths"]["/freigabe/{approval_id}/anschreiben.pdf"]) == {"get"}

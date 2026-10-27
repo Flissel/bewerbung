@@ -36,6 +36,7 @@ from bewerbung.zentrale.freigaben import (
     approval_token_matches,
     consume_approval,
 )
+from bewerbung.zentrale.versandziel import EREIGNIS, EREIGNIS_BESTAETIGT
 from bewerbung.zentrale.zustellung import (
     FEHLGESCHLAGEN,
     UNTERLAGE_FEHLT,
@@ -544,6 +545,90 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
         )
     }
     assert gruende == {"neu_zugestellt"}
+
+
+def _versand_zeilen(text: str) -> list[str]:
+    return [zeile for zeile in text.splitlines() if zeile.startswith("Versand:")]
+
+
+def _ziel_ereignis(repository: ZentraleRepository, application_id: str, art: str, **werte) -> None:
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None
+    akteur = "sales-ui:felix" if art == EREIGNIS_BESTAETIGT else "test"
+    repository.append_event(application_id, bewerbung.run_id, art, akteur, werte)
+
+
+@pytest.mark.parametrize(
+    ("ereignisse", "zeile"),
+    [
+        # Aufnahme ohne Adresse in der Anzeige: der Portal-Weg.
+        ([], "Versand:    Portal – Handarbeit nötig"),
+        (
+            [(EREIGNIS, {"kanal": "email", "an": "hr@firma.de", "quelle": "cli"})],
+            "Versand:    E-Mail an hr@firma.de",
+        ),
+        # Vor H4 angelegt: E-Mail ohne Adresse geht nicht raus.
+        (
+            [(EREIGNIS, {"kanal": "email", "an": None, "quelle": "aufnahme"})],
+            "Versand:    Portal – Handarbeit nötig",
+        ),
+        (
+            [(EREIGNIS, {"kanal": "fax", "an": None, "quelle": "kaputt"})],
+            "Versand:    Versandziel nicht lesbar – Handarbeit nötig",
+        ),
+        (
+            [
+                (EREIGNIS, {"kanal": "email", "an": "hr@firma.de", "quelle": "pult"}),
+                (EREIGNIS_BESTAETIGT, {"fassung": 1, "kanal": "email", "an": "hr@firma.de"}),
+            ],
+            "Versand:    E-Mail an hr@firma.de",
+        ),
+        # Nach der Bestaetigung geaendert: der Klick sendet an das aktuelle Ziel; die
+        # bestaetigte Adresse steht daneben.
+        (
+            [
+                (EREIGNIS, {"kanal": "email", "an": "hr@firma.de", "quelle": "pult"}),
+                (EREIGNIS_BESTAETIGT, {"fassung": 1, "kanal": "email", "an": "hr@firma.de"}),
+                (EREIGNIS, {"kanal": "email", "an": "jobs@andere.de", "quelle": "pult"}),
+            ],
+            "Versand:    E-Mail an jobs@andere.de (im Pult bestätigt: hr@firma.de)",
+        ),
+        # Die Bestaetigung einer anderen Fassung zaehlt nicht.
+        (
+            [
+                (EREIGNIS, {"kanal": "email", "an": "jobs@andere.de", "quelle": "pult"}),
+                (EREIGNIS_BESTAETIGT, {"fassung": 2, "kanal": "email", "an": "hr@firma.de"}),
+            ],
+            "Versand:    E-Mail an jobs@andere.de",
+        ),
+    ],
+    ids=[
+        "portal",
+        "email",
+        "email_ohne_adresse",
+        "unlesbar",
+        "bestaetigt",
+        "bestaetigt_dann_geaendert",
+        "andere_fassung",
+    ],
+)
+def test_versandfreigabe_nennt_weg_und_empfaenger(tmp_path: Path, monkeypatch, ereignisse, zeile):
+    """Die Versand-Freigabe-Mail nennt Weg und Empfaenger; die Unterlagen-Mail nicht."""
+    smtp, repository, application_id, ergebnis, _benachrichtiger = _bereit(tmp_path, monkeypatch)
+    for art, werte in ereignisse:
+        _ziel_ereignis(repository, application_id, art, **werte)
+    wurzel = tmp_path / "applications"
+    (unterlagen,) = pakete(ergebnis.approvals)
+    _betreff, text_unterlagen, _anhaenge = nachricht(
+        repository, unterlagen, basis_url=BASIS, artifact_root=wurzel
+    )
+    (versand,) = pakete(_zur_versandfreigabe(repository, ergebnis))
+
+    _betreff, text, _anhaenge = nachricht(repository, versand, basis_url=BASIS, artifact_root=wurzel)
+
+    assert _versand_zeilen(text) == [zeile]
+    assert _versand_zeilen(text_unterlagen) == []
+    assert "Versandweg:" in text_unterlagen
 
 
 def test_nachzustellung_verlangt_eine_kanonische_bindung(tmp_path: Path, monkeypatch) -> None:

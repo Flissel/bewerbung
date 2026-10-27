@@ -3,7 +3,9 @@ E-Mails an den Nutzer selbst (Spec §5.3, §7 Schritt 6, §8).
 
 Eine Mail je Bewerbung und Stufe. Sie nennt Stelle, Score, Bewertung,
 Versandweg und die Hinweise der Pflichtpruefung und traegt je Entscheidung
-einen Einmal-Link `{BASIS_URL}/freigabe/{approval_id}?t={token}`. In der
+einen Einmal-Link `{BASIS_URL}/freigabe/{approval_id}?t={token}`. In der Stufe
+"Versand" nennt sie zusaetzlich Weg und Empfaenger (`Versand: E-Mail an ...`
+oder Handarbeit; H4 Task 5), damit Felix sieht, wohin der Klick sendet. In der
 Stufe "Unterlagen" haengt das Anschreiben-PDF an — nur wenn sein Pfad
 aufgeloest unter dem Artefaktverzeichnis liegt und seine Bytes dem Hash in
 der Datenbank entsprechen (dieselbe Pruefung wie die Web-Vorschau).
@@ -87,6 +89,7 @@ from bewerbung.zentrale.benachrichtigung import (
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository, _control_sha256, _utc_now
 from bewerbung.zentrale.freigaben import _COMMAND_TYPES, _REQUIRED_STATUS, ApprovalBinding
+from bewerbung.zentrale.versandziel import bestaetigung_lesen, versandziel_lesen
 from bewerbung.zentrale.werkstatt import ANSCHREIBEN_PDF
 
 ZUGESTELLT = "benachrichtigung.zugestellt"
@@ -270,6 +273,28 @@ def _pruefhinweise(
     return tuple(hinweis for hinweis in hinweise if isinstance(hinweis, str))
 
 
+def _versand_an(repository: ZentraleRepository, paket: Freigabepaket) -> str:
+    """Weg und Empfaenger fuer die Versand-Freigabe-Mail (H4 Task 5): beim
+    E-Mail-Weg die Adresse des aktuellen Versandziels — an sie geht die Mail nach
+    dem Klick, denn die Bindung der Fassung ist mit ihr vorbereitet. Hat Felix
+    fuer diese Fassung im Pult eine andere Adresse bestaetigt, steht sie daneben
+    (deshalb kommt die Mail statt des Versands). Portal oder E-Mail ohne Adresse:
+    Handarbeit; ein nicht lesbares Ziel sagt das."""
+    try:
+        ziel = versandziel_lesen(repository, paket.application_id)
+    except ValueError:
+        return "Versandziel nicht lesbar – Handarbeit nötig"
+    if ziel.kanal != "email" or not ziel.an:
+        return "Portal – Handarbeit nötig"
+    text = f"E-Mail an {_anzeigetext(ziel.an)}"
+    bestaetigt = bestaetigung_lesen(
+        repository, paket.application_id, paket.artifact_version, run_id=paket.run_id
+    )
+    if bestaetigt is not None and bestaetigt.an and bestaetigt.an.lower() != ziel.an.lower():
+        text += f" (im Pult bestätigt: {_anzeigetext(bestaetigt.an)})"
+    return text
+
+
 def nachricht(
     repository: ZentraleRepository,
     paket: Freigabepaket,
@@ -329,6 +354,8 @@ def nachricht(
     if bewertung:
         zeilen.append(f"Bewertung:  {bewertung}")
     zeilen.append(f"Versandweg: {kanal}")
+    if paket.stage == "send":
+        zeilen.append(f"Versand:    {_versand_an(repository, paket)}")
     zeilen.extend(f"Hinweis:    {hinweis}" for hinweis in hinweise)
     zeilen += ["", "Entscheiden (nur im Tailnet erreichbar, jeder Link wirkt genau einmal):"]
     reihenfolge = {entscheidung: i for i, entscheidung in enumerate(_ENTSCHEIDUNGEN[paket.stage])}

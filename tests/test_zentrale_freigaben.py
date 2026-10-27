@@ -19,7 +19,7 @@ from bot_hilfen import (
 )
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime, TickResult
-from bewerbung.zentrale import betrieb, durchsicht, zustellung
+from bewerbung.zentrale import betrieb, durchsicht, freigaben, zustellung
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -37,6 +37,7 @@ from bewerbung.zentrale.freigaben import (
     ueberarbeitung_pruefen,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
+from bewerbung.zentrale.versandziel import versandziel_setzen
 from bewerbung.zentrale.werkstatt import eingabe_anbieter
 
 
@@ -990,6 +991,233 @@ def test_scheitert_der_widerruf_bleibt_alles_beim_alten(pult: _Pult) -> None:
 
     with pytest.raises(sqlite3.IntegrityError, match="revocation audit rejected"):
         _entscheiden(pult, "approve")
+
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
+# --- Das Versandziel mit der Freigabe bestaetigen (H4, Task 4) -----------------------------
+
+
+def _ziel_setzen(pult: _Pult, kanal: str = "email", an: str | None = None) -> None:
+    versandziel_setzen(
+        pult.repository,
+        pult.application_id,
+        kanal=kanal,  # type: ignore[arg-type]
+        an=an,
+        quelle="cli",
+        von="operator",
+    )
+
+
+def _bestaetigungen(pult: _Pult) -> list[tuple[str, dict]]:
+    return [
+        (e.actor, e.payload)
+        for e in pult.repository.list_events(pult.application_id)
+        if e.event_type == "versand.ziel_bestaetigt"
+    ]
+
+
+def test_freigeben_mit_passendem_versand_an_schreibt_ziel_bestaetigt(pult: _Pult) -> None:
+    _ziel_setzen(pult, an="jobs@firma.example")
+
+    # Die Adresse wird wie im Versandziel verglichen: ohne Beachtung der Schreibweise.
+    kommando = _entscheiden(pult, "approve", versand_an="Jobs@Firma.example")
+
+    assert kommando.command_type == "documents.approve"
+    assert _bestaetigungen(pult) == [
+        ("sales-ui:felix", {"fassung": 1, "kanal": "email", "an": "jobs@firma.example"})
+    ]
+    # Verbrauch und Bestaetigung gehoeren zusammen: erst verbraucht, dann bestaetigt.
+    arten = [e.event_type for e in pult.repository.list_events(pult.application_id)]
+    assert arten.index("approval.consumed") < arten.index("versand.ziel_bestaetigt")
+    assert _lebendige_freigaben(pult.repository, pult.application_id) == []
+    assert pult.repository.connection.in_transaction is False
+
+
+def test_portal_wird_mit_leerem_versand_an_bestaetigt(pult: _Pult) -> None:
+    _ziel_setzen(pult, kanal="portal")
+
+    _entscheiden(pult, "approve", versand_an="")
+
+    assert _bestaetigungen(pult) == [
+        ("sales-ui:felix", {"fassung": 1, "kanal": "portal", "an": None})
+    ]
+
+
+def _vor_h4(pult: _Pult) -> None:
+    """Eine vor H4 angelegte Bewerbung: kein Ziel-Ereignis, es gilt der E-Mail-Kanal
+    der Aufnahme ohne Adresse."""
+    pult.repository.connection.execute(
+        "DELETE FROM events WHERE event_type = 'versand.ziel_gesetzt'"
+    )
+    pult.repository.connection.commit()
+
+
+@pytest.mark.parametrize(
+    ("ziel", "versand_an"),
+    [
+        (("email", "jobs@firma.example"), "andere@firma.example"),
+        (("email", "jobs@firma.example"), ""),
+        (("email", "jobs@firma.example"), "jobs@firma.example, boese@firma.example"),
+        (("email", "jobs@firma.example"), " jobs@firma.example"),
+        (("email", "jobs@firma.example"), "Jobs <jobs@firma.example>"),
+        (("portal", None), "jobs@firma.example"),
+        (("portal", None), " "),
+        ("vor_h4", ""),
+        ("vor_h4", "jobs@firma.example"),
+    ],
+)
+def test_abweichendes_versand_an_ist_versandziel_geaendert_und_nichts_verbraucht(
+    pult: _Pult, ziel: object, versand_an: str
+) -> None:
+    if ziel == "vor_h4":
+        _vor_h4(pult)
+    else:
+        kanal, an = ziel  # type: ignore[misc]
+        _ziel_setzen(pult, kanal=kanal, an=an)
+    freigaben_vorher = _lebendige_freigaben(pult.repository, pult.application_id)
+
+    # `_abgelehnt` prueft zugleich: Ereignisse, Freigaben, Kommandos und Bewerbung
+    # sind unveraendert, und es steht keine Transaktion offen.
+    assert _abgelehnt(pult, "approve", versand_an=versand_an) == "versandziel_geaendert"
+
+    assert _bestaetigungen(pult) == []
+    assert _lebendige_freigaben(pult.repository, pult.application_id) == freigaben_vorher
+    assert _offene_kommandos(pult.repository, pult.application_id) == 0
+
+
+def test_ziel_zwischen_ansehen_und_freigeben_geaendert(pult: _Pult) -> None:
+    """Review Focus 1: Felix sieht a@..., inzwischen steht b@... im Ziel."""
+    _ziel_setzen(pult, an="a@firma.example")
+    gesehen = "a@firma.example"
+    _ziel_setzen(pult, an="b@firma.example")
+
+    assert _abgelehnt(pult, "approve", versand_an=gesehen) == "versandziel_geaendert"
+
+    # Mit der neu gezeigten Adresse geht dieselbe Freigabe durch: Sie war unverbraucht.
+    _entscheiden(pult, "approve", versand_an="b@firma.example")
+    assert _bestaetigungen(pult) == [
+        ("sales-ui:felix", {"fassung": 1, "kanal": "email", "an": "b@firma.example"})
+    ]
+
+
+@pytest.mark.parametrize("uebergeben", ["fehlt", "none"])
+def test_ohne_versand_an_bleibt_alles_wie_vorher(pult: _Pult, uebergeben: str) -> None:
+    """Die heutige sales-ui schickt kein `versand_an`: Sie entscheidet weiter,
+    es gibt aber keine Bestaetigung (der Versand braucht dann die Absendefreigabe)."""
+    _ziel_setzen(pult, an="jobs@firma.example")
+    werte = {} if uebergeben == "fehlt" else {"versand_an": None}
+
+    kommando = _entscheiden(pult, "approve", **werte)
+
+    assert kommando.command_type == "documents.approve"
+    assert _bestaetigungen(pult) == []
+
+
+def test_ohne_versand_an_wird_das_ziel_nicht_einmal_gelesen(pult: _Pult) -> None:
+    """Ein unlesbares Ziel haelt die Entscheidung ohne `versand_an` nicht auf."""
+    pult.repository.append_event(
+        pult.application_id,
+        umschlag(pult.ergebnis, "approve").run_id,
+        "versand.ziel_gesetzt",
+        "operator",
+        {"kanal": "fax", "an": None, "quelle": "kaputt"},
+    )
+
+    assert _entscheiden(pult, "approve").command_type == "documents.approve"
+    assert _bestaetigungen(pult) == []
+
+
+def test_unlesbares_ziel_mit_versand_an_ist_versandziel_geaendert(pult: _Pult) -> None:
+    """Fail closed: Was sich nicht lesen laesst, kann Felix nicht bestaetigt haben."""
+    pult.repository.append_event(
+        pult.application_id,
+        umschlag(pult.ergebnis, "approve").run_id,
+        "versand.ziel_gesetzt",
+        "operator",
+        {"kanal": "fax", "an": None, "quelle": "kaputt"},
+    )
+
+    assert _abgelehnt(pult, "approve", versand_an="jobs@firma.example") == "versandziel_geaendert"
+
+
+def test_ablehnen_ignoriert_versand_an(pult: _Pult) -> None:
+    """Das Versandziel gilt nur fuer das Freigeben: Wer ablehnt, bestaetigt nichts."""
+    _ziel_setzen(pult, an="jobs@firma.example")
+
+    kommando = _entscheiden(pult, "reject", versand_an="ganz@falsch.example")
+
+    assert kommando.command_type == "application.archive"
+    assert _bestaetigungen(pult) == []
+
+
+@pytest.mark.parametrize("versand_an", [5, b"jobs@firma.example", ["jobs@firma.example"], True])
+def test_versand_an_muss_ein_text_sein(pult: _Pult, versand_an: object) -> None:
+    vorher = _schnappschuss(pult)
+    with pytest.raises(ApprovalError) as fehler:
+        _entscheiden(pult, "approve", versand_an=versand_an)
+    assert not isinstance(fehler.value, PultAblehnung)
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
+def test_schon_entschieden_geht_dem_versandziel_vor(pult: _Pult) -> None:
+    _ziel_setzen(pult, an="jobs@firma.example")
+    _entscheiden(pult, "approve", versand_an="jobs@firma.example")
+
+    assert _abgelehnt(pult, "approve", versand_an="andere@firma.example") == "schon_entschieden"
+
+
+def test_veraltete_fassung_und_nicht_offen_gehen_dem_versandziel_vor(pult: _Pult) -> None:
+    _ziel_setzen(pult, an="jobs@firma.example")
+    falsch = {"versand_an": "andere@firma.example"}
+
+    assert _abgelehnt(pult, "approve", artifact_version=2, **falsch) == "fassung_veraltet"
+    assert _abgelehnt(pult, "approve", binding_sha256="sha256:" + "0" * 64, **falsch) == (
+        "fassung_veraltet"
+    )
+    archivieren(pult.repository, pult.application_id, "Stelle passt nicht")
+    assert _abgelehnt(pult, "approve", **falsch) == "nicht_offen"
+
+
+def test_das_ziel_wird_in_der_transaktion_der_entscheidung_gelesen(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gelesen wird auf derselben Verbindung unter der Schreibsperre: Das Ziel kann
+    sich zwischen Vergleich und Verbrauch nicht mehr aendern."""
+    _ziel_setzen(pult, an="jobs@firma.example")
+    gesehen: list[bool] = []
+    echt = freigaben.versandziel_lesen
+
+    def beobachtet(repository: ZentraleRepository, application_id: str):
+        gesehen.append(repository.connection.in_transaction)
+        assert repository is pult.repository
+        return echt(repository, application_id)
+
+    monkeypatch.setattr(freigaben, "versandziel_lesen", beobachtet)
+
+    _entscheiden(pult, "approve", versand_an="jobs@firma.example")
+
+    assert gesehen == [True]
+
+
+def test_scheitert_das_bestaetigen_bleibt_alles_beim_alten(pult: _Pult) -> None:
+    """Verbrauch, Kommando, Widerruf und Bestaetigung in einer Transaktion."""
+    _ziel_setzen(pult, an="jobs@firma.example")
+    pult.repository.connection.execute(
+        """
+        CREATE TRIGGER reject_ziel_bestaetigt BEFORE INSERT ON events
+        WHEN NEW.event_type = 'versand.ziel_bestaetigt'
+        BEGIN
+            SELECT RAISE(ABORT, 'bestaetigung abgelehnt');
+        END
+        """
+    )
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(sqlite3.IntegrityError, match="bestaetigung abgelehnt"):
+        _entscheiden(pult, "approve", versand_an="jobs@firma.example")
 
     assert _schnappschuss(pult) == vorher
     assert pult.repository.connection.in_transaction is False

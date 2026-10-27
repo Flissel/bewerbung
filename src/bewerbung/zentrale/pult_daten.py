@@ -11,6 +11,7 @@ Schreiben (nur ein Ereignis, keine Entscheidung):
                          Uebergangszeit von der Durchsicht-Sitzung
                          (`bewerbung feedback-offen`), ab H3 von Hermes
   offenes_feedback       was davon noch umzusetzen ist
+  versandziel_im_pult_setzen  `versand.ziel_gesetzt` (H4): wohin der Versand geht
 
 Alles hier ist Datenzugriff ohne HTTP und ohne PDF (das kommt mit dem Router).
 Die Karten tragen nie Freigabe-Tokens, Token-Hashes oder Ausnahmetexte; `bindung`
@@ -30,14 +31,25 @@ from bewerbung.zentrale import durchsicht, entwuerfe, zustellung
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import (
     _LEBENDIG_PARAMETER,
+    AKTEUR_PRAEFIX,
     PultAblehnung,
     _lebendig_und_aktuell_sql,
+    _lebendige_freigabe,
     _schon_entschieden,
 )
-from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.modelle import ApplicationStatus, Channel
+from bewerbung.zentrale.versandziel import (
+    Versandziel,
+    bestaetigung_lesen,
+    freemail_warnung,
+    versandziel_in_transaktion_setzen,
+    versandziel_lesen,
+    ziel_danach_gesetzt,
+    ziel_pruefen,
+)
 
 FEEDBACK_ERFASST = "feedback.erfasst"
-AKTEUR_PRAEFIX = "sales-ui:"
+QUELLE_PULT = "pult"
 MAX_KOMMENTAR = 2000
 MAX_TEXT = 15_000
 MAX_ENTSCHIEDEN = 10
@@ -48,8 +60,21 @@ _LUECKE = "größte Lücke:"
 # Steht statt der Hinweise, wenn das Verarbeitungsergebnis nicht lesbar ist:
 # "keine Hinweise" waere die falsche Auskunft.
 PRUEFHINWEISE_UNLESBAR = "Prüfhinweise nicht lesbar"
+# Steht als Warnung auf der Karte, wenn das Versandziel nicht lesbar ist.
+VERSANDZIEL_UNLESBAR = "Versandziel nicht lesbar"
 _ENTSCHEIDUNGEN = ("approve", "reject")
 _WARTET = ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+# Was die Pult-Verlaufszeile ueber den Ausgang einer Freigabe sagt, je Zustand der
+# Bewerbung; jeder andere Zustand (auch der Wartezustand, solange das Kommando
+# noch nicht verarbeitet ist) heisst "offen". `wartet_auf_absendefreigabe` steht
+# nicht hier: dort entscheiden Freigaben und Kommandos (`_ausgang`).
+_AUSGANG = {
+    ApplicationStatus.VERSENDET: "versendet",
+    ApplicationStatus.VERSAND_UNKLAR: "unklar",
+    ApplicationStatus.BLOCKIERT: "handarbeit",
+    ApplicationStatus.ABSENDEN_LAEUFT: "wird_versendet",
+    ApplicationStatus.ARCHIVIERT: "abgelehnt",
+}
 
 
 @dataclass(frozen=True)
@@ -59,7 +84,11 @@ class PultKarte:
 
     `fassung` und `bindung` binden die Entscheidung an genau diese Fassung.
     `score` ist Fit/20 mit einer Nachkommastelle. `kanal` ist der Code der
-    Bewerbung (`email` oder `portal`). `was_neu` ist bei Fassung 1 None, ab
+    Bewerbung bei der Aufnahme (`email` oder `portal`); wohin der Versand geht,
+    sagt `versand`: {kanal, an, warnung} aus dem Versandziel (`versandziel.py`;
+    `an` ist beim Portal und ohne gesetzte Adresse None, `warnung` kommt bei einer
+    Freemail-Adresse und wenn das Ziel nicht lesbar ist, sonst None). Die Karte
+    zeigt nur, Felix bestaetigt es mit der Freigabe. `was_neu` ist bei Fassung 1 None, ab
     Fassung 2 immer ein Tupel (ist der Vergleich nicht moeglich, steht der Grund
     darin). `anschreiben` ist der volle Brief der Fassung (Empfaenger bis
     Gruss, `entwuerfe.brieftext`), leer wenn der Entwurf nicht lesbar ist.
@@ -77,6 +106,7 @@ class PultKarte:
     anzeige_url: str | None
     ort: str | None
     kanal: str
+    versand: dict[str, str | None]
     pruefhinweise: tuple[str, ...]
     was_neu: tuple[str, ...] | None
     anschreiben: str
@@ -94,7 +124,21 @@ class PultVerlauf:
     `reject`, `von` der Teil nach `sales-ui:`, `am` der Zeitpunkt der
     Verbuchung und `status` der heutige Zustand der Bewerbung. `anzeige_url`
     ist wie auf der Karte nur eine echte http(s)-Adresse, sonst None: Wer nach
-    der Freigabe von Hand einreicht (Versand gesperrt bis H4), braucht sie."""
+    der Freigabe von Hand einreicht (Portal, oder wenn der Versand nicht
+    klappt), braucht sie.
+
+    `ausgang` sagt aus dem Zustand, wie es nach der Entscheidung weiterging:
+    `versendet`, `unklar` (Versand unklar), `handarbeit` (blockiert),
+    `wird_versendet` (der Versand laeuft, oder in `wartet_auf_absendefreigabe` steht
+    ein Kommando an, das der naechste Tick ausfuehrt), `freigabe_per_mail`
+    (`wartet_auf_absendefreigabe` mit lebendiger Versand-Freigabe: der Link in der
+    Mail an Felix), `haengt` (`wartet_auf_absendefreigabe` ohne lebendige
+    Versand-Freigabe und ohne Kommando: von Hand einreichen oder archivieren),
+    `abgelehnt` (archiviert), sonst `offen`. `versand_an` ist die Adresse, an die
+    die Mail geht: die mit der Freigabe bestaetigte (das juengste
+    `versand.ziel_bestaetigt` dieser Fassung), solange danach kein Ziel gesetzt
+    wurde, sonst und ohne Bestaetigung die des aktuellen Versandziels; beim
+    Portal, ohne Adresse und bei einem nicht lesbaren Ziel None."""
 
     application_id: str
     firma: str
@@ -105,18 +149,29 @@ class PultVerlauf:
     am: str
     status: str
     anzeige_url: str | None
+    ausgang: str
+    versand_an: str | None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
 
 
 def _als_dict(wert: PultKarte | PultVerlauf) -> dict[str, object]:
-    """Die Felder als JSON-faehiges dict: Tupel werden Listen."""
+    """Die Felder als JSON-faehiges dict: Tupel werden Listen, ein dict wird kopiert."""
     daten: dict[str, object] = {}
     for feld in fields(wert):
         inhalt = getattr(wert, feld.name)
-        daten[feld.name] = list(inhalt) if isinstance(inhalt, tuple) else inhalt
+        if isinstance(inhalt, tuple):
+            inhalt = list(inhalt)
+        elif isinstance(inhalt, dict):
+            inhalt = dict(inhalt)
+        daten[feld.name] = inhalt
     return daten
+
+
+def versand_darstellung(ziel: Versandziel) -> dict[str, str | None]:
+    """Das Versandziel, wie die Pult-API es zeigt: {kanal, an, warnung}."""
+    return {"kanal": ziel.kanal, "an": ziel.an, "warnung": freemail_warnung(ziel.an)}
 
 
 # --- Texte -----------------------------------------------------------------------------
@@ -175,6 +230,17 @@ def _was_neu(
     if zeilen is None:
         return (f"Vergleich mit Fassung {fassung - 1} nicht verfügbar",)
     return tuple(text for text in (_einzeilig(zeile) for zeile in zeilen) if text)
+
+
+def _versand(
+    repository: ZentraleRepository, application_id: str, kanal_aufnahme: str
+) -> dict[str, str | None]:
+    try:
+        ziel = versandziel_lesen(repository, application_id)
+    except ValueError:
+        # Ein kaputtes Ereignis haelt die Liste nicht auf; Felix sieht den Grund.
+        return {"kanal": kanal_aufnahme, "an": None, "warnung": VERSANDZIEL_UNLESBAR}
+    return versand_darstellung(ziel)
 
 
 # --- Karten ----------------------------------------------------------------------------
@@ -259,6 +325,7 @@ def offene_bewerbungen(
                 anzeige_url=_anzeige_url(zeile["url"]),
                 ort=_einzeilig(zeile["location"]) or None,
                 kanal=zeile["channel"],
+                versand=_versand(repository, application_id, zeile["channel"]),
                 pruefhinweise=_pruefhinweise(repository, application_id, fassung, wurzel),
                 was_neu=_was_neu(repository, application_id, fassung, entwurf),
                 anschreiben=durchsicht._mehrzeilig(entwurf.brieftext()) if entwurf else "",
@@ -279,8 +346,9 @@ def entschiedene_bewerbungen(
     repository: ZentraleRepository, *, grenze: int = MAX_ENTSCHIEDEN
 ) -> list[PultVerlauf]:
     """Die letzten Entscheidungen aus dem Pult, die neueste zuerst, hoechstens
-    `grenze`: `approval.consumed` mit Akteur `sales-ui:<von>` (nicht die per
-    Mail-Link oder vom Betreiber verbuchten), mit dem Link zur Anzeige der
+    `grenze`: `approval.consumed` einer Unterlagen-Freigabe mit Akteur
+    `sales-ui:<von>` (nicht die per Mail-Link oder vom Betreiber verbuchten, nicht
+    die vom Tick verbuchte Versand-Freigabe), mit dem Link zur Anzeige der
     Stelle. ValueError fuer eine `grenze`, die keine positive ganze Zahl ist.
     Nur lesend."""
     if type(grenze) is not int or grenze < 1:
@@ -304,8 +372,12 @@ def entschiedene_bewerbungen(
         entscheidung = nutzlast.get("decision")
         if not isinstance(approval_id, str) or entscheidung not in _ENTSCHEIDUNGEN:
             continue
+        # Nur Felix' Entscheidung ueber die Unterlagen: die Versand-Freigabe, die der
+        # Tick mit demselben Akteur verbucht (betrieb.pult_versand_freigeben), ist
+        # keine eigene Zeile, ihr Ergebnis steht im `ausgang`.
         freigabe = verbindung.execute(
-            "SELECT artifact_version FROM approvals WHERE approval_id = ? AND application_id = ?",
+            "SELECT artifact_version FROM approvals "
+            "WHERE approval_id = ? AND application_id = ? AND stage = 'documents'",
             (approval_id, zeile["application_id"]),
         ).fetchone()
         if freigabe is None:
@@ -321,11 +393,51 @@ def entschiedene_bewerbungen(
                 am=zeile["created_at"],
                 status=zeile["status"],
                 anzeige_url=_anzeige_url(zeile["url"]),
+                ausgang=_ausgang(repository, zeile["application_id"], zeile["status"]),
+                versand_an=_versand_an(
+                    repository, zeile["application_id"], freigabe["artifact_version"]
+                ),
             )
         )
         if len(verlauf) == grenze:
             break
     return verlauf
+
+
+def _ausgang(repository: ZentraleRepository, application_id: str, status: str) -> str:
+    """Der Ausgang nach dem Zustand (`_AUSGANG`). In `wartet_auf_absendefreigabe`
+    entscheidet, ob es weitergeht: eine lebendige send/approve-Freigabe der
+    aktuellen Fassung wartet auf Felix' Klick in der Mail (`freigabe_per_mail`);
+    ein offenes Kommando fuehrt der naechste Tick aus (`wird_versendet`); sonst
+    geht es von selbst nicht weiter (`haengt`, etwa nach einem `send.approve`,
+    das als `invalid_command` scheiterte)."""
+    if status != ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
+        return _AUSGANG.get(status, "offen")
+    if _lebendige_freigabe(repository, application_id, "approve", stage="send") is not None:
+        return "freigabe_per_mail"
+    offen = repository.connection.execute(
+        "SELECT 1 FROM commands WHERE application_id = ? AND consumed_at IS NULL LIMIT 1",
+        (application_id,),
+    ).fetchone()
+    return "wird_versendet" if offen is not None else "haengt"
+
+
+def _versand_an(repository: ZentraleRepository, application_id: str, fassung: int) -> str | None:
+    """Die Adresse, an die die Mail dieser Fassung geht: die, die Felix mit der
+    Freigabe bestaetigt hat (das juengste `versand.ziel_bestaetigt` mit dieser
+    Fassung; beim Portal None), solange danach kein Ziel gesetzt wurde (dieselbe
+    Regel wie `freigaben._bestaetigtes_ziel`, `ziel_danach_gesetzt`); sonst und
+    ohne Bestaetigung die Adresse des aktuellen Versandziels, bei einem nicht
+    lesbaren Ziel None."""
+    bestaetigung = bestaetigung_lesen(repository, application_id, fassung)
+    if bestaetigung is not None and not ziel_danach_gesetzt(
+        repository, application_id, bestaetigung.event_id
+    ):
+        return bestaetigung.an
+    try:
+        return versandziel_lesen(repository, application_id).an
+    except ValueError:
+        return None
 
 
 # --- Feedback --------------------------------------------------------------------------
@@ -403,6 +515,66 @@ def feedback_erfassen(
             _utc_now(),
         )
         verbindung.commit()
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
+def versandziel_im_pult_setzen(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    fassung: int,
+    kanal: Channel,
+    an: str | None,
+    von: str,
+) -> Versandziel:
+    """Felix setzt das Versandziel der Fassung, die er gerade sieht: das Ereignis
+    `versand.ziel_gesetzt` (`versandziel.versandziel_setzen`) mit Quelle `pult`
+    und Akteur `sales-ui:<von>`. Es ist eine Angabe, keine Entscheidung: kein
+    Kommando, kein Zustandswechsel.
+
+    ValueError, bevor etwas gelesen wird: `von` passt nicht auf
+    `[A-Za-z0-9_.@-]{1,60}`, `fassung` ist keine ganze Zahl, `kanal` ist weder
+    `email` noch `portal`, die Adresse ist keine gueltige (E-Mail) oder da, wo sie
+    nicht hingehoert (Portal). Dann KeyError fuer eine unbekannte Bewerbung und
+    PultAblehnung mit `nicht_offen` (nicht in `wartet_auf_unterlagenfreigabe`),
+    `fassung_veraltet` (nicht die aktuelle Fassung) oder `schon_entschieden`
+    (`_schon_entschieden`: ueber die Fassung ist entschieden, auch wenn der Tick
+    das Kommando noch nicht verarbeitet hat — ein alter Tab aendert das Ziel nach
+    der Freigabe nicht mehr). Zustand, Fassung und Schreiben laufen unter einer
+    Schreibsperre: Dazwischen kann keine Entscheidung kommen. Ein Ziel, das nach
+    der Freigabe auf anderem Weg (Betreiber) noch wechselt, bestaetigt die
+    Freigabe nicht mehr (der Versand vergleicht beides)."""
+    if not isinstance(von, str) or _VON.fullmatch(von) is None:
+        raise ValueError("von darf nur Buchstaben, Ziffern und _ . @ - enthalten (1 bis 60 Zeichen)")
+    if type(fassung) is not int:
+        raise ValueError("Fassung muss eine ganze Zahl sein")
+    ziel_pruefen(kanal, an)
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Versandziel setzen braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        if bewerbung.status is not _WARTET:
+            raise PultAblehnung("nicht_offen")
+        if fassung != bewerbung.artifact_version:
+            raise PultAblehnung("fassung_veraltet")
+        if _schon_entschieden(repository, application_id) is not None:
+            raise PultAblehnung("schon_entschieden")
+        ziel = versandziel_in_transaktion_setzen(
+            repository,
+            application_id,
+            kanal=kanal,
+            an=an,
+            quelle=QUELLE_PULT,
+            von=f"{AKTEUR_PRAEFIX}{von}",
+        )
+        verbindung.commit()
+        return ziel
     except BaseException:
         verbindung.rollback()
         raise

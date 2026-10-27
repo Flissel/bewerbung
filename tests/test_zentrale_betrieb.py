@@ -166,6 +166,10 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "eingang_code": None,
         "eingang_fremd": 0,
         "eingang_uebersprungen": 0,
+        # H4 Task 5: Versand-Freigaben aus dem Pult (selbst, Rueckfall, Fehler).
+        "versand_selbst": 0,
+        "versand_rueckfall": 0,
+        "versand_fehler": 0,
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -630,6 +634,10 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "eingang_code": None,
         "eingang_fremd": 0,
         "eingang_uebersprungen": 0,
+        # H4 Task 5: Versand-Freigaben aus dem Pult (selbst, Rueckfall, Fehler).
+        "versand_selbst": 0,
+        "versand_rueckfall": 0,
+        "versand_fehler": 0,
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -871,6 +879,10 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         "eingang_code": None,
         "eingang_fremd": 0,
         "eingang_uebersprungen": 0,
+        # H4 Task 5: Versand-Freigaben aus dem Pult (selbst, Rueckfall, Fehler).
+        "versand_selbst": 0,
+        "versand_rueckfall": 0,
+        "versand_fehler": 0,
     }
     # Neue Felder kommen hinten an und haben einen Default: positionell gebaute
     # Berichte (_ARBEIT, _LEERLAUF) bleiben gueltig.

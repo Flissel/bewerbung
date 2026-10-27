@@ -6,15 +6,23 @@ Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
 
   GET  /bewerbungen?status=offen|entschieden      Karten bzw. Verlauf
   GET  /bewerbungen/{id}/anschreiben.pdf?fassung  das PDF der aktuellen Fassung
-  POST /bewerbungen/{id}/freigeben                {fassung, bindung, von}
+  POST /bewerbungen/{id}/freigeben                {fassung, bindung, von, versand_an?}
   POST /bewerbungen/{id}/nicht-bewerben           {fassung, bindung, von, grund?}
   POST /bewerbungen/{id}/feedback                 {fassung, von, kommentar?, text?}
+  POST /bewerbungen/{id}/versandziel              {fassung, kanal, an?, von}
+
+`versand_an` ist das Versandziel, das die Karte zeigte (`versand.an`; beim Portal
+`""`): Es wird mit der Freigabe bestaetigt und muss zum aktuellen Ziel passen,
+sonst 409 `versandziel_geaendert` und nichts ist verbraucht. Fehlt es, wird nicht
+bestaetigt (die heutige sales-ui kennt es nicht). `versandziel` setzt es neu,
+solange ueber die Fassung nicht entschieden ist (sonst 409 `schon_entschieden`):
+Antwort `{"status": "gesetzt", "versand": {kanal, an, warnung}}`.
 
 Jede Fehlerantwort ist JSON `{"detail": "<Code>"}` (Vertrag des Marketing-Pults,
 dessen Client die sales-ui weiterverwendet): 401 `unauthorized`, 503
 `misconfigured: BEWERBUNG_PULT_KEY` (kein Schluessel konfiguriert: alles zu), 404
 `unbekannt` (nur auf Routen mit Kennung), 409 `fassung_veraltet` | `schon_entschieden` | `wartet_auf_durchsicht`
-| `nicht_offen`, 422 `eingabe_ungueltig`, 500 `fehler`. Nie steht darin ein
+| `nicht_offen` | `versandziel_geaendert`, 422 `eingabe_ungueltig`, 500 `fehler`. Nie steht darin ein
 Ausnahmetext, ein Pfad, ein Token oder der Schluessel.
 
 Der Router enthaelt nur Schluessel, Abbildung der Ausnahmen und Eingabemodelle;
@@ -45,11 +53,15 @@ from .pult_daten import (
     entschiedene_bewerbungen,
     feedback_erfassen,
     offene_bewerbungen,
+    versand_darstellung,
+    versandziel_im_pult_setzen,
 )
 from .zustellung import UnterlageFehlt, UnterlageNichtErreichbar, _anschreiben
 
 ENTSCHEIDUNG_GRUND = "entscheidung.grund"
 MAX_GRUND = 500
+# Laenger als jede Adresse (RFC 5321: 254); alles darueber ist ohnehin kein Ziel.
+MAX_ADRESSE = 254
 # SQLite-INTEGER-sicher und weit ueber jeder echten Fassung: eine Zahl darueber
 # waere beim Binden ein OverflowError (500) statt eines Eingabefehlers.
 _MAX_FASSUNG = 2**31 - 1
@@ -85,6 +97,14 @@ class _Entscheidung(BaseModel):
     von: _Von
 
 
+class _Freigabe(_Entscheidung):
+    """Freigeben samt Versandziel, das die Karte zeigte (`versand.an`, beim Portal
+    `""`). Fehlt es, wird nur freigegeben, nicht bestaetigt. Den Vergleich mit dem
+    aktuellen Ziel macht `entscheiden_ohne_token`."""
+
+    versand_an: str | None = Field(default=None, max_length=MAX_ADRESSE)
+
+
 class _Ablehnung(_Entscheidung):
     grund: Annotated[str | None, AfterValidator(_grund_pruefen)] = None
 
@@ -98,6 +118,18 @@ class _Feedback(BaseModel):
     von: _Von
     kommentar: str | None = None
     text: str | None = None
+
+
+class _Versandziel(BaseModel):
+    """Das neue Ziel einer Fassung. Welche Kombination aus Kanal und Adresse gilt,
+    prueft `versandziel_im_pult_setzen`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fassung: _Fassung
+    kanal: Literal["email", "portal"]
+    an: str | None = Field(default=None, max_length=MAX_ADRESSE)
+    von: _Von
 
 
 def pult_router(
@@ -212,7 +244,7 @@ def pult_router(
 
     @router.post("/bewerbungen/{application_id}/freigeben")
     def freigeben(
-        application_id: str, anfrage: _Entscheidung, repository: Repository
+        application_id: str, anfrage: _Freigabe, repository: Repository
     ) -> dict[str, str]:
         befehl = entscheiden_ohne_token(
             repository,
@@ -222,6 +254,7 @@ def pult_router(
             binding_sha256=anfrage.bindung,
             actor=f"{AKTEUR_PRAEFIX}{anfrage.von}",
             durchsicht_aktiv=durchsicht_aktiv,
+            versand_an=anfrage.versand_an,
         )
         return {"status": "freigegeben", "kommando": befehl.command_id}
 
@@ -255,6 +288,20 @@ def pult_router(
             von=anfrage.von,
         )
         return {"status": "erfasst"}
+
+    @router.post("/bewerbungen/{application_id}/versandziel")
+    def versandziel(
+        application_id: str, anfrage: _Versandziel, repository: Repository
+    ) -> dict[str, object]:
+        ziel = versandziel_im_pult_setzen(
+            repository,
+            application_id,
+            fassung=anfrage.fassung,
+            kanal=anfrage.kanal,
+            an=anfrage.an,
+            von=anfrage.von,
+        )
+        return {"status": "gesetzt", "versand": versand_darstellung(ziel)}
 
     return router
 

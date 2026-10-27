@@ -286,6 +286,13 @@ def umgebungsvariablen(umgebung) -> dict[str, str]:
         "BENACHRICHTIGUNG_DURCHSICHT_AN": umgebung.durchsicht_an or "",
         # M4 Teil 1, Task 6: leer = Eingang aus.
         "BEWERBUNG_EINGANG": str(umgebung.eingang) if umgebung.eingang is not None else "",
+        # H4 Task 5: wie Compose immer gesetzt; "aus" liest die drei anderen nicht.
+        "BEWERBUNG_VERSAND": umgebung.versand,
+        "VERSAND_DIENST_URL": umgebung.versand_dienst_url or "",
+        "VERSAND_DIENST_KEY": umgebung.versand_dienst_schluessel or "",
+        "BEWERBUNG_VERSAND_VORLAGE": (
+            str(umgebung.versand_vorlage) if umgebung.versand_vorlage is not None else ""
+        ),
     }
 
 

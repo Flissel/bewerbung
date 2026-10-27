@@ -1,0 +1,1542 @@
+"""H4 Task 2: Versandauftrag, Mail-Bindung und Versand-Port (E-Mail-Weg).
+
+Der Provider baut aus Versandziel, Brief, Anschreiben-PDF und den Vorlagen eine
+Mail-Bindung (Pseudo-Adresse https://mail.versand.invalid/<id>, Fingerabdruck
+nach der Formel der Global Constraints) oder — ohne E-Mail-Weg — die gesperrte
+Bindung. Der Port bereitet nur vor (`prepared`) und sendet ueber einen
+injizierten Versanddienst (hier eine Attrappe). Kein Netz, kein Word, kein
+LibreOffice: render.docx_to_pdf ist ersetzt.
+
+Task 3 (unten): der echte Client `DienstClient` gegen einen kleinen HTTP-Server
+auf 127.0.0.1 und gegen den echten Versanddienst, dazu `bewerbung versand-probe`.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import inspect
+import json
+import logging
+import os
+import re
+import socket
+import threading
+import time
+import urllib.error
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from bot_hilfen import (
+    BRIEF,
+    KORPUS,
+    PROFIL_YAML,
+    TEXT_GUT,
+    VERBOTEN,
+    ZAHL_KONTEXTE,
+    neue_bewerbung,
+    profil_anlegen,
+    tick,
+    umschlag,
+    werkstatt_attrappe,
+    werkstatt_runtime,
+)
+from bewerbung import cli, render
+from bewerbung.control.approvals import ApprovalEnvelope
+from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
+from bewerbung.control.runtime import ControlRuntime, TickResult
+from bewerbung.versanddienst.dienst import Einstellungen
+from bewerbung.versanddienst.speicher import Speicher
+from bewerbung.zentrale import versand
+from bewerbung.zentrale.betrieb import gesperrte_portalbindung
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_einreichen
+from bewerbung.zentrale.freigaben import ApprovalBinding, consume_approval
+from bewerbung.zentrale.modelle import ApplicationStatus, Channel
+from bewerbung.zentrale.versand import (
+    Anhang,
+    DienstAntwort,
+    DienstClient,
+    MailVersand,
+    Versandauftrag,
+    VersandDienstFehler,
+    VersandNichtMoeglich,
+    VersandQuellen,
+    anhang_namen,
+    fingerabdruck,
+    versand_bindung,
+    versandauftrag_bauen,
+)
+from bewerbung.zentrale.versandziel import EREIGNIS, versandziel_setzen
+from bewerbung.zentrale.werkstatt import ANSCHREIBEN_PDF, eingabe_anbieter
+from versand_hilfen import (
+    BENUTZER,
+    PASSWORT,
+    PROBE_AN,
+    SCHLUESSEL,
+    SmtpAttrappe,
+    laufender_dienst,
+)
+
+BEISPIEL = Path(__file__).resolve().parents[1] / "deploy" / "bot" / "versand_mail.beispiel.txt"
+LEBENSLAUF_DOCX = b"docx-attrappe des Lebenslaufs"
+EFFECT_KEY = "sha256:" + "ab" * 32
+BELEG = "mail-" + "0123456789abcdef" * 2
+BLOCKIERT = ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
+UNKLAR = ExecutionReceiptV1(outcome="effect_uncertain", receipt_ref="unklar-" + EFFECT_KEY[:24])
+MAILTEXT_ERIKA = (
+    "Sehr geehrte Damen und Herren,\n"
+    "\n"
+    "anbei sende ich Ihnen meine Bewerbung als Python-Entwickler (m/w/d). "
+    "Anschreiben und Lebenslauf finden Sie im Anhang.\n"
+    "\n"
+    "Ich freue mich auf Ihre Rückmeldung.\n"
+    "\n"
+    "Mit freundlichen Grüßen\n"
+    "Erika Muster\n"
+)
+
+
+def lebenslauf_pdf(lauf: int) -> bytes:
+    """Was die Render-Attrappe beim n-ten Lauf liefert: jedes Mal andere Bytes,
+    wie LibreOffice (Zeitstempel, IDs) — das PDF ist nicht deterministisch."""
+    return b"%PDF-1.4 Lebenslauf, Lauf " + str(lauf).encode("ascii")
+
+
+@dataclass
+class Renderer:
+    vorlagen: list[bytes] = field(default_factory=list)
+    fehler: BaseException | None = None
+
+    def __call__(self, docx_path: Path, pdf_path: Path) -> Path:
+        self.vorlagen.append(Path(docx_path).read_bytes())
+        if self.fehler is not None:
+            raise self.fehler
+        Path(pdf_path).write_bytes(lebenslauf_pdf(len(self.vorlagen)))
+        return Path(pdf_path)
+
+
+class DienstAttrappe:
+    """Versanddienst ohne Netz: merkt sich jeden Aufruf und liefert `antwort`
+    (oder wirft sie, wenn sie eine Ausnahme ist)."""
+
+    def __init__(self) -> None:
+        self.antwort: object = DienstAntwort("gesendet", BELEG, None)
+        self.aufrufe: list[tuple[Versandauftrag, str, bool]] = []
+
+    def senden(self, auftrag: Versandauftrag, effect_key: str, *, probe: bool) -> object:
+        self.aufrufe.append((auftrag, effect_key, probe))
+        if isinstance(self.antwort, BaseException):
+            raise self.antwort
+        return self.antwort
+
+
+@pytest.fixture
+def attrappe() -> DienstAttrappe:
+    return DienstAttrappe()
+
+
+@dataclass
+class Aufbau:
+    repository: ZentraleRepository
+    application_id: str
+    run_id: str
+    artefakte: Path
+    profil: Path
+    mailtext: Path
+    lebenslauf: Path
+    processing_binding: str
+    renderer: Renderer
+    ergebnis: TickResult
+
+    def quellen(self) -> VersandQuellen:
+        return VersandQuellen(
+            artifact_root=self.artefakte,
+            profil_pfad=self.profil,
+            mailtext_vorlage=self.mailtext,
+            lebenslauf_vorlage=self.lebenslauf,
+        )
+
+    def provider(self):
+        return versand_bindung(self.repository, self.quellen())
+
+    def bindung(self) -> PortalBindingV1:
+        return self.provider()(self.application_id, self.run_id, 1, self.processing_binding)
+
+    def gesperrt(self) -> PortalBindingV1:
+        return gesperrte_portalbindung(self.application_id, self.run_id, 1, self.processing_binding)
+
+    def bauen(self, *, mit_anhaengen: bool = False) -> Versandauftrag:
+        return versandauftrag_bauen(
+            self.repository,
+            self.application_id,
+            1,
+            self.quellen(),
+            processing_binding=self.processing_binding,
+            mit_anhaengen=mit_anhaengen,
+        )
+
+    def grund(self) -> str:
+        with pytest.raises(VersandNichtMoeglich) as fehler:
+            self.bauen()
+        return fehler.value.grund
+
+    def versand(self, dienst: DienstAttrappe) -> MailVersand:
+        return MailVersand(self.repository, dienst, self.quellen())  # type: ignore[arg-type]
+
+    def ziel(self, *, kanal: Channel, an: str | None) -> None:
+        versandziel_setzen(
+            self.repository, self.application_id, kanal=kanal, an=an, quelle="cli", von="felix"
+        )
+
+    def ziel_roh(self, nutzlast: dict[str, object]) -> None:
+        """Ein Ziel-Ereignis ohne Pruefung: vor H4 angelegt oder von Hand veraendert."""
+        self.repository.append_event(self.application_id, self.run_id, EREIGNIS, "test", nutzlast)
+
+    def anschreiben_pfad(self) -> Path:
+        beleg = self.repository.document_artifact(self.application_id, ANSCHREIBEN_PDF, 1)
+        assert beleg is not None
+        return Path(beleg[0])
+
+
+def _aufbauen(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    an: str | None = "a@firma.de",
+    name: str = "Erika Muster",
+    stelle: dict[str, object] | None = None,
+) -> Aufbau:
+    renderer = Renderer()
+    monkeypatch.setattr(render, "docx_to_pdf", renderer)
+    profil = profil_anlegen(tmp_path / "profil")
+    profil.write_text(PROFIL_YAML.replace("Erika Muster", name), encoding="utf-8")
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    artefakte = tmp_path / "applications"
+    application_id = neue_bewerbung(repository, **(stelle or {}))
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    ergebnis = tick(werkstatt_runtime(repository, artefakte, profil))
+    assert ergebnis.code == "awaiting_documents_approval", ergebnis
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None and bewerbung.artifact_version == 1
+    verarbeitung = repository.document_artifact(application_id, "processing-result", 1)
+    assert verarbeitung is not None
+    vorlagen = tmp_path / "vorlagen"
+    vorlagen.mkdir()
+    mailtext = vorlagen / "versand_mail.txt"
+    mailtext.write_bytes(BEISPIEL.read_bytes())
+    lebenslauf = vorlagen / "lebenslauf_de.docx"
+    lebenslauf.write_bytes(LEBENSLAUF_DOCX)
+    aufbau = Aufbau(
+        repository,
+        application_id,
+        bewerbung.run_id,
+        artefakte,
+        profil,
+        mailtext,
+        lebenslauf,
+        f"sha256:{verarbeitung[1]}",
+        renderer,
+        ergebnis,
+    )
+    if an is not None:
+        aufbau.ziel(kanal="email", an=an)
+    return aufbau
+
+
+# --- Vorgabe-Mailtext -------------------------------------------------------------------
+
+
+def test_vorgabe_mailtext_wortlaut():
+    assert BEISPIEL.read_bytes().decode("utf-8") == (
+        "{anrede}\n"
+        "\n"
+        "anbei sende ich Ihnen meine Bewerbung als {rolle}. "
+        "Anschreiben und Lebenslauf finden Sie im Anhang.\n"
+        "\n"
+        "Ich freue mich auf Ihre Rückmeldung.\n"
+        "\n"
+        "{gruss}\n"
+        "{name}\n"
+    )
+
+
+# --- Bindung ----------------------------------------------------------------------------
+
+
+def test_mail_bindung_deterministisch_und_deckt_empfaenger(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    provider = a.provider()
+    b1 = provider(a.application_id, a.run_id, 1, a.processing_binding)
+    b2 = provider(a.application_id, a.run_id, 1, a.processing_binding)
+    assert b1 == b2 and b1.portal_host == "mail.versand.invalid"
+    assert b1.portal_url == f"https://mail.versand.invalid/{a.application_id}"
+    assert (b1.application_id, b1.run_id, b1.artifact_version) == (a.application_id, a.run_id, 1)
+    assert (b1.screenshot_version, b1.open_required_fields) == (0, ())
+    # Ruling 3: der Provider rendert nie (keine Uhr, kein LibreOffice im Provider).
+    assert a.renderer.vorlagen == []
+    versandziel_setzen(
+        a.repository, a.application_id, kanal="email", an="b@firma.de", quelle="cli", von="felix"
+    )
+    assert provider(a.application_id, a.run_id, 1, a.processing_binding).field_fingerprint != (
+        b1.field_fingerprint
+    )
+
+
+def test_fingerabdruck_nach_formel(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": "Python-Entwickler (m/w/d)"})
+    teile = {
+        "kanal": "email",
+        "an": "a@firma.de",
+        "betreff": BRIEF.betreff,
+        "mailtext_vorlage_sha256": "sha256:" + sha256(BEISPIEL.read_bytes()).hexdigest(),
+        "anschreiben_sha256": "sha256:" + sha256(a.anschreiben_pfad().read_bytes()).hexdigest(),
+        "lebenslauf_vorlage_sha256": "sha256:" + sha256(LEBENSLAUF_DOCX).hexdigest(),
+        "processing_binding": a.processing_binding,
+        # Fix-Runde 1: der Fingerabdruck deckt die ganze Mail, die Felix freigibt.
+        "text_sha256": "sha256:" + sha256(MAILTEXT_ERIKA.encode("utf-8")).hexdigest(),
+        "anhang_namen": ["Erika_Muster_Anschreiben.pdf", "Erika_Muster_Lebenslauf.pdf"],
+    }
+    kanonisch = json.dumps(teile, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    erwartet = "sha256:" + sha256(kanonisch.encode("utf-8")).hexdigest()
+    assert fingerabdruck(**teile) == erwartet
+    assert a.bauen().fingerabdruck == erwartet
+    assert a.bindung().field_fingerprint == erwartet
+
+
+def test_fingerabdruck_deckt_lebenslauf_vorlage_nicht_das_pdf(tmp_path, monkeypatch):
+    """Ruling 2: Die PDF-Bytes sind nicht deterministisch; der Fingerabdruck
+    haengt an der .docx-Vorlage."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    erster = a.bauen(mit_anhaengen=True)
+    zweiter = a.bauen(mit_anhaengen=True)
+    assert erster.anhaenge[1].inhalt != zweiter.anhaenge[1].inhalt
+    assert erster.fingerabdruck == zweiter.fingerabdruck == a.bindung().field_fingerprint
+    a.lebenslauf.write_bytes(LEBENSLAUF_DOCX + b" neu")
+    assert a.bindung().field_fingerprint != erster.fingerabdruck
+
+
+def test_ohne_anhaenge_wird_nichts_gerendert(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    auftrag = a.bauen(mit_anhaengen=False)
+    assert auftrag.anhaenge == ()
+    assert a.renderer.vorlagen == []
+
+
+def test_portal_weg_bekommt_gesperrte_bindung_und_prepare_blockiert(
+    tmp_path, monkeypatch, attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    mail = a.bindung()
+    a.ziel(kanal="portal", an=None)
+    bindung = a.bindung()
+    assert bindung == a.gesperrt()
+    port = a.versand(attrappe)
+    assert port.prepare(bindung) == BLOCKIERT
+    # Eine Mail-Bindung von vor dem Wechsel aufs Portal bereitet nichts mehr vor.
+    assert port.prepare(mail) == BLOCKIERT
+    assert port.send_once(bindung, EFFECT_KEY) == BLOCKIERT
+    assert port.send_once(mail, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+    assert a.grund() == "kein_email_weg"
+
+
+def test_aufnahme_ohne_adresse_ist_portal_weg(tmp_path, monkeypatch, attrappe):
+    """Die Anzeige nennt keine Adresse: die Aufnahme setzt das Ziel Portal."""
+    a = _aufbauen(tmp_path, monkeypatch, an=None)
+    assert a.grund() == "kein_email_weg"
+    assert a.bindung() == a.gesperrt()
+    assert a.versand(attrappe).prepare(a.bindung()) == BLOCKIERT
+
+
+def test_prepare_ohne_adresse_blockiert(tmp_path, monkeypatch, attrappe):
+    a = _aufbauen(tmp_path, monkeypatch)
+    mail = a.bindung()
+    # E-Mail-Weg ohne Empfaenger (vor H4 angelegt; Task-1-Report, Concern 1).
+    a.ziel_roh({"kanal": "email", "an": None, "quelle": "aufnahme"})
+    assert a.grund() == "keine_adresse"
+    bindung = a.bindung()
+    assert bindung == a.gesperrt()
+    port = a.versand(attrappe)
+    assert port.prepare(bindung) == BLOCKIERT
+    assert port.prepare(mail) == BLOCKIERT
+    assert port.send_once(mail, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == []
+
+
+def test_prepare_mit_mail_bindung_ist_vorbereitet(tmp_path, monkeypatch, attrappe):
+    a = _aufbauen(tmp_path, monkeypatch)
+    bindung = a.bindung()
+    assert a.versand(attrappe).prepare(bindung) == ExecutionReceiptV1(
+        outcome="prepared", receipt_ref="vorbereitet-" + bindung.field_fingerprint[7:39]
+    )
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+
+
+# --- Ruling 1: Empfaenger am Punkt der Entnahme neu pruefen -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("nutzlast", "grund"),
+    [
+        ({"kanal": "portal", "an": None, "quelle": "cli"}, "kein_email_weg"),
+        ({"kanal": "portal", "an": "a@firma.de", "quelle": "cli"}, "kein_email_weg"),
+        ({"kanal": "email", "an": None, "quelle": "aufnahme"}, "keine_adresse"),
+        ({"kanal": "email", "an": "", "quelle": "cli"}, "keine_adresse"),
+        ({"kanal": "email", "an": "a@firma.de, b@firma.de", "quelle": "anzeige"}, "keine_adresse"),
+        ({"kanal": "email", "an": "a@firma.de\n", "quelle": "anzeige"}, "keine_adresse"),
+        ({"kanal": "email", "an": "Felix <a@firma.de>", "quelle": "anzeige"}, "keine_adresse"),
+        ({"kanal": "email", "an": "a@fïrma.de", "quelle": "anzeige"}, "keine_adresse"),
+        # Unlesbares Ereignis (versandziel_lesen: ValueError): kein brauchbarer Empfaenger.
+        ({"kanal": "fax", "an": "a@firma.de", "quelle": "cli"}, "keine_adresse"),
+        ({"kanal": "email", "an": 5, "quelle": "cli"}, "keine_adresse"),
+    ],
+)
+def test_empfaenger_wird_beim_bauen_neu_geprueft(tmp_path, monkeypatch, attrappe, nutzlast, grund):
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.ziel_roh(nutzlast)
+    assert a.grund() == grund
+    assert a.bindung() == a.gesperrt()
+    assert a.versand(attrappe).prepare(a.bindung()) == BLOCKIERT
+
+
+def test_empfaenger_in_kleinschreibung(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.ziel_roh({"kanal": "email", "an": "Bewerbung@Firma.DE", "quelle": "anzeige"})
+    assert a.bauen().an == "bewerbung@firma.de"
+
+
+# --- Weitere Gruende ---------------------------------------------------------------------
+
+
+def test_ohne_lesbaren_brief_kein_brief(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    # Der neueste Entwurf der Fassung ist nachtraeglich veraendert (Hash passt nicht).
+    a.repository.append_event(
+        a.application_id,
+        a.run_id,
+        EINGEREICHT,
+        "test",
+        {
+            "basis_version": 0,
+            "entwurf_sha256": "sha256:" + "0" * 64,
+            "anschreiben": TEXT_GUT,
+            "brief": BRIEF.als_dict(),
+        },
+    )
+    assert a.grund() == "kein_brief"
+    assert a.bindung() == a.gesperrt()
+
+
+@pytest.mark.parametrize("schaden", ["veraendert", "geloescht", "ohne_artefaktwurzel"])
+def test_anschreiben_fehlt(tmp_path, monkeypatch, schaden):
+    a = _aufbauen(tmp_path, monkeypatch)
+    if schaden == "veraendert":
+        a.anschreiben_pfad().write_bytes(b"%PDF-1.4 untergeschoben")
+    elif schaden == "geloescht":
+        a.anschreiben_pfad().unlink()
+    else:
+        a.artefakte = tmp_path / "nicht_eingehaengt"
+    assert a.grund() == "anschreiben_fehlt"
+    assert a.bindung() == a.gesperrt()
+
+
+@pytest.mark.parametrize(
+    "vorlage",
+    [
+        None,  # Datei fehlt
+        b"",
+        b"  \n\n",
+        b"\xff\xfe kein UTF-8",
+        b"{anrede}\n\nIhre Nummer: {telefon}\n",  # fremder Platzhalter
+        b"{anrede} {}",
+        b"{anrede} {0}",
+        b"{name.upper}",
+        b"{anrede[0]}",
+        b"{name!r}",
+        b"{name:>20}",
+        b"{{anrede}}",  # bliebe als rohe Klammer stehen
+        b"Hallo {anrede",
+        b"Hallo }",
+    ],
+)
+def test_mailtext_vorlage_unbrauchbar_vorlage_fehlt(tmp_path, monkeypatch, vorlage):
+    a = _aufbauen(tmp_path, monkeypatch)
+    if vorlage is None:
+        a.mailtext.unlink()
+    else:
+        a.mailtext.write_bytes(vorlage)
+    assert a.grund() == "vorlage_fehlt"
+    assert a.bindung() == a.gesperrt()
+
+
+def test_lebenslauf_vorlage_fehlt(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.lebenslauf.unlink()
+    assert a.grund() == "vorlage_fehlt"
+    assert a.bindung() == a.gesperrt()
+
+
+def test_profil_nicht_lesbar(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.profil.unlink()
+    assert a.grund() == "profil_fehlt"
+    assert a.bindung() == a.gesperrt()
+
+
+# --- Mailtext und Anhaenge ---------------------------------------------------------------
+
+
+def test_mailtext_nur_aus_vorlage_und_brief(tmp_path, monkeypatch):
+    # Rolle und Firma der Bewerbung weichen bewusst vom Brief ab (Ruling 4:
+    # {rolle} und {firma} kommen aus der Bewerbung, nicht aus dem Brief).
+    a = _aufbauen(
+        tmp_path, monkeypatch, stelle={"firma": "Zielfirma AG", "rolle": "Python-Entwickler (m/w/d)"}
+    )
+    auftrag = a.bauen()
+    assert auftrag.text == MAILTEXT_ERIKA
+    assert auftrag.betreff == BRIEF.betreff
+    assert auftrag.von_name == "Erika Muster"
+    assert (auftrag.application_id, auftrag.artifact_version, auftrag.an) == (
+        a.application_id,
+        1,
+        "a@firma.de",
+    )
+    a.mailtext.write_text("{anrede}|{rolle}|{firma}|{gruss}|{name}", encoding="utf-8")
+    assert a.bauen().text == (
+        "Sehr geehrte Damen und Herren,|Python-Entwickler (m/w/d)|Zielfirma AG|"
+        "Mit freundlichen Grüßen|Erika Muster"
+    )
+    # Eine unter Windows gespeicherte Vorlage (BOM, CRLF) ergibt denselben Text.
+    a.mailtext.write_bytes(b"\xef\xbb\xbf" + BEISPIEL.read_bytes().replace(b"\n", b"\r\n"))
+    assert a.bauen().text == MAILTEXT_ERIKA
+
+
+def test_anhang_namen_aus_profil(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch, name="Felix Baumann")
+    auftrag = a.bauen(mit_anhaengen=True)
+    anschreiben, lebenslauf = auftrag.anhaenge
+    assert anschreiben.name == "Felix_Baumann_Anschreiben.pdf"
+    assert lebenslauf.name == "Felix_Baumann_Lebenslauf.pdf"
+    assert anschreiben.inhalt == a.anschreiben_pfad().read_bytes()
+    assert anschreiben.sha256 == "sha256:" + sha256(anschreiben.inhalt).hexdigest()
+    assert lebenslauf.inhalt == lebenslauf_pdf(1)
+    assert lebenslauf.sha256 == "sha256:" + sha256(lebenslauf.inhalt).hexdigest()
+    # Gerendert wird genau die Vorlage, deren Hash im Fingerabdruck steht.
+    assert a.renderer.vorlagen == [LEBENSLAUF_DOCX]
+    assert auftrag.von_name == "Felix Baumann"
+    assert auftrag.text.endswith("Mit freundlichen Grüßen\nFelix Baumann\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "stamm"),
+    [
+        ("Felix Baumann", "Felix_Baumann"),
+        ("  Felix \t Baumann \n", "Felix_Baumann"),
+        ("Jürgen Weiß", "Juergen_Weiss"),
+        ("Ömer Ünal-Äbi", "Oemer_Uenal-Aebi"),
+        ("Anna Maria Schulze-Böhm", "Anna_Schulze-Boehm"),
+        ("Felix O'Neil", "Felix_ONeil"),
+        ("Felix", "Felix"),
+    ],
+)
+def test_anhang_namen_ascii(name, stamm):
+    assert anhang_namen(name) == (f"{stamm}_Anschreiben.pdf", f"{stamm}_Lebenslauf.pdf")
+
+
+# --- send_once ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("antwort", "erwartet"),
+    [
+        (DienstAntwort("gesendet", BELEG, None), ExecutionReceiptV1(outcome="sent", receipt_ref=BELEG)),
+        (DienstAntwort("nicht_gesendet", None, "smtp_abgelehnt"), BLOCKIERT),
+        (DienstAntwort("unklar", None, "zeitueberschreitung"), UNKLAR),
+        (TimeoutError("Versanddienst antwortet nicht"), TimeoutError),
+    ],
+)
+def test_send_once_bildet_dienstantworten_ab(tmp_path, monkeypatch, attrappe, antwort, erwartet):
+    a = _aufbauen(tmp_path, monkeypatch)
+    attrappe.antwort = antwort
+    bindung = a.bindung()
+    port = a.versand(attrappe)
+    if isinstance(erwartet, type):
+        # Die Runtime macht aus der Ausnahme des Clients `effect_uncertain`.
+        with pytest.raises(erwartet):
+            port.send_once(bindung, EFFECT_KEY)
+    else:
+        assert port.send_once(bindung, EFFECT_KEY) == erwartet
+    ((auftrag, schluessel, probe),) = attrappe.aufrufe
+    assert (schluessel, probe) == (EFFECT_KEY, False)
+    assert auftrag.fingerabdruck == bindung.field_fingerprint
+    assert auftrag.an == "a@firma.de"
+    assert [anhang.name for anhang in auftrag.anhaenge] == [
+        "Erika_Muster_Anschreiben.pdf",
+        "Erika_Muster_Lebenslauf.pdf",
+    ]
+
+
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        DienstAntwort("gesendet", None, None),
+        DienstAntwort("gesendet", "mail-kaputt", None),
+        DienstAntwort("gesendet", "mail-" + "0123456789ABCDEF" * 2, None),
+        DienstAntwort("vielleicht", None, None),  # type: ignore[arg-type]
+        None,
+        "gesendet",
+    ],
+)
+def test_send_once_unbrauchbare_antwort_ist_unklar(tmp_path, monkeypatch, attrappe, antwort):
+    """Der Dienst wurde gerufen; ohne gueltigen Beleg ist der Ausgang unklar —
+    nie `sent` ohne Beleg, nie ein zweiter Versuch."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    attrappe.antwort = antwort
+    assert a.versand(attrappe).send_once(a.bindung(), EFFECT_KEY) == UNKLAR
+    assert len(attrappe.aufrufe) == 1
+
+
+@pytest.mark.parametrize("aenderung", ["mailtext", "lebenslauf", "empfaenger", "anschreiben"])
+def test_send_once_bei_geaenderter_vorlage_blockiert_ohne_dienstaufruf(
+    tmp_path, monkeypatch, attrappe, aenderung
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    bindung = a.bindung()
+    if aenderung == "mailtext":
+        a.mailtext.write_text("{anrede}\n\nNeuer Text.\n\n{gruss}\n{name}\n", encoding="utf-8")
+    elif aenderung == "lebenslauf":
+        a.lebenslauf.write_bytes(LEBENSLAUF_DOCX + b" neu")
+    elif aenderung == "empfaenger":
+        a.ziel(kanal="email", an="b@firma.de")
+    else:
+        a.anschreiben_pfad().write_bytes(b"%PDF-1.4 untergeschoben")
+    assert a.versand(attrappe).send_once(bindung, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == []
+    # Ruling 2: gerendert wird erst nach bestandener Pruefung des Fingerabdrucks.
+    assert a.renderer.vorlagen == []
+
+
+@pytest.mark.parametrize("aenderung", ["name", "rolle", "firma"])
+def test_send_once_bei_geaenderter_mail_blockiert_ohne_dienstaufruf(
+    tmp_path, monkeypatch, attrappe, aenderung
+):
+    """Fix-Runde 1: Profilname, Rolle und Firma stehen in Text und Anhangnamen;
+    aendern sie sich nach dem Provider-Aufruf, geht nichts raus (fail closed)."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    # Die Vorgabe nennt {firma} nicht; diese Vorlage traegt alle drei Felder.
+    a.mailtext.write_text("{anrede}\n\n{rolle} bei {firma}\n\n{gruss}\n{name}\n", encoding="utf-8")
+    bindung = a.bindung()
+    if aenderung == "name":
+        a.profil.write_text(PROFIL_YAML.replace("Erika Muster", "Erika Beispiel"), encoding="utf-8")
+    else:
+        spalte = {"rolle": "role", "firma": "company"}[aenderung]
+        with a.repository.connection:
+            a.repository.connection.execute(
+                f"UPDATE applications SET {spalte} = ? WHERE application_id = ?",
+                ("Geaendert (m/w/d)", a.application_id),
+            )
+    assert a.bindung().field_fingerprint != bindung.field_fingerprint
+    port = a.versand(attrappe)
+    assert port.prepare(bindung) == BLOCKIERT
+    assert port.send_once(bindung, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+
+
+@pytest.mark.parametrize("schluessel", ["", "sha256 ab", "ab/cd", "schlüssel", "x" * 129, None])
+def test_send_once_mit_unbrauchbarem_effect_key_blockiert(
+    tmp_path, monkeypatch, attrappe, schluessel
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    assert a.versand(attrappe).send_once(a.bindung(), schluessel) == BLOCKIERT  # type: ignore[arg-type]
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+
+
+def test_ohne_verarbeitungsergebnis_bindung_veraltet(tmp_path, monkeypatch, attrappe, caplog):
+    """Eine Mail-Bindung fuer eine Fassung ohne processing-result (hier Fassung 2)
+    laesst sich nicht pruefen: `bindung_veraltet`, blockiert, kein Dienstaufruf."""
+    caplog.set_level(logging.INFO, logger="bewerbung.zentrale.versand")
+    a = _aufbauen(tmp_path, monkeypatch)
+    fremd = a.bindung().model_copy(update={"artifact_version": 2})
+    port = a.versand(attrappe)
+    assert port.prepare(fremd) == BLOCKIERT
+    assert port.send_once(fremd, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+    meldungen = [eintrag.getMessage() for eintrag in caplog.records]
+    assert len(meldungen) == 2 and all("bindung_veraltet" in m for m in meldungen), meldungen
+
+
+def test_prepare_meldet_unerwarteten_fehler_mit_typname(tmp_path, monkeypatch, attrappe, caplog):
+    from bewerbung.zentrale import versand
+
+    caplog.set_level(logging.INFO, logger="bewerbung.zentrale.versand")
+    a = _aufbauen(tmp_path, monkeypatch)
+    bindung = a.bindung()
+
+    def kaputt(*_werte: object) -> object:
+        raise RuntimeError("Inhalt mit a@firma.de")
+
+    monkeypatch.setattr(versand.entwuerfe, "entwurf_fuer_version", kaputt)
+    assert a.versand(attrappe).prepare(bindung) == BLOCKIERT
+    ((eintrag,),) = [[e for e in caplog.records if e.name == "bewerbung.zentrale.versand"]]
+    assert eintrag.levelno == logging.WARNING
+    assert "RuntimeError" in eintrag.getMessage()
+    assert "a@firma.de" not in caplog.text and "Inhalt" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("antwort", "erwartet", "grund"),
+    [
+        (DienstAntwort("nicht_gesendet", None, "smtp_anmeldung"), BLOCKIERT, "smtp_anmeldung"),
+        (DienstAntwort("unklar", None, "zeitueberschreitung"), UNKLAR, "zeitueberschreitung"),
+        (DienstAntwort("nicht_gesendet", None, "abgelehnt: a@firma.de"), BLOCKIERT, "unbekannt"),
+        (DienstAntwort("unklar", None, None), UNKLAR, "unbekannt"),
+    ],
+)
+def test_send_once_protokolliert_den_grund_des_dienstes(
+    tmp_path, monkeypatch, attrappe, caplog, antwort, erwartet, grund
+):
+    """Fix-Runde 1: der Grund des Dienstes steht im Log (nur als Code, nie
+    Adresse oder Text), damit sich die Effekt-Zeile abgleichen laesst."""
+    caplog.set_level(logging.INFO, logger="bewerbung.zentrale.versand")
+    a = _aufbauen(tmp_path, monkeypatch)
+    attrappe.antwort = antwort
+    assert a.versand(attrappe).send_once(a.bindung(), EFFECT_KEY) == erwartet
+    ((eintrag,),) = [[e for e in caplog.records if e.name == "bewerbung.zentrale.versand"]]
+    meldung = eintrag.getMessage()
+    assert eintrag.levelno == logging.WARNING
+    assert f"grund={grund}" in meldung and antwort.ergebnis in meldung
+    assert a.application_id in meldung
+    assert "a@firma.de" not in caplog.text
+
+
+def test_send_once_mit_fremdem_fingerabdruck_blockiert(tmp_path, monkeypatch, attrappe):
+    a = _aufbauen(tmp_path, monkeypatch)
+    gefaelscht = a.bindung().model_copy(update={"field_fingerprint": "sha256:" + "1" * 64})
+    assert a.versand(attrappe).send_once(gefaelscht, EFFECT_KEY) == BLOCKIERT
+    assert a.versand(attrappe).prepare(gefaelscht) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+
+
+def test_send_once_ohne_gerenderten_lebenslauf_blockiert(tmp_path, monkeypatch, attrappe):
+    """Scheitert das Rendern, ist noch nichts geschehen: blockiert, nicht unklar."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.renderer.fehler = render.RenderError("LibreOffice nicht gefunden")
+    assert a.versand(attrappe).send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == []
+    assert a.renderer.vorlagen == [LEBENSLAUF_DOCX]
+
+
+# --- Mit der Runtime ---------------------------------------------------------------------
+
+
+def _runtime(a: Aufbau, dienst: DienstAttrappe) -> ControlRuntime:
+    port = a.versand(dienst)
+    return ControlRuntime(
+        repository=a.repository,
+        processing_service=werkstatt_attrappe(a.repository, a.artefakte, a.profil),  # type: ignore[arg-type]
+        portal_port=port,
+        send_port=port,
+        clock=lambda: datetime.now(timezone.utc),
+        lease_seconds=600,
+        processing_input_provider=eingabe_anbieter(a.repository, a.profil),
+        portal_binding_provider=a.provider(),
+    )
+
+
+def _freigeben(repository: ZentraleRepository, freigabe: ApprovalEnvelope) -> None:
+    assert freigabe.token is not None
+    bindung = ApprovalBinding(
+        freigabe.application_id,
+        freigabe.run_id,
+        freigabe.stage,  # type: ignore[arg-type]
+        freigabe.artifact_version,
+        freigabe.binding_sha256,
+        freigabe.decision,
+    )
+    consume_approval(repository, freigabe.approval_id, freigabe.token, bindung, freigabe.decision)
+
+
+def _belege(a: Aufbau, art: str) -> list[str | None]:
+    zeilen = a.repository.connection.execute(
+        "SELECT receipt_ref FROM effects WHERE application_id = ? AND effect_type = ?",
+        (a.application_id, art),
+    ).fetchall()
+    return [zeile[0] for zeile in zeilen]
+
+
+def test_runtime_versendet_ueber_den_mail_port_genau_einmal(tmp_path, monkeypatch, attrappe):
+    a = _aufbauen(tmp_path, monkeypatch)
+    runtime = _runtime(a, attrappe)
+    _freigeben(a.repository, umschlag(a.ergebnis, "approve"))
+    vorbereitet = tick(runtime)
+    assert vorbereitet.code == "awaiting_send_approval", vorbereitet
+    fingerabdruck_jetzt = a.bindung().field_fingerprint
+    assert _belege(a, "portal_prepare") == ["vorbereitet-" + fingerabdruck_jetzt[7:39]]
+    assert attrappe.aufrufe == []
+    _freigeben(a.repository, umschlag(vorbereitet, "approve"))
+    gesendet = tick(runtime)
+    assert gesendet.code == "completed", gesendet
+    ((auftrag, _schluessel, probe),) = attrappe.aufrufe
+    assert (auftrag.an, auftrag.fingerabdruck, probe) == ("a@firma.de", fingerabdruck_jetzt, False)
+    assert _belege(a, "send") == [BELEG]
+    bewerbung = a.repository.get_application(a.application_id)
+    assert bewerbung is not None and bewerbung.status is ApplicationStatus.VERSENDET
+
+
+def test_runtime_empfaenger_nach_vorbereitung_geaendert_sendet_nicht(
+    tmp_path, monkeypatch, attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    runtime = _runtime(a, attrappe)
+    _freigeben(a.repository, umschlag(a.ergebnis, "approve"))
+    vorbereitet = tick(runtime)
+    assert vorbereitet.code == "awaiting_send_approval", vorbereitet
+    a.ziel(kanal="email", an="b@firma.de")
+    _freigeben(a.repository, umschlag(vorbereitet, "approve"))
+    assert tick(runtime).code == "invalid_command"
+    assert attrappe.aufrufe == []
+
+
+# --- Task 3: Client und versand-probe -----------------------------------------------------
+
+
+class DienstServer:
+    """Ein echter HTTP-Server auf 127.0.0.1 (Port vom System), der den Versanddienst
+    nachstellt: merkt sich jede Anfrage und antwortet, wie man ihn einstellt."""
+
+    def __init__(self) -> None:
+        self.anfragen: list[SimpleNamespace] = []
+        self.status = 200
+        self.antwort: dict[str, object] | bytes = {
+            "ergebnis": "gesendet",
+            "beleg": BELEG,
+            "grund": None,
+        }
+        self.verzoegerung = 0.0
+        self.weiterleitung: str | None = None
+        self.weiterleitung_status = 302
+        self._frei = threading.Event()
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # ein (unerwuenscht) gefolgter Redirect landet hier
+                self.do_POST()
+
+            def do_POST(self) -> None:
+                laenge = int(self.headers.get("Content-Length") or 0)
+                rumpf = self.rfile.read(laenge)
+                server.anfragen.append(
+                    SimpleNamespace(
+                        pfad=self.path,
+                        kopf={name.lower(): wert for name, wert in self.headers.items()},
+                        rumpf=rumpf,
+                    )
+                )
+                try:
+                    server._frei.wait(server.verzoegerung)
+                    if server.weiterleitung is not None:
+                        self.send_response(server.weiterleitung_status)
+                        self.send_header("Location", server.weiterleitung)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    roh = (
+                        server.antwort
+                        if isinstance(server.antwort, bytes)
+                        else json.dumps(server.antwort).encode("utf-8")
+                    )
+                    self.send_response(server.status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(roh)))
+                    self.end_headers()
+                    self.wfile.write(roh)
+                except OSError:  # der Client hat aufgegeben (Zeitlimit)
+                    pass
+
+            def log_message(self, *_argumente: object) -> None:
+                pass
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd.daemon_threads = True
+        self._faden = threading.Thread(
+            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        self._faden.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    def schliessen(self) -> None:
+        self._frei.set()
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._faden.join(5)
+
+
+@pytest.fixture
+def dienst_attrappe() -> Iterator[DienstServer]:
+    server = DienstServer()
+    try:
+        yield server
+    finally:
+        server.schliessen()
+
+
+def auftrag_von_hand() -> Versandauftrag:
+    anschreiben, lebenslauf = b"%PDF-1.4 Anschreiben", b"%PDF-1.4 Lebenslauf"
+    return Versandauftrag(
+        application_id="bw-co-0123456789abcdef",
+        artifact_version=1,
+        an="a@firma.de",
+        betreff="Bewerbung als Automation Engineer (m/w/d)",
+        text="Sehr geehrte Damen und Herren,\n\nMit freundlichen Grüßen\nErika Muster\n",
+        von_name="Erika Muster",
+        anhaenge=(
+            Anhang(
+                "Erika_Muster_Anschreiben.pdf",
+                anschreiben,
+                "sha256:" + sha256(anschreiben).hexdigest(),
+            ),
+            Anhang(
+                "Erika_Muster_Lebenslauf.pdf",
+                lebenslauf,
+                "sha256:" + sha256(lebenslauf).hexdigest(),
+            ),
+        ),
+        fingerabdruck="sha256:" + "1" * 64,
+    )
+
+
+def test_client_sendet_den_vertrag_und_liest_die_antwort(dienst_attrappe):
+    auftrag = auftrag_von_hand()
+    client = DienstClient(dienst_attrappe.url + "/", SCHLUESSEL)  # ein Schraegstrich am Ende schadet nicht
+    antwort = client.senden(auftrag, EFFECT_KEY, probe=False)
+    assert antwort == DienstAntwort("gesendet", BELEG, None)
+    (anfrage,) = dienst_attrappe.anfragen
+    assert anfrage.pfad == "/senden"
+    assert anfrage.kopf["x-versand-key"] == SCHLUESSEL
+    assert anfrage.kopf["content-type"] == "application/json"
+    assert json.loads(anfrage.rumpf) == {
+        "effect_key": EFFECT_KEY,
+        "application_id": auftrag.application_id,
+        "an": "a@firma.de",
+        "betreff": auftrag.betreff,
+        "text": auftrag.text,
+        "von_name": "Erika Muster",
+        "anhaenge": [
+            {
+                "name": anhang.name,
+                "sha256": anhang.sha256,
+                "inhalt_b64": base64.b64encode(anhang.inhalt).decode("ascii"),
+            }
+            for anhang in auftrag.anhaenge
+        ],
+        "probe": False,
+    }
+    # Der Schluessel geht nur im Kopf, nie im Rumpf.
+    assert SCHLUESSEL.encode("ascii") not in anfrage.rumpf
+
+
+def test_client_uebergibt_die_probe(dienst_attrappe):
+    DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+        auftrag_von_hand(), "probe-" + "0" * 32, probe=True
+    )
+    assert json.loads(dienst_attrappe.anfragen[0].rumpf)["probe"] is True
+
+
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        {"ergebnis": "gesendet", "beleg": BELEG, "grund": None},
+        {"ergebnis": "nicht_gesendet", "beleg": None, "grund": "smtp_anmeldung"},
+        {"ergebnis": "unklar", "beleg": None, "grund": "smtp_senden"},
+        # Ein gesendet ohne brauchbaren Beleg beurteilt MailVersand (-> unklar), nicht der Client.
+        {"ergebnis": "gesendet", "beleg": "mail-kaputt", "grund": None},
+    ],
+)
+def test_client_reicht_die_antwort_des_dienstes_unveraendert_weiter(dienst_attrappe, antwort):
+    dienst_attrappe.antwort = antwort
+    ergebnis = DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+        auftrag_von_hand(), EFFECT_KEY, probe=False
+    )
+    assert ergebnis == DienstAntwort(antwort["ergebnis"], antwort["beleg"], antwort["grund"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("status", [401, 422, 503])
+def test_client_401_422_503_heissen_nicht_gesendet(dienst_attrappe, status):
+    """Bei diesen drei Antworten hat der Dienst nachweislich nichts an Gmail gegeben
+    (falscher oder leerer Schluessel, ungueltiger Rumpf, Dienst nicht eingerichtet):
+    keine Ausnahme, sondern ein sicheres `nicht_gesendet`. Der Rumpf der Antwort
+    wird nicht gelesen und kommt nirgends hin."""
+    dienst_attrappe.status = status
+    dienst_attrappe.antwort = {"detail": f"misconfigured {SCHLUESSEL}"}
+    antwort = DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+        auftrag_von_hand(), EFFECT_KEY, probe=False
+    )
+    assert antwort == DienstAntwort("nicht_gesendet", None, f"dienst_{status}")
+    assert SCHLUESSEL not in repr(antwort)
+    assert len(dienst_attrappe.anfragen) == 1  # der Client wiederholt nie selbst
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 400, 404, 405, 413, 500, 502, 504])
+def test_client_andere_fehlerstatus_werfen_versanddienstfehler_ohne_schluessel(
+    dienst_attrappe, status
+):
+    """Alles andere als 200 und 401/422/503 sagt nicht, ob eine Mail rausging (etwa
+    500 nach dem Beanspruchen): VersandDienstFehler, die Runtime bucht 'unklar'."""
+    # Selbst ein Dienst, der den Schluessel zurueckspiegelt, bringt ihn nicht in die Meldung.
+    dienst_attrappe.status = status
+    dienst_attrappe.antwort = {"detail": f"misconfigured {SCHLUESSEL}"}
+    with pytest.raises(VersandDienstFehler) as fehler:
+        DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+            auftrag_von_hand(), EFFECT_KEY, probe=False
+        )
+    assert str(status) in str(fehler.value)
+    assert SCHLUESSEL not in str(fehler.value) and SCHLUESSEL not in repr(fehler.value)
+
+
+def test_client_zeitueberschreitung_wirft_versanddienstfehler(dienst_attrappe):
+    """Der Dienst antwortet nicht (die Mail kann trotzdem raus sein): ein
+    VersandDienstFehler, ohne Schluessel, und nur ein Aufruf."""
+    dienst_attrappe.verzoegerung = 10
+    client = DienstClient(dienst_attrappe.url, SCHLUESSEL, zeitlimit=0.3)
+    start = time.monotonic()
+    with pytest.raises(VersandDienstFehler) as fehler:
+        client.senden(auftrag_von_hand(), EFFECT_KEY, probe=False)
+    assert time.monotonic() - start < 5
+    assert "0.3 s" in str(fehler.value)
+    assert SCHLUESSEL not in str(fehler.value) and SCHLUESSEL not in repr(fehler.value)
+    assert len(dienst_attrappe.anfragen) == 1  # der Client wiederholt nie selbst
+
+
+def test_client_dienst_nicht_erreichbar_heisst_nicht_gesendet():
+    """Verbindung abgewiesen: Der Dienst hat die Anfrage nie gesehen, also sicher
+    nichts gesendet (wie 401/422/503) - keine Ausnahme, die zu `unklar` wuerde."""
+    with socket.socket() as sperre:  # ein Port, auf dem nichts lauscht
+        sperre.bind(("127.0.0.1", 0))
+        port = sperre.getsockname()[1]
+    antwort = DienstClient(f"http://127.0.0.1:{port}", SCHLUESSEL, zeitlimit=5).senden(
+        auftrag_von_hand(), EFFECT_KEY, probe=False
+    )
+    assert antwort == DienstAntwort("nicht_gesendet", None, "dienst_nicht_erreichbar")
+
+
+def _client_mit_fehler(fehler: BaseException) -> DienstClient:
+    """Ein Client, dessen Verbindungsaufbau mit `fehler` scheitert (ohne Netz)."""
+    client = DienstClient("http://versand:8790", SCHLUESSEL)
+
+    def scheitern(*_argumente: object, **_woerter: object) -> object:
+        raise fehler
+
+    client._opener.open = scheitern  # type: ignore[method-assign]
+    return client
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+        ConnectionRefusedError(111, "Connection refused"),
+        urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+        socket.gaierror(-3, "Temporary failure in name resolution"),
+    ],
+    ids=["abgewiesen", "abgewiesen_roh", "name_unbekannt", "name_unbekannt_roh"],
+)
+def test_client_abgewiesen_oder_name_unbekannt_heisst_nicht_gesendet(fehler):
+    antwort = _client_mit_fehler(fehler).senden(auftrag_von_hand(), EFFECT_KEY, probe=False)
+    assert antwort == DienstAntwort("nicht_gesendet", None, "dienst_nicht_erreichbar")
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+        ConnectionResetError(104, "Connection reset by peer"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        urllib.error.URLError(OSError(113, "No route to host")),
+        BrokenPipeError(32, "Broken pipe"),
+    ],
+    ids=["zurueckgesetzt", "zurueckgesetzt_roh", "getrennt", "kein_weg", "rohr"],
+)
+def test_client_andere_netzfehler_bleiben_unklar(fehler):
+    """Nach dem Verbindungsaufbau kann der Dienst die Mail schon abgegeben haben:
+    VersandDienstFehler (die Runtime bucht `unklar`), ohne Schluessel im Text."""
+    with pytest.raises(VersandDienstFehler) as gefangen:
+        _client_mit_fehler(fehler).senden(auftrag_von_hand(), EFFECT_KEY, probe=False)
+    assert "nicht erreichbar" in str(gefangen.value)
+    assert SCHLUESSEL not in str(gefangen.value)
+
+
+def test_port_dienst_nicht_erreichbar_blockiert_statt_unklar(tmp_path, monkeypatch):
+    """Ist der Versanddienst nicht erreichbar, ging nichts hinaus: der Port meldet
+    'blockiert' (Handarbeit), nicht 'unklar'."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    with socket.socket() as sperre:
+        sperre.bind(("127.0.0.1", 0))
+        port = sperre.getsockname()[1]
+    versand_port = a.versand(DienstClient(f"http://127.0.0.1:{port}", SCHLUESSEL, zeitlimit=5))  # type: ignore[arg-type]
+    assert versand_port.send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
+
+
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        b"",
+        b"kein json",
+        b"[]",
+        b'"gesendet"',
+        b"\xff\xfe",
+        b"{}",
+        b'{"ergebnis": "vielleicht"}',
+        b'{"ergebnis": ["gesendet"]}',
+        b'{"ergebnis": "gesendet", "beleg": 5}',
+        b'{"ergebnis": "unklar", "grund": {"a": 1}}',
+        pytest.param(b'{"ergebnis": "unklar", "grund": "' + b"x" * 70000 + b'"}', id="zu_gross"),
+    ],
+)
+def test_client_unbrauchbare_antwort_wirft_versanddienstfehler(dienst_attrappe, antwort):
+    dienst_attrappe.antwort = antwort
+    with pytest.raises(VersandDienstFehler, match="unbrauchbar"):
+        DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+            auftrag_von_hand(), EFFECT_KEY, probe=False
+        )
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_client_folgt_keiner_weiterleitung_und_gibt_den_schluessel_nicht_weiter(
+    dienst_attrappe, status
+):
+    fremd = DienstServer()
+    try:
+        dienst_attrappe.weiterleitung = fremd.url + "/senden"
+        dienst_attrappe.weiterleitung_status = status
+        with pytest.raises(VersandDienstFehler, match=str(status)):
+            DienstClient(dienst_attrappe.url, SCHLUESSEL).senden(
+                auftrag_von_hand(), EFFECT_KEY, probe=False
+            )
+        assert fremd.anfragen == []
+    finally:
+        fremd.schliessen()
+
+
+@pytest.mark.parametrize(
+    ("url", "schluessel", "zeitlimit"),
+    [
+        ("file:///etc/passwd", SCHLUESSEL, 60),
+        ("ftp://versand:8790", SCHLUESSEL, 60),
+        ("versand:8790", SCHLUESSEL, 60),
+        ("http://", SCHLUESSEL, 60),
+        ("", SCHLUESSEL, 60),
+        ("http://versand:8790", "", 60),
+        ("http://versand:8790", "   ", 60),
+        ("http://versand:8790", "schlüssel", 60),
+        ("http://versand:8790", "ein\nschluessel", 60),
+        ("http://versand:8790", SCHLUESSEL, 0),
+        ("http://versand:8790", SCHLUESSEL, -1),
+    ],
+)
+def test_client_verlangt_http_url_schluessel_und_zeitlimit(url, schluessel, zeitlimit):
+    with pytest.raises(ValueError) as fehler:
+        DienstClient(url, schluessel, zeitlimit)
+    assert "schlüssel" not in str(fehler.value) and SCHLUESSEL not in str(fehler.value)
+
+
+def test_client_vorgabe_zeitlimit_ist_60_sekunden():
+    parameter = inspect.signature(DienstClient.__init__).parameters["zeitlimit"]
+    assert parameter.default == 60
+
+
+# --- Port und Dienst ueber echtes HTTP -----------------------------------------------------
+
+
+def dienst_einstellungen(tmp_path: Path) -> Einstellungen:
+    return Einstellungen(
+        daten=tmp_path / "versand-daten",
+        schluessel=SCHLUESSEL,
+        smtp_benutzer=BENUTZER,
+        smtp_passwort=PASSWORT,
+        probe_an=PROBE_AN,
+    )
+
+
+def test_port_sendet_ueber_den_echten_dienst_genau_einmal(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    smtp = SmtpAttrappe()
+    with laufender_dienst(dienst_einstellungen(tmp_path), smtp) as url:
+        port = a.versand(DienstClient(url, SCHLUESSEL))  # type: ignore[arg-type]
+        bindung = a.bindung()
+        erster = port.send_once(bindung, EFFECT_KEY)
+        zweiter = port.send_once(bindung, EFFECT_KEY)
+    assert erster.outcome == "sent" and re.fullmatch(r"mail-[0-9a-f]{32}", erster.receipt_ref or "")
+    assert zweiter == erster
+    assert smtp.anzahl == 1
+    nachricht = smtp.nachrichten[0]
+    assert smtp.umschlaege == [(BENUTZER, ["a@firma.de"])]
+    assert nachricht["Subject"] == BRIEF.betreff
+    assert nachricht.get_body(preferencelist=("plain",)).get_content() == a.bauen().text
+    assert [anhang.get_filename() for anhang in nachricht.iter_attachments()] == [
+        "Erika_Muster_Anschreiben.pdf",
+        "Erika_Muster_Lebenslauf.pdf",
+    ]
+
+
+def test_port_dienst_ohne_schluessel_blockiert_statt_unklar(tmp_path, monkeypatch):
+    """Ein nicht eingerichteter Dienst (leerer Schluessel: immer 503) hat nichts
+    gesendet. Der Port meldet 'blockiert' (Handarbeit/erneut), nicht 'unklar'."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    smtp = SmtpAttrappe()
+    werte = Einstellungen(daten=tmp_path / "versand-daten", schluessel="", smtp_benutzer=BENUTZER)
+    with laufender_dienst(werte, smtp) as url:
+        port = a.versand(DienstClient(url, SCHLUESSEL))  # type: ignore[arg-type]
+        assert port.send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
+        # Und ein falscher Schluessel (401) ebenso.
+        werte2 = dienst_einstellungen(tmp_path / "zwei")
+    with laufender_dienst(werte2, smtp) as url2:
+        falsch = a.versand(DienstClient(url2, "anderer-schluessel"))  # type: ignore[arg-type]
+        assert falsch.send_once(a.bindung(), EFFECT_KEY) == BLOCKIERT
+    assert smtp.verbindungen == 0
+
+
+def test_zeitueberschreitung_nach_angenommener_mail_ist_unklar_und_nie_ein_zweiter_versand(
+    tmp_path, monkeypatch
+):
+    """Review-Fokus 2: Gmail nimmt die Mail an, der Dienst antwortet dem Tick aber
+    nicht rechtzeitig. Der Tick bucht 'effect_uncertain'; selbst ein erneuter
+    Aufruf mit demselben Schluessel loest keinen zweiten Versand aus."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    smtp = SmtpAttrappe()
+    smtp.verzoegerung = 1.0  # Gmail ist langsam, der Tick wartet nicht
+    werte = dienst_einstellungen(tmp_path)
+    with laufender_dienst(werte, smtp) as url:
+        runtime = _runtime(a, DienstClient(url, SCHLUESSEL, zeitlimit=0.3))  # type: ignore[arg-type]
+        _freigeben(a.repository, umschlag(a.ergebnis, "approve"))
+        vorbereitet = tick(runtime)
+        assert vorbereitet.code == "awaiting_send_approval", vorbereitet
+        _freigeben(a.repository, umschlag(vorbereitet, "approve"))
+        assert tick(runtime).code == "effect_uncertain"
+        # Der Dienst arbeitet nach dem Abbruch des Ticks weiter und bucht die Mail.
+        schluessel = [
+            zeile[0]
+            for zeile in a.repository.connection.execute(
+                "SELECT effect_key FROM effects WHERE application_id = ? AND effect_type = 'send'",
+                (a.application_id,),
+            )
+        ]
+        assert len(schluessel) == 1
+        frist = time.monotonic() + 10
+        while (stand := Speicher(werte.daten).lesen(schluessel[0])) is None or (
+            stand.zustand == "reserviert"
+        ):
+            assert time.monotonic() < frist, "Dienst hat nicht gebucht"
+            time.sleep(0.05)
+        assert stand.zustand == "gesendet"
+        bewerbung = a.repository.get_application(a.application_id)
+        assert bewerbung is not None and bewerbung.status is not ApplicationStatus.VERSENDET
+        # Wiederholung desselben Schluessels: der alte Beleg, kein zweiter Versand.
+        wiederholt = a.versand(DienstClient(url, SCHLUESSEL)).send_once(a.bindung(), schluessel[0])  # type: ignore[arg-type]
+    assert wiederholt.outcome == "sent"
+    assert smtp.anzahl == 1
+    assert _belege(a, "send") == ["send-exception"]
+
+
+# --- versand-probe -------------------------------------------------------------------------
+
+
+def _probe_umgebung(monkeypatch, a: Aufbau, url: str, **abweichungen: str | None) -> None:
+    werte: dict[str, str | None] = {
+        "BEWERBUNG_ARTIFACTS": str(a.artefakte),
+        "BEWERBUNG_PROFILE": str(a.profil),
+        "BEWERBUNG_VERSAND_VORLAGE": str(a.mailtext),
+        "BEWERBUNG_LEBENSLAUF_VORLAGE": str(a.lebenslauf),
+        "VERSAND_DIENST_URL": url,
+        "VERSAND_DIENST_KEY": SCHLUESSEL,
+        **abweichungen,
+    }
+    for name, wert in werte.items():
+        if wert is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, wert)
+
+
+def _probe(tmp_path: Path, application_id: str) -> int:
+    return cli.main(
+        ["versand-probe", application_id, "--database", str(tmp_path / "zentrale.sqlite3")]
+    )
+
+
+def _abzug(a: Aufbau) -> list[str]:
+    """Die ganze Datenbank als SQL: Bewerbungen, Ereignisse, Effekte, Freigaben."""
+    return list(a.repository.connection.iterdump())
+
+
+def test_versand_probe_aendert_keinen_zustand(tmp_path, monkeypatch, capsys, dienst_attrappe):
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    vorher = _abzug(a)
+
+    assert _probe(tmp_path, a.application_id) == 0
+
+    ausgabe = capsys.readouterr()
+    assert f"Probe-Mail fuer {a.application_id} (Fassung 1) an die Probeadresse gesendet." in ausgabe.out
+    assert "a@firma.de" not in ausgabe.out + ausgabe.err
+    assert SCHLUESSEL not in ausgabe.out + ausgabe.err
+    assert _abzug(a) == vorher  # kein Status, kein Ereignis, kein Effekt
+    assert "VERSAND_DIENST_KEY" not in os.environ  # nach dem Lesen entfernt
+    (anfrage,) = dienst_attrappe.anfragen
+    rumpf = json.loads(anfrage.rumpf)
+    assert rumpf["probe"] is True
+    assert re.fullmatch(r"probe-[0-9a-f]{32}", rumpf["effect_key"])
+    assert (rumpf["application_id"], rumpf["an"]) == (a.application_id, "a@firma.de")
+    assert [anhang["name"] for anhang in rumpf["anhaenge"]] == [
+        "Erika_Muster_Anschreiben.pdf",
+        "Erika_Muster_Lebenslauf.pdf",
+    ]
+    assert base64.b64decode(rumpf["anhaenge"][0]["inhalt_b64"]) == a.anschreiben_pfad().read_bytes()
+    assert base64.b64decode(rumpf["anhaenge"][1]["inhalt_b64"]) == lebenslauf_pdf(1)
+    assert a.renderer.vorlagen == [LEBENSLAUF_DOCX]
+
+
+def test_versand_probe_jeder_aufruf_hat_einen_neuen_schluessel(
+    tmp_path, monkeypatch, dienst_attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    assert _probe(tmp_path, a.application_id) == 0
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)  # der Schluessel wurde entfernt
+    assert _probe(tmp_path, a.application_id) == 0
+    schluessel = [json.loads(anfrage.rumpf)["effect_key"] for anfrage in dienst_attrappe.anfragen]
+    assert len(set(schluessel)) == 2
+
+
+def test_versand_probe_geht_ende_zu_ende_nur_an_die_probeadresse(
+    tmp_path, monkeypatch, capsys
+):
+    """Review-Fokus 5: Versandziel gesetzt, Probe ueber den echten Dienst."""
+    a = _aufbauen(tmp_path, monkeypatch, an="hr@firma.de")
+    smtp = SmtpAttrappe()
+    with laufender_dienst(dienst_einstellungen(tmp_path), smtp) as url:
+        _probe_umgebung(monkeypatch, a, url)
+        vorher = _abzug(a)
+        assert _probe(tmp_path, a.application_id) == 0
+    assert smtp.umschlaege == [(BENUTZER, [PROBE_AN])]
+    nachricht = smtp.nachrichten[0]
+    assert smtp.betreff == f"[Probe → hr@firma.de] {BRIEF.betreff}"
+    assert [adresse.addr_spec for adresse in nachricht["To"].addresses] == [PROBE_AN]
+    assert "hr@firma.de" not in str(nachricht["To"]) + str(nachricht["Cc"] or "")
+    assert nachricht.get_body(preferencelist=("plain",)).get_content() == a.bauen().text
+    assert len(list(nachricht.iter_attachments())) == 2
+    assert _abzug(a) == vorher
+    assert "hr@firma.de" not in capsys.readouterr().out
+
+
+def test_versand_probe_baut_den_auftrag_aus_der_umgebung_des_ticks(
+    tmp_path, monkeypatch, dienst_attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    aufrufe: list[tuple[tuple, dict]] = []
+    echt = versand.versandauftrag_bauen
+
+    def aufzeichnen(*argumente, **woerter):
+        aufrufe.append((argumente, woerter))
+        return echt(*argumente, **woerter)
+
+    monkeypatch.setattr(versand, "versandauftrag_bauen", aufzeichnen)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    assert _probe(tmp_path, a.application_id) == 0
+    ((argumente, woerter),) = aufrufe
+    assert argumente[1:] == (a.application_id, 1, a.quellen())
+    # Die Bindung der Fassung, wie die Runtime sie bildet.
+    assert woerter == {"processing_binding": a.processing_binding, "mit_anhaengen": True}
+
+    # Ohne Verarbeitungsergebnis: leere Bindung, die Probe geht trotzdem.
+    with a.repository.connection:
+        a.repository.connection.execute("DELETE FROM artifacts WHERE kind = 'processing-result'")
+    aufrufe.clear()
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    assert _probe(tmp_path, a.application_id) == 0
+    ((_, woerter),) = aufrufe
+    assert woerter == {"processing_binding": "", "mit_anhaengen": True}
+
+
+@pytest.mark.parametrize(
+    ("status", "antwort", "meldung"),
+    [
+        (
+            200,
+            {"ergebnis": "nicht_gesendet", "beleg": None, "grund": "smtp_anmeldung"},
+            "Probe-Mail fuer {app} nicht gesendet (smtp_anmeldung)",
+        ),
+        (
+            200,
+            {"ergebnis": "unklar", "beleg": None, "grund": "smtp_senden"},
+            "Probe-Mail fuer {app} unklar (smtp_senden): in Gmail unter 'Gesendet'",
+        ),
+        # Ein Grund, der kein fester Code ist, kommt nie auf den Schirm.
+        (
+            200,
+            {"ergebnis": "nicht_gesendet", "beleg": None, "grund": "Konto a@firma.de gesperrt"},
+            "nicht gesendet (unbekannt)",
+        ),
+        # Der Dienst hat nachweislich nichts gesendet: wie nicht_gesendet gemeldet.
+        (503, {"detail": "misconfigured: VERSAND_DIENST_KEY"}, "nicht gesendet (dienst_503)"),
+        (401, {"detail": "unauthorized"}, "nicht gesendet (dienst_401)"),
+        (422, {"detail": "eingabe_ungueltig"}, "nicht gesendet (dienst_422)"),
+        # Ein 500 sagt es nicht: Fehler des Dienstes.
+        (500, {"detail": "fehler"}, "Versanddienst antwortet mit HTTP 500"),
+        (200, b"kein json", "Versanddienst: Antwort unbrauchbar"),
+    ],
+)
+def test_versand_probe_meldet_was_der_dienst_sagt(
+    tmp_path, monkeypatch, capsys, dienst_attrappe, status, antwort, meldung
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    dienst_attrappe.status, dienst_attrappe.antwort = status, antwort
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    vorher = _abzug(a)
+    assert _probe(tmp_path, a.application_id) == 1
+    ausgabe = capsys.readouterr()
+    assert meldung.format(app=a.application_id) in ausgabe.err
+    assert "a@firma.de" not in ausgabe.out + ausgabe.err
+    assert SCHLUESSEL not in ausgabe.out + ausgabe.err
+    assert _abzug(a) == vorher
+
+
+def test_versand_probe_dienst_nicht_erreichbar(tmp_path, monkeypatch, capsys):
+    a = _aufbauen(tmp_path, monkeypatch)
+    with socket.socket() as sperre:
+        sperre.bind(("127.0.0.1", 0))
+        port = sperre.getsockname()[1]
+    _probe_umgebung(monkeypatch, a, f"http://127.0.0.1:{port}")
+    assert _probe(tmp_path, a.application_id) == 1
+    ausgabe = capsys.readouterr()
+    assert f"Probe-Mail fuer {a.application_id} nicht gesendet (dienst_nicht_erreichbar)" in ausgabe.err
+    assert SCHLUESSEL not in ausgabe.out + ausgabe.err
+
+
+@pytest.mark.parametrize(
+    ("absender", "warnung"),
+    [
+        ("versand@example.org", True),  # ein anderes Konto als kontakt.email
+        ("Erika@Example.org", False),  # dieselbe Adresse, andere Schreibweise
+        (" erika@example.org ", False),
+        (None, False),  # im Tick-Container nicht sichtbar: still
+        ("", False),
+    ],
+    ids=["anders", "gleich_gross", "gleich_leerraum", "fehlt", "leer"],
+)
+def test_versand_probe_warnt_wenn_der_absender_nicht_kontakt_email_ist(
+    tmp_path, monkeypatch, capsys, dienst_attrappe, absender, warnung
+):
+    """Die Bewerbung kaeme sonst von einer anderen Adresse als der im Anschreiben.
+    Die Zeile nennt keine Adresse; die Probe geht trotzdem."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url, VERSAND_SMTP_USER=absender)
+
+    assert _probe(tmp_path, a.application_id) == 0
+
+    ausgabe = capsys.readouterr()
+    zeilen = [z for z in (ausgabe.out + ausgabe.err).splitlines() if z.startswith("WARNUNG")]
+    if warnung:
+        (zeile,) = zeilen
+        assert "VERSAND_SMTP_USER" in zeile and "kontakt.email" in zeile
+        assert "@" not in zeile
+    else:
+        assert zeilen == []
+    assert "erika@example.org" not in ausgabe.out + ausgabe.err
+    assert "versand@example.org" not in ausgabe.out + ausgabe.err
+    assert len(dienst_attrappe.anfragen) == 1
+
+
+def test_versand_probe_unbekannte_bewerbung_und_fehlende_datenbank(
+    tmp_path, monkeypatch, capsys, dienst_attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    assert _probe(tmp_path, "bw-gibt-es-nicht") == 1
+    assert "Bewerbung unbekannt: bw-gibt-es-nicht" in capsys.readouterr().err
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)  # der Schluessel wurde entfernt
+    assert cli.main(["versand-probe", a.application_id, "--database", str(tmp_path / "x.sqlite3")]) == 1
+    assert "Datenbank nicht gefunden" in capsys.readouterr().err
+    assert not (tmp_path / "x.sqlite3").exists()  # legt nie eine leere Datenbank an
+    assert dienst_attrappe.anfragen == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "BEWERBUNG_ARTIFACTS",
+        "BEWERBUNG_PROFILE",
+        "BEWERBUNG_VERSAND_VORLAGE",
+        "VERSAND_DIENST_URL",
+        "VERSAND_DIENST_KEY",
+    ],
+)
+def test_versand_probe_ohne_umgebungsvariable_endet_mit_2(
+    tmp_path, monkeypatch, capsys, dienst_attrappe, name
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url, **{name: None})
+    assert _probe(tmp_path, a.application_id) == 2
+    assert f"Umgebungsvariable fehlt: {name}" in capsys.readouterr().err
+    assert dienst_attrappe.anfragen == []
+
+
+def test_versand_probe_mit_unbrauchbarer_dienst_url_endet_mit_2(
+    tmp_path, monkeypatch, capsys, dienst_attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    _probe_umgebung(monkeypatch, a, "file:///etc/passwd")
+    assert _probe(tmp_path, a.application_id) == 2
+    assert "http://" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("aenderung", "grund"),
+    [
+        ("portal", "kein_email_weg"),
+        ("mailtext_fehlt", "vorlage_fehlt"),
+        ("lebenslauf_fehlt", "vorlage_fehlt"),
+        ("profil_fehlt", "profil_fehlt"),
+        ("rendern", "RenderError"),
+    ],
+)
+def test_versand_probe_ohne_baubaren_auftrag_ruft_den_dienst_nicht(
+    tmp_path, monkeypatch, capsys, dienst_attrappe, aenderung, grund
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    if aenderung == "portal":
+        a.ziel(kanal="portal", an=None)
+    elif aenderung == "mailtext_fehlt":
+        a.mailtext.unlink()
+    elif aenderung == "lebenslauf_fehlt":
+        a.lebenslauf.unlink()
+    elif aenderung == "profil_fehlt":
+        a.profil.unlink()
+    else:
+        a.renderer.fehler = render.RenderError("LibreOffice nicht gefunden, Pfad /geheim")
+    _probe_umgebung(monkeypatch, a, dienst_attrappe.url)
+    vorher = _abzug(a)
+    assert _probe(tmp_path, a.application_id) == 1
+    ausgabe = capsys.readouterr()
+    assert f"Probe fuer {a.application_id} nicht moeglich ({grund})" in ausgabe.err
+    assert "/geheim" not in ausgabe.err  # nur der Typname
+    assert dienst_attrappe.anfragen == []
+    assert _abzug(a) == vorher
