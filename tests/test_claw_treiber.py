@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import urllib.error
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,24 +56,30 @@ SCHREIBEN = {
 
 
 class FalscheApi:
-    """Zeichnet auf, was der Treiber der Zentrale meldet. `wirft` bildet Methodenname auf
-    die Ausnahme ab, die der Aufruf ausloest."""
+    """Zeichnet auf, was der Treiber der Zentrale meldet. `wirft` bildet Methodenname auf die
+    Ausnahme ab, die jeder Aufruf ausloest, oder auf eine Liste von Ausnahmen: Dann scheitern die
+    ersten Aufrufe der Reihe nach, und danach klappt es. `aufrufe` zaehlt die Aufrufe je Methode."""
 
     def __init__(
         self,
         *aufgaben: dict[str, Any],
-        wirft: dict[str, Exception] | None = None,
+        wirft: dict[str, Exception | list[Exception]] | None = None,
         reihenfolge: list[str] | None = None,
     ) -> None:
         self._aufgaben = list(aufgaben)
-        self._wirft = wirft or {}
+        self._wirft = {name: list(f) if isinstance(f, list) else f for name, f in (wirft or {}).items()}
         self._reihenfolge = reihenfolge
+        self.aufrufe: dict[str, int] = {"aufgabe": 0, "ende": 0, "puls": 0}
         self.pulse: list[tuple[str, str | None, str | None]] = []
         self.enden: list[tuple[int, dict[str, Any]]] = []
 
     def _pruefen(self, name: str) -> None:
+        self.aufrufe[name] += 1
         fehler = self._wirft.get(name)
-        if fehler is not None:
+        if isinstance(fehler, list):
+            if fehler:
+                raise fehler.pop(0)
+        elif fehler is not None:
             raise fehler
 
     def aufgabe(self) -> dict[str, Any]:
@@ -120,10 +126,26 @@ def _ergebnis(
     )
 
 
-def _durchgang(api: FalscheApi, lauf: FalscherLauf, tmp: Path) -> Any:
+def _durchgang(
+    api: Any,
+    lauf: FalscherLauf,
+    tmp: Path,
+    schlafen: Callable[[float], None] | None = None,
+) -> Any:
+    """Ein Durchgang; die Wartezeiten zwischen den Wiederholungen von `ende` schlaeft kein Test
+    wirklich (ohne `schlafen` ist es ein Nichts)."""
     return treiber.ein_durchgang(
-        api, lauf, profil="bewerbung", auftraege=_AUFTRAEGE, tmp=tmp
+        api,
+        lauf,
+        profil="bewerbung",
+        auftraege=_AUFTRAEGE,
+        tmp=tmp,
+        schlafen=schlafen or (lambda sekunden: None),
     )
+
+
+def _http_fehler(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://agent/x", code, "x", Message(), io.BytesIO(b""))
 
 
 # --- Konstanten und Befehl -------------------------------------------------------------------
@@ -133,7 +155,11 @@ def test_konstanten() -> None:
     assert treiber.PAUSE_S == 60
     assert treiber.KONTINGENT_PAUSE_S == 1800
     assert treiber.SCHRITT_ZEITLIMIT_S == 2400
-    assert treiber.KONTINGENT_MUSTER == ("budget: abgelehnt", "usage limit", "rate_limit", " 429")
+    # Muster sind Regeln ohne Beachtung der Gross-/Kleinschreibung (siehe die Tests unten).
+    assert isinstance(treiber.KONTINGENT_MUSTER, tuple)
+    assert all(isinstance(m, re.Pattern) and m.flags & re.IGNORECASE for m in treiber.KONTINGENT_MUSTER)
+    assert treiber.ENDE_WARTEZEITEN_S == (10, 30, 60, 120, 300)
+    assert sum(treiber.ENDE_WARTEZEITEN_S) < 15 * 60  # weit unter den 45 min bis zum Verfall
     assert treiber.TOOLSET == "mcp-bewerbung"
     assert treiber.SKILLS == "bewerbung-lauf,bewerbung-durchsicht"
     # Die Zentrale laesst einen Schritt nach 45 min verfallen; der Treiber bricht frueher ab.
@@ -363,10 +389,14 @@ def test_kontingent_meldet_pausiert_und_wartet_1800(tmp_path: Path) -> None:
     ("exit_code", "ausgabe", "kontingent"),
     [
         (1, "Claude AI usage limit reached", True),
+        (1, "Claude AI Usage Limit reached", True),
         (2, "error: rate_limit_exceeded", True),
         (1, "HTTP 429 Too Many Requests", True),
         (1, "Mit anderem Fehler beendet", False),
         (1, "Fehler in Zeile 42", False),
+        # Ein Programmfehler in Zeile 429 ist kein Kontingent: Er liesse Hermes endlos wiederholen.
+        (1, 'Traceback (most recent call last):\n  File "x.py", line 429, in f\nValueError', False),
+        (1, 'File "/usr/lib/python3/site-packages/httpx/_client.py", line 429, in send', False),
         (0, "budget: abgelehnt (tagesgrenze)", False),  # Exit 0: Hermes kam zum Ende
         (None, "usage limit", True),
     ],
@@ -383,6 +413,41 @@ def test_kontingent_nur_bei_fehlerexit_und_muster(
     assert [p for p in api.pulse if p[0] == "pausiert"] == (
         [("pausiert", "kontingent", LAUF)] if kontingent else []
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "erwartet"),
+    [
+        # keine Meldung des Kontingents
+        ('File "x.py", line 429, in f', False),
+        ('  File "/usr/lib/python3.11/http/client.py", line 429, in getresponse', False),
+        ('File "/site-packages/httpx/_client.py", line 429, in send', False),
+        ("4290 bytes", False),
+        ("Schritt 4290 fertig", False),
+        ("error in line 429", False),
+        ("Fehler in Zeile 429", False),
+        ("Mit anderem Fehler beendet", False),
+        ("", False),
+        # Meldungen des Kontingents, in beliebiger Schreibweise
+        ("Error code: 429", True),
+        ("HTTP 429", True),
+        ("HTTP/1.1 429 Too Many Requests", True),
+        ("urllib.error.HTTPError: HTTP Error 429: Too Many Requests", True),
+        ("status_code=429", True),
+        ("429 Too Many Requests", True),
+        ("429 too many requests", True),
+        ("Claude AI Usage Limit reached", True),
+        ("usage limit", True),
+        ("budget: abgelehnt (tagesgrenze)", True),
+        ("Budget: Abgelehnt (waechter_fehler) fuer bewerbung-claw", True),
+        ("RATE_LIMIT", True),
+        ("rate limit exceeded", True),
+        ("Rate-Limit erreicht", True),
+        ("RateLimitError", True),
+    ],
+)
+def test_kontingent_muster_trifft_nur_echte_meldungen(text: str, erwartet: bool) -> None:
+    assert treiber.kontingent_erkannt(text) is erwartet
 
 
 def test_zeitlimit_wird_gemeldet(tmp_path: Path) -> None:
@@ -405,23 +470,19 @@ def test_ende_enthaelt_genau_die_felder_der_zentrale(tmp_path: Path) -> None:
     assert set(api.enden[0][1]) == {"exit_code", "dauer_s", "modellaufrufe", "kontingent", "zeitlimit"}
 
 
-@pytest.mark.parametrize("wo", ["aufgabe", "puls", "ende"])
-@pytest.mark.parametrize(
-    "fehler",
-    [
-        pytest.param(urllib.error.URLError("Verbindung abgelehnt"), id="URLError"),
-        pytest.param(
-            urllib.error.HTTPError("http://agent/x", 503, "geschlossen", Message(), io.BytesIO(b"")),
-            id="HTTPError",
-        ),
-        pytest.param(ConnectionResetError("zurueckgesetzt"), id="ConnectionResetError"),
-        pytest.param(TimeoutError("zu langsam"), id="TimeoutError"),
-    ],
-)
+_FEHLERARTEN = [
+    pytest.param(urllib.error.URLError("Verbindung abgelehnt"), id="URLError"),
+    pytest.param(_http_fehler(503), id="HTTPError-503"),
+    pytest.param(ConnectionResetError("zurueckgesetzt"), id="ConnectionResetError"),
+    pytest.param(TimeoutError("zu langsam"), id="TimeoutError"),
+]
+
+
+@pytest.mark.parametrize("fehler", _FEHLERARTEN)
 def test_api_fehler_wartet_und_stuerzt_nicht(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, wo: str, fehler: Exception
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fehler: Exception
 ) -> None:
-    api = FalscheApi(AUSWAHL, wirft={wo: fehler})
+    api = FalscheApi(AUSWAHL, wirft={"aufgabe": fehler})
     lauf = FalscherLauf(_ergebnis(), usage={"api_calls": 3})
 
     with caplog.at_level(logging.DEBUG):
@@ -432,24 +493,143 @@ def test_api_fehler_wartet_und_stuerzt_nicht(
     meldungen = [a for a in caplog.records if a.levelno >= logging.WARNING]
     assert len(meldungen) == 1  # eine Logzeile
     assert type(fehler).__name__ in meldungen[0].getMessage()
-    # Fiel schon die Aufgabe oder der Puls aus, startet Hermes nicht.
-    assert len(lauf.aufrufe) == (1 if wo == "ende" else 0)
-    # Die Usage-Datei bleibt auch dann nicht liegen, wenn das Ende nicht gemeldet werden konnte.
+    assert lauf.aufrufe == []  # ohne Aufgabe startet Hermes nicht
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("fehler", _FEHLERARTEN)
+def test_pulsfehler_vor_hermes_bricht_den_schritt_nicht_ab(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fehler: Exception
+) -> None:
+    """Ein verlorener Puls "arbeitet" ist nur eine Anzeige. Hermes laeuft trotzdem, und das Ende
+    kommt an: sonst bliebe der Schritt 45 min offen und zaehlte dann als Fehlversuch."""
+    api = FalscheApi(SCHREIBEN, wirft={"puls": [fehler]})  # nur der erste Puls scheitert
+    lauf = FalscherLauf(_ergebnis(0, dauer=30.0), usage={"api_calls": 5})
+
+    with caplog.at_level(logging.DEBUG):
+        wartezeit = _durchgang(api, lauf, tmp_path)
+
+    assert len(lauf.aufrufe) == 1
+    assert api.enden == [
+        (8, {"exit_code": 0, "dauer_s": 30.0, "modellaufrufe": 5, "kontingent": False, "zeitlimit": False})
+    ]
+    assert wartezeit.sekunden == 0
+    meldungen = [a.getMessage() for a in caplog.records if a.levelno >= logging.WARNING]
+    assert meldungen == [f"puls nicht gemeldet: {type(fehler).__name__}"]
+
+
+def test_ausfall_aller_pulse_haelt_den_schritt_nicht_auf(tmp_path: Path) -> None:
+    api = FalscheApi(SCHREIBEN, wirft={"puls": urllib.error.URLError("weg")})
+    lauf = FalscherLauf(_ergebnis(1, "usage limit"))
+
+    wartezeit = _durchgang(api, lauf, tmp_path)
+
+    assert len(lauf.aufrufe) == 1
+    assert api.enden[0][1]["kontingent"] is True
+    assert wartezeit.sekunden == 1800  # auch ohne den Puls "pausiert" wird pausiert
+
+
+@pytest.mark.parametrize("fehler", _FEHLERARTEN)
+def test_ende_wird_bei_verbindungsfehler_und_5xx_wiederholt(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fehler: Exception
+) -> None:
+    api = FalscheApi(AUSWAHL, wirft={"ende": [fehler, fehler]})
+    lauf = FalscherLauf(_ergebnis(0, dauer=12.5), usage={"api_calls": 9})
+    geschlafen: list[float] = []
+
+    with caplog.at_level(logging.DEBUG):
+        wartezeit = _durchgang(api, lauf, tmp_path, geschlafen.append)
+
+    assert api.aufrufe["ende"] == 3  # zwei Fehlschlaege, dann der Erfolg
+    assert geschlafen == [10, 30]
+    assert len(lauf.aufrufe) == 1  # Hermes lief nur einmal
+    assert api.enden == [
+        (7, {"exit_code": 0, "dauer_s": 12.5, "modellaufrufe": 9, "kontingent": False, "zeitlimit": False})
+    ]
+    assert wartezeit.sekunden == 0
+    zeilen = [a.getMessage() for a in caplog.records]
+    assert zeilen[:2] == [
+        f"ende nicht gemeldet (versuch 1, {type(fehler).__name__}), neuer versuch in 10 s",
+        f"ende nicht gemeldet (versuch 2, {type(fehler).__name__}), neuer versuch in 30 s",
+    ]
+    assert zeilen[2] == "schritt 7 auswahl - ausgang=ok dauer=12.5s aufrufe=9"
+    assert len(zeilen) == 3
+
+
+def test_ende_gibt_nach_der_letzten_wiederholung_auf(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    api = FalscheApi(AUSWAHL, wirft={"ende": _http_fehler(502)})
+    lauf = FalscherLauf(_ergebnis(), usage={"api_calls": 3})
+    geschlafen: list[float] = []
+
+    with caplog.at_level(logging.DEBUG):
+        wartezeit = _durchgang(api, lauf, tmp_path, geschlafen.append)
+
+    assert api.aufrufe["ende"] == 6  # der erste Versuch und fuenf Wiederholungen
+    assert geschlafen == [10, 30, 60, 120, 300]
+    assert len(lauf.aufrufe) == 1
+    assert (wartezeit.sekunden, wartezeit.zustand) == (60, "bereit")
+    meldungen = [a.getMessage() for a in caplog.records if a.levelno >= logging.WARNING]
+    assert len(meldungen) == 6  # fuenf Wiederholungen und die Aufgabe des Durchgangs
+    assert meldungen[-1] == "durchgang gescheitert (HTTPError 502), neuer Versuch in 60 s"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("code", [400, 401, 404, 422])
+def test_ende_mit_4xx_wird_nicht_wiederholt(tmp_path: Path, code: int) -> None:
+    """Etwa 404 `schritt_unbekannt`: Die Zentrale kennt den Schritt nicht, daran aendert kein
+    Warten etwas."""
+    api = FalscheApi(AUSWAHL, wirft={"ende": [_http_fehler(code)]})
+    geschlafen: list[float] = []
+
+    wartezeit = _durchgang(api, FalscherLauf(_ergebnis()), tmp_path, geschlafen.append)
+
+    assert api.aufrufe["ende"] == 1
+    assert geschlafen == []
+    assert (wartezeit.sekunden, wartezeit.zustand) == (60, "bereit")
+
+
+def test_kontingent_geht_trotz_wiederholtem_ende_nicht_verloren(tmp_path: Path) -> None:
+    api = FalscheApi(SCHREIBEN, wirft={"ende": [urllib.error.URLError("weg")]})
+    geschlafen: list[float] = []
+
+    wartezeit = _durchgang(api, FalscherLauf(_ergebnis(1, "usage limit")), tmp_path, geschlafen.append)
+
+    assert geschlafen == [10]
+    assert api.enden[0][1]["kontingent"] is True  # das wiederholte Ende traegt die Einordnung
+    assert wartezeit.sekunden == 1800
+
+
+_NICHT_GESTARTET = {
+    "exit_code": None,
+    "dauer_s": 0,
+    "modellaufrufe": None,
+    "kontingent": False,
+    "zeitlimit": False,
+}
+
+
 @pytest.mark.parametrize(
-    "aufgabe",
+    ("aufgabe", "schritt"),
     [
-        {**AUSWAHL, "art": "kuerzen"},  # Art, die dieser Treiber nicht kennt
-        {**AUSWAHL, "schritt_id": None},  # kein Schritt zum Beenden
-        {**AUSWAHL, "lauf_id": None},
-        {**AUSWAHL, "ziel": None},
-        {**SCHREIBEN, "application_id": None},
-        {**SCHREIBEN, "schritt_id": "8"},
+        ({**AUSWAHL, "art": "kuerzen"}, 7),  # Art, die dieser Treiber nicht kennt
+        ({**SCHREIBEN, "art": "pruefen"}, 8),
+        ({**AUSWAHL, "lauf_id": None}, 7),
+        ({**AUSWAHL, "ziel": None}, 7),
+        ({**AUSWAHL, "ziel": "5"}, 7),
+        ({**SCHREIBEN, "application_id": None}, 8),
+        ({**SCHREIBEN, "lauf_id": 12}, 8),
+        # kein Schritt, den man beenden koennte
+        ({**AUSWAHL, "schritt_id": None}, None),
+        ({**SCHREIBEN, "schritt_id": "8"}, None),
+        ({**SCHREIBEN, "schritt_id": True}, None),
+        ({**SCHREIBEN, "schritt_id": 8.5}, None),
     ],
 )
-def test_unbrauchbare_aufgabe_startet_hermes_nicht(tmp_path: Path, aufgabe: dict[str, Any]) -> None:
+def test_unbrauchbare_aufgabe_startet_hermes_nicht_und_schliesst_den_schritt(
+    tmp_path: Path, aufgabe: dict[str, Any], schritt: int | None
+) -> None:
     api = FalscheApi(aufgabe)
     lauf = FalscherLauf(_ergebnis())
 
@@ -457,8 +637,31 @@ def test_unbrauchbare_aufgabe_startet_hermes_nicht(tmp_path: Path, aufgabe: dict
 
     assert wartezeit.sekunden == 60
     assert lauf.aufrufe == []
-    assert api.enden == []
+    # Hat die Zentrale einen Schritt angelegt, schliesst der Treiber ihn genau einmal als nicht
+    # gestartet (die Zentrale wertet das als Fehlversuch), statt ihn 45 min offen zu lassen.
+    assert api.enden == ([] if schritt is None else [(schritt, _NICHT_GESTARTET)])
     assert api.pulse == []  # nichts "arbeitet": die Zentrale sieht den Treiber als still
+
+
+def test_unbrauchbare_aufgabe_schliesst_den_schritt_auch_nach_einem_5xx(tmp_path: Path) -> None:
+    api = FalscheApi({**AUSWAHL, "art": "kuerzen"}, wirft={"ende": [_http_fehler(503)]})
+    geschlafen: list[float] = []
+
+    _durchgang(api, FalscherLauf(_ergebnis()), tmp_path, geschlafen.append)
+
+    assert geschlafen == [10]
+    assert api.enden == [(7, _NICHT_GESTARTET)]
+
+
+def test_ende_fuer_nicht_gestartet_passt_zu_den_rumpfmodellen_der_zentrale() -> None:
+    pytest.importorskip("mcp")
+    from bewerbung.zentrale.agent_dienst import _Ende
+
+    for rumpf in (
+        _NICHT_GESTARTET,
+        {"exit_code": None, "dauer_s": 2400.2, "modellaufrufe": None, "kontingent": False, "zeitlimit": True},
+    ):
+        _Ende.model_validate_json(json.dumps(rumpf))
 
 
 # --- Warten mit Puls -------------------------------------------------------------------------
@@ -945,3 +1148,53 @@ def test_treiber_gegen_den_echten_agent_dienst(agent_dienst: dict[str, Any], tmp
     with pytest.raises(urllib.error.HTTPError) as fehler:
         treiber.Api(agent_dienst["url"], "falsch").aufgabe()
     assert fehler.value.code == 401
+
+
+class _VerbogeneApi:
+    """Die echte Api, nur die Art der Aufgabe ist eine, die der Treiber nicht kennt."""
+
+    def __init__(self, api: Any) -> None:
+        self._api = api
+
+    def aufgabe(self) -> dict[str, Any]:
+        return {**self._api.aufgabe(), "art": "kuerzen"}
+
+    def ende(self, schritt_id: int, daten: dict[str, Any]) -> dict[str, Any]:
+        return self._api.ende(schritt_id, daten)
+
+    def puls(self, zustand: str, grund: str | None = None, lauf_id: str | None = None) -> None:
+        self._api.puls(zustand, grund, lauf_id)
+
+
+def test_unbrauchbarer_schritt_wird_bei_der_echten_zentrale_als_fehler_geschlossen(
+    agent_dienst: dict[str, Any], tmp_path: Path
+) -> None:
+    from bewerbung.zentrale import laeufe
+    from bewerbung.zentrale.datenbank import ZentraleRepository
+
+    def mit_datenbank(funktion: Callable[[Any], Any]) -> Any:
+        repository = ZentraleRepository.open(agent_dienst["datenbank"])
+        try:
+            return funktion(repository)
+        finally:
+            repository.connection.close()
+
+    mit_datenbank(lambda r: laeufe.lauf_anfordern(r, von="test", ziel=2))
+    api = _VerbogeneApi(treiber.Api(agent_dienst["url"], agent_dienst["schluessel"]))
+    hermes = FalscherLauf(_ergebnis())
+
+    wartezeit = treiber.ein_durchgang(
+        api, hermes, profil="bewerbung", auftraege=_AUFTRAEGE, tmp=tmp_path, schlafen=lambda s: None
+    )
+
+    assert wartezeit.sekunden == 60
+    assert hermes.aufrufe == []
+    schritt = mit_datenbank(lambda r: laeufe.schritt_lesen(r, 1))
+    # Die Zentrale hat den Schritt sofort als Fehlversuch geschlossen, nicht erst nach 45 min.
+    assert (schritt.ausgang, schritt.exit_code, schritt.dauer_s, schritt.modellaufrufe) == (
+        "fehler",
+        None,
+        0.0,
+        None,
+    )
+    assert schritt.beendet_am is not None

@@ -15,6 +15,12 @@ dessen Ausgabe eines der `KONTINGENT_MUSTER` steht. Dann meldet der Treiber `kon
 zaehlt in der Zentrale nie als Fehlversuch) und pausiert `KONTINGENT_PAUSE_S`. Dabei pulst er
 weiter (`warten`): Das Pult haelt einen Puls nach fuenf Minuten fuer veraltet.
 
+Kein Schritt geht verloren: Der Puls `arbeitet` ist nur eine Anzeige, sein Ausfall hindert Hermes
+nicht. Das Ende eines Schritts meldet der Treiber bei Verbindungsfehlern und HTTP 5xx mehrmals
+(`ENDE_WARTEZEITEN_S`); bei 4xx nicht. Eine Aufgabe, die er nicht ausfuehren kann (unbekannte Art,
+fehlende Felder), meldet er mit ihrem Schritt als nicht gestartet, damit die Zentrale sie als
+Fehlversuch schliesst, statt 45 min auf den Verfall zu warten.
+
 Protokoll: je Schritt eine Zeile ohne Auftrag und ohne Ausgabe von Hermes (beide enthalten
 fremden Anzeigentext). Die Ausgabe dient nur dazu, das Kontingent zu erkennen.
 
@@ -28,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -49,7 +56,25 @@ KONTINGENT_PAUSE_S = 1800
 SCHRITT_ZEITLIMIT_S = 2400
 API_ZEITLIMIT_S = 30
 AUSGABE_ENDE_ZEICHEN = 4000
-KONTINGENT_MUSTER = ("budget: abgelehnt", "usage limit", "rate_limit", " 429")
+# Woran der Treiber ein erschoepftes Kontingent in der Ausgabe von Hermes erkennt. Gross- und
+# Kleinschreibung zaehlt nicht. Ein Kontingent-Ende zaehlt in der Zentrale nie als Fehlversuch;
+# ein Muster, das auch einen Programmfehler trifft, liesse Hermes ihn endlos wiederholen. Darum
+# gilt 429 nur im Zusammenhang mit HTTP: nach einem der Woerter http, status, code oder error
+# (ganzes Wort, hoechstens 30 Zeichen davor, ohne Anfuehrungszeichen, Komma und Zeilenumbruch
+# dazwischen, nicht als "line 429") oder vor "Too Many Requests". Nie Teil einer laengeren Zahl.
+KONTINGENT_MUSTER = (
+    re.compile(r"budget: abgelehnt", re.IGNORECASE),
+    re.compile(r"usage limit", re.IGNORECASE),
+    re.compile(r"rate[ _-]?limit", re.IGNORECASE),
+    re.compile(
+        r"(?<![a-z])(?:http|status|code|error)(?![a-z])[^\n\"',]{0,30}(?<!line )(?<!\d)429(?!\d)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<!\d)429(?!\d) too many requests", re.IGNORECASE),
+)
+# Wartezeiten vor den Wiederholungen von `ende` (Summe 520 s). Danach gibt der Treiber auf; die
+# Zentrale laesst den Schritt nach 45 min verfallen.
+ENDE_WARTEZEITEN_S = (10, 30, 60, 120, 300)
 TOOLSET = "mcp-bewerbung"
 SKILLS = "bewerbung-lauf,bewerbung-durchsicht"
 ARTEN = ("auswahl", "schreiben")
@@ -58,6 +83,14 @@ ARTEN = ("auswahl", "schreiben")
 _PFLICHTFELDER = {
     "auswahl": ("lauf_id", "schritt_id", "ziel"),
     "schreiben": ("lauf_id", "schritt_id", "application_id"),
+}
+# Ende fuer einen Schritt, den der Treiber nicht ausfuehren kann: Die Zentrale schliesst ihn als `fehler`.
+_ENDE_NICHT_GESTARTET: Mapping[str, Any] = {
+    "exit_code": None,
+    "dauer_s": 0,
+    "modellaufrufe": None,
+    "kontingent": False,
+    "zeitlimit": False,
 }
 _FELDTYPEN: dict[str, type] = {
     "lauf_id": str,
@@ -258,6 +291,42 @@ def _puls_still(api: Any, zustand: str, grund: str | None, lauf_id: str | None) 
         LOG.warning("puls nicht gemeldet: %s", type(fehler).__name__)
 
 
+def kontingent_erkannt(ausgabe: str) -> bool:
+    """Ob die Ausgabe von Hermes eines der `KONTINGENT_MUSTER` enthaelt."""
+    return any(muster.search(ausgabe) for muster in KONTINGENT_MUSTER)
+
+
+def _ende_melden(
+    api: Any,
+    schritt_id: int,
+    daten: Mapping[str, Any],
+    schlafen: Callable[[float], None],
+) -> dict[str, Any]:
+    """Meldet das Ende eines Schritts und wiederholt es bei einem Verbindungsfehler oder HTTP 5xx
+    nach `ENDE_WARTEZEITEN_S`. Ein Statuscode unter 500 (etwa 404 `schritt_unbekannt`) ist endgueltig,
+    ebenso der letzte Fehlschlag: beide kommen als Ausnahme heraus. Die Zentrale nimmt ein zweites
+    Ende desselben Schritts an und laesst den ersten Ausgang stehen; die Wiederholung ist also
+    harmlos. Protokoll: nur Versuchsnummer und Art des Fehlers."""
+    versuch = 0
+    while True:
+        versuch += 1
+        try:
+            return api.ende(schritt_id, daten)
+        except OSError as fehler:
+            if isinstance(fehler, urllib.error.HTTPError) and fehler.code < 500:
+                raise
+            if versuch > len(ENDE_WARTEZEITEN_S):
+                raise
+            wartezeit = ENDE_WARTEZEITEN_S[versuch - 1]
+            LOG.warning(
+                "ende nicht gemeldet (versuch %d, %s), neuer versuch in %d s",
+                versuch,
+                type(fehler).__name__,
+                wartezeit,
+            )
+            schlafen(wartezeit)
+
+
 def _durchgang(
     api: Any,
     ausfuehren: Callable[[Sequence[str], float], Ergebnis],
@@ -265,6 +334,7 @@ def _durchgang(
     profil: str,
     auftraege: Path,
     tmp: Path,
+    schlafen: Callable[[float], None],
 ) -> Wartezeit:
     aufgabe = api.aufgabe()
     if aufgabe.get("art") == "nichts":
@@ -272,10 +342,14 @@ def _durchgang(
         return Wartezeit(PAUSE_S)
     if not _brauchbar(aufgabe):
         LOG.warning("unbrauchbare Aufgabe der Zentrale (art=%.40r)", aufgabe.get("art"))
+        schritt_id = aufgabe.get("schritt_id")
+        if isinstance(schritt_id, int) and not isinstance(schritt_id, bool):
+            # Die Zentrale hat den Schritt schon angelegt: als nicht gestartet schliessen.
+            _ende_melden(api, schritt_id, _ENDE_NICHT_GESTARTET, schlafen)
         return Wartezeit(PAUSE_S)
 
     art, lauf_id, schritt_id = aufgabe["art"], aufgabe["lauf_id"], aufgabe["schritt_id"]
-    api.puls("arbeitet", lauf_id=lauf_id)
+    _puls_still(api, "arbeitet", None, lauf_id)
     usage_datei = tmp / f"usage-{schritt_id}.json"
     try:
         ergebnis = ausfuehren(
@@ -286,10 +360,9 @@ def _durchgang(
     finally:
         usage_datei.unlink(missing_ok=True)
 
-    kontingent = ergebnis.exit_code != 0 and any(
-        muster in ergebnis.ausgabe_ende for muster in KONTINGENT_MUSTER
-    )
-    antwort = api.ende(
+    kontingent = ergebnis.exit_code != 0 and kontingent_erkannt(ergebnis.ausgabe_ende)
+    antwort = _ende_melden(
+        api,
         schritt_id,
         {
             "exit_code": ergebnis.exit_code,
@@ -298,6 +371,7 @@ def _durchgang(
             "kontingent": kontingent,
             "zeitlimit": ergebnis.zeitlimit,
         },
+        schlafen,
     )
     LOG.info(
         "schritt %s %s %s ausgang=%s dauer=%.1fs aufrufe=%s",
@@ -321,16 +395,21 @@ def ein_durchgang(
     profil: str,
     auftraege: Path,
     tmp: Path,
+    schlafen: Callable[[float], None] = time.sleep,
 ) -> Wartezeit:
     """Eine Aufgabe holen und erledigen; liefert, wie lange der Treiber danach wartet.
 
     - nichts zu tun: Puls `bereit`, dann `PAUSE_S`;
-    - Aufgabe: Puls `arbeitet`, Hermes, Ende melden; danach 0 s, bei Kontingent Puls `pausiert`
-      und `KONTINGENT_PAUSE_S`;
-    - Fehler der Verbindung zur Zentrale (oder des Dateisystems): eine Logzeile, dann `PAUSE_S`.
-      Ein offener Schritt verfaellt dort nach 45 min von selbst."""
+    - Aufgabe: Puls `arbeitet` (best effort), Hermes, Ende melden (mit Wiederholungen, `schlafen`
+      wartet dazwischen); danach 0 s, bei Kontingent Puls `pausiert` und `KONTINGENT_PAUSE_S`;
+    - unbrauchbare Aufgabe: ihr Schritt (falls sie einen nennt) wird als nicht gestartet beendet,
+      dann `PAUSE_S`;
+    - Fehler der Verbindung zur Zentrale (oder des Dateisystems), der bleibt: eine Logzeile, dann
+      `PAUSE_S`. Ein offener Schritt verfaellt dort nach 45 min von selbst."""
     try:
-        return _durchgang(api, ausfuehren, profil=profil, auftraege=auftraege, tmp=tmp)
+        return _durchgang(
+            api, ausfuehren, profil=profil, auftraege=auftraege, tmp=tmp, schlafen=schlafen
+        )
     except OSError as fehler:  # URLError und HTTPError sind OSError
         status = f" {fehler.code}" if isinstance(fehler, urllib.error.HTTPError) else ""
         LOG.warning(
