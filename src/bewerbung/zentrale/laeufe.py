@@ -433,6 +433,23 @@ def offener_schritt(repository: ZentraleRepository, application_id: str) -> int 
     return None if zeile is None else int(zeile["schritt_id"])
 
 
+def pruefrunde_zaehlen(repository: ZentraleRepository, schritt_id: int) -> int:
+    """Zaehlt eine Pruefrunde des Schritts hoch (`entwurf_pruefen`) und liefert den
+    neuen Stand, in einer Transaktion. Die Grenze (`MAX_PRUEFRUNDEN`) setzt das
+    Werkzeug; hier wird nur gezaehlt. Unbekannter Schritt: `schritt_unbekannt`."""
+    with schreibtransaktion(repository) as verbindung:
+        aenderung = verbindung.execute(
+            "UPDATE lauf_schritte SET pruefrunden = pruefrunden + 1 WHERE schritt_id = ?",
+            (schritt_id,),
+        )
+        if aenderung.rowcount != 1:
+            raise LaufFehler("schritt_unbekannt")
+        zeile = verbindung.execute(
+            "SELECT pruefrunden FROM lauf_schritte WHERE schritt_id = ?", (schritt_id,)
+        ).fetchone()
+        return int(zeile["pruefrunden"])
+
+
 def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = None) -> Aufgabe:
     """Die naechste Aufgabe des offenen Laufs, in einer Transaktion.
 

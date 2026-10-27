@@ -29,6 +29,7 @@ from bewerbung.zentrale.laeufe import (
     letzter_lauf,
     offener_lauf,
     offener_schritt,
+    pruefrunde_zaehlen,
     puls_lesen,
     puls_setzen,
     schritt_beenden,
@@ -753,6 +754,34 @@ def test_offener_schritt_je_bewerbung(repo: ZentraleRepository) -> None:
     assert offener_schritt(repo, "bw-gibt-es-nicht") is None
     _beenden(repo, aufgabe.schritt_id)
     assert offener_schritt(repo, a) is None
+
+
+def test_pruefrunde_zaehlen_zaehlt_je_schritt_hoch(repo: ZentraleRepository) -> None:
+    _, (a, b) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    erster = aufgabe_holen(repo)
+    assert erster.schritt_id is not None
+    schritt = schritt_lesen(repo, erster.schritt_id)
+    assert schritt is not None and schritt.pruefrunden == 0
+
+    gezaehlt = [pruefrunde_zaehlen(repo, erster.schritt_id) for _ in range(3)]
+
+    assert gezaehlt == [1, 2, 3]
+    schritt = schritt_lesen(repo, erster.schritt_id)
+    assert schritt is not None and schritt.pruefrunden == 3
+    # Nur dieser Schritt zaehlt; ein spaeterer fuer die naechste Bewerbung faengt bei 0 an.
+    _beenden(repo, erster.schritt_id)
+    zweiter = aufgabe_holen(repo)
+    assert zweiter.schritt_id is not None
+    assert pruefrunde_zaehlen(repo, zweiter.schritt_id) == 1
+    assert not repo.connection.in_transaction
+
+
+def test_pruefrunde_zaehlen_kennt_nur_vorhandene_schritte(repo: ZentraleRepository) -> None:
+    with pytest.raises(LaufFehler) as fehler:
+        pruefrunde_zaehlen(repo, 4711)
+
+    assert fehler.value.code == "schritt_unbekannt"
+    assert not repo.connection.in_transaction
 
 
 def test_zeitpunkte_brauchen_eine_zeitzone(repo: ZentraleRepository) -> None:
