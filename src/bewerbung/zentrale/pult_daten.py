@@ -339,8 +339,9 @@ def entschiedene_bewerbungen(
     repository: ZentraleRepository, *, grenze: int = MAX_ENTSCHIEDEN
 ) -> list[PultVerlauf]:
     """Die letzten Entscheidungen aus dem Pult, die neueste zuerst, hoechstens
-    `grenze`: `approval.consumed` mit Akteur `sales-ui:<von>` (nicht die per
-    Mail-Link oder vom Betreiber verbuchten), mit dem Link zur Anzeige der
+    `grenze`: `approval.consumed` einer Unterlagen-Freigabe mit Akteur
+    `sales-ui:<von>` (nicht die per Mail-Link oder vom Betreiber verbuchten, nicht
+    die vom Tick verbuchte Versand-Freigabe), mit dem Link zur Anzeige der
     Stelle. ValueError fuer eine `grenze`, die keine positive ganze Zahl ist.
     Nur lesend."""
     if type(grenze) is not int or grenze < 1:
@@ -364,8 +365,12 @@ def entschiedene_bewerbungen(
         entscheidung = nutzlast.get("decision")
         if not isinstance(approval_id, str) or entscheidung not in _ENTSCHEIDUNGEN:
             continue
+        # Nur Felix' Entscheidung ueber die Unterlagen: die Versand-Freigabe, die der
+        # Tick mit demselben Akteur verbucht (betrieb.pult_versand_freigeben), ist
+        # keine eigene Zeile, ihr Ergebnis steht im `ausgang`.
         freigabe = verbindung.execute(
-            "SELECT artifact_version FROM approvals WHERE approval_id = ? AND application_id = ?",
+            "SELECT artifact_version FROM approvals "
+            "WHERE approval_id = ? AND application_id = ? AND stage = 'documents'",
             (approval_id, zeile["application_id"]),
         ).fetchone()
         if freigabe is None:

@@ -6,9 +6,10 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Literal
 
-from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
+from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, _utc_now
 from bewerbung.zentrale.modelle import ApplicationStatus, CommandRecord
 from bewerbung.zentrale.versandziel import (
+    EREIGNIS,
     EREIGNIS_BESTAETIGT,
     Versandziel,
     adresse_pruefen,
@@ -344,7 +345,7 @@ def entscheiden_ohne_token(
             repository, application_id, artifact_version, durchsicht_aktiv=durchsicht_aktiv
         ):
             raise PultAblehnung("wartet_auf_durchsicht")
-        row = _lebendige_documents_freigabe(repository, application_id, entscheidung)
+        row = _lebendige_freigabe(repository, application_id, entscheidung)
         if row is None:
             raise PultAblehnung("nicht_offen")
         # Auf derselben Verbindung unter derselben Schreibsperre: Zwischen Vergleich
@@ -406,6 +407,183 @@ def _gesehenes_ziel(
     return ziel
 
 
+def versand_freigeben_ohne_token(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_version: int,
+    binding_sha256: str,
+    actor: str,
+) -> CommandRecord:
+    """Die Versand-Freigabe einer Fassung ohne Einmal-Token, wenn Felix die
+    Unterlagen dieser Fassung im Pult freigegeben und dabei das Versandziel
+    bestaetigt hat (H4 Task 5, `betrieb.pult_versand_freigeben`). Verbraucht die
+    lebendige send/approve-Freigabe wie der Link-Weg (`_verbrauchen`: Kommando
+    `send.approve` und `approval.consumed` mit `actor`) und widerruft die
+    send/reject-Freigabe derselben Fassung (Grund `entschieden_im_pult`) — in einer
+    Transaktion unter `BEGIN IMMEDIATE`.
+
+    `actor` ist der Akteur `sales-ui:<von>`, der die Unterlagen freigegeben hat;
+    jeder andere Akteur ist ein ApprovalError vor jedem Zugriff, ebenso eine
+    Fassung, die keine ganze Zahl ist, oder eine Bindung, die kein Text ist.
+
+    Pruefreihenfolge: unbekannte Bewerbung KeyError; dann PultAblehnung mit
+    `nicht_offen` (nicht in `wartet_auf_absendefreigabe`), `fassung_veraltet`
+    (Fassung oder Bindung nicht die aktuelle), `schon_entschieden` (eine
+    send-Freigabe der Fassung verbraucht oder ein Kommando offen), `nicht_offen`
+    (keine lebendige send/approve-Freigabe); ApprovalError, wenn nicht `actor` die
+    Unterlagen dieser Fassung im Pult freigegeben hat (`pult_freigabe_akteur`);
+    zuletzt `versandziel_geaendert` (`_bestaetigtes_ziel`): Es braucht ein
+    `versand.ziel_bestaetigt` dieser Fassung von `actor` (das juengste gilt) mit
+    E-Mail-Weg, dessen Adresse das aktuelle Versandziel ist, und seitdem kein
+    `versand.ziel_gesetzt` — auch keins, das dieselbe Adresse noch einmal setzt.
+    So geht ohne zweite Freigabe nur raus, was Felix gesehen hat."""
+    from bewerbung.zentrale.pult_daten import AKTEUR_PRAEFIX  # importiert dieses Modul
+
+    if type(artifact_version) is not int:
+        raise ApprovalError("Fassung muss eine ganze Zahl sein")
+    if not isinstance(binding_sha256, str):
+        raise ApprovalError("Bindung muss ein Text sein")
+    if not isinstance(actor, str) or not actor.startswith(AKTEUR_PRAEFIX):
+        raise ApprovalError("Ohne Token deckt nur eine Freigabe aus dem Pult den Versand")
+    verbindung = repository.connection
+    if verbindung.in_transaction:
+        raise RuntimeError("Versand-Freigabe aus dem Pult braucht eine freie Verbindung")
+    try:
+        verbindung.execute("BEGIN IMMEDIATE")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
+            raise PultAblehnung("nicht_offen")
+        bindung_aktuell = verbindung.execute(
+            f"SELECT {current_binding_exists_sql('?', '?', '?', '?')}",
+            (application_id, bewerbung.run_id, artifact_version, binding_sha256),
+        ).fetchone()[0]
+        if artifact_version != bewerbung.artifact_version or not bindung_aktuell:
+            raise PultAblehnung("fassung_veraltet")
+        if _schon_entschieden(repository, application_id, stage="send") is not None:
+            raise PultAblehnung("schon_entschieden")
+        row = _lebendige_freigabe(repository, application_id, "approve", stage="send")
+        if row is None:
+            raise PultAblehnung("nicht_offen")
+        im_pult = pult_freigabe_akteur(
+            repository, application_id, bewerbung.run_id, artifact_version
+        )
+        if im_pult != actor:
+            raise ApprovalError("Die Unterlagen dieser Fassung gab ein anderer Weg frei")
+        _bestaetigtes_ziel(repository, application_id, bewerbung.run_id, artifact_version, actor)
+        command = _verbrauchen(repository, row, "approve", actor)
+        _geschwister_widerrufen(
+            repository,
+            row,
+            entscheidungen=tuple(_COMMAND_TYPES["send"]),
+            grund="entschieden_im_pult",
+        )
+        verbindung.commit()
+        return command
+    except BaseException:
+        verbindung.rollback()
+        raise
+
+
+def pult_freigabe_akteur(
+    repository: ZentraleRepository, application_id: str, run_id: str, artifact_version: int
+) -> str | None:
+    """Der Akteur `sales-ui:<von>`, der die Unterlagen dieser Fassung im Pult
+    freigegeben hat: der des `approval.consumed` der verbrauchten
+    documents/approve-Freigabe von Lauf und Fassung. None, wenn sie nicht oder auf
+    einem anderen Weg (Mail-Link, Betreiber) freigegeben wurde. Nur lesend."""
+    from bewerbung.zentrale.pult_daten import AKTEUR_PRAEFIX  # importiert dieses Modul
+
+    verbindung = repository.connection
+    verbraucht = {
+        zeile["approval_id"]
+        for zeile in verbindung.execute(
+            """
+            SELECT approval_id FROM approvals
+            WHERE application_id = ? AND run_id = ? AND stage = 'documents'
+              AND artifact_version = ? AND approved_decision = 'approve'
+              AND decision = 'approve' AND consumed_at IS NOT NULL
+            """,
+            (application_id, run_id, artifact_version),
+        )
+    }
+    akteure: set[object] = set()
+    for zeile in verbindung.execute(
+        """
+        SELECT actor, payload_json FROM events
+        WHERE application_id = ? AND run_id = ? AND event_type = 'approval.consumed'
+        """,
+        (application_id, run_id),
+    ):
+        try:
+            nutzlast = _decode_payload(zeile["payload_json"])
+        except ValueError:
+            continue
+        if (
+            nutzlast.get("approval_id") in verbraucht
+            and nutzlast.get("decision") == "approve"
+            and nutzlast.get("command_type") == _COMMAND_TYPES["documents"]["approve"]
+        ):
+            akteure.add(zeile["actor"])
+    if len(akteure) != 1:
+        return None
+    (akteur,) = akteure
+    return akteur if isinstance(akteur, str) and akteur.startswith(AKTEUR_PRAEFIX) else None
+
+
+def _bestaetigtes_ziel(
+    repository: ZentraleRepository,
+    application_id: str,
+    run_id: str,
+    artifact_version: int,
+    actor: str,
+) -> None:
+    """PultAblehnung `versandziel_geaendert`, ausser das juengste
+    `versand.ziel_bestaetigt` dieser Fassung stammt von `actor`, nennt den
+    E-Mail-Weg mit einer gueltigen Adresse, die Adresse ist die des aktuellen
+    Versandziels, und nach der Bestaetigung wurde kein Ziel mehr gesetzt. Nur
+    lesend, auf der Verbindung der laufenden Transaktion."""
+    verbindung = repository.connection
+    bestaetigung = None
+    for zeile in verbindung.execute(
+        "SELECT event_id, actor, payload_json FROM events "
+        "WHERE application_id = ? AND run_id = ? AND event_type = ? ORDER BY event_id DESC",
+        (application_id, run_id, EREIGNIS_BESTAETIGT),
+    ):
+        try:
+            nutzlast = _decode_payload(zeile["payload_json"])
+        except ValueError:
+            continue
+        if type(nutzlast.get("fassung")) is int and nutzlast["fassung"] == artifact_version:
+            bestaetigung = (zeile["event_id"], zeile["actor"], nutzlast)
+            break
+    if bestaetigung is None:
+        raise PultAblehnung("versandziel_geaendert")
+    event_id, akteur, nutzlast = bestaetigung
+    an = nutzlast.get("an")
+    if akteur != actor or nutzlast.get("kanal") != "email" or not isinstance(an, str):
+        raise PultAblehnung("versandziel_geaendert")
+    neu_gesetzt = verbindung.execute(
+        "SELECT 1 FROM events WHERE application_id = ? AND event_type = ? AND event_id > ? LIMIT 1",
+        (application_id, EREIGNIS, event_id),
+    ).fetchone()
+    if neu_gesetzt is not None:
+        raise PultAblehnung("versandziel_geaendert")
+    try:
+        ziel = versandziel_lesen(repository, application_id)
+        passt = (
+            ziel.kanal == "email"
+            and ziel.an is not None
+            and adresse_pruefen(ziel.an) == adresse_pruefen(an)
+        )
+    except ValueError:
+        passt = False
+    if not passt:
+        raise PultAblehnung("versandziel_geaendert")
+
+
 def ueberarbeitung_pruefen(repository: ZentraleRepository, application_id: str) -> None:
     """Nur lesend: ob `ueberarbeitung_ausloesen` jetzt durchginge. Sonst
     ApprovalError mit deutschem Grund. `bedienung.ueberarbeiten` ruft sie vor der
@@ -424,18 +602,21 @@ def _ueberarbeitbare_freigabe(
     grund = _schon_entschieden(repository, application_id)
     if grund is not None:
         raise ApprovalError(grund)
-    row = _lebendige_documents_freigabe(repository, application_id, "revise")
+    row = _lebendige_freigabe(repository, application_id, "revise")
     if row is None:
         raise ApprovalError("Keine offene Überarbeiten-Freigabe für die aktuelle Fassung")
     return row
 
 
-def _schon_entschieden(repository: ZentraleRepository, application_id: str) -> str | None:
-    """Gemeinsamer Waechter von `ueberarbeitung_ausloesen` und
-    `entscheiden_ohne_token`: warum ueber die aktuelle Fassung nicht mehr zu
-    entscheiden ist (deutscher Grund), sonst None. Entschieden ist sie, wenn
-    eine documents-Freigabe desselben Laufs und derselben Fassung verbraucht
-    ist oder fuer die Bewerbung ein Kommando ansteht. Nur lesend."""
+def _schon_entschieden(
+    repository: ZentraleRepository, application_id: str, *, stage: ApprovalStage = "documents"
+) -> str | None:
+    """Gemeinsamer Waechter von `ueberarbeitung_ausloesen`,
+    `entscheiden_ohne_token` und (Stufe send) `versand_freigeben_ohne_token`:
+    warum ueber die aktuelle Fassung nicht mehr zu entscheiden ist (deutscher
+    Grund), sonst None. Entschieden ist sie, wenn eine Freigabe dieser Stufe
+    desselben Laufs und derselben Fassung verbraucht ist oder fuer die Bewerbung
+    ein Kommando ansteht. Nur lesend."""
     verbindung = repository.connection
     entschieden = verbindung.execute(
         """
@@ -443,14 +624,14 @@ def _schon_entschieden(repository: ZentraleRepository, application_id: str) -> s
         FROM approvals
         JOIN applications ON applications.application_id = approvals.application_id
         WHERE approvals.application_id = ?
-          AND approvals.stage = 'documents'
+          AND approvals.stage = ?
           AND approvals.run_id = applications.run_id
           AND approvals.artifact_version = applications.artifact_version
           AND approvals.consumed_at IS NOT NULL
         ORDER BY approvals.consumed_at DESC
         LIMIT 1
         """,
-        (application_id,),
+        (application_id, stage),
     ).fetchone()
     if entschieden is not None:
         if entschieden["approved_decision"] == "revise":
@@ -469,10 +650,14 @@ def _schon_entschieden(repository: ZentraleRepository, application_id: str) -> s
     return None
 
 
-def _lebendige_documents_freigabe(
-    repository: ZentraleRepository, application_id: str, entscheidung: ApprovalDecision
+def _lebendige_freigabe(
+    repository: ZentraleRepository,
+    application_id: str,
+    entscheidung: ApprovalDecision,
+    *,
+    stage: ApprovalStage = "documents",
 ) -> sqlite3.Row | None:
-    """Die lebendige documents-Freigabe dieser Entscheidung fuer die aktuelle
+    """Die lebendige Freigabe dieser Stufe und Entscheidung fuer die aktuelle
     Fassung (vollstaendige approvals-Zeile, `_lebendig_und_aktuell_sql`), sonst None."""
     return repository.connection.execute(
         f"""
@@ -480,11 +665,11 @@ def _lebendige_documents_freigabe(
         FROM approvals
         JOIN applications ON applications.application_id = approvals.application_id
         WHERE approvals.application_id = ?
-          AND approvals.stage = 'documents'
+          AND approvals.stage = ?
           AND approvals.approved_decision = ?
           AND {_lebendig_und_aktuell_sql()}
         """,
-        (application_id, entscheidung, *_LEBENDIG_PARAMETER),
+        (application_id, stage, entscheidung, *_LEBENDIG_PARAMETER),
     ).fetchone()
 
 
@@ -495,9 +680,9 @@ def _geschwister_widerrufen(
     entscheidungen: tuple[str, ...],
     grund: str,
 ) -> None:
-    """Widerruft die lebendigen documents-Freigaben mit diesen Entscheidungen
-    fuer Bewerbung, Lauf und Fassung von `row` (die gerade verbrauchte ist
-    nicht mehr lebendig), je mit `approval.revoked` und `grund`.
+    """Widerruft die lebendigen Freigaben der Stufe von `row` mit diesen
+    Entscheidungen fuer Bewerbung, Lauf und Fassung von `row` (die gerade
+    verbrauchte ist nicht mehr lebendig), je mit `approval.revoked` und `grund`.
     Transaktionsfrei wie `_verbrauchen`."""
     from bewerbung.control.approvals import revoke_live_approval
 
@@ -505,12 +690,18 @@ def _geschwister_widerrufen(
     geschwister = repository.connection.execute(
         f"""
         SELECT approval_id FROM approvals
-        WHERE application_id = ? AND run_id = ? AND stage = 'documents'
+        WHERE application_id = ? AND run_id = ? AND stage = ?
           AND artifact_version = ? AND approved_decision IN ({platzhalter})
           AND consumed_at IS NULL AND revoked_at IS NULL
         ORDER BY created_at, approval_id
         """,
-        (row["application_id"], row["run_id"], row["artifact_version"], *entscheidungen),
+        (
+            row["application_id"],
+            row["run_id"],
+            row["stage"],
+            row["artifact_version"],
+            *entscheidungen,
+        ),
     ).fetchall()
     widerrufen_um = _utc_now()
     for geschwister_zeile in geschwister:

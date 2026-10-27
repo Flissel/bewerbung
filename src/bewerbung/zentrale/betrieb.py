@@ -5,9 +5,22 @@ hoechstens ein Kommando ueber ControlRuntime, stellt die dabei ausgestellten
 Freigaben per E-Mail zu und holt nicht zugestellte nach.
 
 Verarbeitung: die Werkstatt (Pruefen, Rendern mit LibreOffice).
-Portal und Versand: bis Meilenstein 5 gesperrt. Eine Unterlagen-Freigabe
-endet deshalb erwartungsgemaess in `blockiert` (Grund `portal_blocked`). Die
-Bindung zeigt auf ein `.invalid`-Ziel — sichtbar, dass hier nichts hinausgeht.
+Portal und Versand: der Schalter BEWERBUNG_VERSAND (H4). `aus` (Vorgabe, auch
+fehlend oder leer): gesperrt wie bis Meilenstein 5. Eine Unterlagen-Freigabe
+endet in `blockiert` (Grund `portal_blocked`), die Bindung zeigt auf ein
+`.invalid`-Ziel — sichtbar, dass hier nichts hinausgeht. `email`: der
+E-Mail-Weg ueber den Versanddienst (versand.py: Mail-Bindung und MailVersand mit
+DienstClient); dafuer muessen VERSAND_DIENST_URL, VERSAND_DIENST_KEY und
+BEWERBUNG_VERSAND_VORLAGE gesetzt sein. Jeder andere Wert laesst den Tick-Start
+mit Exit 2 enden. Der Portal-Weg endet auch mit `email` in `blockiert`
+(Handarbeit noetig).
+
+Eine Freigabe im Pult deckt den Versand (H4 Task 5): Hat Felix die Unterlagen
+einer Fassung im Pult freigegeben und dabei das Versandziel bestaetigt, verbucht
+der Tick die Versand-Freigabe derselben Fassung selbst (`pult_versand_freigeben`)
+und stellt sie nicht zu; der naechste Tick versendet. Passt etwas nicht
+(Freigabe per Mail-Link, keine Bestaetigung, Ziel seitdem geaendert), geht wie
+bisher die Versand-Freigabe-Mail an Felix.
 
 Fail closed: Ohne Benachrichtiger (Profil, Basis-URL, Zugangsdaten) startet
 keine Schleife. Ein Tick ohne Zustellung erzeugte Tokens, die niemand
@@ -42,22 +55,31 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import signal
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import TextIO
+from typing import Literal, TextIO
 
-from bewerbung import fakten
-from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
-from bewerbung.control.runtime import ControlRuntime
+from bewerbung import anschreiben, fakten
+from bewerbung.control.approvals import ApprovalEnvelope
+from bewerbung.control.contracts import (
+    ExecutionReceiptV1,
+    PortalBindingV1,
+    PortalExecutionPort,
+    SendExecutionPort,
+)
+from bewerbung.control.runtime import ControlRuntime, PortalBindingProvider
 from bewerbung.zentrale import durchsicht
 from bewerbung.zentrale import eingang as _eingang
+from bewerbung.zentrale import freigaben as _freigaben
 from bewerbung.zentrale import herzschlag as _herzschlag
+from bewerbung.zentrale import versand as _versand
 from bewerbung.zentrale import zustellung
 from bewerbung.zentrale.benachrichtigung import (
     DURCHSICHT_VARIABLE,
@@ -81,6 +103,9 @@ PAUSE_SEKUNDEN = 30.0
 _PAUSENSCHRITT_S = 1.0
 _GESPERRTES_PORTAL = "https://versand-gesperrt.invalid/meilenstein-5"
 EINGANG_VARIABLE = "BEWERBUNG_EINGANG"
+VERSAND_VARIABLE = "BEWERBUNG_VERSAND"
+Versandschalter = Literal["aus", "email"]
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -98,6 +123,13 @@ class Betriebsumgebung:
     # Task 6), ausserhalb der Artefakte; None = aus. Der Eingang liest nur mit
     # Pruefadresse.
     eingang: Path | None = None
+    # Schalter BEWERBUNG_VERSAND (H4): "aus" wie bis Meilenstein 5, "email" der
+    # E-Mail-Weg. Dienst und Mailtext-Vorlage gibt es nur mit "email"; der
+    # Schluessel steht in keinem repr.
+    versand: Versandschalter = "aus"
+    versand_dienst_url: str | None = None
+    versand_dienst_schluessel: str | None = field(default=None, repr=False)
+    versand_vorlage: Path | None = None
 
     @classmethod
     def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
@@ -109,6 +141,17 @@ class Betriebsumgebung:
             return inhalt
 
         artefakte = Path(wert("BEWERBUNG_ARTIFACTS"))
+        versand = _versand_schalter(environ.get(VERSAND_VARIABLE))
+        dienst_url: str | None = None
+        dienst_schluessel: str | None = None
+        versand_vorlage: Path | None = None
+        if versand == "email":
+            dienst_url = wert("VERSAND_DIENST_URL")
+            dienst_schluessel = wert("VERSAND_DIENST_KEY")
+            versand_vorlage = Path(wert("BEWERBUNG_VERSAND_VORLAGE"))
+            # Prueft Form von URL und Schluessel schon beim Start; die Meldung
+            # nennt keinen Wert (wie bei `bewerbung versand-probe`).
+            _versand.DienstClient(dienst_url, dienst_schluessel)
         return cls(
             datenbank=Path(wert("BEWERBUNG_DATABASE")),
             artefakte=artefakte,
@@ -121,7 +164,31 @@ class Betriebsumgebung:
             # ValueError mit dem Variablennamen (Tick-Start endet mit Exit 2).
             durchsicht_an=durchsicht_adresse(environ.get(DURCHSICHT_VARIABLE)),
             eingang=_eingang_wurzel(environ.get(EINGANG_VARIABLE), artefakte),
+            versand=versand,
+            versand_dienst_url=dienst_url,
+            versand_dienst_schluessel=dienst_schluessel,
+            versand_vorlage=versand_vorlage,
         )
+
+    def versand_quellen(self) -> _versand.VersandQuellen:
+        """Woher die Mail kommt: Artefakte, Profil, Mailtext-Vorlage und die
+        Lebenslauf-Vorlage wie bei Durchsicht und `versand-probe`
+        (`anschreiben.vorlage_pfad()`, BEWERBUNG_LEBENSLAUF_VORLAGE)."""
+        if self.versand_vorlage is None:
+            raise ValueError("Umgebungsvariable fehlt: BEWERBUNG_VERSAND_VORLAGE")
+        return _versand.VersandQuellen(
+            artifact_root=self.artefakte,
+            profil_pfad=self.profil,
+            mailtext_vorlage=self.versand_vorlage,
+            lebenslauf_vorlage=anschreiben.vorlage_pfad(),
+        )
+
+    def versand_dienst(self) -> _versand.DienstClient:
+        if not self.versand_dienst_url:
+            raise ValueError("Umgebungsvariable fehlt: VERSAND_DIENST_URL")
+        if not self.versand_dienst_schluessel:
+            raise ValueError("Umgebungsvariable fehlt: VERSAND_DIENST_KEY")
+        return _versand.DienstClient(self.versand_dienst_url, self.versand_dienst_schluessel)
 
     def benachrichtiger(self) -> Benachrichtiger:
         return Benachrichtiger(
@@ -157,6 +224,18 @@ def _eingang_wurzel(wert: object, artefakte: Path) -> Path | None:
     if innen.is_relative_to(aussen) or aussen.is_relative_to(innen):
         raise ValueError(f"{EINGANG_VARIABLE} muss ausserhalb von BEWERBUNG_ARTIFACTS liegen")
     return wurzel
+
+
+def _versand_schalter(wert: object) -> Versandschalter:
+    """BEWERBUNG_VERSAND: fehlend, leer oder `aus` heisst aus, `email` der
+    E-Mail-Weg. Jeder andere Wert ist ein ValueError, der nur den Namen und die
+    erlaubten Werte nennt (Tick-Start endet mit Exit 2)."""
+    inhalt = str(wert or "").strip()
+    if inhalt in ("", "aus"):
+        return "aus"
+    if inhalt == "email":
+        return "email"
+    raise ValueError(f"{VERSAND_VARIABLE} muss aus oder email sein")
 
 
 class GesperrterVersand:
@@ -197,24 +276,45 @@ def werkstatt(umgebung: Betriebsumgebung, repository: ZentraleRepository) -> Wer
     )
 
 
+def _versandwege(
+    umgebung: Betriebsumgebung,
+    repository: ZentraleRepository,
+    dienst: _versand.VersandDienst | None,
+) -> tuple[PortalExecutionPort, SendExecutionPort, PortalBindingProvider]:
+    """Portal-Port, Versand-Port und Bindung je Schalter. Bei `email` bekommen
+    Mail-Bindung und MailVersand dieselbe VersandQuellen-Instanz (mit
+    verschiedenen Quellen passten Bindung und Versand nie zusammen)."""
+    if umgebung.versand != "email":
+        gesperrt = GesperrterVersand()
+        return gesperrt, gesperrt, gesperrte_portalbindung
+    quellen = umgebung.versand_quellen()
+    mail = _versand.MailVersand(
+        repository, dienst if dienst is not None else umgebung.versand_dienst(), quellen
+    )
+    return mail, mail, _versand.versand_bindung(repository, quellen)
+
+
 def baue_runtime(
     umgebung: Betriebsumgebung,
     repository: ZentraleRepository,
     *,
     verarbeitung: WerkstattVerarbeitung | None = None,
     clock: Callable[[], datetime] | None = None,
+    dienst: _versand.VersandDienst | None = None,
 ) -> ControlRuntime:
-    gesperrt = GesperrterVersand()
+    """Die Runtime des Ticks. `dienst` ersetzt den Versanddienst-Client (Tests);
+    ohne ihn baut der Schalter `email` den DienstClient aus der Umgebung."""
     port = verarbeitung if verarbeitung is not None else werkstatt(umgebung, repository)
+    portal_port, send_port, bindung = _versandwege(umgebung, repository, dienst)
     return ControlRuntime(
         repository=repository,
         processing_service=port,  # type: ignore[arg-type]
-        portal_port=gesperrt,
-        send_port=gesperrt,
+        portal_port=portal_port,
+        send_port=send_port,
         clock=clock or (lambda: datetime.now(timezone.utc)),
         lease_seconds=LEASE_SEKUNDEN,
         processing_input_provider=eingabe_anbieter(repository, umgebung.profil),
-        portal_binding_provider=gesperrte_portalbindung,
+        portal_binding_provider=bindung,
     )
 
 
@@ -294,6 +394,61 @@ def _bis_zum_go(repository: ZentraleRepository) -> zustellung.Zurueckhalten:
     return zurueckhalten
 
 
+def pult_versand_freigeben(
+    repository: ZentraleRepository, approvals: Iterable[ApprovalEnvelope]
+) -> frozenset[str]:
+    """Eine Freigabe im Pult deckt den Versand: Geht die in diesem Tick
+    ausgestellten Versand-Freigaben (mit Token) durch und verbucht die
+    send/approve-Freigabe einer Fassung selbst, wenn Felix die Unterlagen dieser
+    Fassung im Pult freigegeben hat — mit demselben Akteur `sales-ui:<von>`
+    (`freigaben.versand_freigeben_ohne_token`; dort, in einer Transaktion, die
+    Pruefung von bestaetigtem und aktuellem Versandziel und lebendiger Bindung).
+
+    Rueckgabe: die approval_ids, die die Zustellung ueberspringt (Freigeben und
+    Ablehnen dieser Fassung; Ablehnen ist dann widerrufen). Scheitert das Verbuchen
+    fuer eine Bewerbung — ein Grund (`versandziel_geaendert`, ...) oder eine
+    Ausnahme —, bleibt ihre Freigabe bei der Zustellung: die Versand-Freigabe-Mail
+    geht wie bisher an Felix. Das Log nennt nur den festen Grund oder den
+    Typnamen; nichts hier haelt den Tick auf."""
+    uebersprungen: set[str] = set()
+    for paket in zustellung.pakete(approvals):
+        if paket.stage != "send":
+            continue
+        freigeben = next((u for u in paket.envelopes if u.decision == "approve"), None)
+        if freigeben is None:
+            continue
+        try:
+            akteur = _freigaben.pult_freigabe_akteur(
+                repository, paket.application_id, paket.run_id, paket.artifact_version
+            )
+            if akteur is None:
+                continue  # per Mail-Link oder vom Betreiber freigegeben: wie bisher
+            _freigaben.versand_freigeben_ohne_token(
+                repository,
+                paket.application_id,
+                artifact_version=paket.artifact_version,
+                binding_sha256=freigeben.binding_sha256,
+                actor=akteur,
+            )
+        except _freigaben.PultAblehnung as ablehnung:
+            _LOG.info(
+                "Versand-Freigabe fuer %s bleibt bei Felix (%s)",
+                paket.application_id,
+                ablehnung.grund,
+            )
+            continue
+        except Exception as fehler:  # noqa: BLE001 - nur der Typname, der Tick laeuft weiter
+            _LOG.warning(
+                "Versand-Freigabe aus dem Pult fuer %s nicht verbucht (%s); "
+                "die Versand-Freigabe-Mail geht an Felix",
+                paket.application_id,
+                type(fehler).__name__,
+            )
+            continue
+        uebersprungen.update(umschlag.approval_id for umschlag in paket.envelopes)
+    return frozenset(uebersprungen)
+
+
 def _eingang_lesen(
     repository: ZentraleRepository,
     aufruf: _eingang.EingangAufruf | None,
@@ -336,6 +491,10 @@ async def tick_und_zustellen(
     """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
     (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
 
+    Zwischen Tick und Zustellung verbucht `pult_versand_freigeben` die
+    Versand-Freigaben, die eine Freigabe im Pult deckt; nur der Rest geht per
+    Mail. Die Nachzustellung stellt verbuchte Freigaben nie neu aus.
+
     artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
     Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen.
     Die Durchsicht bekommt keine Freigaben und keine Tokens, nur Repository,
@@ -350,9 +509,11 @@ async def tick_und_zustellen(
     Daten; ein IMAP-Fehler erscheint als eingang_code und haelt nichts auf."""
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
     ergebnis = await runtime.tick(worker_id)
+    # Versand-Freigaben, die eine Freigabe im Pult deckt, sind verbucht: keine Mail.
+    aus_dem_pult = pult_versand_freigeben(repository, ergebnis.approvals)
     neu = zustellung.zustellen_mit_bilanz(
         repository,
-        ergebnis.approvals,
+        tuple(u for u in ergebnis.approvals if u.approval_id not in aus_dem_pult),
         benachrichtiger,
         basis_url=basis_url,
         artifact_root=artifact_root,

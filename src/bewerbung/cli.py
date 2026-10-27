@@ -580,10 +580,11 @@ def cmd_zentrale_tick(args) -> int:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return 2
     finally:
-        # Ab hier lebt das Passwort nur in `umgebung`. LibreOffice bekommt
-        # ohnehin nur eine Positivliste (render._libreoffice_umgebung); jeder
-        # andere Kindprozess erbte os.environ.
+        # Ab hier leben Passwort und Versanddienst-Schluessel nur in `umgebung`.
+        # LibreOffice bekommt ohnehin nur eine Positivliste
+        # (render._libreoffice_umgebung); jeder andere Kindprozess erbte os.environ.
         os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+        os.environ.pop("VERSAND_DIENST_KEY", None)
     try:
         return schleife(umgebung, einmal=args.einmal)
     except ValueError as fehler:
@@ -607,8 +608,10 @@ def cmd_durchsicht_senden(args) -> int:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return 2
     finally:
-        # Wie bei zentrale-tick: LibreOffice (Lebenslauf) erbt das Passwort nicht.
+        # Wie bei zentrale-tick: LibreOffice (Lebenslauf) erbt weder das Passwort
+        # noch den Versanddienst-Schluessel.
         os.environ.pop("BENACHRICHTIGUNG_SMTP_PASSWORT", None)
+        os.environ.pop("VERSAND_DIENST_KEY", None)
     if umgebung.durchsicht_an is None:
         print(
             "FEHLER  Durchsicht ist nicht eingerichtet: BENACHRICHTIGUNG_DURCHSICHT_AN ist leer",
