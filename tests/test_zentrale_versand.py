@@ -71,6 +71,7 @@ from bewerbung.zentrale.versand import (
     VersandQuellen,
     anhang_namen,
     fingerabdruck,
+    metadaten_block,
     versand_bindung,
     versandauftrag_bauen,
 )
@@ -91,7 +92,8 @@ EFFECT_KEY = "sha256:" + "ab" * 32
 BELEG = "mail-" + "0123456789abcdef" * 2
 BLOCKIERT = ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
 UNKLAR = ExecutionReceiptV1(outcome="effect_uncertain", receipt_ref="unklar-" + EFFECT_KEY[:24])
-MAILTEXT_ERIKA = (
+# Der Text der Vorlage von vor dem Nachtrag (ohne {metadaten}) und der Vorgabetext ohne Angaben.
+MAILTEXT_OHNE_ANGABEN = (
     "Sehr geehrte Damen und Herren,\n"
     "\n"
     "anbei sende ich Ihnen meine Bewerbung als Python-Entwickler (m/w/d). "
@@ -102,6 +104,15 @@ MAILTEXT_ERIKA = (
     "Mit freundlichen Grüßen\n"
     "Erika Muster\n"
 )
+# Die Angaben der Stelle aus dem Testbestand (bot_hilfen.kandidat): Rolle dieser Tests, Ort
+# München, Anzeige-URL jobs.example.test, im Anzeigentext keine Kennziffer.
+ANGABEN_ERIKA = (
+    "Stelle: Python-Entwickler (m/w/d) (München)\n"
+    "Gefunden über: jobs.example.test\n"
+    "Link zur Anzeige: https://jobs.example.test/stelle/1\n"
+)
+BLOCK_ERIKA = "--\nAngaben zur Stelle\n" + ANGABEN_ERIKA
+MAILTEXT_ERIKA = MAILTEXT_OHNE_ANGABEN + "\n" + BLOCK_ERIKA
 
 
 def lebenslauf_pdf(lauf: int) -> bytes:
@@ -273,6 +284,10 @@ def test_vorgabe_mailtext_wortlaut():
         "\n"
         "{gruss}\n"
         "{name}\n"
+        "\n"
+        "--\n"
+        "Angaben zur Stelle\n"
+        "{metadaten}\n"
     )
 
 
@@ -473,6 +488,13 @@ def test_anschreiben_fehlt(tmp_path, monkeypatch, schaden):
         b"{{anrede}}",  # bliebe als rohe Klammer stehen
         b"Hallo {anrede",
         b"Hallo }",
+        # {metadaten} ist erlaubt, aber nur nackt: ohne Formatangabe, Umwandlung oder Zugriff.
+        b"{anrede}\n{metadaten[0]}",
+        b"{anrede}\n{metadaten.upper}",
+        b"{anrede}\n{metadaten!r}",
+        b"{anrede}\n{metadaten:>20}",
+        b"{anrede}\n{{metadaten}}",
+        b"{anrede}\n{Metadaten}",
     ],
 )
 def test_mailtext_vorlage_unbrauchbar_vorlage_fehlt(tmp_path, monkeypatch, vorlage):
@@ -540,7 +562,7 @@ def test_anhang_namen_aus_profil(tmp_path, monkeypatch):
     # Gerendert wird genau die Vorlage, deren Hash im Fingerabdruck steht.
     assert a.renderer.vorlagen == [LEBENSLAUF_DOCX]
     assert auftrag.von_name == "Felix Baumann"
-    assert auftrag.text.endswith("Mit freundlichen Grüßen\nFelix Baumann\n")
+    assert "Mit freundlichen Grüßen\nFelix Baumann\n\n--\nAngaben zur Stelle\n" in auftrag.text
 
 
 @pytest.mark.parametrize(
@@ -557,6 +579,496 @@ def test_anhang_namen_aus_profil(tmp_path, monkeypatch):
 )
 def test_anhang_namen_ascii(name, stamm):
     assert anhang_namen(name) == (f"{stamm}_Anschreiben.pdf", f"{stamm}_Lebenslauf.pdf")
+
+
+# --- Angaben zur Stelle (Nachtrag zu H4) ----------------------------------------------------
+
+BA_URL = "https://www.arbeitsagentur.de/jobsuche/jobdetail/10001-1234567890-S"
+BA_PLATTFORM = "Jobbörse der Bundesagentur für Arbeit"
+ROLLE = "Python-Entwickler (m/w/d)"
+# Die Vorlage von vor dem Nachtrag: die liegt heute auf der VM und muss weiterlaufen.
+VORLAGE_OHNE_METADATEN = (
+    "{anrede}\n"
+    "\n"
+    "anbei sende ich Ihnen meine Bewerbung als {rolle}. "
+    "Anschreiben und Lebenslauf finden Sie im Anhang.\n"
+    "\n"
+    "Ich freue mich auf Ihre Rückmeldung.\n"
+    "\n"
+    "{gruss}\n"
+    "{name}\n"
+)
+
+
+def _stelle(**werte: object) -> dict[str, object]:
+    """Eine Zeile der Tabelle jobs, soweit der Block sie braucht."""
+    return {"title": ROLLE, "location": "", "url": "", "description": "", **werte}
+
+
+def _zeilen(**werte: object) -> list[str]:
+    block = metadaten_block(_stelle(**werte))
+    return block.split("\n") if block else []
+
+
+def _stelle_aendern(a: Aufbau, **spalten: str) -> None:
+    """Aendert die Job-Zeile der Bewerbung (so, wie eine spaetere Aufnahme sie veraendern koennte)."""
+    zuweisung = ", ".join(f"{spalte} = ?" for spalte in spalten)
+    with a.repository.connection:
+        a.repository.connection.execute(
+            f"UPDATE jobs SET {zuweisung} WHERE job_id = "
+            "(SELECT job_id FROM applications WHERE application_id = ?)",
+            (*spalten.values(), a.application_id),
+        )
+
+
+def _ohne_angaben(a: Aufbau) -> None:
+    _stelle_aendern(a, title="", location="", url="", description="")
+
+
+def test_metadaten_arbeitsagentur_ergibt_referenznummer_und_plattform():
+    assert _zeilen(location="München", url=BA_URL) == [
+        "Stelle: Python-Entwickler (m/w/d) (München)",
+        f"Referenznummer ({BA_PLATTFORM}): 10001-1234567890-S",
+        f"Gefunden über: {BA_PLATTFORM}",
+        f"Link zur Anzeige: {BA_URL}",
+    ]
+
+
+def test_metadaten_arbeitnow_ergibt_anzeigen_nr():
+    url = "https://www.arbeitnow.com/jobs/companies/acme-gmbh/python-entwickler-berlin-123456"
+    assert _zeilen(url=url) == [
+        "Stelle: Python-Entwickler (m/w/d)",
+        "Anzeigen-Nr. (Arbeitnow): 123456",
+        "Gefunden über: Arbeitnow",
+        f"Link zur Anzeige: {url}",
+    ]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.arbeitsagentur.de/jobsuche/suche?was=python",
+        "https://www.arbeitsagentur.de/jobsuche/jobdetail/",
+        "https://www.arbeitsagentur.de/jobsuche/jobdetail/x",  # zu kurz
+        "https://www.arbeitsagentur.de/jobsuche/jobdetail/10001-12%0ABcc",
+        "https://www.arbeitsagentur.de/jobsuche/jobdetail/" + "1" * 41,  # zu lang
+        "https://www.arbeitsagentur.de/andere/jobdetail/10001-1-S",
+        "https://www.arbeitnow.com/jobs/companies/acme/python-entwickler",
+        "https://www.arbeitnow.com/jobs/companies/acme/python-entwickler-12a",
+        "https://www.arbeitnow.com/blog/artikel-123",
+    ],
+)
+def test_metadaten_ohne_brauchbare_referenz_in_der_url_keine_referenzzeile(url):
+    zeilen = _zeilen(url=url)
+    assert not any(zeile.startswith(("Referenznummer", "Anzeigen-Nr.")) for zeile in zeilen)
+
+
+@pytest.mark.parametrize(
+    ("text", "wert"),
+    [
+        ("Kennziffer: 2024-0815", "2024-0815"),
+        ("Kennziffer 2024-0815", "2024-0815"),
+        ("Kennziffer #A12", "A12"),
+        ("Referenznummer: BA-2026/17", "BA-2026/17"),
+        ("Referenz-Nr.: 4711", "4711"),
+        ("Referenz: R-100", "R-100"),
+        ("JOB-ID: 98765", "98765"),
+        ("Job ID 98765", "98765"),
+        ("Stellen-ID: ST-042", "ST-042"),
+        ("Bewerbungen bitte mit Ref.-Nr. 77/2024 an uns.", "77/2024"),
+        ("(Ref.-Nr.: 77/2024)", "77/2024"),
+        ("Ausschreibungsnummer: 2026.04", "2026.04"),
+        ("Wir suchen Sie!\r\nKennziffer: K-17\r\nBewerben Sie sich.", "K-17"),
+    ],
+)
+def test_metadaten_kennziffer_aus_dem_anzeigentext(text, wert):
+    assert _zeilen(description=text) == [
+        "Stelle: Python-Entwickler (m/w/d)",
+        f"Kennziffer laut Anzeige: {wert}",
+    ]
+
+
+def test_metadaten_kennziffer_bei_mehreren_gilt_der_erste():
+    text = "Job-ID: 111\nKennziffer: 222\nReferenznummer: 333"
+    assert _zeilen(description=text)[-1] == "Kennziffer laut Anzeige: 111"
+    # Ein unbrauchbarer Treffer verdeckt keinen brauchbaren dahinter.
+    assert _zeilen(description="Kennziffer: {x}\nJob-ID: 222")[-1] == "Kennziffer laut Anzeige: 222"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Kennziffer:\r\nBcc: evil@example.org",  # der Wert steht nicht in der Zeile
+        "Kennziffer:\nJob-ID",
+        "Kennziffer: {x}",
+        "Kennziffer: {0}",
+        "Job-ID: {anrede}",
+        "Kennziffer: " + "A1" * 21,  # 42 Zeichen
+        "Kennziffer: AB1\x00",
+        "Kennziffer: AB1\x1b[31m",
+        "Kennziffer: ../../etc/pass1",
+        "Kennziffer: <script>1</script>",
+        "Kennziffer: 7",  # zu kurz
+    ],
+)
+def test_metadaten_kennziffer_mit_feindlichem_wert_ergibt_keine_zeile(text):
+    assert _zeilen(description=text) == ["Stelle: Python-Entwickler (m/w/d)"]
+
+
+def test_metadaten_kennziffer_hoechstens_40_zeichen():
+    ok = "A" * 39 + "1"
+    assert _zeilen(description=f"Kennziffer: {ok}")[-1] == f"Kennziffer laut Anzeige: {ok}"
+    assert _zeilen(description=f"Kennziffer: {ok}X") == ["Stelle: Python-Entwickler (m/w/d)"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Bitte nennen Sie die Kennziffer an.",  # Fliesstext, kein Wert
+        "Kennziffer: keine",  # ohne Ziffer ist es keine Kennziffer
+        "Referenz: erwünscht",
+        "Referenzen: auf Anfrage",  # anderes Wort
+        "Referenzprojekte 2024",
+        "Job-IDs 2024",
+    ],
+)
+def test_metadaten_kennziffer_nur_mit_ziffer_und_ganzem_stichwort(text):
+    assert _zeilen(description=text) == ["Stelle: Python-Entwickler (m/w/d)"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Kennziffer" + " " * 50_000 + "\n",
+        "Kennziffer:" + " " * 50_000 + "x\n",
+        "Kennziffer " * 20_000,
+        "Ref" + "\t" * 50_000,
+    ],
+    ids=["leerzeichen", "doppelpunkt_leerzeichen", "viele_stichworte", "ref_tabs"],
+)
+def test_metadaten_kennziffer_braucht_bei_feindlichem_anzeigentext_keine_zeit(text):
+    """Der Anzeigentext ist fremd: ein Stichwort mit sehr viel Leerraum dahinter darf die
+    Suche nicht quadratisch lang machen (200000 Leerzeichen kosteten einmal 140 Sekunden)."""
+    start = time.perf_counter()
+    assert _zeilen(description=text) == ["Stelle: Python-Entwickler (m/w/d)"]
+    assert time.perf_counter() - start < 2
+
+
+def test_metadaten_kennziffer_nimmt_nie_mehr_als_den_wert_mit():
+    """Ein sauberer Wert vor einer Zeilenschaltung: nur er kommt in den Block."""
+    block = metadaten_block(
+        _stelle(description="Kennziffer: AB-12\r\nBcc: evil@example.org\r\n{x}\r\n")
+    )
+    assert block.split("\n") == [
+        "Stelle: Python-Entwickler (m/w/d)",
+        "Kennziffer laut Anzeige: AB-12",
+    ]
+    assert "\r" not in block and "Bcc" not in block and "{" not in block
+
+
+def test_metadaten_kennziffer_gleich_der_plattform_referenz_steht_nur_einmal():
+    gleich = _zeilen(url=BA_URL, description="Referenznummer: 10001-1234567890-S")
+    assert not any(zeile.startswith("Kennziffer laut Anzeige") for zeile in gleich)
+    andere = _zeilen(url=BA_URL, description="Kennziffer: BA-17")
+    assert "Kennziffer laut Anzeige: BA-17" in andere
+
+
+@pytest.mark.parametrize(
+    ("url", "plattform"),
+    [
+        ("https://www.arbeitsagentur.de/jobsuche/suche?was=x", BA_PLATTFORM),
+        ("https://rest.arbeitsagentur.de/x", BA_PLATTFORM),
+        ("https://arbeitnow.com/jobs/x-1", "Arbeitnow"),
+        ("https://remoteok.com/remote-jobs/abc", "Remote OK"),
+        ("https://remoteok.io/remote-jobs/abc", "Remote OK"),
+        ("https://weworkremotely.com/remote-jobs/x", "We Work Remotely"),
+        ("https://join.com/companies/acme/123-dev", "JOIN"),
+        ("https://boards.greenhouse.io/acme/jobs/1", "Greenhouse"),
+        ("https://job-boards.greenhouse.io/acme/jobs/1", "Greenhouse"),
+        ("https://acme.jobs.personio.de/job/123", "Personio"),
+        ("https://acme.jobs.personio.com/job/123", "Personio"),
+        ("HTTPS://WWW.REMOTEOK.COM/x", "Remote OK"),
+        ("https://www.arbeitsagentur.de:443/x", BA_PLATTFORM),
+    ],
+)
+def test_metadaten_plattform_nach_host(url, plattform):
+    assert f"Gefunden über: {plattform}" in _zeilen(url=url)
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://www.beispiel-firma.de/karriere/1", "beispiel-firma.de"),
+        ("https://Karriere.Beispiel-Firma.DE:8443/jobs?id=1", "karriere.beispiel-firma.de"),
+        ("http://jobs.example.test/stelle/1", "jobs.example.test"),
+    ],
+)
+def test_metadaten_unbekannter_host_ergibt_den_host(url, host):
+    assert _zeilen(url=url) == [
+        "Stelle: Python-Entwickler (m/w/d)",
+        f"Gefunden über: {host}",
+        f"Link zur Anzeige: {url}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://evilarbeitsagentur.de/jobsuche/jobdetail/10001-1-S", "evilarbeitsagentur.de"),
+        (
+            "https://arbeitsagentur.de.evil.example/jobsuche/jobdetail/10001-1-S",
+            "arbeitsagentur.de.evil.example",
+        ),
+        ("https://notarbeitnow.com/jobs/x-123", "notarbeitnow.com"),
+        ("https://remoteok.com.evil.example/x", "remoteok.com.evil.example"),
+    ],
+)
+def test_metadaten_plattform_gilt_nur_am_punktrand_des_hosts(url, host):
+    zeilen = _zeilen(url=url)
+    assert f"Gefunden über: {host}" in zeilen
+    assert not any(zeile.startswith(("Referenznummer", "Anzeigen-Nr.")) for zeile in zeilen)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "javascript:alert(1)",
+        "JavaScript://arbeitsagentur.de/%0Aalert(1)",
+        "data:text/html,<b>x</b>",
+        "ftp://files.example/x",
+        "file:///etc/passwd",
+        "//evil.example/x",
+        "mailto:hr@firma.example",
+        "www.firma.example/jobs/1",
+        "https://",
+        "https:///ohne-host",
+        "https://arbeitsagentur.de@evil.example/jobsuche/jobdetail/10001-1-S",  # Zugangsteil
+        "https://www.beispiel.de/a b",
+        "https://www.beispiel.de/a\r\nBcc: evil@example.org",
+        "",
+        "   ",
+    ],
+)
+def test_metadaten_ohne_brauchbare_http_url_keine_link_zeile(url):
+    assert _zeilen(url=url) == ["Stelle: Python-Entwickler (m/w/d)"]
+
+
+def test_metadaten_link_hoechstens_300_zeichen():
+    basis = "https://www.beispiel-firma.de/karriere/"
+    passt = basis + "a" * (300 - len(basis))
+    assert f"Link zur Anzeige: {passt}" in _zeilen(url=passt)
+    # Ein gekuerzter Link zeigte ins Leere: lieber keine Link-Zeile (die Plattform bleibt).
+    zeilen = _zeilen(url=passt + "a")
+    assert "Gefunden über: beispiel-firma.de" in zeilen
+    assert not any(zeile.startswith("Link zur Anzeige") for zeile in zeilen)
+
+
+def test_metadaten_werte_einzeilig_ohne_steuerzeichen():
+    zeilen = _zeilen(
+        title="Python\r\nEntwickler\t(m/w/d)\x00\x1b[31m‮​", location=" Berlin \n Mitte "
+    )
+    assert zeilen == ["Stelle: Python Entwickler (m/w/d)[31m (Berlin Mitte)"]
+
+
+def test_metadaten_werte_auf_300_zeichen_gekuerzt():
+    assert _zeilen(title="T" * 500, location="O" * 500) == [f"Stelle: {'T' * 300} ({'O' * 300})"]
+    # Endet der Schnitt auf einem Leerzeichen, bleibt es nicht stehen.
+    assert _zeilen(title="T" * 299 + " Ende") == [f"Stelle: {'T' * 299}"]
+
+
+def test_metadaten_ohne_titel_keine_stelle_zeile():
+    assert _zeilen(title="", location="Berlin") == []
+    assert _zeilen(title="  \n ", url="http://jobs.example.test/1") == [
+        "Gefunden über: jobs.example.test",
+        "Link zur Anzeige: http://jobs.example.test/1",
+    ]
+
+
+def test_metadaten_ohne_angaben_ist_leer():
+    leer = {"title": None, "location": None, "url": None, "description": None}
+    for job in ({}, _stelle(title=""), leer, _stelle(title="  \n ")):
+        assert metadaten_block(job) == ""
+
+
+def test_metadaten_block_ist_rein():
+    job = _stelle(location="München", url=BA_URL, description="Kennziffer: AB-12")
+    vorher = dict(job)
+    assert metadaten_block(job) == metadaten_block(job)
+    assert job == vorher
+
+
+# Der Block im Mailtext, aus der Tabelle jobs.
+
+
+def test_mailtext_traegt_die_angaben_aus_der_jobs_tabelle(tmp_path, monkeypatch):
+    a = _aufbauen(
+        tmp_path,
+        monkeypatch,
+        stelle={
+            "rolle": ROLLE,
+            "ort": "Berlin",
+            "url": BA_URL,
+            "anzeigentext": "Wir suchen Verstärkung.\nKennziffer: BA-2026-17\n",
+        },
+    )
+    auftrag = a.bauen()
+    assert auftrag.text == (
+        MAILTEXT_OHNE_ANGABEN
+        + "\n--\nAngaben zur Stelle\n"
+        + "Stelle: Python-Entwickler (m/w/d) (Berlin)\n"
+        + f"Referenznummer ({BA_PLATTFORM}): 10001-1234567890-S\n"
+        + "Kennziffer laut Anzeige: BA-2026-17\n"
+        + f"Gefunden über: {BA_PLATTFORM}\n"
+        + f"Link zur Anzeige: {BA_URL}\n"
+    )
+    assert a.bindung().field_fingerprint == auftrag.fingerabdruck
+
+
+def test_geschweifte_klammern_in_den_angaben_bleiben_woertlich(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": "Dev {name} {0} {}"})
+    assert "Stelle: Dev {name} {0} {} (München)\n" in a.bauen().text
+
+
+def test_ohne_angaben_endet_der_text_sauber_nach_dem_namen(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE})
+    _ohne_angaben(a)
+    text = a.bauen().text
+    assert text == MAILTEXT_OHNE_ANGABEN
+    assert text.endswith("Mit freundlichen Grüßen\nErika Muster\n")
+    assert "--" not in text and "Angaben zur Stelle" not in text
+
+
+def test_ohne_job_zeile_endet_der_text_sauber_nach_dem_namen(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE})
+    with a.repository.connection:
+        a.repository.connection.execute("DELETE FROM rankings")
+        a.repository.connection.execute("DELETE FROM jobs")
+    assert a.bauen().text == MAILTEXT_OHNE_ANGABEN
+    # Eine fehlende Job-Zeile sperrt die Mail nicht.
+    assert a.bindung().portal_host == "mail.versand.invalid"
+
+
+def test_alte_vorlage_ohne_metadaten_funktioniert_unveraendert(tmp_path, monkeypatch, attrappe):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE, "url": BA_URL, "ort": "Berlin"})
+    a.mailtext.write_bytes(VORLAGE_OHNE_METADATEN.encode("utf-8"))
+    auftrag = a.bauen()
+    # Obwohl die Stelle Angaben hat: kein Platzhalter, kein Block, kein Trenner.
+    assert auftrag.text == MAILTEXT_OHNE_ANGABEN
+    assert auftrag.fingerabdruck == fingerabdruck(
+        kanal="email",
+        an="a@firma.de",
+        betreff=BRIEF.betreff,
+        mailtext_vorlage_sha256="sha256:" + sha256(VORLAGE_OHNE_METADATEN.encode()).hexdigest(),
+        anschreiben_sha256="sha256:" + sha256(a.anschreiben_pfad().read_bytes()).hexdigest(),
+        lebenslauf_vorlage_sha256="sha256:" + sha256(LEBENSLAUF_DOCX).hexdigest(),
+        processing_binding=a.processing_binding,
+        text_sha256="sha256:" + sha256(MAILTEXT_OHNE_ANGABEN.encode("utf-8")).hexdigest(),
+        anhang_namen=["Erika_Muster_Anschreiben.pdf", "Erika_Muster_Lebenslauf.pdf"],
+    )
+    bindung = a.bindung()
+    assert bindung.field_fingerprint == auftrag.fingerabdruck
+    assert a.versand(attrappe).prepare(bindung).outcome == "prepared"
+    assert a.versand(attrappe).send_once(bindung, EFFECT_KEY).outcome == "sent"
+    assert attrappe.aufrufe[0][0].text == MAILTEXT_OHNE_ANGABEN
+
+
+@pytest.mark.parametrize(
+    ("vorlage", "mit", "ohne"),
+    [
+        # Viele Leerzeilen vor dem Block: hoechstens eine bleibt; ohne Angaben faellt alles ab `--`.
+        (
+            "{name}\n\n\n\n--\nAngaben zur Stelle\n{metadaten}\n",
+            "Erika Muster\n\n--\nAngaben zur Stelle\n" + ANGABEN_ERIKA,
+            "Erika Muster\n",
+        ),
+        # Zwischenzeilen und Text nach dem Platzhalter: ohne Angaben faellt alles ab `--` weg.
+        (
+            "{name}\n\n--\nAngaben zur Stelle\nFuer HR:\n{metadaten}\nEnde\n",
+            "Erika Muster\n\n--\nAngaben zur Stelle\nFuer HR:\n" + ANGABEN_ERIKA + "Ende\n",
+            "Erika Muster\n",
+        ),
+        # Der uebliche Signatur-Trenner mit Leerzeichen.
+        (
+            "{name}\n\n-- \n{metadaten}\n",
+            "Erika Muster\n\n-- \n" + ANGABEN_ERIKA,
+            "Erika Muster\n",
+        ),
+        # Kein Trenner: der leere Platzhalter hinterlaesst hoechstens eine Leerzeile.
+        (
+            "{name}\n\n{metadaten}\n\nDanke\n",
+            "Erika Muster\n\n" + ANGABEN_ERIKA + "\nDanke\n",
+            "Erika Muster\n\nDanke\n",
+        ),
+        # `---` (Linie) ist kein Trenner: dort wird nichts abgeschnitten.
+        (
+            "{name}\n\n---\n{metadaten}\n",
+            "Erika Muster\n\n---\n" + ANGABEN_ERIKA,
+            "Erika Muster\n\n---\n",
+        ),
+        # Platzhalter ohne Zeilenende am Ende der Vorlage.
+        ("{name}\n\n{metadaten}", "Erika Muster\n\n" + ANGABEN_ERIKA, "Erika Muster\n"),
+        # Leere Formatangabe: gilt wie das nackte Feld (und darf die Suche nicht brechen).
+        (
+            "{name}\n\n--\n{metadaten:}\n",
+            "Erika Muster\n\n--\n" + ANGABEN_ERIKA,
+            "Erika Muster\n",
+        ),
+    ],
+)
+def test_vorlage_mit_metadaten_leerzeilen_und_trenner(tmp_path, monkeypatch, vorlage, mit, ohne):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE})
+    a.mailtext.write_bytes(vorlage.encode("utf-8"))
+    assert a.bauen().text == mit
+    _ohne_angaben(a)
+    assert a.bauen().text == ohne
+    assert "\n\n\n" not in a.bauen().text
+
+
+def test_fingerabdruck_mit_angaben_ist_deterministisch(tmp_path, monkeypatch):
+    a = _aufbauen(
+        tmp_path, monkeypatch, stelle={"url": BA_URL, "anzeigentext": "Kennziffer: BA-2026-17"}
+    )
+    erster = a.bindung().field_fingerprint
+    assert a.bindung().field_fingerprint == erster == a.bauen().fingerabdruck
+    assert "Kennziffer laut Anzeige: BA-2026-17" in a.bauen().text
+    # Der Provider liest nur die Datenbank: er rendert nichts.
+    assert a.renderer.vorlagen == []
+
+
+@pytest.mark.parametrize(
+    ("spalte", "wert"),
+    [
+        ("title", "Anderer Titel"),
+        ("location", "Berlin"),
+        ("url", "https://www.arbeitnow.com/jobs/x-123"),
+        ("description", "Kennziffer: AB-12"),
+    ],
+)
+def test_aenderung_der_angaben_aendert_den_fingerabdruck(tmp_path, monkeypatch, spalte, wert):
+    a = _aufbauen(tmp_path, monkeypatch)
+    vorher = a.bindung().field_fingerprint
+    _stelle_aendern(a, **{spalte: wert})
+    assert a.bindung().field_fingerprint != vorher
+
+
+def test_der_block_selbst_aendert_den_fingerabdruck(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    mit_block = a.bindung().field_fingerprint
+    _ohne_angaben(a)
+    assert a.bindung().field_fingerprint != mit_block
+
+
+def test_send_once_bei_geaenderten_angaben_blockiert_ohne_dienstaufruf(
+    tmp_path, monkeypatch, attrappe
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    bindung = a.bindung()
+    port = a.versand(attrappe)
+    assert port.prepare(bindung).outcome == "prepared"
+    _stelle_aendern(a, location="Berlin")
+    assert port.prepare(bindung) == BLOCKIERT
+    assert port.send_once(bindung, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
 
 
 # --- send_once ---------------------------------------------------------------------------

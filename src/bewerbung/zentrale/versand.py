@@ -27,9 +27,15 @@ ohne Adresse): `kein_email_weg`.
 
 Mailtext (nichts erfinden): nur die Vorlage (BEWERBUNG_VERSAND_VORLAGE) mit
 genau den Platzhaltern {anrede}, {gruss} (Brief), {rolle}, {firma}
-(Bewerbung) und {name} (kontakt.name des Profils). Jeder andere Platzhalter,
-jede Formatangabe und jede uebrig bleibende Klammer macht die Vorlage
-unbrauchbar (`vorlage_fehlt`): in keiner Mail steht ein rohes "{...}".
+(Bewerbung), {name} (kontakt.name des Profils) und {metadaten} (Angaben zur
+Stelle fuer HR, aus der Tabelle jobs, siehe `metadaten_block`). Jeder andere
+Platzhalter, jede Formatangabe und jede uebrig bleibende Klammer macht die
+Vorlage unbrauchbar (`vorlage_fehlt`): in keiner Mail steht ein rohes "{...}".
+Eine Vorlage ohne {metadaten} bleibt gueltig und ergibt denselben Text wie
+vorher. Gibt es keine Angaben, faellt in einer Vorlage mit {metadaten} alles ab
+der Zeile `--` weg, die den Block einleitet (siehe `_ohne_block`). Die Angaben
+stehen im fertigen Text und damit im Fingerabdruck (`text_sha256`); aendert sich
+die Job-Zeile nach der Freigabe, geht nichts raus.
 
 `send_once` baut den Auftrag erst ohne Anhaenge und vergleicht den
 Fingerabdruck mit der Bindung; erst danach rendert es den Lebenslauf — aus
@@ -62,10 +68,11 @@ import secrets
 import socket
 import string
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -78,7 +85,7 @@ from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.versandziel import adresse_pruefen, versandziel_lesen
 
 MAIL_HOST = "mail.versand.invalid"
-PLATZHALTER = ("anrede", "rolle", "firma", "gruss", "name")
+PLATZHALTER = ("anrede", "rolle", "firma", "gruss", "name", "metadaten")
 
 # Gruende (VersandNichtMoeglich.grund)
 KEIN_EMAIL_WEG = "kein_email_weg"
@@ -164,7 +171,7 @@ def fingerabdruck(
 ) -> str:
     """`"sha256:" + sha256(kanonisches JSON)` ueber die neun Teile der
     Mail-Bindung. `text_sha256` deckt den fertigen Mailtext (Rolle, Firma,
-    Name), `anhang_namen` die beiden Dateinamen in ihrer Reihenfolge: der
+    Name, Angaben zur Stelle), `anhang_namen` die beiden Dateinamen in ihrer Reihenfolge: der
     Fingerabdruck deckt die ganze Mail, die Felix freigibt."""
     kanonisch = json.dumps(
         {
@@ -198,6 +205,158 @@ def anhang_namen(name: str) -> tuple[str, str]:
 
 def _einzeilig(wert: object) -> str:
     return " ".join(str(wert).split())
+
+
+# --- Angaben zur Stelle ({metadaten}) -----------------------------------------------------
+#
+# Felix will, dass HR die Bewerbung zuordnen kann: Stelle, Referenz der Plattform,
+# Kennziffer, Plattform und Link stehen am Ende der Mail. Alles kommt aus der Zeile der
+# Tabelle `jobs` (die Anzeige ist fremder Text: jeder Wert wird bereinigt, die
+# Kennziffer ausserdem gegen eine feste Form geprueft). Reine Funktionen: kein Netz,
+# keine Uhr, kein Zufall, damit die Bindung deterministisch bleibt.
+
+_FELD_MAX = 300
+_STEUERZEICHEN = ("Cc", "Cf")  # Steuer- und Formatzeichen (auch Bidi-Umschalter)
+_BA_PLATTFORM = "Jobbörse der Bundesagentur für Arbeit"
+# (Hosts samt Unterdomains, Name). Sonst gilt der Host selbst.
+_PLATTFORMEN = (
+    (("arbeitsagentur.de",), _BA_PLATTFORM),
+    (("arbeitnow.com",), "Arbeitnow"),
+    (("remoteok.com", "remoteok.io"), "Remote OK"),
+    (("weworkremotely.com",), "We Work Remotely"),
+    (("join.com",), "JOIN"),
+    (("greenhouse.io",), "Greenhouse"),
+    (("personio.de", "personio.com"), "Personio"),
+)
+_HOST = re.compile(r"\w[\w.-]*")
+_BA_REFERENZ = re.compile(r"/jobsuche/jobdetail/([A-Za-z0-9][A-Za-z0-9._-]{1,39})/?")
+_ARBEITNOW_NUMMER = re.compile(r"/jobs/(?:[^/]+/)*[^/]*-([0-9]{1,20})/?")
+_KENNZIFFER_FORM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{1,39}")  # mit fullmatch: kein "$"
+_KENNZIFFER = re.compile(
+    r"(?<![^\W\d_])"  # kein Buchstabe davor
+    r"(?:Referenz(?:nummer|[- ]?(?:Nr|ID)\.?)?|Kennziffer|Job[- ]?ID|Stellen[- ]?ID"
+    r"|Ref\.?[- ]?(?:Nr|No)\.?|Ausschreibungs(?:nummer|[- ]?Nr\.?))"
+    r"(?![^\W\d_])"  # und keiner dahinter ("Referenzen" ist kein Stichwort)
+    # Der Wert steht in derselben Zeile. Ohne Mehrdeutigkeit zwischen den Leerraeumen:
+    # sonst braucht eine Anzeige mit "Kennziffer" und 200000 Leerzeichen Minuten.
+    r"[ \t\xa0]*(?:[:#][ \t\xa0]*)?(\S+)",
+    re.IGNORECASE,
+)
+
+
+def _steuerzeichen(zeichen: str) -> bool:
+    return not zeichen.isspace() and unicodedata.category(zeichen) in _STEUERZEICHEN
+
+
+def _feld(wert: object) -> str:
+    """Ein Wert fuer den Block: ohne Steuerzeichen, einzeilig, hoechstens 300 Zeichen."""
+    if wert is None:
+        return ""
+    sauber = "".join(zeichen for zeichen in str(wert) if not _steuerzeichen(zeichen))
+    return _einzeilig(sauber)[:_FELD_MAX].rstrip()
+
+
+@dataclass(frozen=True)
+class _Anzeige:
+    """Die Anzeige-URL, soweit sie brauchbar ist: http(s) mit Host, ohne Zugangsteil
+    ("user@"), ohne Leer- und Steuerzeichen. `host` ist klein geschrieben, ohne
+    "www." und ohne Punkt am Ende."""
+
+    url: str
+    pfad: str
+    host: str
+
+    @classmethod
+    def lesen(cls, wert: object) -> _Anzeige | None:
+        if not isinstance(wert, str):
+            return None
+        url = wert.strip()
+        if not url or any(zeichen.isspace() or _steuerzeichen(zeichen) for zeichen in url):
+            return None
+        try:
+            teile = urllib.parse.urlsplit(url)
+            host = teile.hostname
+        except ValueError:
+            return None
+        if teile.scheme not in ("http", "https") or not host or teile.username is not None:
+            return None
+        host = host.removeprefix("www.").rstrip(".")
+        if _HOST.fullmatch(host) is None:
+            return None
+        return cls(url, teile.path, host)
+
+    def unter(self, *domains: str) -> bool:
+        """Der Host ist eine der Domains oder liegt darunter (nicht bloss ein Namensende)."""
+        return any(self.host == domain or self.host.endswith("." + domain) for domain in domains)
+
+
+def _plattform(anzeige: _Anzeige) -> str:
+    for domains, name in _PLATTFORMEN:
+        if anzeige.unter(*domains):
+            return name
+    return anzeige.host
+
+
+def _plattform_referenz(anzeige: _Anzeige) -> tuple[str, str] | None:
+    """(Zeile, Wert) der Referenz, die die Plattform in der Anzeige-URL fuehrt."""
+    if anzeige.unter("arbeitsagentur.de"):
+        treffer = _BA_REFERENZ.fullmatch(anzeige.pfad)
+        if treffer is not None:
+            return f"Referenznummer ({_BA_PLATTFORM}): {treffer[1]}", treffer[1]
+    elif anzeige.unter("arbeitnow.com"):
+        treffer = _ARBEITNOW_NUMMER.fullmatch(anzeige.pfad)
+        if treffer is not None:
+            return f"Anzeigen-Nr. (Arbeitnow): {treffer[1]}", treffer[1]
+    return None
+
+
+def _kennziffer(beschreibung: object) -> str | None:
+    """Die erste Kennziffer, die der Anzeigentext nennt: der Wert nach einem Stichwort
+    (Kennziffer, Referenz, Job-ID, ...), in derselben Zeile, in der festen Form und mit
+    mindestens einer Ziffer ("Kennziffer: keine" ist keine). Ein unbrauchbarer Treffer
+    wird uebergangen; nichts Brauchbares: None."""
+    if not isinstance(beschreibung, str):
+        return None
+    for treffer in _KENNZIFFER.finditer(beschreibung):
+        wert = treffer[1].lstrip("([").rstrip(".,;:)]")
+        if _KENNZIFFER_FORM.fullmatch(wert) and any(zeichen.isdigit() for zeichen in wert):
+            return wert
+    return None
+
+
+def metadaten_block(job: Mapping[str, object]) -> str:
+    """Die Angaben zur Stelle fuer HR, eine Angabe je Zeile (ohne Zeilenende am Schluss),
+    nur die vorhandenen, in dieser Reihenfolge: Stelle (mit Ort), Referenz der Plattform
+    (aus der Anzeige-URL), Kennziffer laut Anzeige, Plattform, Link. `job` ist eine Zeile
+    der Tabelle jobs (title, location, url, description). Ohne verwertbare Angaben: ""."""
+    zeilen: list[str] = []
+    titel, ort = _feld(job.get("title")), _feld(job.get("location"))
+    if titel:
+        zeilen.append(f"Stelle: {titel} ({ort})" if ort else f"Stelle: {titel}")
+    anzeige = _Anzeige.lesen(job.get("url"))
+    referenz = _plattform_referenz(anzeige) if anzeige is not None else None
+    if referenz is not None:
+        zeilen.append(referenz[0])
+    kennziffer = _kennziffer(job.get("description"))
+    # Nennt die Anzeige dieselbe Nummer, die schon in der URL steht: nicht doppelt.
+    if kennziffer is not None and (referenz is None or kennziffer != referenz[1]):
+        zeilen.append(f"Kennziffer laut Anzeige: {kennziffer}")
+    if anzeige is not None:
+        zeilen.append(f"Gefunden über: {_feld(_plattform(anzeige))}")
+        # Ein gekuerzter Link zeigte ins Leere: zu lang heisst keine Link-Zeile.
+        if len(anzeige.url) <= _FELD_MAX:
+            zeilen.append(f"Link zur Anzeige: {anzeige.url}")
+    return "\n".join(zeilen)
+
+
+def _stelle(repository: ZentraleRepository, application_id: str) -> dict[str, object]:
+    """Die Zeile der Tabelle jobs zur Bewerbung; leer, wenn es keine gibt."""
+    zeile = repository.connection.execute(
+        "SELECT j.title, j.location, j.url, j.description FROM applications AS a "
+        "JOIN jobs AS j ON j.job_id = a.job_id WHERE a.application_id = ?",
+        (application_id,),
+    ).fetchone()
+    return dict(zeile) if zeile is not None else {}
 
 
 def _empfaenger(repository: ZentraleRepository, application_id: str) -> str:
@@ -244,9 +403,36 @@ def _vorlage_text(roh: bytes) -> str:
     return text
 
 
+_TRENNER = "--"
+# So steht das Feld in der Vorlage ("{metadaten:}" prueft `_mailtext` wie "{metadaten}").
+_METADATEN_FELD = re.compile(r"\{metadaten:?\}")
+_LEERZEILEN = re.compile(r"\n(?:[ \t]*\n){2,}")  # zwei oder mehr Leerzeilen hintereinander
+
+
+def _ohne_block(vorlage: str) -> str:
+    """Die Vorlage ohne den Angaben-Block: alles ab der Zeile `--` (auch `-- `), die dem
+    ersten {metadaten} am naechsten vorausgeht, bis zum Ende. Hat die Vorlage vor dem
+    Platzhalter keine solche Zeile, bleibt sie, wie sie ist.
+
+    Das geschieht an der Vorlage, vor dem Einsetzen: so kann kein eingesetzter Wert
+    (Anrede, Gruss, Rolle ...) eine Zeile `--` vortaeuschen und den Text kappen."""
+    feld = _METADATEN_FELD.search(vorlage)
+    if feld is None:  # nach der Pruefung in `_mailtext` nicht moeglich; im Zweifel unbrauchbar
+        raise VersandNichtMoeglich(VORLAGE_FEHLT)
+    davor = vorlage[: feld.start()].split("\n")[:-1]  # die ganzen Zeilen vor der Feldzeile
+    for nr in range(len(davor) - 1, -1, -1):
+        if davor[nr].rstrip() == _TRENNER:
+            return "\n".join(davor[:nr])
+    return vorlage
+
+
 def _mailtext(vorlage: str, werte: dict[str, str]) -> str:
-    """Die Vorlage mit genau den fuenf Platzhaltern, ohne Formatangaben; eine
-    Klammer, die stehen bliebe ("{{" oder "}}"), macht sie unbrauchbar."""
+    """Die Vorlage mit genau den sechs Platzhaltern, ohne Formatangaben; eine
+    Klammer, die stehen bliebe ("{{" oder "}}"), macht sie unbrauchbar.
+
+    Eine Vorlage ohne {metadaten} wird nur eingesetzt (wie vor dem Nachtrag). Mit
+    {metadaten}: ohne Angaben faellt der Block samt Trenner weg (`_ohne_block`), und es
+    bleibt hoechstens eine Leerzeile am Stueck und genau ein Zeilenende am Schluss."""
     try:
         teile = list(string.Formatter().parse(vorlage))
     except ValueError:  # einzelne "{" oder "}"
@@ -256,7 +442,12 @@ def _mailtext(vorlage: str, werte: dict[str, str]) -> str:
             raise VersandNichtMoeglich(VORLAGE_FEHLT)
         if feld is not None and (feld not in PLATZHALTER or formatangabe or umwandlung):
             raise VersandNichtMoeglich(VORLAGE_FEHLT)
-    return vorlage.format_map(werte)
+    if not any(teil[1] == "metadaten" for teil in teile):
+        return vorlage.format_map(werte)
+    if not werte["metadaten"]:
+        vorlage = _ohne_block(vorlage)
+    text = _LEERZEILEN.sub("\n\n", vorlage.format_map(werte))
+    return text.rstrip() + "\n"
 
 
 def _profilname(profil_pfad: Path) -> str:
@@ -321,6 +512,7 @@ def _lesen(
             "firma": _einzeilig(bewerbung.company),
             "gruss": entwurf.brief.gruss,
             "name": name,
+            "metadaten": metadaten_block(_stelle(repository, application_id)),
         },
     )
     namen = anhang_namen(name)

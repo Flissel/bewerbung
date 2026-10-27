@@ -6,3 +6,7 @@ Ich freue mich auf Ihre Rückmeldung.
 
 {gruss}
 {name}
+
+--
+Angaben zur Stelle
+{metadaten}
