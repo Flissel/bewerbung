@@ -77,10 +77,13 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
 def test_tick_darf_eine_libreoffice_umwandlung_zu_ende_bringen() -> None:
     tick = _compose()["services"]["zentrale-tick"]
 
-    # render.LIBREOFFICE_TIMEOUT_S = 180; SIGTERM wartet auf den laufenden Tick.
+    # SIGTERM wartet auf den laufenden Tick. Im Versand liegen nach der Reservierung
+    # die Lebenslauf-Umwandlung (render.LIBREOFFICE_TIMEOUT_S = 180) und der Aufruf
+    # des Versanddienstes (DienstClient-Zeitlimit 60 s) hintereinander, dazu Luft.
     sekunden = re.fullmatch(r"(\d+)s", tick["stop_grace_period"])
     assert sekunden is not None
-    assert int(sekunden.group(1)) >= 200
+    assert int(sekunden.group(1)) >= 180 + 60
+    assert tick["stop_grace_period"] == "330s"
 
 
 def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
