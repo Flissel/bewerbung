@@ -6,6 +6,7 @@ erfunden.
 """
 
 import json
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -27,7 +28,7 @@ from bot_hilfen import (
 
 from bewerbung import cli
 from bewerbung.control.runtime import TickResult
-from bewerbung.zentrale import durchsicht, entwuerfe, zustellung
+from bewerbung.zentrale import durchsicht, entwuerfe, pult_daten, zustellung
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -45,6 +46,11 @@ from bewerbung.zentrale.pult_daten import (
     feedback_erfassen,
     offene_bewerbungen,
     offenes_feedback,
+)
+from bewerbung.zentrale.versandziel import (
+    FREEMAIL_WARNUNG,
+    versandziel_lesen,
+    versandziel_setzen,
 )
 
 
@@ -281,6 +287,7 @@ def test_status_im_verlauf_folgt_der_bewerbung(pult: _Pult) -> None:
 
     (eintrag,) = entschiedene_bewerbungen(pult.repository)
     assert (eintrag.entscheidung, eintrag.status) == ("reject", "archiviert")
+    assert eintrag.ausgang == "abgelehnt"
 
 
 def test_verlauf_traegt_den_anzeige_link(pult: _Pult) -> None:
@@ -555,6 +562,7 @@ def test_karte_als_dict_bei_fassung_1_hat_was_neu_none(pult: _Pult) -> None:
     assert daten["was_neu"] is None
     assert isinstance(daten["pruefhinweise"], list)
     assert daten["score"] == 4.2 and daten["wartet_auf_durchsicht"] is False
+    assert daten["versand"] == {"kanal": "portal", "an": None, "warnung": None}
 
 
 def test_verlauf_als_dict_ist_json_und_ohne_geheimnisse(pult: _Pult) -> None:
@@ -574,12 +582,345 @@ def test_verlauf_als_dict_ist_json_und_ohne_geheimnisse(pult: _Pult) -> None:
         "am",
         "status",
         "anzeige_url",
+        "ausgang",
+        "versand_an",
     }
     assert daten["anzeige_url"] == "https://jobs.example.test/stelle/1"
+    assert (daten["ausgang"], daten["versand_an"]) == ("offen", None)
     text = json.dumps(daten, ensure_ascii=False)
     assert json.loads(text) == daten
     for umschlag_ in pult.ergebnis.approvals:
         assert umschlag_.token not in text and umschlag_.approval_id not in text
+
+
+# --- Versandziel (H4, Task 4) ------------------------------------------------------------
+
+
+def _ziel(pult: _Pult, kanal: str = "email", an: str | None = None) -> None:
+    versandziel_setzen(
+        pult.repository,
+        pult.application_id,
+        kanal=kanal,  # type: ignore[arg-type]
+        an=an,
+        quelle="cli",
+        von="operator",
+    )
+
+
+def _ziel_ereignisse(pult: _Pult) -> list[tuple[str, dict]]:
+    return [
+        (e.actor, e.payload)
+        for e in pult.repository.list_events(pult.application_id)
+        if e.event_type == "versand.ziel_gesetzt"
+    ]
+
+
+def test_karte_zeigt_versandziel_und_freemail_warnung(pult: _Pult) -> None:
+    # Die Aufnahme fand in der Anzeige keine Adresse: Portal (Handarbeit).
+    assert _karte(pult).versand == {"kanal": "portal", "an": None, "warnung": None}
+
+    _ziel(pult, an="Bewerbung@Firma.example")
+    assert _karte(pult).versand == {
+        "kanal": "email",
+        "an": "bewerbung@firma.example",
+        "warnung": None,
+    }
+
+    # Eine Freemail-Adresse (etwa aus einer praeparierten Anzeige) wird nur gewarnt.
+    _ziel(pult, an="max.muster@gmx.de")
+    assert _karte(pult).versand == {
+        "kanal": "email",
+        "an": "max.muster@gmx.de",
+        "warnung": FREEMAIL_WARNUNG,
+    }
+
+    _ziel(pult, kanal="portal")
+    assert _karte(pult).versand == {"kanal": "portal", "an": None, "warnung": None}
+
+
+def test_karte_einer_bewerbung_vor_h4_zeigt_email_ohne_adresse(pult: _Pult) -> None:
+    """Ohne Ziel-Ereignis gilt der Kanal der Aufnahme, ohne Empfaenger."""
+    pult.repository.connection.execute(
+        "DELETE FROM events WHERE event_type = 'versand.ziel_gesetzt'"
+    )
+    pult.repository.connection.commit()
+
+    assert _karte(pult).versand == {"kanal": "email", "an": None, "warnung": None}
+
+
+def test_karte_versand_im_dict_ist_json_und_eine_kopie(pult: _Pult) -> None:
+    _ziel(pult, an="jobs@firma.example")
+    karte = _karte(pult)
+
+    daten = karte.als_dict()
+
+    erwartet = {"kanal": "email", "an": "jobs@firma.example", "warnung": None}
+    assert daten["versand"] == erwartet
+    assert json.loads(json.dumps(daten))["versand"] == erwartet
+    # Wer das dict aendert, aendert nicht die Karte.
+    daten["versand"]["an"] = "boese@example.org"  # type: ignore[index]
+    assert karte.versand == erwartet
+
+
+def test_unlesbares_versandziel_haelt_die_liste_nicht_auf(pult: _Pult) -> None:
+    pult.repository.append_event(
+        pult.application_id,
+        pult.repository.get_application(pult.application_id).run_id,
+        "versand.ziel_gesetzt",
+        "operator",
+        {"kanal": "fax", "an": None, "quelle": "kaputt"},
+    )
+
+    karte = _karte(pult)
+
+    assert karte.versand == {
+        "kanal": "email",
+        "an": None,
+        "warnung": pult_daten.VERSANDZIEL_UNLESBAR,
+    }
+    assert karte.versand["warnung"]
+
+
+def _im_pult_setzen(pult: _Pult, **werte: object):
+    angaben: dict[str, object] = {
+        "fassung": 1,
+        "kanal": "email",
+        "an": "Jobs@Firma.example",
+        "von": "felix",
+        **werte,
+    }
+    return pult_daten.versandziel_im_pult_setzen(
+        pult.repository, pult.application_id, **angaben  # type: ignore[arg-type]
+    )
+
+
+def test_versandziel_im_pult_setzen_schreibt_ereignis_mit_quelle_pult(pult: _Pult) -> None:
+    vorher = len(_ziel_ereignisse(pult))
+
+    ziel = _im_pult_setzen(pult)
+
+    assert (ziel.kanal, ziel.an, ziel.quelle) == ("email", "jobs@firma.example", "pult")
+    assert versandziel_lesen(pult.repository, pult.application_id) == ziel
+    ereignisse = _ziel_ereignisse(pult)
+    assert len(ereignisse) == vorher + 1
+    assert ereignisse[-1] == (
+        "sales-ui:felix",
+        {"kanal": "email", "an": "jobs@firma.example", "quelle": "pult"},
+    )
+    assert pult.repository.connection.in_transaction is False
+    # Portal braucht keine Adresse; das juengste Ziel gilt.
+    assert _im_pult_setzen(pult, kanal="portal", an=None).an is None
+    assert _karte(pult).versand["kanal"] == "portal"
+
+
+@pytest.mark.parametrize("fassung", [0, 2])
+def test_versandziel_im_pult_nur_fuer_die_aktuelle_fassung(pult: _Pult, fassung: int) -> None:
+    vorher = _ziel_ereignisse(pult)
+    with pytest.raises(PultAblehnung) as fehler:
+        _im_pult_setzen(pult, fassung=fassung)
+
+    assert fehler.value.grund == "fassung_veraltet"
+    assert _ziel_ereignisse(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
+def test_versandziel_im_pult_nach_der_neuen_fassung_nur_fuer_die_neue(pult: _Pult) -> None:
+    _zweite_fassung(pult)
+    with pytest.raises(PultAblehnung) as fehler:
+        _im_pult_setzen(pult, fassung=1)
+    assert fehler.value.grund == "fassung_veraltet"
+    assert _im_pult_setzen(pult, fassung=2).an == "jobs@firma.example"
+
+
+def test_versandziel_im_pult_nur_in_wartet_auf_unterlagenfreigabe(pult: _Pult) -> None:
+    archivieren(pult.repository, pult.application_id, "Stelle passt nicht")
+    vorher = _ziel_ereignisse(pult)
+
+    # Der Zustand kommt vor der Fassung: auch eine veraltete Fassung ist `nicht_offen`.
+    for fassung in (1, 0):
+        with pytest.raises(PultAblehnung) as fehler:
+            _im_pult_setzen(pult, fassung=fassung)
+        assert fehler.value.grund == "nicht_offen"
+    assert _ziel_ereignisse(pult) == vorher
+
+
+def test_versandziel_im_pult_unbekannte_bewerbung_ist_ein_keyerror(pult: _Pult) -> None:
+    with pytest.raises(KeyError):
+        pult_daten.versandziel_im_pult_setzen(
+            pult.repository, "bw-xx-unbekannt", fassung=1, kanal="email", an="a@b.de", von="felix"
+        )
+    assert pult.repository.connection.in_transaction is False
+
+
+@pytest.mark.parametrize(
+    "werte",
+    [
+        {"an": None},
+        {"an": ""},
+        {"an": "keine adresse"},
+        {"an": "a@firma.example, b@firma.example"},
+        {"an": "Max <max@firma.example>"},
+        {"an": "max@firma.example\n"},
+        {"an": "max@firma.example", "kanal": "portal"},
+        {"kanal": "fax"},
+        {"von": "a b"},
+        {"von": ""},
+        {"von": 7},
+        {"fassung": True},
+        {"fassung": "1"},
+        {"fassung": None},
+    ],
+)
+def test_versandziel_im_pult_ungueltige_eingabe_ist_ein_valueerror_ohne_schreiben(
+    pult: _Pult, werte: dict[str, object]
+) -> None:
+    vorher = _ziel_ereignisse(pult)
+    with pytest.raises(ValueError):
+        _im_pult_setzen(pult, **werte)
+
+    assert _ziel_ereignisse(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
+def test_versandziel_im_pult_prueft_und_schreibt_in_einer_transaktion(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zwischen der Pruefung von Zustand und Fassung und dem Schreiben darf keine
+    Entscheidung dazwischenkommen: beides unter einer Schreibsperre."""
+    gesehen: list[bool] = []
+    echt = ZentraleRepository.get_application
+
+    def beobachtet(self: ZentraleRepository, application_id: str):
+        gesehen.append(self.connection.in_transaction)
+        return echt(self, application_id)
+
+    monkeypatch.setattr(ZentraleRepository, "get_application", beobachtet)
+    _im_pult_setzen(pult)
+
+    assert gesehen and all(gesehen)
+    assert pult.repository.connection.in_transaction is False
+
+
+def test_versandziel_im_pult_scheitert_das_schreiben_bleibt_alles_beim_alten(
+    pult: _Pult,
+) -> None:
+    pult.repository.connection.execute(
+        """
+        CREATE TRIGGER versandziel_abgelehnt BEFORE INSERT ON events
+        WHEN NEW.event_type = 'versand.ziel_gesetzt'
+        BEGIN
+            SELECT RAISE(ABORT, 'versandziel abgelehnt');
+        END
+        """
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="versandziel abgelehnt"):
+        _im_pult_setzen(pult)
+
+    assert pult.repository.connection.in_transaction is False
+    assert _karte(pult).versand["an"] is None
+
+
+# --- Verlauf: Ausgang und Versandadresse (H4, Task 4) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "ausgang"),
+    [
+        ("versendet", "versendet"),
+        ("versand_unklar", "unklar"),
+        ("blockiert", "handarbeit"),
+        ("wartet_auf_absendefreigabe", "wird_versendet"),
+        ("absenden_laeuft", "wird_versendet"),
+        ("archiviert", "abgelehnt"),
+        ("wartet_auf_unterlagenfreigabe", "offen"),
+        ("portal_wird_ausgefuellt", "offen"),
+        ("verarbeitung_laeuft", "offen"),
+        ("neu", "offen"),
+    ],
+)
+def test_verlauf_ausgang_je_status(pult: _Pult, status: str, ausgang: str) -> None:
+    _entscheiden(pult)
+    pult.repository.connection.execute("UPDATE applications SET status = ?", (status,))
+    pult.repository.connection.commit()
+
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+
+    assert (eintrag.status, eintrag.ausgang) == (status, ausgang)
+    assert eintrag.als_dict()["ausgang"] == ausgang
+
+
+def _ereignis_schreiben(pult: _Pult, art: str, nutzlast: dict[str, object]) -> None:
+    pult.repository.append_event(
+        pult.application_id,
+        pult.repository.get_application(pult.application_id).run_id,
+        art,
+        "sales-ui:felix",
+        nutzlast,
+    )
+
+
+def test_verlauf_versand_an_ist_die_bestaetigte_adresse(pult: _Pult) -> None:
+    _ziel(pult, an="jobs@firma.example")
+    _entscheiden(pult, versand_an="Jobs@Firma.example")
+    # Spaeter geaendert: der Verlauf zeigt, was Felix bestaetigt hat.
+    _ziel(pult, an="anders@firma.example")
+
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+
+    assert eintrag.versand_an == "jobs@firma.example"
+    assert eintrag.als_dict()["versand_an"] == "jobs@firma.example"
+
+
+def test_verlauf_versand_an_ohne_bestaetigung_ist_das_aktuelle_ziel(pult: _Pult) -> None:
+    _ziel(pult, an="jobs@firma.example")
+    _entscheiden(pult)  # ohne versand_an: keine Bestaetigung
+
+    assert entschiedene_bewerbungen(pult.repository)[0].versand_an == "jobs@firma.example"
+    _ziel(pult, kanal="portal")
+    assert entschiedene_bewerbungen(pult.repository)[0].versand_an is None
+
+
+def test_verlauf_versand_an_beim_portal_ist_none(pult: _Pult) -> None:
+    _ziel(pult, kanal="portal")
+    _entscheiden(pult, versand_an="")
+
+    assert entschiedene_bewerbungen(pult.repository)[0].versand_an is None
+
+
+def test_verlauf_versand_an_nimmt_die_neueste_bestaetigung_der_fassung(pult: _Pult) -> None:
+    _ziel(pult, an="jobs@firma.example")
+    _entscheiden(pult, versand_an="jobs@firma.example")
+    # Eine neuere Bestaetigung derselben Fassung gewinnt, eine andere Fassung zaehlt nicht.
+    _ereignis_schreiben(
+        pult, "versand.ziel_bestaetigt", {"fassung": 1, "kanal": "email", "an": "neu@firma.example"}
+    )
+    _ereignis_schreiben(
+        pult, "versand.ziel_bestaetigt", {"fassung": 7, "kanal": "email", "an": "fern@firma.example"}
+    )
+    assert entschiedene_bewerbungen(pult.repository)[0].versand_an == "neu@firma.example"
+
+
+def test_verlauf_versand_an_ignoriert_bestaetigungen_anderer_fassungen(pult: _Pult) -> None:
+    _ziel(pult, an="jobs@firma.example")
+    _entscheiden(pult)
+    _ereignis_schreiben(
+        pult, "versand.ziel_bestaetigt", {"fassung": 7, "kanal": "email", "an": "fern@firma.example"}
+    )
+    _ereignis_schreiben(pult, "versand.ziel_bestaetigt", {"kanal": "email", "an": "ohne@fassung.example"})
+
+    assert entschiedene_bewerbungen(pult.repository)[0].versand_an == "jobs@firma.example"
+
+
+def test_verlauf_mit_unlesbarem_versandziel_bleibt_in_der_liste(pult: _Pult) -> None:
+    _entscheiden(pult)
+    _ereignis_schreiben(
+        pult, "versand.ziel_gesetzt", {"kanal": "fax", "an": None, "quelle": "kaputt"}
+    )
+
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+
+    assert eintrag.versand_an is None
 
 
 # --- Feedback ----------------------------------------------------------------------------

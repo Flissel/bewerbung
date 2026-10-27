@@ -8,6 +8,12 @@ from typing import Literal
 
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.modelle import ApplicationStatus, CommandRecord
+from bewerbung.zentrale.versandziel import (
+    EREIGNIS_BESTAETIGT,
+    Versandziel,
+    adresse_pruefen,
+    versandziel_lesen,
+)
 
 ApprovalStage = Literal["documents", "send"]
 ApprovalDecision = Literal["approve", "revise", "reject"]
@@ -49,7 +55,13 @@ class NeuerEntwurfFehlt(ApprovalError):
 
 
 PultEntscheidung = Literal["approve", "reject"]
-PultGrund = Literal["fassung_veraltet", "schon_entschieden", "wartet_auf_durchsicht", "nicht_offen"]
+PultGrund = Literal[
+    "fassung_veraltet",
+    "schon_entschieden",
+    "wartet_auf_durchsicht",
+    "nicht_offen",
+    "versandziel_geaendert",
+]
 _PULT_ENTSCHEIDUNGEN: tuple[PultEntscheidung, ...] = ("approve", "reject")
 
 
@@ -265,6 +277,7 @@ def entscheiden_ohne_token(
     binding_sha256: str,
     actor: str,
     durchsicht_aktiv: bool = False,
+    versand_an: str | None = None,
 ) -> CommandRecord:
     """Freigeben oder Ablehnen der Unterlagen aus dem Pult (sales-ui), ohne
     Einmal-Token, gebunden an die Fassung und Bindung, die das Pult gezeigt hat.
@@ -282,10 +295,22 @@ def entscheiden_ohne_token(
     (`durchsicht.freigabe_wartet_auf_durchsicht`: Freigabe-Mail der Fassung bis
     zum GO zurueckgehalten, mit `durchsicht_aktiv` auch noch nie zugestellt und
     ohne GO — fail closed); fehlt die lebendige Freigabe dieser
-    Entscheidung, `nicht_offen`. Ueberarbeiten gibt es hier nicht (im Pult
-    laeuft es ueber Feedback): eine andere Entscheidung, eine Fassung, die keine
-    ganze Zahl ist, oder eine Bindung, die kein Text ist, sind ein ApprovalError
-    vor jedem Zugriff."""
+    Entscheidung, `nicht_offen`; zuletzt `versandziel_geaendert` (siehe unten).
+    Ueberarbeiten gibt es hier nicht (im Pult laeuft es ueber Feedback): eine
+    andere Entscheidung, eine Fassung, die keine ganze Zahl ist, eine Bindung
+    oder ein `versand_an`, die kein Text sind, sind ein ApprovalError vor jedem
+    Zugriff.
+
+    `versand_an` ist das Versandziel, das die Karte zeigte: die Adresse beim
+    E-Mail-Weg, `""` beim Portal. Nur beim Freigeben und nur, wenn es angegeben
+    ist (`None`: wie bisher, ohne Bestaetigung — die heutige sales-ui kennt es
+    nicht), wird es in derselben Transaktion mit dem aktuellen Versandziel
+    verglichen (E-Mail: gleiche Adresse ohne Beachtung der Schreibweise).
+    Weicht es ab, oder ist das Ziel nicht lesbar, `versandziel_geaendert`, bevor
+    etwas verbraucht oder geschrieben wird. Passt es, schreibt die Entscheidung
+    nach dem Verbrauch das Ereignis `versand.ziel_bestaetigt` mit
+    {fassung, kanal, an} (`an` ist beim Portal None) und Akteur `actor`. Beim
+    Ablehnen bleibt `versand_an` ohne Wirkung."""
     # durchsicht importiert dieses Modul (ueber zustellung); darum erst hier.
     from bewerbung.zentrale.durchsicht import freigabe_wartet_auf_durchsicht
 
@@ -295,6 +320,8 @@ def entscheiden_ohne_token(
         raise ApprovalError("Fassung muss eine ganze Zahl sein")
     if not isinstance(binding_sha256, str):
         raise ApprovalError("Bindung muss ein Text sein")
+    if versand_an is not None and not isinstance(versand_an, str):
+        raise ApprovalError("Versandziel muss ein Text sein")
     verbindung = repository.connection
     if verbindung.in_transaction:
         raise RuntimeError("Entscheiden im Pult braucht eine freie Verbindung")
@@ -320,6 +347,13 @@ def entscheiden_ohne_token(
         row = _lebendige_documents_freigabe(repository, application_id, entscheidung)
         if row is None:
             raise PultAblehnung("nicht_offen")
+        # Auf derselben Verbindung unter derselben Schreibsperre: Zwischen Vergleich
+        # und Verbrauch kann sich das Ziel nicht aendern.
+        gesehen = (
+            _gesehenes_ziel(repository, application_id, versand_an)
+            if entscheidung == "approve" and versand_an is not None
+            else None
+        )
         command = _verbrauchen(repository, row, entscheidung, actor)
         _geschwister_widerrufen(
             repository,
@@ -327,11 +361,49 @@ def entscheiden_ohne_token(
             entscheidungen=tuple(_COMMAND_TYPES["documents"]),
             grund="entschieden_im_pult",
         )
+        if gesehen is not None:
+            repository._insert_event(
+                application_id,
+                bewerbung.run_id,
+                EREIGNIS_BESTAETIGT,
+                actor,
+                {
+                    "fassung": artifact_version,
+                    "kanal": gesehen.kanal,
+                    "an": gesehen.an if gesehen.kanal == "email" else None,
+                },
+                _utc_now(),
+            )
         verbindung.commit()
         return command
     except BaseException:
         verbindung.rollback()
         raise
+
+
+def _gesehenes_ziel(
+    repository: ZentraleRepository, application_id: str, versand_an: str
+) -> Versandziel:
+    """Das aktuelle Versandziel, wenn es genau das ist, was Felix gesehen hat:
+    beim E-Mail-Weg dieselbe Adresse (die Schreibweise zaehlt nicht, ein
+    Anzeigename, Komma oder Leerzeichen machen sie ungleich), beim Portal
+    `versand_an == ""`. Sonst PultAblehnung `versandziel_geaendert`. Auch ein
+    nicht lesbares Ziel ist keins, das Felix bestaetigt haben kann (fail closed).
+    Nur lesend, auf der Verbindung der laufenden Transaktion."""
+    try:
+        ziel = versandziel_lesen(repository, application_id)
+    except ValueError:
+        raise PultAblehnung("versandziel_geaendert") from None
+    if ziel.kanal == "portal":
+        passt = versand_an == ""
+    else:
+        try:
+            passt = ziel.an is not None and adresse_pruefen(versand_an) == ziel.an.lower()
+        except ValueError:
+            passt = False
+    if not passt:
+        raise PultAblehnung("versandziel_geaendert")
+    return ziel
 
 
 def ueberarbeitung_pruefen(repository: ZentraleRepository, application_id: str) -> None:

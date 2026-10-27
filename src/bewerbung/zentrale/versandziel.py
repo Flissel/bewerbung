@@ -16,6 +16,10 @@ Freemail-Domains sichtbar.
 Akteur des Ereignisses ist `von` (etwa `aufnahme`, `operator`, `felix`); die
 `quelle` sagt, woher die Adresse stammt (`anzeige`, `cli`, `pult`,
 `keine_adresse`).
+
+Gibt Felix im Pult frei und nennt dabei das Ziel, das er gesehen hat, schreibt die
+Freigabe `versand.ziel_bestaetigt` mit `{fassung, kanal, an}` (`EREIGNIS_BESTAETIGT`):
+Nur an genau diese Adresse darf der Versand ohne weitere Freigabe gehen.
 """
 
 from __future__ import annotations
@@ -25,10 +29,13 @@ from dataclasses import dataclass
 from typing import cast
 
 from bewerbung.package import finde_bewerbungsadresse
-from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload
+from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, _utc_now
 from bewerbung.zentrale.modelle import ApplicationStatus, Channel
 
 EREIGNIS = "versand.ziel_gesetzt"
+# Felix hat mit der Freigabe genau dieses Ziel gesehen und bestaetigt
+# (`freigaben.entscheiden_ohne_token`, Nutzlast {fassung, kanal, an}).
+EREIGNIS_BESTAETIGT = "versand.ziel_bestaetigt"
 QUELLE_AUFNAHME = "aufnahme"
 FREEMAIL_WARNUNG = "Freemail-Adresse – passt sie zur Firma?"
 
@@ -89,6 +96,42 @@ def versandziel_lesen(repository: ZentraleRepository, application_id: str) -> Ve
     return Versandziel(cast(Channel, kanal), an, quelle, zeile["created_at"])
 
 
+def ziel_pruefen(kanal: str, an: str | None) -> str | None:
+    """Die Adresse, wie sie gespeichert wird (E-Mail: Kleinschreibung, Portal:
+    None), oder ValueError. E-Mail verlangt eine gueltige Adresse, Portal
+    verlangt `an=None`."""
+    if kanal == "email":
+        if an is None:
+            raise ValueError("Kanal email braucht eine Adresse")
+        return adresse_pruefen(an)
+    if kanal == "portal":
+        if an is not None:
+            raise ValueError("Kanal portal hat keine Adresse")
+        return None
+    raise ValueError("kanal muss email oder portal sein")
+
+
+def _ziel_vorbereiten(
+    repository: ZentraleRepository,
+    application_id: str,
+    kanal: str,
+    an: str | None,
+    quelle: str,
+    von: str,
+) -> tuple[str, str | None]:
+    """(run_id, gespeicherte Adresse) fuer das Ereignis, oder KeyError (unbekannte
+    Bewerbung) beziehungsweise ValueError (Unbrauchbares)."""
+    bewerbung = repository.get_application(application_id)
+    if bewerbung is None:
+        raise KeyError(application_id)
+    adresse = ziel_pruefen(kanal, an)
+    if not isinstance(quelle, str) or not quelle.strip():
+        raise ValueError("quelle ist Pflicht")
+    if not isinstance(von, str) or not von.strip():
+        raise ValueError("von ist Pflicht")
+    return bewerbung.run_id, adresse
+
+
 def versandziel_setzen(
     repository: ZentraleRepository,
     application_id: str,
@@ -103,31 +146,41 @@ def versandziel_setzen(
     E-Mail verlangt eine gueltige Adresse (gespeichert in Kleinschreibung),
     Portal verlangt `an=None`. Unbekannte Bewerbung: KeyError; alles andere
     Unbrauchbare: ValueError, ohne dass etwas geschrieben wird."""
-    bewerbung = repository.get_application(application_id)
-    if bewerbung is None:
-        raise KeyError(application_id)
-    if kanal == "email":
-        if an is None:
-            raise ValueError("Kanal email braucht eine Adresse")
-        adresse: str | None = adresse_pruefen(an)
-    elif kanal == "portal":
-        if an is not None:
-            raise ValueError("Kanal portal hat keine Adresse")
-        adresse = None
-    else:
-        raise ValueError("kanal muss email oder portal sein")
-    if not isinstance(quelle, str) or not quelle.strip():
-        raise ValueError("quelle ist Pflicht")
-    if not isinstance(von, str) or not von.strip():
-        raise ValueError("von ist Pflicht")
+    run_id, adresse = _ziel_vorbereiten(repository, application_id, kanal, an, quelle, von)
     ereignis = repository.append_event(
         application_id,
-        bewerbung.run_id,
+        run_id,
         EREIGNIS,
         von,
         {"kanal": kanal, "an": adresse, "quelle": quelle},
     )
     return Versandziel(kanal, adresse, quelle, ereignis.created_at)
+
+
+def versandziel_in_transaktion_setzen(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    kanal: Channel,
+    an: str | None,
+    quelle: str,
+    von: str,
+) -> Versandziel:
+    """Wie `versandziel_setzen`, aber ohne eigene Transaktion: Der Aufrufer haelt
+    die Schreibtransaktion (etwa `BEGIN IMMEDIATE` samt seiner Pruefungen),
+    committet und rollt bei jeder Ausnahme alles zurueck. Das Pult prueft damit
+    Zustand und Fassung und schreibt das Ziel unter derselben Schreibsperre."""
+    run_id, adresse = _ziel_vorbereiten(repository, application_id, kanal, an, quelle, von)
+    angelegt = _utc_now()
+    repository._insert_event(
+        application_id,
+        run_id,
+        EREIGNIS,
+        von,
+        {"kanal": kanal, "an": adresse, "quelle": quelle},
+        angelegt,
+    )
+    return Versandziel(kanal, adresse, quelle, angelegt)
 
 
 def vorschlag_aus_anzeige(

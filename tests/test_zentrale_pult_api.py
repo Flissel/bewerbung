@@ -26,9 +26,11 @@ from fastapi.testclient import TestClient
 
 from bewerbung.control.runtime import TickResult
 from bewerbung.zentrale import pult as pult_modul
+from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import ApprovalError, ueberarbeitung_ausloesen
+from bewerbung.zentrale.versandziel import FREEMAIL_WARNUNG
 from bewerbung.zentrale.web import _FREIGABE_KOPFZEILEN, create_app
 
 SCHLUESSEL = "t3st-schluessel-nur-fuer-tests-0123456789abcdef"
@@ -147,6 +149,7 @@ _ROUTEN = [
     ("post", f"{BASIS}/x/freigeben"),
     ("post", f"{BASIS}/x/nicht-bewerben"),
     ("post", f"{BASIS}/x/feedback"),
+    ("post", f"{BASIS}/x/versandziel"),
 ]
 
 
@@ -573,6 +576,331 @@ def test_feedback_nach_der_entscheidung_409(pult: _Pult) -> None:
         json={"fassung": 1, "von": "felix", "kommentar": "x"},
     )
     assert (antwort.status_code, antwort.json()) == (409, {"detail": "schon_entschieden"})
+
+
+# --- Versandziel (H4, Task 4) --------------------------------------------------------------
+
+
+def _ziel_koerper(karte: dict, **werte: object) -> dict:
+    return {
+        "fassung": karte["fassung"],
+        "kanal": "email",
+        "an": "jobs@firma.example",
+        "von": "felix",
+        **werte,
+    }
+
+
+def _ziel_setzen(pult: _Pult, **werte: object):
+    return pult.client.post(
+        _pfad(pult, "versandziel"), headers=K, json=_ziel_koerper(_karte(pult), **werte)
+    )
+
+
+def _ziel_ereignisse(pult: _Pult) -> list[tuple[str, dict]]:
+    return _ereignisse(pult, "versand.ziel_gesetzt")
+
+
+def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
+    """Die Schluessel, auf die sich die sales-ui verlaesst."""
+    karte = _karte(pult)
+    assert set(karte) == {
+        "application_id",
+        "firma",
+        "rolle",
+        "fassung",
+        "bindung",
+        "score",
+        "luecke",
+        "anzeige_url",
+        "ort",
+        "kanal",
+        "versand",
+        "pruefhinweise",
+        "was_neu",
+        "anschreiben",
+        "wartet_auf_durchsicht",
+        "seit",
+        "feedback_offen_seit",
+    }
+    assert set(karte["versand"]) == {"kanal", "an", "warnung"}
+
+    assert pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
+    ).status_code == 200
+    (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
+    assert set(verlauf) == {
+        "application_id",
+        "firma",
+        "rolle",
+        "fassung",
+        "entscheidung",
+        "von",
+        "am",
+        "status",
+        "anzeige_url",
+        "ausgang",
+        "versand_an",
+    }
+
+
+def test_karte_zeigt_versandziel_und_freemail_warnung(pult: _Pult) -> None:
+    # Die Aufnahme fand in der Anzeige keine Adresse: Portal (Handarbeit).
+    assert _karte(pult)["versand"] == {"kanal": "portal", "an": None, "warnung": None}
+
+    assert _ziel_setzen(pult, an="max.muster@gmx.de").status_code == 200
+
+    assert _karte(pult)["versand"] == {
+        "kanal": "email",
+        "an": "max.muster@gmx.de",
+        "warnung": FREEMAIL_WARNUNG,
+    }
+
+
+def test_versandziel_setzen_ueber_pult(pult: _Pult) -> None:
+    vorher = len(_ziel_ereignisse(pult))
+
+    antwort = _ziel_setzen(pult, an="Jobs@Firma.example")
+
+    assert antwort.status_code == 200, antwort.text
+    erwartet = {"kanal": "email", "an": "jobs@firma.example", "warnung": None}
+    assert antwort.json() == {"status": "gesetzt", "versand": erwartet}
+    # Danach zeigt die Karte die neue Adresse; das Ereignis nennt Felix und die Quelle.
+    assert _karte(pult)["versand"] == erwartet
+    ereignisse = _ziel_ereignisse(pult)
+    assert len(ereignisse) == vorher + 1
+    assert ereignisse[-1] == (
+        "sales-ui:felix",
+        {"kanal": "email", "an": "jobs@firma.example", "quelle": "pult"},
+    )
+    # Eine Entscheidung ist das nicht: kein Kommando, die Karte bleibt offen.
+    assert _kommandos(pult) == []
+
+    # Portal braucht keine Adresse.
+    portal = pult.client.post(
+        _pfad(pult, "versandziel"),
+        headers=K,
+        json={"fassung": 1, "kanal": "portal", "von": "felix"},
+    )
+    assert portal.status_code == 200, portal.text
+    assert portal.json() == {
+        "status": "gesetzt",
+        "versand": {"kanal": "portal", "an": None, "warnung": None},
+    }
+    assert _karte(pult)["versand"]["kanal"] == "portal"
+
+
+@pytest.mark.parametrize(
+    "aenderung",
+    [
+        {"an": None},
+        {"an": ""},
+        {"an": "keine adresse"},
+        {"an": "a@firma.example, b@firma.example"},
+        {"an": "Max <max@firma.example>"},
+        {"an": "max@firma.example", "kanal": "portal"},
+        {"kanal": "fax"},
+        {"kanal": None},
+        {"an": 5},
+        {"an": "a" * 255},
+        {"von": "<script>"},
+        {"von": 7},
+        {"fassung": "1"},
+        {"fassung": True},
+        {"fassung": -1},
+        {"unbekannt": 1},
+    ],
+)
+def test_versandziel_ungueltige_eingabe_422_und_nichts_geschrieben(
+    pult: _Pult, aenderung: dict
+) -> None:
+    vorher = _ziel_ereignisse(pult)
+
+    antwort = _ziel_setzen(pult, **aenderung)
+
+    assert antwort.status_code == 422, antwort.text
+    assert antwort.json() == {"detail": "eingabe_ungueltig"}
+    assert _ziel_ereignisse(pult) == vorher
+
+
+@pytest.mark.parametrize("fehlt", ["fassung", "kanal", "von"])
+def test_versandziel_fehlendes_feld_ist_422(leer: TestClient, fehlt: str) -> None:
+    koerper = {"fassung": 1, "kanal": "portal", "von": "felix"}
+    del koerper[fehlt]
+    antwort = leer.post(f"{BASIS}/x/versandziel", headers=K, json=koerper)
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+
+
+def test_versandziel_veraltete_fassung_409(pult: _Pult) -> None:
+    alte_karte = _karte(pult)
+    _zweite_fassung(pult)
+    vorher = _ziel_ereignisse(pult)
+
+    antwort = pult.client.post(
+        _pfad(pult, "versandziel"), headers=K, json=_ziel_koerper(alte_karte)
+    )
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "fassung_veraltet"})
+    assert _ziel_ereignisse(pult) == vorher
+    assert _ziel_setzen(pult).status_code == 200  # die neue Karte geht durch
+
+
+def test_versandziel_nur_solange_die_bewerbung_offen_ist_409(pult: _Pult) -> None:
+    karte = _karte(pult)
+    repository = ZentraleRepository.open(pult.datenbank)
+    try:
+        archivieren(repository, pult.application_id, "Stelle passt nicht")
+    finally:
+        repository.connection.close()
+    vorher = _ziel_ereignisse(pult)
+
+    antwort = pult.client.post(_pfad(pult, "versandziel"), headers=K, json=_ziel_koerper(karte))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "nicht_offen"})
+    assert _ziel_ereignisse(pult) == vorher
+
+
+def test_versandziel_unbekannte_bewerbung_404(pult: _Pult) -> None:
+    antwort = pult.client.post(
+        _pfad(pult, "versandziel", "gibt-es-nicht"), headers=K, json=_ziel_koerper(_karte(pult))
+    )
+    assert (antwort.status_code, antwort.json()) == (404, {"detail": "unbekannt"})
+
+
+def test_freigeben_mit_falschem_versand_an_409_nichts_verbraucht(pult: _Pult) -> None:
+    karte = _karte(pult)
+    assert _ziel_setzen(pult, an="jobs@firma.example").status_code == 200
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(karte, versand_an="andere@firma.example"),
+    )
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "versandziel_geaendert"})
+    assert _kommandos(pult) == []
+    assert _ereignisse(pult, "versand.ziel_bestaetigt") == []
+    assert pult.client.get(f"{BASIS}?status=entschieden", headers=K).json() == {"bewerbungen": []}
+    # Nichts verbraucht: Mit der gezeigten, aktuellen Adresse geht dieselbe Karte durch.
+    ok = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(karte, versand_an="jobs@firma.example"),
+    )
+    assert ok.status_code == 200, ok.text
+
+
+def test_ziel_zwischen_ansehen_und_freigeben_geaendert_409(pult: _Pult) -> None:
+    """Review Focus 1: Felix sieht a@..., inzwischen steht b@... im Versandziel."""
+    assert _ziel_setzen(pult, an="a@firma.example").status_code == 200
+    karte = _karte(pult)
+    assert karte["versand"]["an"] == "a@firma.example"
+    assert _ziel_setzen(pult, an="b@firma.example").status_code == 200
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(karte, versand_an=karte["versand"]["an"]),
+    )
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "versandziel_geaendert"})
+    assert _kommandos(pult) == [] and _ereignisse(pult, "versand.ziel_bestaetigt") == []
+
+
+def test_freigeben_schreibt_ziel_bestaetigt(pult: _Pult) -> None:
+    assert _ziel_setzen(pult, an="Jobs@Firma.example").status_code == 200
+    karte = _karte(pult)
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(karte, versand_an=karte["versand"]["an"]),
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    assert _kommandos(pult) == [("documents.approve", "sales-ui:felix")]
+    assert _ereignisse(pult, "versand.ziel_bestaetigt") == [
+        ("sales-ui:felix", {"fassung": 1, "kanal": "email", "an": "jobs@firma.example"})
+    ]
+    # Der Verlauf nennt die bestaetigte Adresse; verarbeitet ist das Kommando noch nicht.
+    (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
+    assert verlauf["versand_an"] == "jobs@firma.example"
+    assert verlauf["ausgang"] == "offen"
+
+
+def test_freigeben_portal_mit_leerem_versand_an(pult: _Pult) -> None:
+    portal = pult.client.post(
+        _pfad(pult, "versandziel"),
+        headers=K,
+        json={"fassung": 1, "kanal": "portal", "von": "felix"},
+    )
+    assert portal.status_code == 200, portal.text
+    karte = _karte(pult)
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte, versand_an="")
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    assert _ereignisse(pult, "versand.ziel_bestaetigt") == [
+        ("sales-ui:felix", {"fassung": 1, "kanal": "portal", "an": None})
+    ]
+    (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
+    assert verlauf["versand_an"] is None
+
+
+@pytest.mark.parametrize("zusatz", [{}, {"versand_an": None}], ids=["fehlt", "null"])
+def test_freigeben_ohne_versand_an_bleibt_moeglich_ohne_bestaetigung(
+    pult: _Pult, zusatz: dict
+) -> None:
+    """Die heutige sales-ui kennt `versand_an` noch nicht."""
+    assert _ziel_setzen(pult, an="jobs@firma.example").status_code == 200
+    karte = _karte(pult)
+
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte, **zusatz)
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    assert _kommandos(pult) == [("documents.approve", "sales-ui:felix")]
+    assert _ereignisse(pult, "versand.ziel_bestaetigt") == []
+    (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
+    assert verlauf["versand_an"] == "jobs@firma.example"  # das aktuelle Ziel
+
+
+@pytest.mark.parametrize("versand_an", [5, True, ["a@b.de"], {"a": 1}, "a" * 255])
+def test_freigeben_ungueltiges_versand_an_ist_422_und_verbraucht_nichts(
+    pult: _Pult, versand_an: object
+) -> None:
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(_karte(pult), versand_an=versand_an),
+    )
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _kommandos(pult) == []
+
+
+def test_versand_an_an_der_laengengrenze_geht_bis_zum_vergleich(pult: _Pult) -> None:
+    antwort = pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(_karte(pult), versand_an="a" * 254),
+    )
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "versandziel_geaendert"})
+
+
+def test_nicht_bewerben_mit_versand_an_ist_422_und_verbraucht_nichts(pult: _Pult) -> None:
+    """Das Versandziel gibt es nur beim Freigeben, nicht beim Ablehnen."""
+    antwort = pult.client.post(
+        _pfad(pult, "nicht-bewerben"),
+        headers=K,
+        json=_entscheidung(_karte(pult), versand_an="jobs@firma.example"),
+    )
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _kommandos(pult) == []
 
 
 # --- PDF ---------------------------------------------------------------------------------
