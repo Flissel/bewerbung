@@ -29,6 +29,13 @@ Notiz noch Ziel noch `entwurf.abgelehnt` und zaehlt als Pruefrunde (keine freie 
 Die Bewerbungsadresse nimmt die Zentrale
 nur, wenn sie als ganze Adresse in der Anzeige steht (Felix bestaetigt sie mit der
 Freigabe). Keines dieser Werkzeuge gibt frei oder versendet.
+
+Impressum (`impressum_holen`): Hermes hat kein Internet. Fuer die Anschrift des Empfaengers
+holt die Zentrale die Impressum-Seite einer Firmen-Domain (`impressum.holen`) und gibt den
+Text zurueck. Die Domain kommt nie als freies Argument: sie muss unter denen sein, die
+`domains_aus_anzeige` aus der Anzeige der Bewerbung ableitet (ohne Jobboersen und IP-Adressen).
+Das Werkzeug liest nur, gilt fuer jede Bewerbung in Arbeit und ist nicht an den Schreib-Schritt
+gebunden (wie `bewerbung_lesen`).
 """
 
 from __future__ import annotations
@@ -66,6 +73,8 @@ from bewerbung.zentrale.entwuerfe import (
     entwurf_sha256,
     pflichtpruefung,
 )
+from bewerbung.zentrale.impressum import ImpressumFehler, domain_normalisieren, domains_aus_anzeige
+from bewerbung.zentrale.impressum import holen as impressum_abrufen
 from bewerbung.zentrale.kandidaten import KandidatenZeile
 from bewerbung.zentrale.kandidaten import lesen as kandidaten_lesen
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, Channel
@@ -95,6 +104,8 @@ MAX_ABSAGEGRUND = 200
 MAX_BEGRUENDUNG = 1_500
 ANZEIGE_ANFANG = 400
 MAX_GRUND = 500
+MAX_DOMAIN = 253
+MAX_IMPRESSUM_TEXT = 8_000
 # Entwurf plus drei Ueberarbeitungen (Spec §4); die vierte Pruefung ist die letzte.
 MAX_PRUEFRUNDEN = 4
 _KANAELE = ("email", "portal")
@@ -117,7 +128,8 @@ class AgentFehler(Exception):
     `lauf_nicht_offen`, `schon_bewertet`, `schon_abgeschlossen`,
     `kandidat_unbekannt`, `kandidat_ungueltig`, `profil_unlesbar`, `nicht_in_arbeit`,
     `kein_schritt`, `runden_erschoepft`, `seite_nicht_pruefbar`,
-    `pruefnotiz_ungueltig`, `adresse_nicht_in_anzeige`), `meldung` ist der Satz
+    `pruefnotiz_ungueltig`, `adresse_nicht_in_anzeige`, `keine_domain`,
+    `domain_nicht_erlaubt`, `nicht_oeffentlich`, `kein_impressum`), `meldung` ist der Satz
     fuer Hermes."""
 
     def __init__(self, code: str, meldung: str) -> None:
@@ -128,18 +140,23 @@ class AgentFehler(Exception):
 
 # (Text, Brief) -> Seiten des gerenderten Briefs. Wirft AgentFehler("seite_nicht_pruefbar").
 SeitenZaehler = Callable[[str, Brief], int]
+# Domain -> (URL, Text) ihrer Impressum-Seite. Wirft ImpressumFehler.
+ImpressumHolen = Callable[[str], tuple[str, str]]
 
 
 @dataclass(frozen=True)
 class AgentUmgebung:
     """Woher die Werkzeuge ihre Dateien nehmen. `heute` ist austauschbar, damit
     Tests und Sperrfrist ein festes Datum sehen. `seiten` zaehlt die Seiten eines
-    Briefs; ohne Angabe rendert `seiten_zaehlen(profil_dir)` ihn wirklich."""
+    Briefs; ohne Angabe rendert `seiten_zaehlen(profil_dir)` ihn wirklich. `impressum`
+    holt die Impressum-Seite einer Domain; ohne Angabe ist es `impressum.holen` (das
+    echte Netz), Tests geben eine Faelschung mit."""
 
     profil_dir: Path
     kandidaten_dir: Path
     heute: Callable[[], date] = date.today
     seiten: SeitenZaehler | None = None
+    impressum: ImpressumHolen | None = None
 
 
 # --- Eingaben pruefen ---------------------------------------------------------------------
@@ -929,3 +946,70 @@ def bewerbung_aufgeben(
     except (laeufe.LaufFehler, KeyError) as fehler:
         raise AgentFehler("nicht_in_arbeit", "Die Bewerbung ist nicht mehr neu") from fehler
     return {"aufgegeben": True, "application_id": bewerbung.application_id}
+
+
+# --- Impressum: eine Bewerbung in Arbeit, nur lesend -----------------------------------------------
+
+
+def _domain_argument(wert: object) -> str | None:
+    """Das Argument `domain`: None (auch nur Leerraum) heisst nicht angegeben; sonst ein Text
+    bis `MAX_DOMAIN` Zeichen. Ob es eine erlaubte Domain ist, entscheidet das Werkzeug."""
+    if wert is None:
+        return None
+    text = _text(wert, "domain", hoechstens=MAX_DOMAIN, nicht_leer=False)
+    return text if text.strip() else None
+
+
+def impressum_holen(
+    repository: ZentraleRepository,
+    umgebung: AgentUmgebung,
+    *,
+    application_id: str,
+    domain: str | None = None,
+) -> dict[str, object]:
+    """Der Text der Impressum-Seite der Firma, fuer die Anschrift im Brief. Nur fuer eine Bewerbung
+    in Arbeit (`nicht_in_arbeit`); es liest nur und ist nicht an den Schreib-Schritt gebunden.
+
+    Die Domain waehlt Hermes nicht frei: Kandidaten sind die Domains, die in der Anzeige der
+    Bewerbung stehen (`domains_aus_anzeige` ueber `jobs.url` und `jobs.description`, ohne
+    Jobboersen und IP-Adressen). Ohne `domain` gilt der einzige Kandidat; bei mehreren
+    antwortet das Werkzeug mit `{domains, hinweis: "domain angeben"}` und holt nichts, bei
+    keinem gibt es `keine_domain`. Mit `domain` (Gross-/Kleinschreibung, `www.` und ein Punkt
+    am Ende sind egal) muss sie unter den Kandidaten sein, sonst `domain_nicht_erlaubt`.
+
+    Antwort: `{hinweis: FREMDER_TEXT, domain, url, text}`, `text` hoechstens
+    `MAX_IMPRESSUM_TEXT` Zeichen. Ein `ImpressumFehler` (`nicht_oeffentlich`, `kein_impressum`)
+    wird zum `AgentFehler` mit demselben Code."""
+    wunsch = _domain_argument(domain)
+    bewerbung = _in_arbeit(repository, application_id)
+    job = repository.connection.execute(
+        "SELECT url, description FROM jobs WHERE job_id = ?", (bewerbung.job_id,)
+    ).fetchone()
+    url, anzeige = (job["url"] or "", job["description"] or "") if job is not None else ("", "")
+    kandidaten = domains_aus_anzeige(url, anzeige)
+
+    if wunsch is None:
+        if not kandidaten:
+            raise AgentFehler("keine_domain", "In der Anzeige steht keine Domain der Firma")
+        if len(kandidaten) > 1:
+            return {"domains": kandidaten, "hinweis": "domain angeben"}
+        gewaehlt = kandidaten[0]
+    else:
+        gewaehlt = domain_normalisieren(wunsch) or ""
+        if gewaehlt not in kandidaten:
+            erlaubt = f" Erlaubt: {', '.join(kandidaten)}" if kandidaten else ""
+            raise AgentFehler(
+                "domain_nicht_erlaubt", f"Die Domain steht nicht in der Anzeige dieser Bewerbung.{erlaubt}"
+            )
+
+    holer = umgebung.impressum if umgebung.impressum is not None else impressum_abrufen
+    try:
+        seite_url, text = holer(gewaehlt)
+    except ImpressumFehler as fehler:
+        raise AgentFehler(fehler.code, fehler.meldung) from fehler
+    return {
+        "hinweis": FREMDER_TEXT,
+        "domain": gewaehlt,
+        "url": seite_url,
+        "text": text[:MAX_IMPRESSUM_TEXT],
+    }
