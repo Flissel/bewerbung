@@ -621,20 +621,28 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         "/freigabe/{approval_id}/anschreiben.pdf",
         "/healthz",
         # Pult-API (H1): Lesen, Freigeben/Ablehnen mit Bindung und Schluessel,
-        # Feedback, Versandziel (H4). Kein Ausstellen, kein Zustandswechsel, keine
-        # Ausfuehrung.
+        # Feedback, Versandziel (H4); H2: Antworten auf Fragen der Pruefnotiz und
+        # Hermes-Laeufe (Uebersicht, Neu, Abbrechen). Kein Ausstellen, kein
+        # Zustandswechsel einer Bewerbung, keine Ausfuehrung.
         "/api/pult/bewerbungen",
         "/api/pult/bewerbungen/{application_id}/anschreiben.pdf",
         "/api/pult/bewerbungen/{application_id}/freigeben",
         "/api/pult/bewerbungen/{application_id}/nicht-bewerben",
         "/api/pult/bewerbungen/{application_id}/feedback",
         "/api/pult/bewerbungen/{application_id}/versandziel",
+        "/api/pult/bewerbungen/{application_id}/antworten",
+        "/api/pult/laeufe/aktuell",
+        "/api/pult/laeufe",
+        "/api/pult/laeufe/{lauf_id}/abbrechen",
     }
     pult = "/api/pult/bewerbungen"
     assert set(schema["paths"][pult]) == {"get"}
     assert set(schema["paths"][f"{pult}/{{application_id}}/anschreiben.pdf"]) == {"get"}
-    for aktion in ("freigeben", "nicht-bewerben", "feedback", "versandziel"):
+    for aktion in ("freigeben", "nicht-bewerben", "feedback", "versandziel", "antworten"):
         assert set(schema["paths"][f"{pult}/{{application_id}}/{aktion}"]) == {"post"}
+    assert set(schema["paths"]["/api/pult/laeufe/aktuell"]) == {"get"}
+    assert set(schema["paths"]["/api/pult/laeufe"]) == {"post"}
+    assert set(schema["paths"]["/api/pult/laeufe/{lauf_id}/abbrechen"]) == {"post"}
     assert set(schema["paths"]["/freigabe/{approval_id}"]) == {"get", "post"}
     assert set(schema["paths"]["/freigabe/{approval_id}/anschreiben.pdf"]) == {"get"}
     decision_path = schema["paths"][

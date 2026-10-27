@@ -3,6 +3,7 @@ naechste Aufgabe fuer den Treiber, Schritte beenden, Puls."""
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -17,6 +18,8 @@ from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.laeufe import (
     AUFGEGEBEN,
     MAX_FEHLVERSUCHE,
+    PULS_AGENT,
+    PULS_VERALTET,
     SCHRITT_VERFALL,
     Aufgabe,
     LaufFehler,
@@ -26,6 +29,7 @@ from bewerbung.zentrale.laeufe import (
     bewertung_vermerken,
     lauf_abbrechen,
     lauf_anfordern,
+    lauf_uebersicht,
     letzter_lauf,
     offener_lauf,
     offener_schritt,
@@ -880,3 +884,353 @@ def test_puls_nimmt_nur_bekannte_zustaende(repo: ZentraleRepository) -> None:
         puls_setzen(repo, agent="hermes", zustand="schlaeft")  # type: ignore[arg-type]
 
     assert puls_lesen(repo, "hermes") is None
+
+
+# --- Uebersicht fuer das Pult (H2, Task 7) ---------------------------------------------
+
+_T0 = datetime(2026, 10, 27, 8, 0, tzinfo=timezone.utc)
+_LAUF_SCHLUESSEL = {
+    "lauf_id",
+    "status",
+    "ziel",
+    "angefordert_am",
+    "gestartet_am",
+    "beendet_am",
+    "ende_grund",
+    "begruendung",
+    "bewerbungen",
+    "bewertet",
+    "unter_schwelle",
+    "sperrfrist",
+    "lauf_voll",
+    "dauer_s",
+    "modellaufrufe",
+}
+
+
+def _bewertung(repo: ZentraleRepository, lauf_id: str, nr: int, ergebnis: str) -> None:
+    """Eine Bewertung ohne Bewerbung (alles ausser `angelegt`)."""
+    bewertung_vermerken(
+        repo,
+        lauf_id,
+        job_id=f"job-{ergebnis}-{nr}",
+        firma=f"Firma {ergebnis} {nr}",
+        rolle="Rolle",
+        score=2.5,
+        ergebnis=ergebnis,  # type: ignore[arg-type]
+        absagegrund=None,
+        application_id=None,
+    )
+
+
+def test_puls_agent_ist_der_name_des_treibers() -> None:
+    assert PULS_AGENT == "bewerbung-claw"
+    assert PULS_VERALTET == timedelta(minutes=5)
+
+
+def test_uebersicht_ohne_lauf_und_ohne_puls(repo: ZentraleRepository) -> None:
+    assert lauf_uebersicht(repo) == {
+        "lauf": None,
+        "hermes": {"zustand": "unbekannt", "grund": None, "gesehen_am": None},
+        "neuer_lauf_moeglich": True,
+    }
+    assert not repo.connection.in_transaction
+
+
+def test_uebersicht_eines_frischen_laufs_hat_genau_die_vertragsschluessel(
+    repo: ZentraleRepository,
+) -> None:
+    lauf = lauf_anfordern(repo, von="felix", ziel=3)
+
+    uebersicht = lauf_uebersicht(repo)
+
+    assert set(uebersicht) == {"lauf", "hermes", "neuer_lauf_moeglich"}
+    assert uebersicht["lauf"] == {
+        "lauf_id": lauf.lauf_id,
+        "status": "angefordert",
+        "ziel": 3,
+        "angefordert_am": lauf.angefordert_am,
+        "gestartet_am": None,
+        "beendet_am": None,
+        "ende_grund": None,
+        "begruendung": None,
+        "bewerbungen": [],
+        "bewertet": 0,
+        "unter_schwelle": 0,
+        "sperrfrist": 0,
+        "lauf_voll": 0,
+        "dauer_s": 0.0,
+        "modellaufrufe": None,
+    }
+    assert set(uebersicht["lauf"]) == _LAUF_SCHLUESSEL
+    assert uebersicht["neuer_lauf_moeglich"] is False
+    json.dumps(uebersicht)  # nur JSON-Typen
+
+
+def test_uebersicht_zeigt_den_offenen_lauf_sonst_den_zuletzt_angeforderten(
+    repo: ZentraleRepository,
+) -> None:
+    erster = lauf_anfordern(repo, von="felix")
+    lauf_abbrechen(repo, erster.lauf_id, von="felix")
+
+    abgebrochen = lauf_uebersicht(repo)
+    assert abgebrochen["lauf"]["lauf_id"] == erster.lauf_id
+    assert abgebrochen["lauf"]["status"] == "abgebrochen"
+    assert abgebrochen["lauf"]["ende_grund"] == "abgebrochen_von:felix"
+    assert abgebrochen["lauf"]["beendet_am"] is not None
+    assert abgebrochen["neuer_lauf_moeglich"] is True
+
+    zweiter = lauf_anfordern(repo, von="felix")
+    offen = lauf_uebersicht(repo)
+    assert offen["lauf"]["lauf_id"] == zweiter.lauf_id
+    assert offen["neuer_lauf_moeglich"] is False
+
+    # Ein fertiger Lauf ist nicht offen: ein neuer ist wieder moeglich.
+    auswahl = aufgabe_holen(repo)
+    _auswahl_abschliessen(repo, zweiter.lauf_id)
+    _beenden(repo, auswahl.schritt_id)
+    aufgabe_holen(repo)  # keine angelegte Bewerbung: der Lauf ist fertig
+    fertig = lauf_uebersicht(repo)
+    assert fertig["lauf"]["lauf_id"] == zweiter.lauf_id
+    assert fertig["lauf"]["status"] == "fertig"
+    assert fertig["lauf"]["ende_grund"] == "keine_geeigneten"
+    assert fertig["neuer_lauf_moeglich"] is True
+
+
+def test_uebersicht_zaehlt_die_bewertungen_des_laufs(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    for nr in range(2):
+        _bewertung(repo, lauf.lauf_id, nr, "unter_schwelle")
+    _bewertung(repo, lauf.lauf_id, 0, "sperrfrist")
+    _bewertung(repo, lauf.lauf_id, 0, "lauf_voll")
+    _bewertung(repo, lauf.lauf_id, 0, "bewerbung_existiert")
+    _bewerbung_im_lauf(repo, lauf.lauf_id, 1, 4.5)
+    _bewerbung_im_lauf(repo, lauf.lauf_id, 2, 4.0)
+
+    lauf_dict = lauf_uebersicht(repo)["lauf"]
+
+    # `bewertet` sind alle Bewertungen des Laufs, auch die angelegten.
+    assert (
+        lauf_dict["bewertet"],
+        lauf_dict["unter_schwelle"],
+        lauf_dict["sperrfrist"],
+        lauf_dict["lauf_voll"],
+    ) == (7, 2, 1, 1)
+    assert len(lauf_dict["bewerbungen"]) == 2
+
+
+def test_uebersicht_zaehlt_nur_die_bewertungen_dieses_laufs(repo: ZentraleRepository) -> None:
+    erster = lauf_anfordern(repo, von="felix")
+    _bewertung(repo, erster.lauf_id, 1, "unter_schwelle")
+    _bewerbung_im_lauf(repo, erster.lauf_id, 1, 4.5)
+    lauf_abbrechen(repo, erster.lauf_id, von="felix")
+    zweiter = lauf_anfordern(repo, von="felix")
+    _bewertung(repo, zweiter.lauf_id, 2, "sperrfrist")
+
+    lauf_dict = lauf_uebersicht(repo)["lauf"]
+
+    assert lauf_dict["lauf_id"] == zweiter.lauf_id
+    assert lauf_dict["bewertet"] == 1
+    assert (lauf_dict["unter_schwelle"], lauf_dict["sperrfrist"]) == (0, 1)
+    assert lauf_dict["bewerbungen"] == []
+
+
+def test_uebersicht_stand_je_bewerbung(repo: ZentraleRepository) -> None:
+    _, (vorgelegt, aufgegeben, in_arbeit, offen, beides) = _bis_zur_fertigen_auswahl(
+        repo, [4.9, 4.7, 4.5, 4.1, 4.0]
+    )
+    entwurf_ablegen(repo, vorgelegt)
+    bewerbung_aufgeben(repo, aufgegeben, grund="Anzeige weg", von="hermes")
+    # Wie `vorgelegt`, und danach archiviert: `entwurf.eingereicht` geht vor.
+    entwurf_ablegen(repo, beides)
+    bewerbung_aufgeben(repo, beides, grund="Felix mag nicht", von="hermes")
+    aufgabe = aufgabe_holen(repo)
+    assert (aufgabe.art, aufgabe.application_id) == ("schreiben", in_arbeit)
+
+    bewerbungen = lauf_uebersicht(repo)["lauf"]["bewerbungen"]
+
+    # Nach Score absteigend; Schluessel genau wie im Vertrag.
+    assert [e["application_id"] for e in bewerbungen] == [
+        vorgelegt,
+        aufgegeben,
+        in_arbeit,
+        offen,
+        beides,
+    ]
+    schluessel = {"application_id", "firma", "rolle", "score", "stand"}
+    assert all(set(e) == schluessel for e in bewerbungen)
+    assert [e["stand"] for e in bewerbungen] == [
+        "vorgelegt",
+        "aufgegeben",
+        "in_arbeit",
+        "offen",
+        "vorgelegt",
+    ]
+    assert [e["score"] for e in bewerbungen] == [4.9, 4.7, 4.5, 4.1, 4.0]
+    assert bewerbungen[0]["firma"] == "Firma1 GmbH"
+    assert bewerbungen[0]["rolle"] == repo.get_application(vorgelegt).role
+
+
+def test_uebersicht_stand_in_arbeit_endet_mit_dem_schritt(repo: ZentraleRepository) -> None:
+    _bis_zur_fertigen_auswahl(repo, [4.5])
+    aufgabe = aufgabe_holen(repo)
+    assert lauf_uebersicht(repo)["lauf"]["bewerbungen"][0]["stand"] == "in_arbeit"
+
+    _beenden(repo, aufgabe.schritt_id, exit_code=1)
+
+    assert lauf_uebersicht(repo)["lauf"]["bewerbungen"][0]["stand"] == "offen"
+
+
+def test_uebersicht_nennt_begruendung_und_gestartet_am(repo: ZentraleRepository) -> None:
+    lauf_id, _ = _bis_zur_fertigen_auswahl(repo, [4.5])
+
+    lauf_dict = lauf_uebersicht(repo)["lauf"]
+
+    assert lauf_dict["lauf_id"] == lauf_id
+    assert lauf_dict["begruendung"] == "Auswahl getroffen"
+    assert lauf_dict["status"] == "laeuft"
+    assert lauf_dict["gestartet_am"] is not None
+
+
+def test_uebersicht_summiert_dauer_und_modellaufrufe(repo: ZentraleRepository) -> None:
+    _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])  # Auswahl: 12,5 s, 3 Aufrufe
+    erster = aufgabe_holen(repo)
+    assert erster.schritt_id is not None
+    schritt_beenden(
+        repo,
+        erster.schritt_id,
+        exit_code=0,
+        dauer_s=7.25,
+        modellaufrufe=None,  # nicht jeder Schritt kennt die Zahl
+        kontingent=False,
+        zeitlimit=False,
+    )
+    zweiter = aufgabe_holen(repo)
+    assert zweiter.schritt_id is not None
+    schritt_beenden(
+        repo,
+        zweiter.schritt_id,
+        exit_code=0,
+        dauer_s=0.5,
+        modellaufrufe=2,
+        kontingent=False,
+        zeitlimit=False,
+    )
+    offen = aufgabe_holen(repo)  # ein offener Schritt ohne Werte zaehlt nicht mit
+    assert offen.art == "schreiben"
+
+    lauf_dict = lauf_uebersicht(repo)["lauf"]
+
+    assert lauf_dict["dauer_s"] == 12.5 + 7.25 + 0.5
+    assert lauf_dict["modellaufrufe"] == 3 + 2
+
+
+def test_uebersicht_modellaufrufe_sind_none_ohne_einen_wert(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+    aufgabe = aufgabe_holen(repo)
+    assert lauf_uebersicht(repo)["lauf"]["modellaufrufe"] is None  # offener Schritt, noch nichts
+    assert aufgabe.schritt_id is not None
+    schritt_beenden(
+        repo,
+        aufgabe.schritt_id,
+        exit_code=1,
+        dauer_s=4.0,
+        modellaufrufe=None,
+        kontingent=False,
+        zeitlimit=False,
+    )
+
+    lauf_dict = lauf_uebersicht(repo)["lauf"]
+
+    assert lauf_dict["modellaufrufe"] is None
+    assert lauf_dict["dauer_s"] == 4.0
+
+
+def test_uebersicht_summiert_nur_die_schritte_des_laufs(repo: ZentraleRepository) -> None:
+    erster = lauf_anfordern(repo, von="felix")
+    aufgabe = aufgabe_holen(repo)
+    _beenden(repo, aufgabe.schritt_id)
+    assert lauf_uebersicht(repo)["lauf"]["modellaufrufe"] == 3
+    lauf_abbrechen(repo, erster.lauf_id, von="felix")
+    lauf_anfordern(repo, von="felix")
+
+    lauf_dict = lauf_uebersicht(repo)["lauf"]
+
+    assert (lauf_dict["dauer_s"], lauf_dict["modellaufrufe"]) == (0.0, None)
+
+
+# --- Hermes-Zustand ---------------------------------------------------------------------
+
+
+def test_hermes_gibt_den_frischen_puls_wieder(repo: ZentraleRepository) -> None:
+    puls_setzen(repo, agent=PULS_AGENT, zustand="pausiert", grund="kontingent", jetzt=_T0)
+
+    hermes = lauf_uebersicht(repo, jetzt=_T0 + timedelta(minutes=1))["hermes"]
+
+    assert hermes == {"zustand": "pausiert", "grund": "kontingent", "gesehen_am": _T0.isoformat()}
+
+
+def test_hermes_ein_puls_unter_anderem_namen_zaehlt_nicht(repo: ZentraleRepository) -> None:
+    puls_setzen(repo, agent="hermes", zustand="bereit", jetzt=_T0)
+
+    hermes = lauf_uebersicht(repo, jetzt=_T0)["hermes"]
+
+    assert hermes == {"zustand": "unbekannt", "grund": None, "gesehen_am": None}
+
+
+def test_hermes_nicht_erreichbar_nach_5_min(repo: ZentraleRepository) -> None:
+    puls_setzen(repo, agent=PULS_AGENT, zustand="pausiert", grund="kontingent", jetzt=_T0)
+
+    genau = lauf_uebersicht(repo, jetzt=_T0 + PULS_VERALTET)["hermes"]
+    spaeter = lauf_uebersicht(repo, jetzt=_T0 + PULS_VERALTET + timedelta(seconds=1))["hermes"]
+
+    assert genau["zustand"] == "pausiert"  # "aelter als" fuenf Minuten, nicht "mindestens"
+    # Der alte Grund beschreibt einen Zustand von vor Minuten: er faellt weg.
+    assert spaeter == {"zustand": "nicht_erreichbar", "grund": None, "gesehen_am": _T0.isoformat()}
+
+
+def test_hermes_arbeitet_waehrend_offenem_schritt_ohne_frischen_puls(
+    repo: ZentraleRepository,
+) -> None:
+    lauf_anfordern(repo, von="felix")
+    puls_setzen(repo, agent=PULS_AGENT, zustand="pausiert", grund="kontingent", jetzt=_T0)
+    begonnen = _T0 + timedelta(minutes=1)
+    aufgabe = aufgabe_holen(repo, jetzt=begonnen)
+    assert aufgabe.art == "auswahl"
+
+    # Der Puls ist 20 Minuten alt, der Schritt 19: Hermes rechnet, der Treiber pulst nicht.
+    mitten = lauf_uebersicht(repo, jetzt=_T0 + timedelta(minutes=20))["hermes"]
+    kurz_vor_verfall = lauf_uebersicht(
+        repo, jetzt=begonnen + SCHRITT_VERFALL - timedelta(seconds=1)
+    )["hermes"]
+    abgelaufen = lauf_uebersicht(
+        repo, jetzt=begonnen + SCHRITT_VERFALL + timedelta(seconds=1)
+    )["hermes"]
+
+    assert mitten == {"zustand": "arbeitet", "grund": None, "gesehen_am": _T0.isoformat()}
+    assert kurz_vor_verfall["zustand"] == "arbeitet"
+    assert abgelaufen["zustand"] == "nicht_erreichbar"
+
+    # Ein beendeter Schritt haelt nichts mehr auf.
+    _beenden(repo, aufgabe.schritt_id)
+    spaeter = lauf_uebersicht(repo, jetzt=_T0 + timedelta(minutes=20))["hermes"]
+    assert spaeter["zustand"] == "nicht_erreichbar"
+
+
+def test_hermes_arbeitet_auch_noch_im_abgebrochenen_lauf(repo: ZentraleRepository) -> None:
+    """Ein Abbruch laesst den offenen Schritt offen: der Treiber meldet sein Ende selbst."""
+    lauf = lauf_anfordern(repo, von="felix")
+    puls_setzen(repo, agent=PULS_AGENT, zustand="arbeitet", jetzt=_T0)
+    aufgabe_holen(repo, jetzt=_T0)
+    lauf_abbrechen(repo, lauf.lauf_id, von="felix")
+
+    uebersicht = lauf_uebersicht(repo, jetzt=_T0 + timedelta(minutes=10))
+
+    assert uebersicht["lauf"]["status"] == "abgebrochen"
+    assert uebersicht["hermes"]["zustand"] == "arbeitet"
+    assert uebersicht["neuer_lauf_moeglich"] is True
+
+
+def test_uebersicht_zeitpunkt_braucht_eine_zeitzone(repo: ZentraleRepository) -> None:
+    with pytest.raises(ValueError):
+        lauf_uebersicht(repo, jetzt=datetime(2026, 10, 27, 8, 0))

@@ -7,7 +7,11 @@ erfunden; der Schluessel ist ein Testwert.
 
 import json
 import logging
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -18,6 +22,7 @@ from bot_hilfen import (
     VERBOTEN,
     ZAHL_KONTEXTE,
     bis_zur_unterlagenfreigabe,
+    neue_bewerbung,
     profil_anlegen,
     tick,
     werkstatt_runtime,
@@ -28,14 +33,24 @@ from bewerbung.control.runtime import TickResult
 from bewerbung.zentrale import pult as pult_modul
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
-from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen, entwurf_fuer_version
 from bewerbung.zentrale.freigaben import ApprovalError, ueberarbeitung_ausloesen
+from bewerbung.zentrale.laeufe import (
+    PULS_AGENT,
+    LaufFehler,
+    aufgabe_holen,
+    bewertung_vermerken,
+    puls_setzen,
+    schritt_beenden,
+)
+from bewerbung.zentrale.pruefnotiz import pruefnotiz_aus_eingabe, pruefnotiz_setzen
 from bewerbung.zentrale.versandziel import FREEMAIL_WARNUNG
 from bewerbung.zentrale.web import _FREIGABE_KOPFZEILEN, create_app
 
 SCHLUESSEL = "t3st-schluessel-nur-fuer-tests-0123456789abcdef"
 K = {"X-Pult-Key": SCHLUESSEL}
 BASIS = "/api/pult/bewerbungen"
+LAUF = "/api/pult/laeufe"
 
 
 @dataclass
@@ -150,6 +165,10 @@ _ROUTEN = [
     ("post", f"{BASIS}/x/nicht-bewerben"),
     ("post", f"{BASIS}/x/feedback"),
     ("post", f"{BASIS}/x/versandziel"),
+    ("get", f"{LAUF}/aktuell"),
+    ("post", LAUF),
+    ("post", f"{LAUF}/x/abbrechen"),
+    ("post", f"{BASIS}/x/antworten"),
 ]
 
 
@@ -622,8 +641,10 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "wartet_auf_durchsicht",
         "seit",
         "feedback_offen_seit",
+        "pruefnotiz",
     }
     assert set(karte["versand"]) == {"kanal", "an", "warnung"}
+    assert karte["pruefnotiz"] is None
 
     assert pult.client.post(
         _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
@@ -1179,3 +1200,491 @@ def test_bestehende_routen_laufen_ohne_pult_schluessel_weiter(tmp_path: Path) ->
     assert client.get("/healthz").status_code == 200
     assert client.get("/api/applications").json() == []
     assert client.get(f"{BASIS}?status=offen", headers=K).status_code == 503
+
+
+# --- Lauf, Hermes-Status, Pruefnotiz und Antworten (H2, Task 7) -----------------------------
+
+
+@contextmanager
+def _repository(pult: _Pult) -> Iterator[ZentraleRepository]:
+    repository = ZentraleRepository.open(pult.datenbank)
+    try:
+        yield repository
+    finally:
+        repository.connection.close()
+
+
+def _aktuell(pult: _Pult) -> dict:
+    antwort = pult.client.get(f"{LAUF}/aktuell", headers=K)
+    assert antwort.status_code == 200, antwort.text
+    return antwort.json()
+
+
+def _lauf_anlegen(pult: _Pult) -> dict:
+    antwort = pult.client.post(LAUF, headers=K, json={"von": "felix"})
+    assert antwort.status_code == 201, antwort.text
+    return antwort.json()["lauf"]
+
+
+def _anzahl_laeufe(pult: _Pult) -> int:
+    return _lesen(pult, "SELECT COUNT(*) FROM laeufe")[0][0]
+
+
+def test_neuer_lauf_201_und_zweiter_409(pult: _Pult) -> None:
+    antwort = pult.client.post(LAUF, headers=K, json={"von": "felix"})
+
+    assert antwort.status_code == 201, antwort.text
+    assert set(antwort.json()) == {"lauf"}
+    lauf = antwort.json()["lauf"]
+    assert re.fullmatch(r"hl-\d{8}-[0-9a-f]{6}", lauf["lauf_id"])
+    # Dieselbe Form wie `lauf` in der Uebersicht.
+    assert (lauf["status"], lauf["ziel"], lauf["bewerbungen"], lauf["modellaufrufe"]) == (
+        "angefordert",
+        5,
+        [],
+        None,
+    )
+    assert set(lauf) == set(_aktuell(pult)["lauf"])
+    # Der Akteur ist wie bei den anderen Pult-Routen `sales-ui:<von>`.
+    assert _lesen(pult, "SELECT status, ziel, angefordert_von FROM laeufe") == [
+        ("angefordert", 5, "sales-ui:felix")
+    ]
+
+    zweiter = pult.client.post(LAUF, headers=K, json={"von": "felix"})
+
+    assert (zweiter.status_code, zweiter.json()) == (409, {"detail": "lauf_laeuft"})
+    assert _anzahl_laeufe(pult) == 1
+    aktuell = _aktuell(pult)
+    assert aktuell["lauf"]["lauf_id"] == lauf["lauf_id"]
+    assert aktuell["neuer_lauf_moeglich"] is False
+
+
+@pytest.mark.parametrize(
+    "koerper",
+    [{}, {"von": ""}, {"von": "fe lix"}, {"von": "sales-ui:felix"}, {"von": 7}, {"von": None}]
+    + [{"von": "felix", "ziel": 3}, {"von": "felix", "lauf_id": "x"}, {"von": "f" * 61}],
+)
+def test_neuer_lauf_ungueltige_eingabe_422_und_kein_lauf(pult: _Pult, koerper: dict) -> None:
+    antwort = pult.client.post(LAUF, headers=K, json=koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _anzahl_laeufe(pult) == 0
+
+
+def test_abbrechen_archiviert_neue_bewerbungen(pult: _Pult) -> None:
+    lauf = _lauf_anlegen(pult)
+    with _repository(pult) as repository:
+        neu = neue_bewerbung(repository, url="https://jobs.example.test/stelle/2", firma="Zwei AG")
+        bewerbung = repository.get_application(neu)
+        assert bewerbung is not None
+        bewertung_vermerken(
+            repository,
+            lauf["lauf_id"],
+            job_id=bewerbung.job_id,
+            firma="Zwei AG",
+            rolle=bewerbung.role,
+            score=4.4,
+            ergebnis="angelegt",
+            absagegrund=None,
+            application_id=neu,
+        )
+
+    antwort = pult.client.post(
+        f"{LAUF}/{lauf['lauf_id']}/abbrechen", headers=K, json={"von": "felix"}
+    )
+
+    assert antwort.status_code == 200, antwort.text
+    assert set(antwort.json()) == {"lauf"}
+    beendet = antwort.json()["lauf"]
+    assert (beendet["lauf_id"], beendet["status"]) == (lauf["lauf_id"], "abgebrochen")
+    assert beendet["ende_grund"] == "abgebrochen_von:sales-ui:felix"
+    assert beendet["beendet_am"] is not None
+    assert [(b["application_id"], b["firma"], b["stand"]) for b in beendet["bewerbungen"]] == [
+        (neu, "Zwei AG", "aufgegeben")
+    ]
+    assert _lesen(pult, "SELECT status FROM applications WHERE application_id = ?", (neu,)) == [
+        ("archiviert",)
+    ]
+    # Die Bewerbung, die schon auf Felix wartet, gehoert nicht zum Lauf und bleibt.
+    assert _karte(pult)["application_id"] == pult.application_id
+    aufgegeben = [
+        (akteur, nutzlast) for akteur, nutzlast in _ereignisse(pult, "hermes.aufgegeben")
+    ]
+    assert aufgegeben == [
+        ("sales-ui:felix", {"lauf_id": lauf["lauf_id"], "grund": "Lauf abgebrochen"})
+    ]
+    assert _aktuell(pult)["neuer_lauf_moeglich"] is True
+
+
+def test_abbrechen_unbekannt_404_und_beendet_409(pult: _Pult) -> None:
+    unbekannt = pult.client.post(
+        f"{LAUF}/hl-19700101-abcdef/abbrechen", headers=K, json={"von": "felix"}
+    )
+    assert (unbekannt.status_code, unbekannt.json()) == (404, {"detail": "lauf_unbekannt"})
+
+    lauf = _lauf_anlegen(pult)
+    pfad = f"{LAUF}/{lauf['lauf_id']}/abbrechen"
+    assert pult.client.post(pfad, headers=K, json={"von": "felix"}).status_code == 200
+
+    nochmal = pult.client.post(pfad, headers=K, json={"von": "felix"})
+
+    assert (nochmal.status_code, nochmal.json()) == (409, {"detail": "lauf_nicht_offen"})
+
+
+@pytest.mark.parametrize("koerper", [{}, {"von": ""}, {"von": "a b"}, {"von": "felix", "x": 1}])
+def test_abbrechen_ungueltige_eingabe_422_und_der_lauf_bleibt_offen(
+    pult: _Pult, koerper: dict
+) -> None:
+    lauf = _lauf_anlegen(pult)
+
+    antwort = pult.client.post(f"{LAUF}/{lauf['lauf_id']}/abbrechen", headers=K, json=koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _lesen(pult, "SELECT status FROM laeufe") == [("angefordert",)]
+
+
+def test_aktuell_ohne_lauf_und_hermes_unbekannt(pult: _Pult) -> None:
+    antwort = pult.client.get(f"{LAUF}/aktuell", headers=K)
+
+    assert antwort.status_code == 200
+    assert antwort.json() == {
+        "lauf": None,
+        "hermes": {"zustand": "unbekannt", "grund": None, "gesehen_am": None},
+        "neuer_lauf_moeglich": True,
+    }
+
+
+def test_hermes_nicht_erreichbar_nach_5_min(pult: _Pult) -> None:
+    jetzt = datetime.now(timezone.utc)
+    with _repository(pult) as repository:
+        puls_setzen(
+            repository, agent=PULS_AGENT, zustand="bereit", jetzt=jetzt - timedelta(minutes=1)
+        )
+    assert _aktuell(pult)["hermes"]["zustand"] == "bereit"
+
+    with _repository(pult) as repository:
+        puls_setzen(
+            repository,
+            agent=PULS_AGENT,
+            zustand="pausiert",
+            grund="kontingent",
+            jetzt=jetzt - timedelta(minutes=6),
+        )
+    hermes = _aktuell(pult)["hermes"]
+
+    assert hermes["zustand"] == "nicht_erreichbar"
+    assert hermes["grund"] is None
+    assert hermes["gesehen_am"] == (jetzt - timedelta(minutes=6)).isoformat()
+
+
+def test_hermes_arbeitet_waehrend_offenem_schritt_ohne_frischen_puls(pult: _Pult) -> None:
+    _lauf_anlegen(pult)
+    with _repository(pult) as repository:
+        puls_setzen(
+            repository,
+            agent=PULS_AGENT,
+            zustand="bereit",
+            jetzt=datetime.now(timezone.utc) - timedelta(minutes=30),
+        )
+        aufgabe = aufgabe_holen(repository)  # der Treiber holt die Auswahl und pulst nicht mehr
+    assert aufgabe.art == "auswahl"
+    assert _aktuell(pult)["hermes"]["zustand"] == "arbeitet"
+
+    with _repository(pult) as repository:
+        assert aufgabe.schritt_id is not None
+        schritt_beenden(
+            repository,
+            aufgabe.schritt_id,
+            exit_code=0,
+            dauer_s=1.0,
+            modellaufrufe=1,
+            kontingent=False,
+            zeitlimit=False,
+        )
+
+    assert _aktuell(pult)["hermes"]["zustand"] == "nicht_erreichbar"
+
+
+def test_uebersicht_summiert_dauer_und_modellaufrufe(pult: _Pult) -> None:
+    lauf = _lauf_anlegen(pult)
+    with _repository(pult) as repository:
+        for dauer, aufrufe in ((12.5, 3), (7.5, 2)):
+            aufgabe = aufgabe_holen(repository)
+            assert aufgabe.schritt_id is not None
+            schritt_beenden(
+                repository,
+                aufgabe.schritt_id,
+                exit_code=1,
+                dauer_s=dauer,
+                modellaufrufe=aufrufe,
+                kontingent=False,
+                zeitlimit=False,
+            )
+
+    daten = _aktuell(pult)
+
+    assert daten["lauf"]["lauf_id"] == lauf["lauf_id"]
+    assert (daten["lauf"]["dauer_s"], daten["lauf"]["modellaufrufe"]) == (20.0, 5)
+    assert daten["lauf"]["status"] == "laeuft"
+    assert set(daten["lauf"]) == {
+        "lauf_id",
+        "status",
+        "ziel",
+        "angefordert_am",
+        "gestartet_am",
+        "beendet_am",
+        "ende_grund",
+        "begruendung",
+        "bewerbungen",
+        "bewertet",
+        "unter_schwelle",
+        "sperrfrist",
+        "lauf_voll",
+        "dauer_s",
+        "modellaufrufe",
+    }
+    assert set(daten["hermes"]) == {"zustand", "grund", "gesehen_am"}
+
+
+def test_unbekannter_lauffehler_ist_500_ohne_text(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise LaufFehler("schritt_unbekannt")
+
+    monkeypatch.setattr(pult_modul, "lauf_anfordern", kaputt)
+
+    antwort = pult.client.post(LAUF, headers=K, json={"von": "felix"})
+
+    assert (antwort.status_code, antwort.json()) == (500, {"detail": "fehler"})
+
+
+# --- Pruefnotiz und Antworten -----------------------------------------------------------
+
+
+def _notiz_setzen(
+    pult: _Pult, fragen: tuple[str, ...] = ("Wie viele Jahre Python?", "Umzug möglich?")
+) -> None:
+    with _repository(pult) as repository:
+        entwurf = entwurf_fuer_version(repository, pult.application_id, 1)
+        assert entwurf is not None
+        pruefnotiz_setzen(
+            repository,
+            pult.application_id,
+            entwurf_sha256=entwurf.sha256,
+            notiz=pruefnotiz_aus_eingabe(
+                {
+                    "zusammenfassung": "Brief gegen das Profil geprüft.",
+                    "geprueft": ["Zahlen gegen master.yaml"],
+                    "geaendert": ["Satz zu Kubernetes gestrichen"],
+                    "quellen": ["profil/master.yaml"],
+                    "fragen": list(fragen),
+                }
+            ),
+        )
+
+
+def _antworten_koerper(*paare: tuple[str, str], **werte: object) -> dict:
+    return {
+        "fassung": 1,
+        "antworten": [{"frage_id": frage_id, "antwort": antwort} for frage_id, antwort in paare],
+        "von": "felix",
+        **werte,
+    }
+
+
+def _antworten_senden(pult: _Pult, koerper: dict, application_id: str | None = None):
+    return pult.client.post(_pfad(pult, "antworten", application_id), headers=K, json=koerper)
+
+
+def test_karte_mit_pruefnotiz_und_antwort(pult: _Pult) -> None:
+    assert _karte(pult)["pruefnotiz"] is None
+    _notiz_setzen(pult)
+
+    ohne = _karte(pult)["pruefnotiz"]
+    assert ohne == {
+        "zusammenfassung": "Brief gegen das Profil geprüft.",
+        "geprueft": ["Zahlen gegen master.yaml"],
+        "geaendert": ["Satz zu Kubernetes gestrichen"],
+        "quellen": ["profil/master.yaml"],
+        "fragen": [
+            {"id": "f1", "frage": "Wie viele Jahre Python?", "antwort": None},
+            {"id": "f2", "frage": "Umzug möglich?", "antwort": None},
+        ],
+    }
+
+    antwort = _antworten_senden(pult, _antworten_koerper(("f2", "Ja, ab Januar")))
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "erfasst", "anzahl": 1})
+
+    fragen = _karte(pult)["pruefnotiz"]["fragen"]
+    assert [(f["id"], f["antwort"]) for f in fragen] == [("f1", None), ("f2", "Ja, ab Januar")]
+
+
+def test_antworten_werden_als_ereignisse_der_pult_akteure_erfasst(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+
+    antwort = _antworten_senden(
+        pult, _antworten_koerper(("f1", "  Sieben Jahre  "), ("f2", "Ja"))
+    )
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "erfasst", "anzahl": 2})
+    assert _ereignisse(pult, "fakten.antwort") == [
+        (
+            "sales-ui:felix",
+            {
+                "fassung": 1,
+                "frage_id": "f1",
+                "frage": "Wie viele Jahre Python?",
+                "antwort": "Sieben Jahre",
+                "von": "felix",
+            },
+        ),
+        (
+            "sales-ui:felix",
+            {
+                "fassung": 1,
+                "frage_id": "f2",
+                "frage": "Umzug möglich?",
+                "antwort": "Ja",
+                "von": "felix",
+            },
+        ),
+    ]
+    # Eine Antwort ist ein Fakt, keine Entscheidung: nichts wird verbraucht, die Karte bleibt offen.
+    assert _kommandos(pult) == []
+    assert _karte(pult)["application_id"] == pult.application_id
+
+
+def test_antworten_alles_oder_nichts(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+
+    fehlerhaft = [
+        ([("f1", "Sieben Jahre"), ("f9", "Unsinn")], "frage_unbekannt"),
+        ([("f1", "Sieben Jahre"), ("f2", "zwei\nZeilen")], "antwort_ungueltig"),
+        ([("f1", "Sieben Jahre"), ("f2", "x" * 501)], "antwort_ungueltig"),
+        ([("f1", "Sieben Jahre"), ("f2", "   ")], "antwort_ungueltig"),
+        ([("f1", "Sieben Jahre"), ("f2", "Klingel\x07")], "antwort_ungueltig"),
+    ]
+    for paare, code in fehlerhaft:
+        antwort = _antworten_senden(pult, _antworten_koerper(*paare))
+        assert (antwort.status_code, antwort.json()) == (422, {"detail": code}), paare
+        # Auch die gueltige erste Antwort ist nicht gespeichert.
+        assert _ereignisse(pult, "fakten.antwort") == [], paare
+    assert all(f["antwort"] is None for f in _karte(pult)["pruefnotiz"]["fragen"])
+
+    # Dieselben Antworten ohne den Fehler gehen durch.
+    gut = _antworten_senden(pult, _antworten_koerper(("f1", "Sieben Jahre"), ("f2", "x" * 500)))
+    assert (gut.status_code, gut.json()) == (200, {"status": "erfasst", "anzahl": 2})
+
+
+def test_antworten_ohne_pruefnotiz_kennen_keine_frage(pult: _Pult) -> None:
+    antwort = _antworten_senden(pult, _antworten_koerper(("f1", "Ja")))
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "frage_unbekannt"})
+    assert _ereignisse(pult, "fakten.antwort") == []
+
+
+def test_antworten_auf_unbekannte_bewerbung_404(pult: _Pult) -> None:
+    antwort = _antworten_senden(pult, _antworten_koerper(("f1", "Ja")), "gibt-es-nicht")
+
+    assert (antwort.status_code, antwort.json()) == (404, {"detail": "bewerbung_unbekannt"})
+
+
+def test_antworten_auf_alte_fassung_409(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+    antwort = _antworten_senden(pult, _antworten_koerper(("f1", "Ja"), fassung=2))
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "fassung_veraltet"})
+
+    _zweite_fassung(pult)
+    antwort = _antworten_senden(pult, _antworten_koerper(("f1", "Ja"), fassung=1))
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "fassung_veraltet"})
+    assert _ereignisse(pult, "fakten.antwort") == []
+
+
+def test_antworten_auf_archivierte_bewerbung_409(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+    with _repository(pult) as repository:
+        archivieren(repository, pult.application_id, "Stelle passt nicht")
+
+    antwort = _antworten_senden(pult, _antworten_koerper(("f1", "Ja")))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "fassung_veraltet"})
+    assert _ereignisse(pult, "fakten.antwort") == []
+
+
+@pytest.mark.parametrize(
+    "aenderung",
+    [
+        {"antworten": []},
+        {"antworten": [{"frage_id": f"f{n}", "antwort": "x"} for n in range(1, 7)]},
+        {"antworten": [{"frage_id": "f1"}]},
+        {"antworten": [{"antwort": "x"}]},
+        {"antworten": [{"frage_id": "f1", "antwort": "x", "extra": 1}]},
+        {"antworten": [{"frage_id": 1, "antwort": "x"}]},
+        {"antworten": [{"frage_id": "f1", "antwort": 5}]},
+        {"antworten": {"f1": "x"}},
+        {"fassung": "1"},
+        {"fassung": True},
+        {"fassung": -1},
+        {"von": ""},
+        {"von": "fe lix"},
+        {"extra": 1},
+    ],
+)
+def test_antworten_ungueltige_eingabe_422_und_nichts_gespeichert(
+    pult: _Pult, aenderung: dict
+) -> None:
+    _notiz_setzen(pult)
+    koerper = _antworten_koerper(("f1", "x"), **aenderung)
+
+    antwort = _antworten_senden(pult, koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _ereignisse(pult, "fakten.antwort") == []
+
+
+@pytest.mark.parametrize("fehlt", ["fassung", "antworten", "von"])
+def test_antworten_fehlendes_feld_422(pult: _Pult, fehlt: str) -> None:
+    koerper = _antworten_koerper(("f1", "x"))
+    del koerper[fehlt]
+
+    antwort = _antworten_senden(pult, koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+
+
+def test_fuenf_antworten_gehen_durch(pult: _Pult) -> None:
+    _notiz_setzen(pult, fragen=tuple(f"Frage {n}?" for n in range(1, 6)))
+    paare = [(f"f{n}", f"Antwort {n}") for n in range(1, 6)]
+
+    antwort = _antworten_senden(pult, _antworten_koerper(*paare))
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "erfasst", "anzahl": 5})
+    fragen = _karte(pult)["pruefnotiz"]["fragen"]
+    assert [(f["id"], f["antwort"]) for f in fragen] == paare
+
+
+# --- Schluessel der neuen Routen ----------------------------------------------------------
+
+
+def test_neue_routen_brauchen_den_pult_schluessel(pult: _Pult) -> None:
+    lauf = _lauf_anlegen(pult)
+    _notiz_setzen(pult)
+    anfragen = [
+        ("post", LAUF, {"von": "felix"}),
+        ("post", f"{LAUF}/{lauf['lauf_id']}/abbrechen", {"von": "felix"}),
+        ("post", _pfad(pult, "antworten"), _antworten_koerper(("f1", "Ja"))),
+    ]
+
+    for kopf in ({}, {"X-Pult-Key": "falsch"}, {"X-Pult-Key": SCHLUESSEL + "x"}):
+        assert pult.client.get(f"{LAUF}/aktuell", headers=kopf).status_code == 401
+        for methode, url, koerper in anfragen:
+            antwort = pult.client.request(methode.upper(), url, headers=kopf, json=koerper)
+            assert (antwort.status_code, antwort.json()) == (401, {"detail": "unauthorized"}), url
+
+    # Nichts davon hat etwas veraendert: der Lauf ist offen, keine Antwort gespeichert.
+    assert _lesen(pult, "SELECT lauf_id, status FROM laeufe") == [(lauf["lauf_id"], "angefordert")]
+    assert _ereignisse(pult, "fakten.antwort") == []
+    # Mit dem Schluessel gehen dieselben Aufrufe durch.
+    assert pult.client.get(f"{LAUF}/aktuell", headers=K).status_code == 200
+    assert _antworten_senden(pult, _antworten_koerper(("f1", "Ja"))).status_code == 200

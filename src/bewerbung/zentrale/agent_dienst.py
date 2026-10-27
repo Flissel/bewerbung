@@ -65,6 +65,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from bewerbung.zentrale import agent_werkzeuge, laeufe
 from bewerbung.zentrale.agent_werkzeuge import AgentFehler, AgentUmgebung
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.laeufe import PULS_AGENT
 from bewerbung.zentrale.schema import SCHEMA_VERSION
 
 WERKZEUGE: tuple[str, ...] = (
@@ -81,8 +82,6 @@ WERKZEUGE: tuple[str, ...] = (
     "bewerbung_aufgeben",
 )
 
-# Unter diesem Namen meldet der Treiber seinen Puls; das Pult liest ihn von dort.
-PULS_AGENT = "bewerbung-claw"
 SCHLUESSEL_KOPF = b"x-agent-key"
 MAX_RUMPF = 256 * 1024
 MAX_PULS_GRUND = 500

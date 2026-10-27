@@ -19,6 +19,9 @@ Was Hermes tut, kommt ueber die Werkzeuge (Task 3 bis 5) in die Tabellen:
 Auswahl, `entwurf.eingereicht` ist das Ziel eines Schreib-Schritts. Dieses Modul
 liest nur davon und leitet daraus die naechste Aufgabe ab.
 
+`lauf_uebersicht` ist die Sicht des Pults: der Lauf mit seinen Bewerbungen, Zaehlern
+und Summen, dazu der Zustand von Hermes (`PULS_AGENT`). Sie liest nur.
+
 Alle Schreibzugriffe laufen unter `BEGIN IMMEDIATE`; jede Ausnahme rollt alles
 zurueck. Das Aufgeben einer Bewerbung (NEU -> ARCHIVIERT) geschieht im inneren
 Helfer `_aufgeben` ohne eigene Transaktion, damit `aufgabe_holen` es mitten in
@@ -32,7 +35,7 @@ import secrets
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import EINGEREICHT
@@ -41,6 +44,11 @@ from bewerbung.zentrale.modelle import ApplicationStatus
 SCHRITT_VERFALL = timedelta(minutes=45)
 MAX_FEHLVERSUCHE = 2
 AUFGEGEBEN = "hermes.aufgegeben"
+# Unter diesem Namen meldet der Treiber seinen Puls; das Pult liest ihn von dort.
+PULS_AGENT = "bewerbung-claw"
+# Ein Puls, der aelter ist, gilt als ausgeblieben (der Treiber pulst im Leerlauf
+# alle paar Sekunden, waehrend eines Hermes-Aufrufs gar nicht: siehe `_hermes`).
+PULS_VERALTET = timedelta(minutes=5)
 
 LaufStatus = Literal["angefordert", "laeuft", "fertig", "abgebrochen"]
 SchrittArt = Literal["auswahl", "schreiben"]
@@ -642,3 +650,127 @@ def puls_lesen(repository: ZentraleRepository, agent: str) -> Puls | None:
     if zeile is None:
         return None
     return Puls(zeile["zustand"], zeile["grund"], zeile["lauf_id"], zeile["gesehen_am"])
+
+
+# --- Uebersicht fuer das Pult --------------------------------------------------------------
+
+
+def _stand(repository: ZentraleRepository, application_id: str, status: str) -> str:
+    """Wo eine angelegte Bewerbung steht: `vorgelegt` (Entwurf liegt vor, auch wenn
+    sie danach archiviert wurde), `aufgegeben` (archiviert), `in_arbeit` (ein
+    Schreib-Schritt laeuft) oder `offen`."""
+    if _eingereicht(repository.connection, application_id):
+        return "vorgelegt"
+    if status == ApplicationStatus.ARCHIVIERT.value:
+        return "aufgegeben"
+    if offener_schritt(repository, application_id) is not None:
+        return "in_arbeit"
+    return "offen"
+
+
+def lauf_zusammenfassung(repository: ZentraleRepository, lauf: Lauf) -> dict[str, Any]:
+    """Ein Lauf fuer das Pult: seine Felder, die angelegten Bewerbungen mit Stand
+    (nach Score absteigend), die Zahl der Bewertungen (`bewertet` ist jede, auch die
+    angelegten; `bewerbung_existiert` hat keinen eigenen Zaehler) und die Summen
+    der Schritte: `dauer_s` (0.0 ohne Schritte) und `modellaufrufe` (None, solange
+    kein Schritt eine Zahl kennt)."""
+    verbindung = repository.connection
+    bewerbungen = [
+        {
+            "application_id": zeile["application_id"],
+            "firma": zeile["firma"],
+            "rolle": zeile["rolle"],
+            "score": zeile["score"],
+            "stand": _stand(repository, zeile["application_id"], zeile["status"]),
+        }
+        for zeile in verbindung.execute(
+            """
+            SELECT b.application_id, b.firma, b.rolle, b.score, a.status
+            FROM lauf_bewertungen AS b
+            JOIN applications AS a ON a.application_id = b.application_id
+            WHERE b.lauf_id = ? AND b.ergebnis = 'angelegt'
+            ORDER BY b.score DESC, b.bewertet_am, b.job_id
+            """,
+            (lauf.lauf_id,),
+        ).fetchall()
+    ]
+    zaehler = dict(
+        verbindung.execute(
+            "SELECT ergebnis, COUNT(*) FROM lauf_bewertungen WHERE lauf_id = ? GROUP BY ergebnis",
+            (lauf.lauf_id,),
+        ).fetchall()
+    )
+    summen = verbindung.execute(
+        "SELECT COALESCE(SUM(dauer_s), 0.0), SUM(modellaufrufe) FROM lauf_schritte "
+        "WHERE lauf_id = ?",
+        (lauf.lauf_id,),
+    ).fetchone()
+    return {
+        "lauf_id": lauf.lauf_id,
+        "status": lauf.status,
+        "ziel": lauf.ziel,
+        "angefordert_am": lauf.angefordert_am,
+        "gestartet_am": lauf.gestartet_am,
+        "beendet_am": lauf.beendet_am,
+        "ende_grund": lauf.ende_grund,
+        "begruendung": lauf.auswahl_begruendung,
+        "bewerbungen": bewerbungen,
+        "bewertet": sum(zaehler.values()),
+        "unter_schwelle": zaehler.get("unter_schwelle", 0),
+        "sperrfrist": zaehler.get("sperrfrist", 0),
+        "lauf_voll": zaehler.get("lauf_voll", 0),
+        "dauer_s": float(summen[0]),
+        "modellaufrufe": summen[1],
+    }
+
+
+def _schritt_laeuft(repository: ZentraleRepository, jetzt: datetime) -> bool:
+    """Gibt es einen offenen Schritt, der juenger ist als `SCHRITT_VERFALL`? Egal in
+    welchem Lauf: Ein Abbruch laesst den Schritt offen, und Hermes rechnet weiter."""
+    return any(
+        jetzt - datetime.fromisoformat(zeile["begonnen_am"]) < SCHRITT_VERFALL
+        for zeile in repository.connection.execute(
+            "SELECT begonnen_am FROM lauf_schritte WHERE beendet_am IS NULL"
+        ).fetchall()
+    )
+
+
+def _hermes(repository: ZentraleRepository, jetzt: datetime) -> dict[str, str | None]:
+    """Der Zustand von Hermes aus Puls und Schritten.
+
+    Ohne Puls `unbekannt`. Solange ein Schritt laeuft, `arbeitet` es: Der Treiber
+    pulst waehrend eines Hermes-Aufrufs nicht, ein alter Puls ist dann kein
+    Ausfall. Sonst `nicht_erreichbar`, wenn der Puls aelter als `PULS_VERALTET`
+    ist, und sonst der Zustand des Pulses. Ein `grund` gehoert zum gemeldeten
+    Zustand und faellt weg, wenn der Zustand abgeleitet ist."""
+    puls = puls_lesen(repository, PULS_AGENT)
+    if puls is None:
+        return {"zustand": "unbekannt", "grund": None, "gesehen_am": None}
+    if _schritt_laeuft(repository, jetzt):
+        zustand = "arbeitet"
+    elif jetzt - datetime.fromisoformat(puls.gesehen_am) > PULS_VERALTET:
+        zustand = "nicht_erreichbar"
+    else:
+        zustand = puls.zustand
+    return {
+        "zustand": zustand,
+        "grund": puls.grund if zustand == puls.zustand else None,
+        "gesehen_am": puls.gesehen_am,
+    }
+
+
+def lauf_uebersicht(
+    repository: ZentraleRepository, *, jetzt: datetime | None = None
+) -> dict[str, Any]:
+    """Was das Pult ueber Hermes zeigt: `lauf` (der offene Lauf, sonst der zuletzt
+    angeforderte, sonst None; siehe `lauf_zusammenfassung`), `hermes` (`zustand`,
+    `grund`, `gesehen_am`; siehe `_hermes`) und `neuer_lauf_moeglich` (es ist
+    keiner offen). Nur lesend; `jetzt` ist fuer Tests."""
+    zeitpunkt = _zeitpunkt(jetzt)
+    offen = offener_lauf(repository)
+    lauf = offen if offen is not None else letzter_lauf(repository)
+    return {
+        "lauf": None if lauf is None else lauf_zusammenfassung(repository, lauf),
+        "hermes": _hermes(repository, zeitpunkt),
+        "neuer_lauf_moeglich": offen is None,
+    }

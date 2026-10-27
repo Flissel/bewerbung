@@ -28,7 +28,7 @@ from bot_hilfen import (
 
 from bewerbung import cli
 from bewerbung.control.runtime import TickResult
-from bewerbung.zentrale import durchsicht, entwuerfe, pult_daten, zustellung
+from bewerbung.zentrale import durchsicht, entwuerfe, laeufe, pruefnotiz, pult_daten, zustellung
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -44,6 +44,8 @@ from bewerbung.zentrale.pult_daten import (
     PultVerlauf,
     entschiedene_bewerbungen,
     feedback_erfassen,
+    lauf_darstellung,
+    lauf_uebersicht_darstellung,
     offene_bewerbungen,
     offenes_feedback,
 )
@@ -1343,3 +1345,166 @@ def test_befehl_feedback_offen_ohne_eintraege_und_ohne_datenbank(
     assert cli.main(["feedback-offen", "--database", str(fehlt)]) == 2
     assert "Datenbank nicht gefunden" in capsys.readouterr().err
     assert not fehlt.exists()
+
+
+# --- Pruefnotiz auf der Karte (H2, Task 7) -----------------------------------------------
+
+_NOTIZ = {
+    "zusammenfassung": "Brief gegen das Profil geprüft.",
+    "geprueft": ["Zahlen gegen master.yaml"],
+    "geaendert": ["Satz zu Kubernetes gestrichen"],
+    "quellen": ["profil/master.yaml"],
+    "fragen": ["Wie viele Jahre Python?", "Umzug möglich?"],
+}
+
+
+def _notiz_setzen(pult: _Pult, fassung: int = 1, **aenderungen: object) -> None:
+    entwurf = entwuerfe.entwurf_fuer_version(pult.repository, pult.application_id, fassung)
+    assert entwurf is not None
+    pruefnotiz.pruefnotiz_setzen(
+        pult.repository,
+        pult.application_id,
+        entwurf_sha256=entwurf.sha256,
+        notiz=pruefnotiz.pruefnotiz_aus_eingabe({**_NOTIZ, **aenderungen}),
+    )
+
+
+def _antworten(pult: _Pult, fassung: int, *antworten: tuple[str, str]) -> None:
+    pruefnotiz.antworten_erfassen(
+        pult.repository,
+        pult.application_id,
+        fassung=fassung,
+        antworten=list(antworten),
+        von="felix",
+    )
+
+
+def test_karte_ohne_pruefnotiz_hat_none(pult: _Pult) -> None:
+    karte = _karte(pult)
+
+    assert karte.pruefnotiz is None
+    assert "pruefnotiz" in karte.als_dict() and karte.als_dict()["pruefnotiz"] is None
+
+
+def test_karte_mit_pruefnotiz_und_antwort(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+    _antworten(pult, 1, ("f1", "Sieben Jahre"))
+
+    karte = _karte(pult)
+
+    assert karte.pruefnotiz == {
+        "zusammenfassung": "Brief gegen das Profil geprüft.",
+        "geprueft": ["Zahlen gegen master.yaml"],
+        "geaendert": ["Satz zu Kubernetes gestrichen"],
+        "quellen": ["profil/master.yaml"],
+        "fragen": [
+            {"id": "f1", "frage": "Wie viele Jahre Python?", "antwort": "Sieben Jahre"},
+            {"id": "f2", "frage": "Umzug möglich?", "antwort": None},
+        ],
+    }
+    daten = karte.als_dict()
+    assert daten["pruefnotiz"] == karte.pruefnotiz
+    assert json.loads(json.dumps(daten, ensure_ascii=False)) == daten
+
+
+def test_karte_zeigt_die_neueste_antwort_je_frage(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+    _antworten(pult, 1, ("f1", "Fünf Jahre"), ("f2", "Nein"))
+    _antworten(pult, 1, ("f1", "Sieben Jahre"))
+
+    fragen = _karte(pult).pruefnotiz["fragen"]
+
+    assert [(f["id"], f["antwort"]) for f in fragen] == [("f1", "Sieben Jahre"), ("f2", "Nein")]
+
+
+def test_karte_pruefnotiz_ohne_fragen(pult: _Pult) -> None:
+    _notiz_setzen(pult, fragen=[], geprueft=[], geaendert=[], quellen=[])
+
+    assert _karte(pult).pruefnotiz == {
+        "zusammenfassung": "Brief gegen das Profil geprüft.",
+        "geprueft": [],
+        "geaendert": [],
+        "quellen": [],
+        "fragen": [],
+    }
+
+
+def test_pruefnotiz_und_antworten_gehoeren_zur_fassung(pult: _Pult) -> None:
+    _notiz_setzen(pult)
+    _antworten(pult, 1, ("f1", "Sieben Jahre"))
+    _zweite_fassung(pult)
+
+    # Fassung 2 ist ein anderer Entwurf: die Notiz zu Fassung 1 gilt nicht mehr.
+    assert _karte(pult).pruefnotiz is None
+
+    # Eine Notiz zu Fassung 2 mit derselben Frage-ID erbt die Antwort der Fassung 1 nicht.
+    _notiz_setzen(pult, fassung=2)
+    fragen = _karte(pult).pruefnotiz["fragen"]
+    assert [(f["id"], f["antwort"]) for f in fragen] == [("f1", None), ("f2", None)]
+    _antworten(pult, 2, ("f2", "Ja"))
+    fragen = _karte(pult).pruefnotiz["fragen"]
+    assert [(f["id"], f["antwort"]) for f in fragen] == [("f1", None), ("f2", "Ja")]
+
+
+def test_eine_kaputte_pruefnotiz_haelt_die_karte_nicht_auf(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("Ereignis unlesbar")
+
+    monkeypatch.setattr(pruefnotiz, "pruefnotiz_fuer_fassung", kaputt)
+
+    karte = _karte(pult)
+
+    assert karte.pruefnotiz is None
+    assert karte.application_id == pult.application_id
+
+
+# --- Lauf fuer das Pult (H2, Task 7) -----------------------------------------------------
+
+
+def test_lauf_darstellung_bereinigt_fremden_text_und_gleicht_der_uebersicht(pult: _Pult) -> None:
+    lauf = laeufe.lauf_anfordern(pult.repository, von="sales-ui:felix")
+    laeufe.bewertung_vermerken(
+        pult.repository,
+        lauf.lauf_id,
+        job_id="job-1",
+        firma="Muster\x1b[31m GmbH‮",
+        rolle="Dev\n(m/w/d)​",
+        score=4.2,
+        ergebnis="angelegt",
+        absagegrund=None,
+        application_id=pult.application_id,
+    )
+    with pult.repository.connection:
+        pult.repository.connection.execute(
+            "UPDATE laeufe SET auswahl_begruendung = ? WHERE lauf_id = ?",
+            ("Zeile 1\n\x1b[2Jzeile 2", lauf.lauf_id),
+        )
+    laeufe.puls_setzen(
+        pult.repository, agent=laeufe.PULS_AGENT, zustand="pausiert", grund="pause\x1b[31m"
+    )
+
+    uebersicht = lauf_uebersicht_darstellung(pult.repository)
+
+    (eintrag,) = uebersicht["lauf"]["bewerbungen"]
+    assert eintrag["firma"] == "Muster[31m GmbH"
+    assert eintrag["rolle"] == "Dev (m/w/d)"
+    assert (eintrag["score"], eintrag["stand"]) == (4.2, "vorgelegt")
+    assert uebersicht["lauf"]["begruendung"] == "Zeile 1 [2Jzeile 2"
+    assert uebersicht["hermes"]["grund"] == "pause[31m"
+    # Was kein Text ist oder fehlt, bleibt, wie es ist.
+    assert uebersicht["lauf"]["ende_grund"] is None
+    assert uebersicht["lauf"]["ziel"] == 5
+    # Dieselbe Darstellung gilt fuer den einzelnen Lauf (Antwort auf Neu und Abbrechen).
+    gelesen = laeufe.offener_lauf(pult.repository)  # `lauf` kennt die Begruendung noch nicht
+    assert gelesen is not None
+    assert lauf_darstellung(pult.repository, gelesen) == uebersicht["lauf"]
+
+
+def test_lauf_darstellung_ohne_texte_und_ohne_puls(pult: _Pult) -> None:
+    assert lauf_uebersicht_darstellung(pult.repository) == {
+        "lauf": None,
+        "hermes": {"zustand": "unbekannt", "grund": None, "gesehen_am": None},
+        "neuer_lauf_moeglich": True,
+    }
