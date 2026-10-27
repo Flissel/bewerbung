@@ -31,6 +31,7 @@ Die Prüferin hat 15 von 21 Bewerbungen abgesagt. Gründe, in ihren Worten:
 | Referenzen verlangt | „two or three people you've worked with“ — Felix war nie festangestellt |
 | „doppelt“ | dieselbe Stelle über Vermittler und Firma, oder dieselbe Firma zweimal |
 | „keine Bewerbung“ | Rolle passt nicht zur Richtung, auch bei gutem Score |
+| Steuerungstechnik (Felix, 27.10.2026) | Kern der Stelle ist SPS-/Steuerungsprogrammierung oder Maschinensicherheit: CODESYS, TwinCAT, TIA Portal/Step 7, IEC 61131-3, SIL/PL, ISO 13849, Inbetriebnahme vor Ort. Felix hatte damit zu tun, will es aber nicht mehr machen. **Ausnahme:** Die Stelle verlangt Software, die über eine API oder Schnittstelle mit Steuerungen arbeitet (z. B. OPC UA, MQTT, REST, Python-Anbindung) — dann normal bewerten. |
 
 Gesucht sind laut Briefing: AI Engineer, AI Developer, Software-Entwickler für
 KI-Projekte, AI Automation Manager, KI-Spezialist, auf Einstiegs- oder
@@ -40,7 +41,7 @@ Für Bewertung und Auswahl gilt:
 
 - Trifft ein Absagegrund zu, schreibt der Report „Prüferin würde absagen: <Grund>“, und der Score liegt bei höchstens 3,0.
 - Eine solche Stelle wird nicht angelegt, außer Felix will sie ausdrücklich.
-- Die Grenze im Scraper selbst (Titel- und Jahresfilter) setzt Felix, nicht der Agent.
+- Die Grenze im Scraper selbst (Titel- und Jahresfilter) setzt Felix, nicht der Agent. Seit 27.10.2026 filtert der Titel-Filter (`portals.yml`, `title_filter.negative`) offensichtliche Steuerungs-Stellen (SPS, PLC, CODESYS, TwinCAT, TIA Portal, Steuerungstechnik, Maschinensicherheit, Safety Software) schon vor der Bewertung heraus.
 
 Kalibrierung aus der ersten Runde: `references/auswertung-2026-10-15.md`.
 
