@@ -760,6 +760,28 @@ def test_versandziel_nur_solange_die_bewerbung_offen_ist_409(pult: _Pult) -> Non
     assert _ziel_ereignisse(pult) == vorher
 
 
+def test_versandziel_nach_der_freigabe_409_schon_entschieden(pult: _Pult) -> None:
+    """Ein alter Tab aendert das Ziel nach der Freigabe nicht mehr, auch solange das
+    Kommando noch nicht verarbeitet ist (die Bewerbung wartet dann noch)."""
+    assert _ziel_setzen(pult, an="jobs@firma.example").status_code == 200
+    karte = _karte(pult)
+    assert pult.client.post(
+        _pfad(pult, "freigeben"),
+        headers=K,
+        json=_entscheidung(karte, versand_an="jobs@firma.example"),
+    ).status_code == 200
+    vorher = _ziel_ereignisse(pult)
+
+    antwort = pult.client.post(
+        _pfad(pult, "versandziel"),
+        headers=K,
+        json=_ziel_koerper(karte, an="anders@firma.example"),
+    )
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "schon_entschieden"})
+    assert _ziel_ereignisse(pult) == vorher
+
+
 def test_versandziel_unbekannte_bewerbung_404(pult: _Pult) -> None:
     antwort = pult.client.post(
         _pfad(pult, "versandziel", "gibt-es-nicht"), headers=K, json=_ziel_koerper(_karte(pult))

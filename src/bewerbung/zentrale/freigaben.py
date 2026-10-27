@@ -10,12 +10,12 @@ from typing import Literal
 from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, _utc_now
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, CommandRecord
 from bewerbung.zentrale.versandziel import (
-    EREIGNIS,
     EREIGNIS_BESTAETIGT,
     Versandziel,
     adresse_pruefen,
     bestaetigung_lesen,
     versandziel_lesen,
+    ziel_danach_gesetzt,
 )
 
 # Akteur jeder Entscheidung aus dem Pult (sales-ui): `sales-ui:<von>`.
@@ -598,11 +598,7 @@ def _bestaetigtes_ziel(
     ):
         raise PultAblehnung("versandziel_geaendert")
     an = bestaetigung.an
-    neu_gesetzt = repository.connection.execute(
-        "SELECT 1 FROM events WHERE application_id = ? AND event_type = ? AND event_id > ? LIMIT 1",
-        (application_id, EREIGNIS, bestaetigung.event_id),
-    ).fetchone()
-    if neu_gesetzt is not None:
+    if ziel_danach_gesetzt(repository, application_id, bestaetigung.event_id):
         raise PultAblehnung("versandziel_geaendert")
     try:
         ziel = versandziel_lesen(repository, application_id)

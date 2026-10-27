@@ -34,6 +34,7 @@ from bewerbung.zentrale.freigaben import (
     AKTEUR_PRAEFIX,
     PultAblehnung,
     _lebendig_und_aktuell_sql,
+    _lebendige_freigabe,
     _schon_entschieden,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus, Channel
@@ -43,6 +44,7 @@ from bewerbung.zentrale.versandziel import (
     freemail_warnung,
     versandziel_in_transaktion_setzen,
     versandziel_lesen,
+    ziel_danach_gesetzt,
     ziel_pruefen,
 )
 
@@ -64,12 +66,12 @@ _ENTSCHEIDUNGEN = ("approve", "reject")
 _WARTET = ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
 # Was die Pult-Verlaufszeile ueber den Ausgang einer Freigabe sagt, je Zustand der
 # Bewerbung; jeder andere Zustand (auch der Wartezustand, solange das Kommando
-# noch nicht verarbeitet ist) heisst "offen".
+# noch nicht verarbeitet ist) heisst "offen". `wartet_auf_absendefreigabe` steht
+# nicht hier: dort entscheiden Freigaben und Kommandos (`_ausgang`).
 _AUSGANG = {
     ApplicationStatus.VERSENDET: "versendet",
     ApplicationStatus.VERSAND_UNKLAR: "unklar",
     ApplicationStatus.BLOCKIERT: "handarbeit",
-    ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE: "wird_versendet",
     ApplicationStatus.ABSENDEN_LAEUFT: "wird_versendet",
     ApplicationStatus.ARCHIVIERT: "abgelehnt",
 }
@@ -127,10 +129,15 @@ class PultVerlauf:
 
     `ausgang` sagt aus dem Zustand, wie es nach der Entscheidung weiterging:
     `versendet`, `unklar` (Versand unklar), `handarbeit` (blockiert),
-    `wird_versendet` (wartet auf die Absendefreigabe oder laeuft), `abgelehnt`
-    (archiviert), sonst `offen`. `versand_an` ist die Adresse, die Felix mit der
-    Freigabe bestaetigt hat (das juengste `versand.ziel_bestaetigt` dieser
-    Fassung), ohne Bestaetigung die Adresse des aktuellen Versandziels; beim
+    `wird_versendet` (der Versand laeuft, oder in `wartet_auf_absendefreigabe` steht
+    ein Kommando an, das der naechste Tick ausfuehrt), `freigabe_per_mail`
+    (`wartet_auf_absendefreigabe` mit lebendiger Versand-Freigabe: der Link in der
+    Mail an Felix), `haengt` (`wartet_auf_absendefreigabe` ohne lebendige
+    Versand-Freigabe und ohne Kommando: von Hand einreichen oder archivieren),
+    `abgelehnt` (archiviert), sonst `offen`. `versand_an` ist die Adresse, an die
+    die Mail geht: die mit der Freigabe bestaetigte (das juengste
+    `versand.ziel_bestaetigt` dieser Fassung), solange danach kein Ziel gesetzt
+    wurde, sonst und ohne Bestaetigung die des aktuellen Versandziels; beim
     Portal, ohne Adresse und bei einem nicht lesbaren Ziel None."""
 
     application_id: str
@@ -386,7 +393,7 @@ def entschiedene_bewerbungen(
                 am=zeile["created_at"],
                 status=zeile["status"],
                 anzeige_url=_anzeige_url(zeile["url"]),
-                ausgang=_AUSGANG.get(zeile["status"], "offen"),
+                ausgang=_ausgang(repository, zeile["application_id"], zeile["status"]),
                 versand_an=_versand_an(
                     repository, zeile["application_id"], freigabe["artifact_version"]
                 ),
@@ -397,13 +404,35 @@ def entschiedene_bewerbungen(
     return verlauf
 
 
+def _ausgang(repository: ZentraleRepository, application_id: str, status: str) -> str:
+    """Der Ausgang nach dem Zustand (`_AUSGANG`). In `wartet_auf_absendefreigabe`
+    entscheidet, ob es weitergeht: eine lebendige send/approve-Freigabe der
+    aktuellen Fassung wartet auf Felix' Klick in der Mail (`freigabe_per_mail`);
+    ein offenes Kommando fuehrt der naechste Tick aus (`wird_versendet`); sonst
+    geht es von selbst nicht weiter (`haengt`, etwa nach einem `send.approve`,
+    das als `invalid_command` scheiterte)."""
+    if status != ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
+        return _AUSGANG.get(status, "offen")
+    if _lebendige_freigabe(repository, application_id, "approve", stage="send") is not None:
+        return "freigabe_per_mail"
+    offen = repository.connection.execute(
+        "SELECT 1 FROM commands WHERE application_id = ? AND consumed_at IS NULL LIMIT 1",
+        (application_id,),
+    ).fetchone()
+    return "wird_versendet" if offen is not None else "haengt"
+
+
 def _versand_an(repository: ZentraleRepository, application_id: str, fassung: int) -> str | None:
-    """Die Adresse, die Felix mit der Freigabe dieser Fassung bestaetigt hat (das
-    juengste `versand.ziel_bestaetigt` mit dieser Fassung; beim Portal None),
+    """Die Adresse, an die die Mail dieser Fassung geht: die, die Felix mit der
+    Freigabe bestaetigt hat (das juengste `versand.ziel_bestaetigt` mit dieser
+    Fassung; beim Portal None), solange danach kein Ziel gesetzt wurde (dieselbe
+    Regel wie `freigaben._bestaetigtes_ziel`, `ziel_danach_gesetzt`); sonst und
     ohne Bestaetigung die Adresse des aktuellen Versandziels, bei einem nicht
     lesbaren Ziel None."""
     bestaetigung = bestaetigung_lesen(repository, application_id, fassung)
-    if bestaetigung is not None:
+    if bestaetigung is not None and not ziel_danach_gesetzt(
+        repository, application_id, bestaetigung.event_id
+    ):
         return bestaetigung.an
     try:
         return versandziel_lesen(repository, application_id).an
@@ -509,11 +538,14 @@ def versandziel_im_pult_setzen(
     `[A-Za-z0-9_.@-]{1,60}`, `fassung` ist keine ganze Zahl, `kanal` ist weder
     `email` noch `portal`, die Adresse ist keine gueltige (E-Mail) oder da, wo sie
     nicht hingehoert (Portal). Dann KeyError fuer eine unbekannte Bewerbung und
-    PultAblehnung mit `nicht_offen` (nicht in `wartet_auf_unterlagenfreigabe`) oder
-    `fassung_veraltet` (nicht die aktuelle Fassung). Zustand, Fassung und
-    Schreiben laufen unter einer Schreibsperre: Dazwischen kann keine Entscheidung
-    kommen. Ein Ziel, das nach der Freigabe noch wechselt, bestaetigt die Freigabe
-    nicht mehr (der Versand vergleicht beides)."""
+    PultAblehnung mit `nicht_offen` (nicht in `wartet_auf_unterlagenfreigabe`),
+    `fassung_veraltet` (nicht die aktuelle Fassung) oder `schon_entschieden`
+    (`_schon_entschieden`: ueber die Fassung ist entschieden, auch wenn der Tick
+    das Kommando noch nicht verarbeitet hat — ein alter Tab aendert das Ziel nach
+    der Freigabe nicht mehr). Zustand, Fassung und Schreiben laufen unter einer
+    Schreibsperre: Dazwischen kann keine Entscheidung kommen. Ein Ziel, das nach
+    der Freigabe auf anderem Weg (Betreiber) noch wechselt, bestaetigt die
+    Freigabe nicht mehr (der Versand vergleicht beides)."""
     if not isinstance(von, str) or _VON.fullmatch(von) is None:
         raise ValueError("von darf nur Buchstaben, Ziffern und _ . @ - enthalten (1 bis 60 Zeichen)")
     if type(fassung) is not int:
@@ -531,6 +563,8 @@ def versandziel_im_pult_setzen(
             raise PultAblehnung("nicht_offen")
         if fassung != bewerbung.artifact_version:
             raise PultAblehnung("fassung_veraltet")
+        if _schon_entschieden(repository, application_id) is not None:
+            raise PultAblehnung("schon_entschieden")
         ziel = versandziel_in_transaktion_setzen(
             repository,
             application_id,

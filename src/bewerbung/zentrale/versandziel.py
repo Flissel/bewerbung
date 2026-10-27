@@ -139,6 +139,23 @@ def bestaetigung_lesen(
     return None
 
 
+def ziel_danach_gesetzt(
+    repository: ZentraleRepository, application_id: str, event_id: int
+) -> bool:
+    """Ob nach dem Ereignis `event_id` (etwa einer Bestaetigung) noch ein
+    `versand.ziel_gesetzt` dieser Bewerbung kam, auch eins mit derselben Adresse.
+    Dann deckt die Bestaetigung den Versand nicht mehr: Die tokenlose
+    Versand-Freigabe lehnt ab (`freigaben._bestaetigtes_ziel`), die Mail geht nach
+    Felix' Klick an das aktuelle Ziel, und der Pult-Verlauf nennt dieses. Nur lesend."""
+    return (
+        repository.connection.execute(
+            "SELECT 1 FROM events WHERE application_id = ? AND event_type = ? AND event_id > ? LIMIT 1",
+            (application_id, EREIGNIS, event_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def ziel_pruefen(kanal: str, an: str | None) -> str | None:
     """Die Adresse, wie sie gespeichert wird (E-Mail: Kleinschreibung, Portal:
     None), oder ValueError. E-Mail verlangt eine gueltige Adresse, Portal

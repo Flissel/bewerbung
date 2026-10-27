@@ -744,6 +744,24 @@ def test_versandziel_im_pult_nur_in_wartet_auf_unterlagenfreigabe(pult: _Pult) -
     assert _ziel_ereignisse(pult) == vorher
 
 
+@pytest.mark.parametrize("entscheidung", ["approve", "reject"])
+def test_versandziel_im_pult_nach_der_entscheidung_ist_schon_entschieden(
+    pult: _Pult, entscheidung: str
+) -> None:
+    """Ein alter Tab darf das Ziel nach der Entscheidung nicht mehr aendern: Die
+    Bewerbung wartet noch auf die Unterlagenfreigabe (das Kommando ist nicht
+    verarbeitet), aber ueber die Fassung ist entschieden."""
+    _entscheiden(pult, entscheidung)
+    vorher = _ziel_ereignisse(pult)
+
+    with pytest.raises(PultAblehnung) as fehler:
+        _im_pult_setzen(pult, an="anders@firma.example")
+
+    assert fehler.value.grund == "schon_entschieden"
+    assert _ziel_ereignisse(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
 def test_versandziel_im_pult_unbekannte_bewerbung_ist_ein_keyerror(pult: _Pult) -> None:
     with pytest.raises(KeyError):
         pult_daten.versandziel_im_pult_setzen(
@@ -830,7 +848,6 @@ def test_versandziel_im_pult_scheitert_das_schreiben_bleibt_alles_beim_alten(
         ("versendet", "versendet"),
         ("versand_unklar", "unklar"),
         ("blockiert", "handarbeit"),
-        ("wartet_auf_absendefreigabe", "wird_versendet"),
         ("absenden_laeuft", "wird_versendet"),
         ("archiviert", "abgelehnt"),
         ("wartet_auf_unterlagenfreigabe", "offen"),
@@ -850,6 +867,26 @@ def test_verlauf_ausgang_je_status(pult: _Pult, status: str, ausgang: str) -> No
     assert eintrag.als_dict()["ausgang"] == ausgang
 
 
+def test_verlauf_ausgang_beim_warten_auf_den_versand(pult: _Pult) -> None:
+    """`wartet_auf_absendefreigabe`: Steht noch ein Kommando an, fuehrt der naechste
+    Tick eine Entscheidung aus (`wird_versendet`). Ohne lebendige Versand-Freigabe und
+    ohne Kommando geht es von selbst nicht weiter (`haengt`). Die lebendige
+    Versand-Freigabe (`freigabe_per_mail`) pruefen die Ablauf-Tests mit echter Runtime."""
+    _entscheiden(pult)  # das Kommando documents.approve steht noch an
+    verbindung = pult.repository.connection
+    verbindung.execute("UPDATE applications SET status = 'wartet_auf_absendefreigabe'")
+    verbindung.commit()
+
+    assert entschiedene_bewerbungen(pult.repository)[0].ausgang == "wird_versendet"
+
+    verbindung.execute("UPDATE commands SET consumed_at = '2026-10-27T00:00:00+00:00'")
+    verbindung.commit()
+
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+    assert (eintrag.status, eintrag.ausgang) == ("wartet_auf_absendefreigabe", "haengt")
+    assert eintrag.als_dict()["ausgang"] == "haengt"
+
+
 def _ereignis_schreiben(pult: _Pult, art: str, nutzlast: dict[str, object]) -> None:
     pult.repository.append_event(
         pult.application_id,
@@ -863,13 +900,34 @@ def _ereignis_schreiben(pult: _Pult, art: str, nutzlast: dict[str, object]) -> N
 def test_verlauf_versand_an_ist_die_bestaetigte_adresse(pult: _Pult) -> None:
     _ziel(pult, an="jobs@firma.example")
     _entscheiden(pult, versand_an="Jobs@Firma.example")
-    # Spaeter geaendert: der Verlauf zeigt, was Felix bestaetigt hat.
-    _ziel(pult, an="anders@firma.example")
 
     (eintrag,) = entschiedene_bewerbungen(pult.repository)
 
     assert eintrag.versand_an == "jobs@firma.example"
     assert eintrag.als_dict()["versand_an"] == "jobs@firma.example"
+
+
+@pytest.mark.parametrize("spaeter", ["anders@firma.example", "jobs@firma.example"])
+def test_verlauf_versand_an_nach_spaeter_gesetztem_ziel_ist_das_aktuelle(
+    pult: _Pult, spaeter: str
+) -> None:
+    """Wurde nach der Bestaetigung ein Ziel gesetzt (auch dieselbe Adresse noch
+    einmal), deckt die Freigabe den Versand nicht mehr (`freigaben._bestaetigtes_ziel`):
+    Die Versand-Freigabe-Mail geht an Felix und der Versand an das aktuelle Ziel. Der
+    Verlauf nennt die Adresse, an die die Mail geht."""
+    _ziel(pult, an="jobs@firma.example")
+    _entscheiden(pult, versand_an="jobs@firma.example")
+    # Die Bestaetigung nennt eine dritte Adresse: so zeigt sich, welche Regel greift.
+    _ereignis_schreiben(
+        pult, "versand.ziel_bestaetigt", {"fassung": 1, "kanal": "email", "an": "alt@firma.example"}
+    )
+    _ziel(pult, an=spaeter)
+
+    (eintrag,) = entschiedene_bewerbungen(pult.repository)
+
+    assert eintrag.versand_an == spaeter
+    _ziel(pult, kanal="portal")
+    assert entschiedene_bewerbungen(pult.repository)[0].versand_an is None
 
 
 def test_verlauf_versand_an_ohne_bestaetigung_ist_das_aktuelle_ziel(pult: _Pult) -> None:

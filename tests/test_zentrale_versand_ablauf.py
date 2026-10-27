@@ -174,15 +174,19 @@ def _karte(pult: TestClient, application_id: str) -> dict:
     return karte
 
 
-def _ziel_im_pult(pult: TestClient, application_id: str, an: str, *, fassung: int = 1) -> None:
-    """Felix traegt die Adresse auf der Karte ein. Die Route nimmt sie an, solange
-    die Bewerbung auf die Unterlagenfreigabe wartet — auch nach dem Freigeben, bis
-    der Tick die Freigabe verarbeitet hat (dann zeigt das Pult die Karte nicht mehr)."""
-    antwort = pult.post(
+def _ziel_im_pult_senden(pult: TestClient, application_id: str, an: str, *, fassung: int = 1):
+    return pult.post(
         f"{BASIS}/{application_id}/versandziel",
         headers=K,
         json={"fassung": fassung, "kanal": "email", "an": an, "von": "felix"},
     )
+
+
+def _ziel_im_pult(pult: TestClient, application_id: str, an: str, *, fassung: int = 1) -> None:
+    """Felix traegt die Adresse auf der Karte ein. Die Route nimmt sie nur an, solange
+    die Bewerbung auf die Unterlagenfreigabe wartet und ueber die Fassung nicht
+    entschieden ist (nach dem Freigeben: 409 `schon_entschieden`)."""
+    antwort = _ziel_im_pult_senden(pult, application_id, an, fassung=fassung)
     assert antwort.status_code == 200, antwort.text
 
 
@@ -373,6 +377,9 @@ def test_pult_freigabe_versendet_nach_zwei_ticks_genau_einmal(ablauf):
     assert (zweiter.versand_selbst, zweiter.versand_rueckfall, zweiter.versand_fehler) == (1, 0, 0)
     assert json.loads(zweiter.als_json())["versand_selbst"] == 1
     assert dienst.aufrufe == []
+    # Verbucht, aber noch nicht gesendet: der naechste Tick sendet.
+    (zeile,) = a.verlauf()
+    assert (zeile["ausgang"], zeile["versand_an"]) == ("wird_versendet", HR)
     dritter = a.tick()
 
     assert dritter.code == "completed"
@@ -411,28 +418,29 @@ def test_pult_freigabe_versendet_nach_zwei_ticks_genau_einmal(ablauf):
     )
 
 
-@pytest.mark.parametrize("weg", ["pult", "cli", "hin_und_zurueck"])
+@pytest.mark.parametrize("weg", ["cli", "cli_hin_und_zurueck"])
 def test_geaendertes_ziel_nach_freigabe_faellt_auf_freigabe_mail_zurueck(ablauf, weg):
     """Review Focus 1 (und Task-4-Folgepunkt): Felix sieht HR und gibt frei, bevor der
-    Tick laeuft steht ein anderes Ziel im Versandziel. Keine Selbst-Freigabe, die
+    Tick laeuft steht ein anderes Ziel im Versandziel (der Betreiber setzt es; das Pult
+    lehnt nach der Freigabe ab, siehe unten). Keine Selbst-Freigabe, die
     Versand-Freigabe-Mail geht an Felix, der Dienst wird nicht gerufen. Auch ein
-    Ziel, das zwischendurch geaendert und zurueckgesetzt wurde, gilt als geaendert."""
+    Ziel, das zwischendurch geaendert und zurueckgesetzt wurde, gilt als geaendert.
+    Der Verlauf nennt die Adresse, an die die Mail tatsaechlich geht."""
     dienst = DienstAttrappe()
     a = ablauf(dienst=dienst)
     a.bis_zur_karte()
     a.ziel_im_pult(HR)
     a.freigeben_im_pult(versand_an=HR)
-    if weg == "pult":
-        a.ziel_im_pult(ANDERE)  # die Route nimmt es an: Status noch wartet_auf_unterlagenfreigabe
-        erwartet = ANDERE
-    elif weg == "cli":
+
+    def setzen(an: str) -> None:
         versandziel_setzen(
-            a.repository, a.application_id, kanal="email", an=ANDERE, quelle="cli", von="operator"
+            a.repository, a.application_id, kanal="email", an=an, quelle="cli", von="operator"
         )
-        erwartet = ANDERE
-    else:
-        a.ziel_im_pult(ANDERE)
-        a.ziel_im_pult(HR)
+
+    setzen(ANDERE)
+    erwartet = ANDERE
+    if weg == "cli_hin_und_zurueck":
+        setzen(HR)
         erwartet = HR
 
     zweiter = a.tick()
@@ -450,13 +458,78 @@ def test_geaendertes_ziel_nach_freigabe_faellt_auf_freigabe_mail_zurueck(ablauf,
     assert a.verbucht() == [("documents.approve", PULT_AKTEUR)]
     assert [b.code for b in a.spaeter_ticken()] == ["idle", "idle", "idle"]
     assert (len(a.mails("Versand")), dienst.aufrufe) == (1, [])
+    (zeile,) = a.verlauf()
+    assert (zeile["ausgang"], zeile["versand_an"]) == ("freigabe_per_mail", erwartet)
 
     # Zweistufig wie frueher: erst Felix' Klick in der Mail loest den Versand aus.
     a.link_freigeben("Versand")
+    (zeile,) = a.verlauf()
+    assert (zeile["ausgang"], zeile["versand_an"]) == ("wird_versendet", erwartet)
     assert a.tick().code == "completed"
     ((auftrag, _schluessel, _probe),) = dienst.aufrufe
     assert auftrag.an == erwartet
     assert a.verbucht()[-1] == ("send.approve", "user")
+    (zeile,) = a.verlauf()
+    assert (zeile["ausgang"], zeile["versand_an"]) == ("versendet", auftrag.an)
+
+
+def test_versandziel_im_pult_nach_der_freigabe_ist_schon_entschieden(ablauf):
+    """Ein alter Tab will nach der Freigabe eine andere Adresse setzen: 409
+    `schon_entschieden`, das Ziel bleibt, und die Mail geht an die bestaetigte Adresse."""
+    dienst = DienstAttrappe()
+    a = ablauf(dienst=dienst)
+    a.bis_zur_karte()
+    a.ziel_im_pult(HR)
+    a.freigeben_im_pult(versand_an=HR)
+
+    antwort = _ziel_im_pult_senden(a.pult, a.application_id, ANDERE)
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "schon_entschieden"})
+    zweiter = a.tick()
+    assert (zweiter.versand_selbst, zweiter.versand_rueckfall) == (1, 0)
+    assert a.tick().code == "completed"
+    ((auftrag, _schluessel, _probe),) = dienst.aufrufe
+    assert auftrag.an == HR
+    (zeile,) = a.verlauf()
+    assert (zeile["ausgang"], zeile["versand_an"]) == ("versendet", HR)
+
+
+@pytest.mark.parametrize("weg", ["pult", "mail_link"])
+def test_versand_haengt_wenn_die_lebenslauf_vorlage_sich_aendert(ablauf, weg):
+    """Die Versand-Freigabe ist verbucht (im Pult selbst oder per Klick in der Mail),
+    dann aendert sich die Lebenslauf-Vorlage: `send.approve` scheitert als
+    `invalid_command`, die Bewerbung bleibt in `wartet_auf_absendefreigabe` ohne
+    lebendige Freigabe und ohne Kommando. Der Verlauf sagt `haengt`, nichts geht raus."""
+    dienst = DienstAttrappe()
+    a = ablauf(dienst=dienst)
+    a.bis_zur_karte()
+    a.ziel_im_pult(HR)
+    if weg == "pult":
+        a.freigeben_im_pult(versand_an=HR)
+        assert a.tick().versand_selbst == 1
+    else:
+        a.freigeben_im_pult()  # ohne versand_an: die Versand-Freigabe-Mail geht an Felix
+        a.tick()
+        (zeile,) = a.verlauf()
+        assert zeile["ausgang"] == "freigabe_per_mail"
+        a.link_freigeben("Versand")
+    (zeile,) = a.verlauf()
+    assert zeile["ausgang"] == "wird_versendet"
+    vorlage = Path(os.environ["BEWERBUNG_LEBENSLAUF_VORLAGE"])
+    vorlage.write_bytes(vorlage.read_bytes() + b" geaendert")
+
+    assert a.tick().code == "invalid_command"
+
+    assert a.status() is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+    assert dienst.aufrufe == []
+    (zeile,) = a.verlauf()
+    assert (zeile["status"], zeile["ausgang"], zeile["versand_an"]) == (
+        "wartet_auf_absendefreigabe",
+        "haengt",
+        HR,
+    )
+    assert [b.code for b in a.spaeter_ticken()] == ["idle", "idle", "idle"]
+    assert a.verlauf()[0]["ausgang"] == "haengt"
 
 
 @pytest.mark.parametrize("weg", ["mail_link", "pult_ohne_versand_an"])

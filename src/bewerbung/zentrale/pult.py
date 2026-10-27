@@ -14,7 +14,8 @@ Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
 `versand_an` ist das Versandziel, das die Karte zeigte (`versand.an`; beim Portal
 `""`): Es wird mit der Freigabe bestaetigt und muss zum aktuellen Ziel passen,
 sonst 409 `versandziel_geaendert` und nichts ist verbraucht. Fehlt es, wird nicht
-bestaetigt (die heutige sales-ui kennt es nicht). `versandziel` setzt es neu:
+bestaetigt (die heutige sales-ui kennt es nicht). `versandziel` setzt es neu,
+solange ueber die Fassung nicht entschieden ist (sonst 409 `schon_entschieden`):
 Antwort `{"status": "gesetzt", "versand": {kanal, an, warnung}}`.
 
 Jede Fehlerantwort ist JSON `{"detail": "<Code>"}` (Vertrag des Marketing-Pults,
