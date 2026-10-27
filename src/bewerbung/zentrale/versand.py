@@ -9,9 +9,12 @@ Mail-Bindung: Pseudo-Adresse `https://mail.versand.invalid/<application_id>`
 (Host `mail.versand.invalid`, `screenshot_version=0`) und als
 `field_fingerprint` der Fingerabdruck ueber
 `{kanal, an, betreff, mailtext_vorlage_sha256, anschreiben_sha256,
-lebenslauf_vorlage_sha256, processing_binding}` (kanonisches JSON, die drei
-Datei-Hashes als `sha256:<hex>`). Er haengt an der Lebenslauf-VORLAGE (.docx),
-nicht am gerenderten PDF: dessen Bytes sind nicht deterministisch. Der
+lebenslauf_vorlage_sha256, processing_binding, text_sha256, anhang_namen}`
+(kanonisches JSON, alle Hashes als `sha256:<hex>`, `anhang_namen` als Liste in
+Reihenfolge). So deckt er die ganze Mail, die Felix freigibt: aendern sich
+danach Rolle, Firma oder Profilname, geht nichts raus. Er haengt an der
+Lebenslauf-VORLAGE (.docx), nicht am gerenderten PDF: dessen Bytes sind nicht
+deterministisch. Der
 Provider ist deterministisch — keine Uhr, kein Zufall, kein Rendern; gleicher
 Stand in Datenbank und Dateien ergibt dieselbe Bindung. Ohne E-Mail-Weg oder
 ohne baubaren Auftrag liefert er die gesperrte Bindung aus betrieb.py, und
@@ -46,7 +49,7 @@ import re
 import secrets
 import string
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -74,6 +77,7 @@ BINDUNG_VERALTET = "bindung_veraltet"
 _VERARBEITUNG = "processing-result"
 _MAIL_BELEG = re.compile(r"mail-[0-9a-f]{32}")
 _OPAK = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}")
+_CODE = re.compile(r"[a-z0-9_]{1,64}")
 _UMLAUTE = str.maketrans(
     {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss"}
 )
@@ -139,8 +143,13 @@ def fingerabdruck(
     anschreiben_sha256: str,
     lebenslauf_vorlage_sha256: str,
     processing_binding: str,
+    text_sha256: str,
+    anhang_namen: Sequence[str],
 ) -> str:
-    """`"sha256:" + sha256(kanonisches JSON)` ueber die sieben Teile der Mail-Bindung."""
+    """`"sha256:" + sha256(kanonisches JSON)` ueber die neun Teile der
+    Mail-Bindung. `text_sha256` deckt den fertigen Mailtext (Rolle, Firma,
+    Name), `anhang_namen` die beiden Dateinamen in ihrer Reihenfolge: der
+    Fingerabdruck deckt die ganze Mail, die Felix freigibt."""
     kanonisch = json.dumps(
         {
             "kanal": kanal,
@@ -150,6 +159,8 @@ def fingerabdruck(
             "anschreiben_sha256": anschreiben_sha256,
             "lebenslauf_vorlage_sha256": lebenslauf_vorlage_sha256,
             "processing_binding": processing_binding,
+            "text_sha256": text_sha256,
+            "anhang_namen": list(anhang_namen),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -243,23 +254,35 @@ def _profilname(profil_pfad: Path) -> str:
 
 
 @dataclass(frozen=True)
+class VersandQuellen:
+    """Woher eine Mail kommt: Artefaktwurzel (Anschreiben-PDF), Profil
+    (kontakt.name), Mailtext-Vorlage (BEWERBUNG_VERSAND_VORLAGE) und
+    Lebenslauf-Vorlage (.docx). Provider und Port bekommen dasselbe Objekt —
+    mit verschiedenen Pfaden passten Bindung und Versand nie zusammen."""
+
+    artifact_root: Path
+    profil_pfad: Path
+    mailtext_vorlage: Path
+    lebenslauf_vorlage: Path
+
+
+@dataclass(frozen=True)
 class _Gelesen:
-    """Der Auftrag ohne Anhaenge und die Bytes, ueber die sein Fingerabdruck laeuft."""
+    """Der Auftrag ohne Anhaenge, die Bytes und die Anhangnamen, ueber die sein
+    Fingerabdruck laeuft."""
 
     auftrag: Versandauftrag
     anschreiben: bytes = field(repr=False)
     lebenslauf_vorlage: bytes = field(repr=False)
+    namen: tuple[str, str]
 
 
 def _lesen(
     repository: ZentraleRepository,
     application_id: str,
     artifact_version: int,
+    quellen: VersandQuellen,
     *,
-    artifact_root: Path,
-    profil_pfad: Path,
-    mailtext_vorlage: Path,
-    lebenslauf_vorlage: Path,
     processing_binding: str,
 ) -> _Gelesen:
     """Liest alles einmal, prueft es und baut den Auftrag ohne Anhaenge. Rendert nichts."""
@@ -270,10 +293,10 @@ def _lesen(
     entwurf = entwuerfe.entwurf_fuer_version(repository, application_id, artifact_version)
     if entwurf is None:
         raise VersandNichtMoeglich(KEIN_BRIEF)
-    anschreiben = _anschreiben(repository, application_id, artifact_version, artifact_root)
-    vorlage = _datei(mailtext_vorlage)
-    lebenslauf = _datei(lebenslauf_vorlage)
-    name = _profilname(profil_pfad)
+    anschreiben = _anschreiben(repository, application_id, artifact_version, quellen.artifact_root)
+    vorlage = _datei(quellen.mailtext_vorlage)
+    lebenslauf = _datei(quellen.lebenslauf_vorlage)
+    name = _profilname(quellen.profil_pfad)
     text = _mailtext(
         _vorlage_text(vorlage),
         {
@@ -284,6 +307,7 @@ def _lesen(
             "name": name,
         },
     )
+    namen = anhang_namen(name)
     abdruck = fingerabdruck(
         kanal="email",
         an=an,
@@ -292,6 +316,8 @@ def _lesen(
         anschreiben_sha256=_digest(anschreiben),
         lebenslauf_vorlage_sha256=_digest(lebenslauf),
         processing_binding=processing_binding,
+        text_sha256=_digest(text.encode("utf-8")),
+        anhang_namen=namen,
     )
     auftrag = Versandauftrag(
         application_id=application_id,
@@ -303,13 +329,14 @@ def _lesen(
         anhaenge=(),
         fingerabdruck=abdruck,
     )
-    return _Gelesen(auftrag, anschreiben, lebenslauf)
+    return _Gelesen(auftrag, anschreiben, lebenslauf, namen)
 
 
 def _mit_anhaengen(gelesen: _Gelesen) -> Versandauftrag:
     """Rendert den Lebenslauf aus genau den gelesenen Vorlagen-Bytes (eine Kopie
-    im Temp-Verzeichnis) und haengt Anschreiben und Lebenslauf an."""
-    name_anschreiben, name_lebenslauf = anhang_namen(gelesen.auftrag.von_name)
+    im Temp-Verzeichnis) und haengt Anschreiben und Lebenslauf unter den Namen
+    an, die im Fingerabdruck stehen."""
+    name_anschreiben, name_lebenslauf = gelesen.namen
     with tempfile.TemporaryDirectory(prefix="versand-") as ordner:
         kopie = Path(ordner) / "Lebenslauf.docx"
         kopie.write_bytes(gelesen.lebenslauf_vorlage)
@@ -327,11 +354,8 @@ def versandauftrag_bauen(
     repository: ZentraleRepository,
     application_id: str,
     artifact_version: int,
+    quellen: VersandQuellen,
     *,
-    artifact_root: Path,
-    profil_pfad: Path,
-    mailtext_vorlage: Path,
-    lebenslauf_vorlage: Path,
     processing_binding: str,
     mit_anhaengen: bool,
 ) -> Versandauftrag:
@@ -340,14 +364,7 @@ def versandauftrag_bauen(
     `vorlage_fehlt` oder `profil_fehlt`. Ohne Anhaenge rendert er nichts; ein
     Fehler beim Rendern geht unveraendert weiter."""
     gelesen = _lesen(
-        repository,
-        application_id,
-        artifact_version,
-        artifact_root=artifact_root,
-        profil_pfad=profil_pfad,
-        mailtext_vorlage=mailtext_vorlage,
-        lebenslauf_vorlage=lebenslauf_vorlage,
-        processing_binding=processing_binding,
+        repository, application_id, artifact_version, quellen, processing_binding=processing_binding
     )
     return _mit_anhaengen(gelesen) if mit_anhaengen else gelesen.auftrag
 
@@ -368,15 +385,11 @@ def _ist_mail_bindung(binding: object) -> bool:
 
 
 def versand_bindung(
-    repository: ZentraleRepository,
-    *,
-    artifact_root: Path,
-    profil_pfad: Path,
-    mailtext_vorlage: Path,
-    lebenslauf_vorlage: Path,
+    repository: ZentraleRepository, quellen: VersandQuellen
 ) -> Callable[[str, str, int, str], PortalBindingV1]:
     """Provider-Fabrik fuer ControlRuntime.portal_binding_provider: Mail-Bindung
-    bei E-Mail-Ziel und baubarem Auftrag, sonst die gesperrte Bindung."""
+    bei E-Mail-Ziel und baubarem Auftrag, sonst die gesperrte Bindung. Dieselben
+    `quellen` wie fuer MailVersand, sonst passen Bindung und Port nie."""
 
     def bindung(
         application_id: str, run_id: str, artifact_version: int, processing_binding: str
@@ -386,10 +399,7 @@ def versand_bindung(
                 repository,
                 application_id,
                 artifact_version,
-                artifact_root=artifact_root,
-                profil_pfad=profil_pfad,
-                mailtext_vorlage=mailtext_vorlage,
-                lebenslauf_vorlage=lebenslauf_vorlage,
+                quellen,
                 processing_binding=processing_binding,
             )
         except VersandNichtMoeglich:
@@ -418,21 +428,11 @@ class MailVersand:
     """Portal- und Versand-Port fuer den E-Mail-Weg (statt betrieb.GesperrterVersand)."""
 
     def __init__(
-        self,
-        repository: ZentraleRepository,
-        dienst: VersandDienst,
-        *,
-        artifact_root: Path,
-        profil_pfad: Path,
-        mailtext_vorlage: Path,
-        lebenslauf_vorlage: Path,
+        self, repository: ZentraleRepository, dienst: VersandDienst, quellen: VersandQuellen
     ) -> None:
         self._repository = repository
         self._dienst = dienst
-        self._artifact_root = artifact_root
-        self._profil_pfad = profil_pfad
-        self._mailtext_vorlage = mailtext_vorlage
-        self._lebenslauf_vorlage = lebenslauf_vorlage
+        self._quellen = quellen
 
     def _passend(self, binding: PortalBindingV1) -> _Gelesen:
         """Der Auftrag ohne Anhaenge — nur fuer eine Mail-Bindung, deren
@@ -448,10 +448,7 @@ class MailVersand:
             self._repository,
             binding.application_id,
             binding.artifact_version,
-            artifact_root=self._artifact_root,
-            profil_pfad=self._profil_pfad,
-            mailtext_vorlage=self._mailtext_vorlage,
-            lebenslauf_vorlage=self._lebenslauf_vorlage,
+            self._quellen,
             processing_binding=f"sha256:{verarbeitung[1]}",
         )
         if not secrets.compare_digest(gelesen.auftrag.fingerabdruck, binding.field_fingerprint):
@@ -462,8 +459,12 @@ class MailVersand:
         """Wirkt nie: `prepared`, wenn die Mail gebaut werden kann, sonst blockiert."""
         try:
             gelesen = self._passend(binding)
+        except VersandNichtMoeglich as fehler:  # erwartet, etwa der Portal-Weg
+            _LOG.info("Versand nicht vorbereitet (%s)", fehler.grund)
+            return _BLOCKIERT
         except Exception as fehler:  # noqa: BLE001 - jeder Fehler heisst Handarbeit noetig
-            _LOG.info("Versand nicht vorbereitet (%s)", _art(fehler))
+            # Nur der Typname: der Text einer fremden Ausnahme kann Daten tragen.
+            _LOG.warning("Versand nicht vorbereitet, unerwarteter Fehler (%s)", type(fehler).__name__)
             return _BLOCKIERT
         return ExecutionReceiptV1(
             outcome="prepared", receipt_ref="vorbereitet-" + gelesen.auftrag.fingerabdruck[7:39]
@@ -479,19 +480,32 @@ class MailVersand:
             _LOG.warning("Versand vor dem Dienst blockiert (%s)", _art(fehler))
             return _BLOCKIERT
         antwort = self._dienst.senden(auftrag, effect_key, probe=False)
-        return _abbilden(antwort, effect_key)
+        return _abbilden(antwort, auftrag.application_id, effect_key)
 
 
-def _abbilden(antwort: object, effect_key: str) -> ExecutionReceiptV1:
+def _code(wert: object) -> str:
+    """Ein Grund des Dienstes fuers Log: nur ein fester Code, sonst `unbekannt`
+    (nie Adresse oder Text)."""
+    return wert if isinstance(wert, str) and _CODE.fullmatch(wert) else "unbekannt"
+
+
+def _abbilden(antwort: object, application_id: str, effect_key: str) -> ExecutionReceiptV1:
     """`gesendet` mit gueltigem Beleg -> sent, `nicht_gesendet` -> blockiert,
-    alles andere (auch `gesendet` ohne gueltigen Beleg) -> effect_uncertain."""
+    alles andere (auch `gesendet` ohne gueltigen Beleg) -> effect_uncertain.
+    Jeder Ausgang ausser `sent` kommt mit Bewerbung, Ergebnis und Grund-Code ins
+    Log, damit sich die Effekt-Zeile abgleichen laesst."""
     if isinstance(antwort, DienstAntwort):
-        if antwort.ergebnis == "nicht_gesendet":
-            return _BLOCKIERT
         if (
             antwort.ergebnis == "gesendet"
             and isinstance(antwort.beleg, str)
             and _MAIL_BELEG.fullmatch(antwort.beleg) is not None
         ):
             return ExecutionReceiptV1(outcome="sent", receipt_ref=antwort.beleg)
+        ergebnis, grund = _code(antwort.ergebnis), _code(antwort.grund)
+    else:
+        ergebnis, grund = "keine_antwort", type(antwort).__name__
+    if ergebnis == "nicht_gesendet":
+        _LOG.warning("Versanddienst %s: nicht_gesendet (grund=%s)", application_id, grund)
+        return _BLOCKIERT
+    _LOG.warning("Versanddienst %s: %s -> unklar (grund=%s)", application_id, ergebnis, grund)
     return ExecutionReceiptV1(outcome="effect_uncertain", receipt_ref="unklar-" + effect_key[:24])

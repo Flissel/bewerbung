@@ -11,6 +11,7 @@ Task 3). Kein Netz, kein Word, kein LibreOffice: render.docx_to_pdf ist ersetzt.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -46,6 +47,7 @@ from bewerbung.zentrale.versand import (
     MailVersand,
     Versandauftrag,
     VersandNichtMoeglich,
+    VersandQuellen,
     anhang_namen,
     fingerabdruck,
     versand_bindung,
@@ -125,16 +127,16 @@ class Aufbau:
     renderer: Renderer
     ergebnis: TickResult
 
-    def optionen(self) -> dict[str, Path]:
-        return {
-            "artifact_root": self.artefakte,
-            "profil_pfad": self.profil,
-            "mailtext_vorlage": self.mailtext,
-            "lebenslauf_vorlage": self.lebenslauf,
-        }
+    def quellen(self) -> VersandQuellen:
+        return VersandQuellen(
+            artifact_root=self.artefakte,
+            profil_pfad=self.profil,
+            mailtext_vorlage=self.mailtext,
+            lebenslauf_vorlage=self.lebenslauf,
+        )
 
     def provider(self):
-        return versand_bindung(self.repository, **self.optionen())
+        return versand_bindung(self.repository, self.quellen())
 
     def bindung(self) -> PortalBindingV1:
         return self.provider()(self.application_id, self.run_id, 1, self.processing_binding)
@@ -147,9 +149,9 @@ class Aufbau:
             self.repository,
             self.application_id,
             1,
+            self.quellen(),
             processing_binding=self.processing_binding,
             mit_anhaengen=mit_anhaengen,
-            **self.optionen(),
         )
 
     def grund(self) -> str:
@@ -158,7 +160,7 @@ class Aufbau:
         return fehler.value.grund
 
     def versand(self, dienst: DienstAttrappe) -> MailVersand:
-        return MailVersand(self.repository, dienst, **self.optionen())  # type: ignore[arg-type]
+        return MailVersand(self.repository, dienst, self.quellen())  # type: ignore[arg-type]
 
     def ziel(self, *, kanal: Channel, an: str | None) -> None:
         versandziel_setzen(
@@ -268,7 +270,7 @@ def test_mail_bindung_deterministisch_und_deckt_empfaenger(tmp_path, monkeypatch
 
 
 def test_fingerabdruck_nach_formel(tmp_path, monkeypatch):
-    a = _aufbauen(tmp_path, monkeypatch)
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": "Python-Entwickler (m/w/d)"})
     teile = {
         "kanal": "email",
         "an": "a@firma.de",
@@ -277,6 +279,9 @@ def test_fingerabdruck_nach_formel(tmp_path, monkeypatch):
         "anschreiben_sha256": "sha256:" + sha256(a.anschreiben_pfad().read_bytes()).hexdigest(),
         "lebenslauf_vorlage_sha256": "sha256:" + sha256(LEBENSLAUF_DOCX).hexdigest(),
         "processing_binding": a.processing_binding,
+        # Fix-Runde 1: der Fingerabdruck deckt die ganze Mail, die Felix freigibt.
+        "text_sha256": "sha256:" + sha256(MAILTEXT_ERIKA.encode("utf-8")).hexdigest(),
+        "anhang_namen": ["Erika_Muster_Anschreiben.pdf", "Erika_Muster_Lebenslauf.pdf"],
     }
     kanonisch = json.dumps(teile, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     erwartet = "sha256:" + sha256(kanonisch.encode("utf-8")).hexdigest()
@@ -596,6 +601,99 @@ def test_send_once_bei_geaenderter_vorlage_blockiert_ohne_dienstaufruf(
     assert attrappe.aufrufe == []
     # Ruling 2: gerendert wird erst nach bestandener Pruefung des Fingerabdrucks.
     assert a.renderer.vorlagen == []
+
+
+@pytest.mark.parametrize("aenderung", ["name", "rolle", "firma"])
+def test_send_once_bei_geaenderter_mail_blockiert_ohne_dienstaufruf(
+    tmp_path, monkeypatch, attrappe, aenderung
+):
+    """Fix-Runde 1: Profilname, Rolle und Firma stehen in Text und Anhangnamen;
+    aendern sie sich nach dem Provider-Aufruf, geht nichts raus (fail closed)."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    # Die Vorgabe nennt {firma} nicht; diese Vorlage traegt alle drei Felder.
+    a.mailtext.write_text("{anrede}\n\n{rolle} bei {firma}\n\n{gruss}\n{name}\n", encoding="utf-8")
+    bindung = a.bindung()
+    if aenderung == "name":
+        a.profil.write_text(PROFIL_YAML.replace("Erika Muster", "Erika Beispiel"), encoding="utf-8")
+    else:
+        spalte = {"rolle": "role", "firma": "company"}[aenderung]
+        with a.repository.connection:
+            a.repository.connection.execute(
+                f"UPDATE applications SET {spalte} = ? WHERE application_id = ?",
+                ("Geaendert (m/w/d)", a.application_id),
+            )
+    assert a.bindung().field_fingerprint != bindung.field_fingerprint
+    port = a.versand(attrappe)
+    assert port.prepare(bindung) == BLOCKIERT
+    assert port.send_once(bindung, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+
+
+@pytest.mark.parametrize("schluessel", ["", "sha256 ab", "ab/cd", "schlüssel", "x" * 129, None])
+def test_send_once_mit_unbrauchbarem_effect_key_blockiert(
+    tmp_path, monkeypatch, attrappe, schluessel
+):
+    a = _aufbauen(tmp_path, monkeypatch)
+    assert a.versand(attrappe).send_once(a.bindung(), schluessel) == BLOCKIERT  # type: ignore[arg-type]
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+
+
+def test_ohne_verarbeitungsergebnis_bindung_veraltet(tmp_path, monkeypatch, attrappe, caplog):
+    """Eine Mail-Bindung fuer eine Fassung ohne processing-result (hier Fassung 2)
+    laesst sich nicht pruefen: `bindung_veraltet`, blockiert, kein Dienstaufruf."""
+    caplog.set_level(logging.INFO, logger="bewerbung.zentrale.versand")
+    a = _aufbauen(tmp_path, monkeypatch)
+    fremd = a.bindung().model_copy(update={"artifact_version": 2})
+    port = a.versand(attrappe)
+    assert port.prepare(fremd) == BLOCKIERT
+    assert port.send_once(fremd, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
+    meldungen = [eintrag.getMessage() for eintrag in caplog.records]
+    assert len(meldungen) == 2 and all("bindung_veraltet" in m for m in meldungen), meldungen
+
+
+def test_prepare_meldet_unerwarteten_fehler_mit_typname(tmp_path, monkeypatch, attrappe, caplog):
+    from bewerbung.zentrale import versand
+
+    caplog.set_level(logging.INFO, logger="bewerbung.zentrale.versand")
+    a = _aufbauen(tmp_path, monkeypatch)
+    bindung = a.bindung()
+
+    def kaputt(*_werte: object) -> object:
+        raise RuntimeError("Inhalt mit a@firma.de")
+
+    monkeypatch.setattr(versand.entwuerfe, "entwurf_fuer_version", kaputt)
+    assert a.versand(attrappe).prepare(bindung) == BLOCKIERT
+    ((eintrag,),) = [[e for e in caplog.records if e.name == "bewerbung.zentrale.versand"]]
+    assert eintrag.levelno == logging.WARNING
+    assert "RuntimeError" in eintrag.getMessage()
+    assert "a@firma.de" not in caplog.text and "Inhalt" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("antwort", "erwartet", "grund"),
+    [
+        (DienstAntwort("nicht_gesendet", None, "smtp_anmeldung"), BLOCKIERT, "smtp_anmeldung"),
+        (DienstAntwort("unklar", None, "zeitueberschreitung"), UNKLAR, "zeitueberschreitung"),
+        (DienstAntwort("nicht_gesendet", None, "abgelehnt: a@firma.de"), BLOCKIERT, "unbekannt"),
+        (DienstAntwort("unklar", None, None), UNKLAR, "unbekannt"),
+    ],
+)
+def test_send_once_protokolliert_den_grund_des_dienstes(
+    tmp_path, monkeypatch, attrappe, caplog, antwort, erwartet, grund
+):
+    """Fix-Runde 1: der Grund des Dienstes steht im Log (nur als Code, nie
+    Adresse oder Text), damit sich die Effekt-Zeile abgleichen laesst."""
+    caplog.set_level(logging.INFO, logger="bewerbung.zentrale.versand")
+    a = _aufbauen(tmp_path, monkeypatch)
+    attrappe.antwort = antwort
+    assert a.versand(attrappe).send_once(a.bindung(), EFFECT_KEY) == erwartet
+    ((eintrag,),) = [[e for e in caplog.records if e.name == "bewerbung.zentrale.versand"]]
+    meldung = eintrag.getMessage()
+    assert eintrag.levelno == logging.WARNING
+    assert f"grund={grund}" in meldung and antwort.ergebnis in meldung
+    assert a.application_id in meldung
+    assert "a@firma.de" not in caplog.text
 
 
 def test_send_once_mit_fremdem_fingerabdruck_blockiert(tmp_path, monkeypatch, attrappe):
