@@ -1,0 +1,8 @@
+{anrede}
+
+anbei sende ich Ihnen meine Bewerbung als {rolle}. Anschreiben und Lebenslauf finden Sie im Anhang.
+
+Ich freue mich auf Ihre Rückmeldung.
+
+{gruss}
+{name}
