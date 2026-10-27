@@ -377,6 +377,35 @@ def test_pull_skript_ist_reines_ascii() -> None:
     assert all(byte < 128 for byte in holen)
 
 
+HERMES_DATEIEN = (
+    "claw/Dockerfile",
+    "claw/treiber.py",
+    "claw/config.yaml",
+    "claw/auftraege/auswahl.md",
+    "claw/auftraege/schreiben.md",
+    "shim/Dockerfile",
+    "shim/start.sh",
+    "shim/shim_huelle.py",
+    "shim/agent_budget.yaml",
+    "shim/fremd_uebertragen.ps1",
+)
+
+
+def test_hermes_und_shim_dateien_haben_lf_zeilenenden() -> None:
+    """H2: Alles unter claw/ und shim/ laeuft im Linux-Container (COPY, dann direkt
+    ausgefuehrt); ein CR im Shebang waere dort kein gueltiger Interpreterpfad."""
+    for name in HERMES_DATEIEN:
+        daten = (BOT / name).read_bytes()
+        assert daten, name
+        assert b"\r" not in daten, name
+
+
+def test_shim_uebertragungsskript_ist_reines_ascii() -> None:
+    # Windows PowerShell 5.1 liest eine Datei ohne BOM als ANSI; darum nur ASCII.
+    skript = (BOT / "shim" / "fremd_uebertragen.ps1").read_bytes()
+    assert all(byte < 128 for byte in skript)
+
+
 def test_tick_meldet_seine_gesundheit_ueber_den_herzschlag() -> None:
     """M3: Ohne Healthcheck bleibt ein haengender oder dauernd scheiternder
     Tick unsichtbar; die Schleife schreibt dazu nach jedem Tick einen

@@ -1,0 +1,7 @@
+uebergang_unbekannte_zulassen: false
+pause_bei_user_aktiv: false
+pause_fenster_min: 10
+pause_ausnahmen: []
+behalten_ohne_llm: []
+agenten:
+  bewerbung-claw: {bereich: bewerbung, klasse: auftrag, modell: sonnet, tagesgrenze: 200, wrapper: shim}
