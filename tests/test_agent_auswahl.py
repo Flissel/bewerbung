@@ -661,6 +661,36 @@ def test_lauf_voll_stelle_wird_im_naechsten_lauf_wieder_angeboten(
     assert _einreichen(repo, umgebung, zweiter, 2, 4.2)["ergebnis"] == "angelegt"
 
 
+def test_im_offenen_lauf_bewertete_stellen_werden_nicht_erneut_angeboten(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(
+        umgebung,
+        _zeile(1),
+        _zeile(2),  # wird lauf_voll: gut genug, aber der Lauf hat sein Ziel
+        _zeile(3),
+        _zeile(4, firma="Firma1 GmbH"),  # gleiche Firma wie 1: sperrfrist (ist gut genug)
+    )
+    lauf_id = _lauf(repo, ziel=2)
+    _einreichen(repo, umgebung, lauf_id, 1)  # angelegt
+    assert _einreichen(repo, umgebung, lauf_id, 4)["ergebnis"] == "sperrfrist"
+    _einreichen(repo, umgebung, lauf_id, 3)  # angelegt, der Lauf ist voll
+    assert _einreichen(repo, umgebung, lauf_id, 2)["ergebnis"] == "lauf_voll"
+
+    antwort = kandidaten_holen(repo, umgebung)
+
+    # 1 und 3 haben eine Bewerbung; 2 (lauf_voll) und 4 (sperrfrist) sind in diesem Lauf
+    # schon bewertet: Einreichen wuerde schon_bewertet melden.
+    assert antwort["kandidaten"] == []
+    gezaehlt = antwort["gezaehlt"]
+    assert (gezaehlt["beworben"], gezaehlt["bewertet"], gezaehlt["sperrfrist"], gezaehlt["uebrig"]) == (
+        2,
+        2,
+        0,
+        0,
+    )
+
+
 def test_ranking_an_der_schwelle_gilt_nicht_als_bewertet(
     repo: ZentraleRepository, umgebung: AgentUmgebung
 ) -> None:

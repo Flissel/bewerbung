@@ -185,6 +185,14 @@ def _als_schwach_bewertet(repository: ZentraleRepository, job_id: str) -> bool:
     )
 
 
+def _im_lauf_bewertet(repository: ZentraleRepository, lauf_id: str) -> set[str]:
+    """Die Stellen, die dieser Lauf schon bewertet hat (gleich mit welchem Ergebnis)."""
+    zeilen = repository.connection.execute(
+        "SELECT job_id FROM lauf_bewertungen WHERE lauf_id = ?", (lauf_id,)
+    ).fetchall()
+    return {zeile["job_id"] for zeile in zeilen}
+
+
 def _angelegt_im_lauf(repository: ZentraleRepository, lauf_id: str) -> int:
     zeile = repository.connection.execute(
         "SELECT COUNT(*) FROM lauf_bewertungen WHERE lauf_id = ? AND ergebnis = 'angelegt'",
@@ -246,20 +254,27 @@ def kandidaten_holen(
     repository: ZentraleRepository, umgebung: AgentUmgebung, *, max_anzahl: int = 30
 ) -> dict[str, object]:
     """Die Kandidaten der letzten Scraper-Laeufe, neueste zuerst, ohne Stellen mit
-    Bewerbung, mit Ranking unter der Schwelle (schon als zu schwach bewertet) oder
-    mit laufender Sperrfrist. Je Stelle nur der Anfang der Anzeige; den ganzen
-    Text gibt `anzeige_lesen`."""
+    Bewerbung, mit Ranking unter der Schwelle (schon als zu schwach bewertet), ohne
+    die im offenen Lauf schon bewerteten (sie wuerden `schon_bewertet` ergeben) und
+    ohne Stellen mit laufender Sperrfrist. Je Stelle nur der Anfang der Anzeige;
+    den ganzen Text gibt `anzeige_lesen`."""
     if type(max_anzahl) is not int or not 1 <= max_anzahl <= MAX_ANZAHL:
         raise _ungueltig(f"max_anzahl muss eine ganze Zahl von 1 bis {MAX_ANZAHL} sein")
     heute = umgebung.heute()
     zeilen, gezaehlt = _alle_kandidaten(umgebung)
     gezaehlt.update(beworben=0, bewertet=0, sperrfrist=0)
+    offen = laeufe.offener_lauf(repository)
+    in_diesem_lauf = set() if offen is None else _im_lauf_bewertet(repository, offen.lauf_id)
     uebrig: list[KandidatenZeile] = []
     for zeile in zeilen:
-        # Jede Stelle zaehlt in der ersten Gruppe, die auf sie zutrifft.
+        # Jede Stelle zaehlt in der ersten Gruppe, die auf sie zutrifft. Ein volles
+        # Ranking aus einem frueheren Lauf (lauf_voll) gilt nicht als bewertet - die
+        # Bewertung des offenen Laufs schon.
         if _bewerbung_fuer_job(repository, zeile.kandidat_id):
             gezaehlt["beworben"] += 1
-        elif _als_schwach_bewertet(repository, zeile.kandidat_id):
+        elif zeile.kandidat_id in in_diesem_lauf or _als_schwach_bewertet(
+            repository, zeile.kandidat_id
+        ):
             gezaehlt["bewertet"] += 1
         elif sperrfrist_laeuft(repository, zeile.firma, heute):
             gezaehlt["sperrfrist"] += 1
