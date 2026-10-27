@@ -15,9 +15,14 @@ kann; die Regeln dafuer:
 - Eine Weiterleitung geht nur auf `https` und dieselbe Domain oder eine Subdomain, hoechstens
   dreimal, und jeder Schritt wird neu aufgeloest und geprueft. Alles andere gilt als
   gescheiterter Pfad, nicht als Fehler.
-- Groesse und Zeit sind begrenzt: 1 000 000 Bytes je Seite; 10 s fuer Verbindung und je
-  Lesevorgang, 20 s fuers Lesen des Rumpfs, 90 s fuer die ganze Suche (geprueft vor jedem
-  Abruf).
+- Hoechstens 6 Abrufe (`MAX_ABRUFE`) je `holen`, gezaehlt wird jeder Aufruf des Abrufers:
+  auch jede Weiterleitung und jeder Versuch mit einer weiteren IP zaehlt.
+- Groesse und Zeit sind begrenzt: 1 000 000 Bytes je Seite; ein Abruf hat 20 s vom Verbindungs-
+  aufbau bis zum letzten Byte (ein Wachhund trennt die Verbindung an der Frist, auch mitten
+  im TLS-Handshake oder in den Kopfzeilen), 10 s je Lesevorgang, 90 s die ganze Suche.
+- Alles, was eine feindliche Antwort anrichten kann (Zeichensatz, kaputtes HTML, unmoegliche
+  Adressen), laesst nur den Pfad scheitern, nie das Werkzeug abstuerzen. Fehler werden mit
+  Klasse, Host und Pfad protokolliert, nie mit ihrem Text und nie an Hermes weitergegeben.
 
 Aufloeser und Abrufer sind austauschbar, damit Tests ohne Netz laufen. Nur Standardbibliothek.
 """
@@ -26,9 +31,11 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import logging
 import re
 import socket
 import ssl
+import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -75,9 +82,14 @@ JOBBOERSEN: frozenset[str] = frozenset(
     }
 )
 
+_LOG = logging.getLogger(__name__)
+
 MAX_DOMAINS = 3
 MAX_RUMPF = 1_000_000
 MAX_WEITERLEITUNGEN = 3
+# Aufrufe des Abrufers je `holen`, alle zusammen: ein Pfad, jede Weiterleitung davon und jeder
+# Versuch mit einer weiteren IP kosten je einen.
+MAX_ABRUFE = 6
 # Je Host werden hoechstens so viele der geprueften IPs der Reihe nach versucht.
 MAX_IPS = 3
 VERBINDUNGS_FRIST = 10.0
@@ -85,8 +97,25 @@ ABRUF_FRIST = 20.0
 GESAMT_FRIST = 90.0
 USER_AGENT = "bewerbung-zentrale/1 (+impressum)"
 
-# Hoechstens 6 Abrufe: die vier Pfade, die Startseite und die eine Seite, auf die sie zeigt.
+# Die Reihenfolge der Suche: diese vier Pfade, dann die Startseite und die Seite, auf die sie zeigt.
 _PFADE = ("/impressum", "/imprint", "/impressum.html", "/kontakt")
+# Nur diese Zeichensaetze liest die Zentrale nach der Angabe der Seite; jeder andere Name
+# (`undefined`, `idna`, `punycode`, `unicode_escape` ...) faellt auf UTF-8/cp1252 zurueck. Sie
+# liefern mit `errors="replace"` nie einen Fehler und nie ein einzelnes Surrogat.
+_ZEICHENSAETZE = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "iso-8859-1",
+        "latin1",
+        "latin-1",
+        "iso-8859-15",
+        "windows-1252",
+        "cp1252",
+        "us-ascii",
+        "ascii",
+    }
+)
 _WEITERLEITUNG = frozenset({301, 302, 303, 307, 308})
 _MAX_URL = 2000
 _LESEBLOCK = 65_536
@@ -244,9 +273,14 @@ def _oeffentliche_adressen(host: str, aufloeser: Aufloeser) -> list[str]:
     `nicht_oeffentlich`. Ein Name, der sich nicht aufloesen laesst, hat keine (leere Liste)."""
     try:
         roh = list(aufloeser(host))
-    except OSError:
+    except OSError as fehler:
+        _LOG.warning("Impressum: Name nicht aufzuloesen (%s) host=%s", type(fehler).__name__, host)
         return []
-    return [_oeffentliche_ip(eintrag) for eintrag in roh]
+    try:
+        return [_oeffentliche_ip(eintrag) for eintrag in roh]
+    except ImpressumFehler:
+        _LOG.warning("Impressum: Adresse nicht oeffentlich, nichts abgerufen host=%s adressen=%r", host, roh)
+        raise
 
 
 def _dns(host: str) -> list[str]:
@@ -265,19 +299,62 @@ def _dns(host: str) -> list[str]:
 
 class _GepruefteVerbindung(http.client.HTTPSConnection):
     """HTTPS zu genau einer schon geprueften IP. Der Name `host` bleibt Host-Kopf, SNI und
-    Ziel der Zertifikatspruefung, aber aufgeloest wird er hier nicht noch einmal."""
+    Ziel der Zertifikatspruefung, aber aufgeloest wird er hier nicht noch einmal.
 
-    def __init__(self, host: str, ip: str) -> None:
+    `ende` ist die Frist des ganzen Abrufs (nach `time.monotonic`). Sie wird auf zwei Wegen
+    durchgesetzt: Jeder Schritt (Verbinden, Handshake, Kopfzeilen) bekommt hoechstens die
+    Restzeit (`frist`), und ein Wachhund (`abbrechen`) trennt die Verbindung an der Frist, damit
+    auch ein tropfendes Gegenueber sie nicht ueberschreitet."""
+
+    def __init__(self, host: str, ip: str, ende: float) -> None:
         super().__init__(host, 443, timeout=VERBINDUNGS_FRIST)
         self._ip = ip
+        self._ende = ende
+        self._tls: ssl.SSLSocket | None = None
+        self.abgelaufen = threading.Event()
+
+    def frist(self) -> float:
+        """Wie lange der naechste Schritt hoechstens dauern darf: `VERBINDUNGS_FRIST`, nie ueber
+        die Restzeit. `TimeoutError`, wenn nichts mehr uebrig ist."""
+        rest = self._ende - time.monotonic()
+        if rest <= 0:
+            raise TimeoutError("Abruf dauert zu lange")
+        return min(VERBINDUNGS_FRIST, rest)
 
     def connect(self) -> None:
-        roh = socket.create_connection((self._ip, 443), timeout=VERBINDUNGS_FRIST)
+        roh = socket.create_connection((self._ip, 443), timeout=self.frist())
         try:
-            self.sock = ssl.create_default_context().wrap_socket(roh, server_hostname=self.host)
+            # Der Handshake folgt unten, erst wenn der Wachhund die Verbindung kennt.
+            tls = ssl.create_default_context().wrap_socket(
+                roh, server_hostname=self.host, do_handshake_on_connect=False
+            )
         except BaseException:
             roh.close()
             raise
+        self._tls = tls
+        self.sock = tls
+        try:
+            # Kam die Frist schon waehrend des Verbindens, sah `abbrechen` den Socket noch nicht:
+            # dann sieht diese Zeile die Frist (eins von beiden trifft immer zu).
+            if self.abgelaufen.is_set():
+                raise TimeoutError("Abruf dauert zu lange")
+            tls.settimeout(self.frist())
+            tls.do_handshake()
+        except BaseException:
+            tls.close()
+            self.sock = None
+            raise
+
+    def abbrechen(self) -> None:
+        """Der Wachhund an der Frist (laeuft in einem eigenen Thread): trennt die Verbindung, damit
+        ein Lesevorgang des Abrufs sofort endet, statt auf das Gegenueber zu warten."""
+        self.abgelaufen.set()
+        tls = self._tls
+        if tls is not None:
+            try:
+                tls.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
 
 
 def _lies_begrenzt(antwort: http.client.HTTPResponse, roh: socket.socket, ende: float) -> bytes:
@@ -301,11 +378,19 @@ def _lies_begrenzt(antwort: http.client.HTTPResponse, roh: socket.socket, ende: 
 def _https_get(url: str, host: str, ip: str) -> tuple[int, dict[str, str], bytes]:
     """Ein GET von `url` ueber HTTPS, verbunden mit `ip`. Status, Kopfzeilen (Namen klein; bei
     Wiederholung gilt die erste) und der Rumpf, der bei Status 200 gelesen wird - hoechstens
-    `MAX_RUMPF` + 1 Byte, damit der Aufrufer ein Ueberschreiten merkt."""
+    `MAX_RUMPF` + 1 Byte, damit der Aufrufer ein Ueberschreiten merkt.
+
+    Das Ganze hat `ABRUF_FRIST` Sekunden, vom Verbindungsaufbau bis zum letzten Byte: Ein Wachhund
+    trennt die Verbindung an der Frist (auch im Handshake oder in den Kopfzeilen, wo ein
+    Gegenueber sonst Byte fuer Byte tropfen koennte). Die Folge ist `TimeoutError`."""
     teile = urlsplit(url)
     pfad = (teile.path or "/") + (f"?{teile.query}" if teile.query else "")
     ende = time.monotonic() + ABRUF_FRIST
-    verbindung = _GepruefteVerbindung(host, ip)
+    verbindung = _GepruefteVerbindung(host, ip, ende)
+    wachhund = threading.Timer(ABRUF_FRIST, verbindung.abbrechen)
+    wachhund.daemon = True
+    wachhund.start()
+    antwort: http.client.HTTPResponse | None = None
     try:
         verbindung.request(
             "GET",
@@ -319,30 +404,62 @@ def _https_get(url: str, host: str, ip: str) -> tuple[int, dict[str, str], bytes
         )
         roh = verbindung.sock  # nach getresponse() ist die Verbindung abgegeben (sock ist None)
         assert roh is not None
+        roh.settimeout(verbindung.frist())  # fuer die Kopfzeilen
         antwort = verbindung.getresponse()
         kopf: dict[str, str] = {}
         for name, wert in antwort.getheaders():
             kopf.setdefault(name.lower(), wert)
         rumpf = _lies_begrenzt(antwort, roh, ende) if antwort.status == 200 else b""
+        if verbindung.abgelaufen.is_set():
+            # Der Wachhund hat getrennt: was angekommen ist, ist abgeschnitten.
+            raise TimeoutError("Abruf dauert zu lange")
         return antwort.status, kopf, rumpf
+    except Exception as fehler:
+        if verbindung.abgelaufen.is_set() and not isinstance(fehler, TimeoutError):
+            # Der Abbruch zeigt sich je nach Stelle als OSError, EOF, ValueError oder gar nicht
+            # als Fehler: hier ist es immer ein Zeitfehler.
+            raise TimeoutError("Abruf dauert zu lange") from fehler
+        raise
     finally:
+        wachhund.cancel()
+        if antwort is not None:
+            antwort.close()
         verbindung.close()
 
 
-def _einmal(url: str, aufloeser: Aufloeser, abrufer: Abrufer, ende: float) -> Antwort | None:
-    """Ein Abruf: alle IPs des Hosts aufloesen und pruefen, dann die erste, die antwortet. None,
-    wenn die Zeit (`ende`, nach `time.monotonic`) um ist, der Name nicht aufzuloesen ist oder
-    keine der Adressen antwortet."""
-    if time.monotonic() >= ende:
+@dataclass
+class _Abrufe:
+    """Was von den `MAX_ABRUFE` Aufrufen des Abrufers in diesem `holen` noch uebrig ist."""
+
+    uebrig: int = MAX_ABRUFE
+
+
+def _einmal(
+    url: str, aufloeser: Aufloeser, abrufer: Abrufer, ende: float, abrufe: _Abrufe
+) -> Antwort | None:
+    """Ein Abruf: alle IPs des Hosts aufloesen und pruefen, dann die erste, die antwortet. Jeder
+    Aufruf des Abrufers kostet einen von `abrufe`. None, wenn die Zeit (`ende`, nach
+    `time.monotonic`) oder die Abrufe um sind, der Name nicht aufzuloesen ist oder keine der
+    Adressen antwortet. Ein Netzfehler wird mit Klasse, Host und Pfad protokolliert; sein Text
+    bleibt draussen."""
+    if time.monotonic() >= ende or abrufe.uebrig <= 0:
         return None
-    host = urlsplit(url).hostname or ""
+    teile = urlsplit(url)
+    host = teile.hostname or ""
     for ip in _oeffentliche_adressen(host, aufloeser)[:MAX_IPS]:
-        if time.monotonic() >= ende:
+        if time.monotonic() >= ende or abrufe.uebrig <= 0:
             return None
+        abrufe.uebrig -= 1
         try:
             return abrufer(url, host, ip)
-        except (OSError, http.client.HTTPException):
-            continue
+        except (OSError, http.client.HTTPException, ValueError) as fehler:
+            _LOG.warning(
+                "Impressum: Abruf gescheitert (%s) host=%s pfad=%s ip=%s",
+                type(fehler).__name__,
+                host,
+                teile.path or "/",
+                ip,
+            )
     return None
 
 
@@ -368,18 +485,21 @@ def _folge_url(basis: str, ziel: str, domain: str) -> str | None:
     host = _host_normal(teile.hostname or "")
     if host is None or not (host == domain or host.endswith("." + domain)):
         return None
-    pfad = quote(teile.path or "/", safe=_PFAD_SICHER)
-    abfrage = quote(teile.query, safe=_PFAD_SICHER + "?")
+    try:
+        pfad = quote(teile.path or "/", safe=_PFAD_SICHER)
+        abfrage = quote(teile.query, safe=_PFAD_SICHER + "?")
+    except ValueError as fehler:  # UnicodeEncodeError: ein einzelnes Surrogat im Pfad
+        _LOG.warning("Impressum: Ziel nicht maskierbar (%s) domain=%s", type(fehler).__name__, domain)
+        return None
     return f"https://{host}{pfad}" + (f"?{abfrage}" if abfrage else "")
 
 
 def _dekodieren(rumpf: bytes, content_type: str) -> str:
+    """Der Text einer Seite. Den Zeichensatz aus dem Kopf gilt nur, wenn er in `_ZEICHENSAETZE`
+    steht (ein Gegenueber darf keinen beliebigen Codec waehlen); sonst UTF-8, sonst cp1252."""
     treffer = _CHARSET.search(content_type)
-    if treffer is not None:
-        try:
-            return rumpf.decode(treffer.group(1), errors="replace")
-        except LookupError:
-            pass
+    if treffer is not None and treffer.group(1).lower() in _ZEICHENSAETZE:
+        return rumpf.decode(treffer.group(1), errors="replace")
     try:
         return rumpf.decode("utf-8")
     except UnicodeDecodeError:
@@ -392,13 +512,16 @@ class _Seite:
     html: str
 
 
-def _lade(start: str, domain: str, aufloeser: Aufloeser, abrufer: Abrufer, ende: float) -> _Seite | None:
+def _lade(
+    start: str, domain: str, aufloeser: Aufloeser, abrufer: Abrufer, ende: float, abrufe: _Abrufe
+) -> _Seite | None:
     """Die HTML-Seite unter `start`, oder None, wenn der Pfad scheitert: Netzfehler, Status ausser
-    200, kein `text/html`, zu gross, eine Weiterleitung aus dem Rahmen oder mehr als
-    `MAX_WEITERLEITUNGEN`. Nur eine nicht oeffentliche Adresse ist ein Fehler."""
+    200, kein `text/html`, zu gross, eine Weiterleitung aus dem Rahmen, mehr als
+    `MAX_WEITERLEITUNGEN` oder keine Abrufe mehr (`abrufe`). Nur eine nicht oeffentliche
+    Adresse ist ein Fehler."""
     url = start
     for _ in range(MAX_WEITERLEITUNGEN + 1):
-        antwort = _einmal(url, aufloeser, abrufer, ende)
+        antwort = _einmal(url, aufloeser, abrufer, ende, abrufe)
         if antwort is None:
             return None
         status, kopf, rumpf = antwort
@@ -514,6 +637,16 @@ def _impressum_link(html: str, basis: str, domain: str, versucht: set[str]) -> s
 # --- Das Impressum -------------------------------------------------------------------------------------
 
 
+def _nicht_lesbar(fehler: Exception, url: str) -> None:
+    teile = urlsplit(url)
+    _LOG.warning(
+        "Impressum: Seite nicht lesbar (%s) host=%s pfad=%s",
+        type(fehler).__name__,
+        teile.hostname,
+        teile.path or "/",
+    )
+
+
 def holen(
     domain: str,
     *,
@@ -529,17 +662,24 @@ def holen(
     `impressum`, `imprint`, `angaben gemaess`, `§ 5 TMG`, `§ 5 DDG` oder `handelsregister`
     enthaelt. `frist` ist die Gesamtzeit in Sekunden.
 
+    Der Abrufer wird hoechstens `MAX_ABRUFE` Mal aufgerufen, alle Pfade zusammen: jede
+    Weiterleitung und jeder Versuch mit einer weiteren IP kostet einen. Ist das Budget weg,
+    bleiben die uebrigen Pfade unversucht.
+
+    Eine Seite, die sich nicht lesen laesst (kaputtes HTML), gilt als gescheiterter Pfad.
+
     `ImpressumFehler`: `nicht_oeffentlich` (keine gueltige Firmen-Domain, eine Jobboerse oder
     eine der Adressen eines Abrufs ist nicht oeffentlich), `kein_impressum` (nichts gefunden)."""
     ziel = domain_normalisieren(domain) if isinstance(domain, str) else None
     if ziel is None or _ist_jobboerse(ziel):
         raise ImpressumFehler("nicht_oeffentlich")
     ende = time.monotonic() + frist
+    abrufe = _Abrufe()
     versucht: set[str] = set()
 
     def laden(url: str) -> _Seite | None:
         versucht.add(url)
-        seite = _lade(url, ziel, aufloeser, abrufer, ende)
+        seite = _lade(url, ziel, aufloeser, abrufer, ende, abrufe)
         if seite is not None:
             versucht.add(seite.url)
         return seite
@@ -547,7 +687,11 @@ def holen(
     def angenommen(seite: _Seite | None) -> tuple[str, str] | None:
         if seite is None:
             return None
-        text = _text_aus_html(seite.html)
+        try:
+            text = _text_aus_html(seite.html)
+        except (ValueError, AssertionError) as fehler:  # html.parser: AssertionError bei `<![x[ ]]>`
+            _nicht_lesbar(fehler, seite.url)
+            return None
         return (seite.url, text) if _IMPRESSUM.search(text.casefold()) is not None else None
 
     for pfad in _PFADE:
@@ -556,7 +700,11 @@ def holen(
             return treffer
     startseite = laden(f"https://{ziel}/")
     if startseite is not None:
-        link = _impressum_link(startseite.html, startseite.url, ziel, versucht)
+        try:
+            link = _impressum_link(startseite.html, startseite.url, ziel, versucht)
+        except (ValueError, AssertionError) as fehler:
+            _nicht_lesbar(fehler, startseite.url)
+            link = None
         if link is not None:
             treffer = angenommen(laden(link))
             if treffer is not None:

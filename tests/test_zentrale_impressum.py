@@ -7,10 +7,16 @@ Kein Test hier greift ins Netz: Aufloeser und Abrufer sind austauschbar
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
+import logging
 import socket
+import ssl
+import threading
+import time
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -34,11 +40,14 @@ from bewerbung.zentrale.impressum import (
     domains_aus_anzeige,
     holen,
 )
+from bewerbung.zentrale.modelle import EventRecord
 
 HEUTE = date(2026, 10, 27)
 DATEI = "20261027T040312Z.jsonl"
 OEFFENTLICH = "93.184.216.34"
 ANDERE_OEFFENTLICH = "151.101.1.69"
+DRITTE_OEFFENTLICH = "151.101.1.70"
+LOGGER = "bewerbung.zentrale.impressum"
 
 IMPRESSUM_HTML = (
     "<html><head><title>Impressum - Firma</title></head><body>"
@@ -325,6 +334,304 @@ def test_holen_netzfehler_eines_pfads_gilt_als_gescheitert_nicht_als_absturz() -
     )
 
     assert netz.holen()[0] == "https://firma.de/kontakt"
+
+
+@pytest.mark.parametrize(
+    "fehler",
+    [
+        ssl.SSLError("Handshake"),
+        ssl.SSLCertVerificationError("Zertifikat"),
+        http.client.BadStatusLine("kaputt"),
+        http.client.RemoteDisconnected("weg"),
+        http.client.IncompleteRead(b"x"),
+        http.client.LineTooLong("Zeile"),
+        ValueError("kaputt"),
+        TimeoutError(),
+    ],
+    ids=lambda fehler: type(fehler).__name__,
+)
+def test_holen_jeder_transportfehler_laesst_nur_den_pfad_scheitern(fehler: Exception) -> None:
+    netz = FalschesNetz(
+        seiten={"https://firma.de/impressum": fehler, "https://firma.de/imprint": IMPRESSUM}
+    )
+
+    assert netz.holen()[0] == "https://firma.de/imprint"
+
+
+# --- holen: feindliche Antworten ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "zeichensatz",
+    [
+        "undefined",  # UnicodeError beim Dekodieren
+        "idna",  # dito
+        "punycode",  # UnicodeDecodeError bei Nicht-ASCII
+        "unicode_escape",  # macht aus "\\ud800" ein einzelnes Surrogat
+        "unicode-escape",
+        "raw_unicode_escape",
+        "utf-7",
+        "utf-16",
+        "rot13",
+        "base64",
+        "zlib",
+        "uu",
+        "mbcs",
+        "nicht-vorhanden",
+        "utf-8;x=1",
+        "'utf-8'",
+    ],
+)
+def test_holen_beliebiger_zeichensatz_der_seite_stuerzt_nicht_ab(zeichensatz: str) -> None:
+    html = '<p>Impressum</p><p>Müller \\ud800 \\xe4</p><a href="/\\ud800impressum">Impressum</a>'
+    netz = FalschesNetz(
+        seiten={"https://firma.de/impressum": _seite(html, typ=f"text/html; charset={zeichensatz}")}
+    )
+
+    url, text = netz.holen()
+
+    assert url == "https://firma.de/impressum"
+    assert "Müller" in text
+    assert "\ud800" not in text
+
+
+@pytest.mark.parametrize(
+    ("zeichensatz", "text"),
+    [
+        ("utf-8", "Müller € ß"),
+        ("UTF-8", "Müller € ß"),
+        ('"utf-8"', "Müller € ß"),
+        ("iso-8859-1", "Müller ß"),
+        ("ISO-8859-1", "Müller ß"),
+        ("latin1", "Müller ß"),
+        ("iso-8859-15", "Müller € ß"),
+        ("windows-1252", "Müller € ß"),
+        ("cp1252", "Müller € ß"),
+        ("us-ascii", "Mueller"),
+    ],
+)
+def test_dekodieren_liest_die_erlaubten_zeichensaetze_nach_der_angabe(zeichensatz: str, text: str) -> None:
+    codec = zeichensatz.strip("\"'").lower()
+
+    assert impressum._dekodieren(text.encode(codec), f"text/html; charset={zeichensatz}") == text
+
+
+def test_dekodieren_die_angabe_gilt_auch_gegen_den_inhalt() -> None:
+    """Eine Seite, die UTF-8 verspricht, aber cp1252 liefert, bekommt Ersatzzeichen (keinen Fehler)."""
+    rumpf = "Müller".encode("cp1252")
+
+    assert impressum._dekodieren(rumpf, "text/html; charset=utf-8") == "M\ufffdller"
+    assert impressum._dekodieren(rumpf, "text/html") == "Müller"
+
+
+def test_dekodieren_ohne_oder_mit_unerlaubter_angabe_gilt_utf8_dann_cp1252() -> None:
+    utf8 = "Müller €".encode("utf-8")
+    latin = "Müller €".encode("cp1252")
+
+    for angabe in ("text/html", "text/html; charset=undefined", "text/html; charset=utf-7"):
+        assert impressum._dekodieren(utf8, angabe) == "Müller €"
+        assert impressum._dekodieren(latin, angabe) == "Müller €"
+
+
+def test_kaputtes_html_laesst_nur_den_pfad_scheitern(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`html.parser` wirft bei manchem Eingabeschrott einen Fehler (Python 3.11: AssertionError bei
+    `<![x[ ]]>`). Gleich welcher: Die Seite zaehlt nicht, die Suche geht weiter."""
+    echte_feed = impressum._TextSammler.feed
+
+    def feed(self: impressum._TextSammler, daten: str) -> None:
+        if "KAPUTT-A" in daten:
+            raise AssertionError("unknown declaration")
+        if "KAPUTT-B" in daten:
+            raise ValueError("kaputt")
+        echte_feed(self, daten)
+
+    monkeypatch.setattr(impressum._TextSammler, "feed", feed)
+    netz = FalschesNetz(
+        seiten={
+            "https://firma.de/impressum": _seite("<p>Impressum KAPUTT-A</p>"),
+            "https://firma.de/imprint": _seite("<p>Imprint KAPUTT-B</p>"),
+            "https://firma.de/impressum.html": IMPRESSUM,
+        }
+    )
+
+    assert netz.holen()[0] == "https://firma.de/impressum.html"
+
+
+def test_kaputtes_html_auf_der_startseite_bringt_keinen_link_und_keinen_absturz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def feed(self: impressum._LinkSammler, daten: str) -> None:
+        raise AssertionError("unknown declaration")
+
+    monkeypatch.setattr(impressum._LinkSammler, "feed", feed)
+    netz = FalschesNetz(
+        seiten={
+            "https://firma.de/": _startseite('<a href="/anbieter">Impressum</a>'),
+            "https://firma.de/anbieter": IMPRESSUM,
+        }
+    )
+
+    assert _fehlercode(netz) == "kein_impressum"
+    assert "https://firma.de/anbieter" not in netz.urls
+
+
+def test_echtes_html_mit_markierter_deklaration_stuerzt_nicht_ab() -> None:
+    """Der Fall, der unter Python 3.11.0 einen AssertionError ausloeste. Je nach Python-Version liest der
+    Parser das Dokument (die Seite zaehlt) oder nicht (der Pfad scheitert) - ein anderer Fehler darf nicht
+    herauskommen."""
+    netz = FalschesNetz(
+        seiten={
+            "https://firma.de/impressum": _seite("<p>Impressum</p><![x[ ]]>"),
+            "https://firma.de/": _seite('<a href="/anbieter">Impressum</a><![x[ ]]>'),
+        }
+    )
+
+    try:
+        url, _text = netz.holen()
+    except ImpressumFehler as fehler:
+        assert fehler.code == "kein_impressum"
+    else:
+        assert url == "https://firma.de/impressum"
+
+
+def test_surrogat_im_ziel_macht_das_ziel_unbrauchbar_nicht_den_lauf() -> None:
+    assert impressum._folge_url("https://firma.de/", "/\ud800impressum", "firma.de") is None
+    assert impressum._folge_url("https://firma.de/", "/ok?q=\udfff", "firma.de") is None
+    assert impressum._folge_url("https://firma.de/", "https://\ud800.firma.de/", "firma.de") is None
+    html = '<a href="/\ud800impressum">Impressum</a><a href="/rechtliches/impressum">Impressum</a>'
+
+    assert impressum._impressum_link(html, "https://firma.de/", "firma.de", set()) == (
+        "https://firma.de/rechtliches/impressum"
+    )
+
+
+def test_domains_aus_anzeige_mit_surrogaten_stuerzt_nicht_ab() -> None:
+    text = "www.\udfff.de https://\ud800firma.de/ www.firma.de"
+
+    assert domains_aus_anzeige("https://\ud800.de/", text) == ["firma.de"]
+
+
+# --- holen: das Budget von sechs Abrufen --------------------------------------------------------------
+
+
+def test_hoechstens_sechs_abrufe_auch_mit_weiterleitungen() -> None:
+    """Gezaehlt wird jeder Aufruf des Abrufers: eine Weiterleitungskette auf jedem Pfad kostete sonst
+    bis zu 24."""
+    seiten: dict[str, object] = {}
+    for nr, pfad in enumerate(("/impressum", "/imprint", "/impressum.html", "/kontakt")):
+        seiten[f"https://firma.de{pfad}"] = _weiter(f"/a{nr}-1")
+        seiten[f"https://firma.de/a{nr}-1"] = _weiter(f"/a{nr}-2")
+        seiten[f"https://firma.de/a{nr}-2"] = _weiter(f"/a{nr}-3")  # drei Weiterleitungen, dann 404
+    seiten["https://firma.de/"] = _startseite('<a href="/anbieter">Impressum</a>')
+    seiten["https://firma.de/anbieter"] = IMPRESSUM
+    netz = FalschesNetz(seiten=seiten)
+
+    assert _fehlercode(netz) == "kein_impressum"
+    assert len(netz.abgerufen) == impressum.MAX_ABRUFE == 6
+    assert len(netz.aufgeloest) <= 6
+    # Der erste Pfad hat vier Abrufe verbraucht (er und seine drei Weiterleitungen), der zweite zwei.
+    assert netz.urls == [
+        "https://firma.de/impressum",
+        "https://firma.de/a0-1",
+        "https://firma.de/a0-2",
+        "https://firma.de/a0-3",
+        "https://firma.de/imprint",
+        "https://firma.de/a1-1",
+    ]
+
+
+def test_jeder_versuch_mit_einer_weiteren_ip_kostet_einen_abruf() -> None:
+    class AlleTot(FalschesNetz):
+        def abrufer(self, url: str, host: str, ip: str) -> tuple[int, dict[str, str], bytes]:
+            self.abgerufen.append((url, host, ip))
+            raise OSError("keine Verbindung")
+
+    netz = AlleTot(dns={"firma.de": [OEFFENTLICH, ANDERE_OEFFENTLICH, DRITTE_OEFFENTLICH, "151.101.1.71"]})
+
+    assert _fehlercode(netz) == "kein_impressum"
+    # Je Pfad hoechstens drei der vier IPs; nach sechs Aufrufen ist Schluss (zwei Pfade).
+    assert len(netz.abgerufen) == 6
+    assert [ip for _u, _h, ip in netz.abgerufen[:3]] == [OEFFENTLICH, ANDERE_OEFFENTLICH, DRITTE_OEFFENTLICH]
+    assert netz.urls == ["https://firma.de/impressum"] * 3 + ["https://firma.de/imprint"] * 3
+    assert netz.aufgeloest == ["firma.de", "firma.de"]
+
+
+def test_ohne_abrufe_uebrig_wird_auch_nicht_mehr_aufgeloest() -> None:
+    netz = FalschesNetz()
+    abrufe = impressum._Abrufe(uebrig=0)
+
+    assert impressum._einmal("https://firma.de/impressum", netz.aufloeser, netz.abrufer, 1e18, abrufe) is None
+    assert netz.aufgeloest == [] and netz.abgerufen == []
+
+
+# --- holen: Protokoll -----------------------------------------------------------------------------------
+
+
+def _meldungen(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [satz.getMessage() for satz in caplog.records if satz.name == LOGGER]
+
+
+def test_netzfehler_werden_mit_klasse_host_und_pfad_protokolliert_ohne_ihren_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    geheim = "geheimer-text-aus-dem-netz"
+    netz = FalschesNetz(
+        seiten={
+            "https://firma.de/impressum": OSError(geheim),
+            "https://firma.de/imprint": ssl.SSLError(geheim),
+            "https://firma.de/impressum.html": http.client.BadStatusLine(geheim),
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert _fehlercode(netz) == "kein_impressum"
+
+    meldungen = _meldungen(caplog)
+    erwartet = (("OSError", "/impressum"), ("SSLError", "/imprint"), ("BadStatusLine", "/impressum.html"))
+    for klasse, pfad in erwartet:
+        assert any(
+            klasse in m and "host=firma.de" in m and f"pfad={pfad} " in m and OEFFENTLICH in m
+            for m in meldungen
+        ), (klasse, meldungen)
+    assert geheim not in caplog.text
+
+
+def test_aufloeser_fehler_wird_protokolliert(caplog: pytest.LogCaptureFixture) -> None:
+    netz = FalschesNetz()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert _fehlercode(netz, "gibt-es-nicht.de") == "kein_impressum"
+
+    assert any("gaierror" in m and "host=gibt-es-nicht.de" in m for m in _meldungen(caplog))
+
+
+def test_nicht_oeffentliche_adresse_wird_protokolliert(caplog: pytest.LogCaptureFixture) -> None:
+    netz = FalschesNetz(dns={"firma.de": ["10.0.0.5"]})
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert _fehlercode(netz) == "nicht_oeffentlich"
+
+    assert any(
+        "nicht oeffentlich" in m and "host=firma.de" in m and "10.0.0.5" in m for m in _meldungen(caplog)
+    )
+
+
+def test_unlesbare_seite_wird_protokolliert(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def feed(self: impressum._TextSammler, daten: str) -> None:
+        raise AssertionError("geheimer-text-aus-dem-parser")
+
+    monkeypatch.setattr(impressum._TextSammler, "feed", feed)
+    netz = FalschesNetz(seiten={"https://firma.de/impressum": IMPRESSUM})
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert _fehlercode(netz) == "kein_impressum"
+
+    assert any(
+        "AssertionError" in m and "host=firma.de" in m and "pfad=/impressum" in m for m in _meldungen(caplog)
+    )
+    assert "geheimer-text" not in caplog.text
 
 
 def test_holen_idn_domain_wird_als_punycode_angesprochen() -> None:
@@ -650,13 +957,12 @@ def test_startseitenlink_muss_auf_derselben_domain_liegen() -> None:
     assert len(netz.abgerufen) == 5  # vier Pfade und die Startseite; kein sechster Abruf
 
 
-def test_startseitenlink_auf_unterdomain_und_relativ_zur_endgueltigen_adresse() -> None:
+def test_startseitenlink_auf_unterdomain() -> None:
     netz = FalschesNetz(
         dns={"www.firma.de": [ANDERE_OEFFENTLICH]},
         seiten={
-            "https://firma.de/": _weiter("https://www.firma.de/start/"),
-            "https://www.firma.de/start/": _startseite(
-                '<a href="rechtlich/impressum.php?lang=de#a">Impr.</a>'
+            "https://firma.de/": _startseite(
+                '<a href="https://www.firma.de/start/rechtlich/impressum.php?lang=de#a">Impr.</a>'
             ),
             "https://www.firma.de/start/rechtlich/impressum.php?lang=de": IMPRESSUM,
         },
@@ -665,6 +971,17 @@ def test_startseitenlink_auf_unterdomain_und_relativ_zur_endgueltigen_adresse() 
     url, _text = netz.holen()
 
     assert url == "https://www.firma.de/start/rechtlich/impressum.php?lang=de"
+    assert netz.abgerufen[-1][1:] == ("www.firma.de", ANDERE_OEFFENTLICH)
+
+
+def test_startseitenlink_wird_relativ_zur_endgueltigen_adresse_der_startseite_aufgeloest() -> None:
+    """(Mit einer Weiterleitung der Startseite koennte `holen` den Link nicht mehr abrufen: vier
+    Pfade, zwei Abrufe fuer die Startseite und einer fuer den Link sind sieben.)"""
+    html = '<a href="rechtlich/impressum.php?lang=de#a">Impr.</a><a href="/x">Weiter</a>'
+
+    assert impressum._impressum_link(html, "https://www.firma.de/start/", "firma.de", set()) == (
+        "https://www.firma.de/start/rechtlich/impressum.php?lang=de"
+    )
 
 
 def test_startseitenlink_ueberspringt_schon_versuchte_adressen() -> None:
@@ -763,13 +1080,21 @@ class FalscherSocket:
         self.gesendet = b""
         self.timeouts: list[float | None] = []
         self.geschlossen = False
-        self.strom = _Strom(antwort)
+        self.handshakes = 0
+        self.getrennt: list[int] = []
+        self.strom: _Strom | _StehenderStrom = _Strom(antwort)
+
+    def do_handshake(self) -> None:
+        self.handshakes += 1
+
+    def shutdown(self, wie: int) -> None:
+        self.getrennt.append(wie)
 
     def sendall(self, daten: bytes) -> None:
         self.gesendet += daten
 
     def makefile(self, *_args: object, **_kwargs: object) -> io.BytesIO:
-        return self.strom
+        return self.strom  # type: ignore[return-value]
 
     def settimeout(self, wert: float | None) -> None:
         self.timeouts.append(wert)
@@ -778,24 +1103,91 @@ class FalscherSocket:
         self.geschlossen = True
 
 
+class _StehenderStrom:
+    """Der Lesestrom eines Gegenuebers, das nach `daten` nichts mehr liefert: Jeder Lesevorgang blockiert,
+    bis die Verbindung getrennt wird (Sicherung: hoechstens 5 s, damit ein Fehler den Test nicht haengt)."""
+
+    def __init__(self, daten: bytes, getrennt: threading.Event) -> None:
+        self.daten = io.BytesIO(daten)
+        self.getrennt = getrennt
+
+    def readline(self, grenze: int = -1) -> bytes:
+        zeile = self.daten.readline(grenze)
+        if not zeile:
+            self.getrennt.wait(5)
+        return zeile
+
+    def read1(self, n: int = -1) -> bytes:
+        stueck = self.daten.read1(n)
+        if not stueck:
+            self.getrennt.wait(5)
+        return stueck
+
+    def close(self) -> None:
+        pass
+
+
+class StehenderSocket(FalscherSocket):
+    """Ein Gegenueber, das haengt: im TLS-Handshake (`bei="handshake"`), vor den Kopfzeilen
+    (`"kopf"`) oder mitten im Rumpf (`"rumpf"`). `shutdown` weckt es."""
+
+    def __init__(self, bei: str) -> None:
+        kopf = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>Impre" if bei == "rumpf" else b""
+        super().__init__(kopf)
+        self.bei = bei
+        self.ereignis = threading.Event()
+        self.strom = _StehenderStrom(kopf, self.ereignis)
+
+    def do_handshake(self) -> None:
+        super().do_handshake()
+        if self.bei == "handshake":
+            self.ereignis.wait(5)
+            raise OSError("getrennt")
+
+    def shutdown(self, wie: int) -> None:
+        super().shutdown(wie)
+        self.ereignis.set()
+
+
+class _Roh:
+    """Der Socket vor TLS."""
+
+    def __init__(self) -> None:
+        self.geschlossen = False
+
+    def close(self) -> None:
+        self.geschlossen = True
+
+
 @pytest.fixture
 def tls(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, object]]:
-    """Ersetzt Verbindungsaufbau und TLS; DNS ist gesperrt: ein Namensaufruf waere ein Fehler."""
-    zustand: dict[str, object] = {"verbunden": [], "server_hostname": [], "socket": None, "antwort": b""}
+    """Ersetzt Verbindungsaufbau und TLS; DNS ist gesperrt: ein Namensaufruf waere ein Fehler.
+    `zustand["fabrik"]` baut den verschluesselten Socket (Vorgabe: eine feste Antwort)."""
+    zustand: dict[str, object] = {
+        "verbunden": [],
+        "server_hostname": [],
+        "handshake_sofort": [],
+        "socket": None,
+        "antwort": b"",
+        "fabrik": lambda: FalscherSocket(zustand["antwort"]),  # type: ignore[arg-type]
+    }
 
     def kein_dns(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("_https_get darf nicht selbst aufloesen")
 
-    def verbinden(adresse: tuple[str, int], timeout: float | None = None, **_kw: object) -> object:
+    def verbinden(adresse: tuple[str, int], timeout: float | None = None, **_kw: object) -> _Roh:
         zustand["verbunden"].append((adresse, timeout))  # type: ignore[attr-defined]
-        return object()
+        return _Roh()
 
     class Kontext:
-        def wrap_socket(self, _roh: object, *, server_hostname: str) -> FalscherSocket:
+        def wrap_socket(
+            self, _roh: object, *, server_hostname: str, do_handshake_on_connect: bool = True
+        ) -> FalscherSocket:
             zustand["server_hostname"].append(server_hostname)  # type: ignore[attr-defined]
-            falsch = FalscherSocket(zustand["antwort"])  # type: ignore[arg-type]
+            zustand["handshake_sofort"].append(do_handshake_on_connect)  # type: ignore[attr-defined]
+            falsch = zustand["fabrik"]()  # type: ignore[operator]
             zustand["socket"] = falsch
-            return falsch
+            return falsch  # type: ignore[no-any-return]
 
     monkeypatch.setattr(socket, "getaddrinfo", kein_dns)
     monkeypatch.setattr(socket, "gethostbyname", kein_dns)
@@ -822,6 +1214,8 @@ def test_https_get_verbindet_mit_der_geprueften_ip_und_sendet_nur_ein_get(tls: d
     assert kopf["content-type"] == "text/html; charset=utf-8" and kopf["x-mehr"] == "1"
     assert tls["verbunden"] == [((OEFFENTLICH, 443), 10)]
     assert tls["server_hostname"] == ["firma.de"]
+    # Der Handshake ist ein eigener Schritt (unter dem Wachhund), nicht Teil von wrap_socket.
+    assert tls["handshake_sofort"] == [False] and tls["socket"].handshakes == 1  # type: ignore[attr-defined]
     anfrage = tls["socket"].gesendet.decode("ascii")  # type: ignore[attr-defined]
     zeilen = anfrage.split("\r\n")
     assert zeilen[0] == "GET /impressum?a=b HTTP/1.1"
@@ -860,6 +1254,70 @@ def test_https_get_ipv6_wird_ohne_dns_verbunden(tls: dict[str, object]) -> None:
     assert tls["verbunden"] == [(("2606:4700::1111", 443), 10)]
 
 
+@pytest.mark.parametrize("bei", ["handshake", "kopf", "rumpf"])
+def test_https_get_hat_eine_absolute_frist_auch_im_handshake_und_in_den_kopfzeilen(
+    tls: dict[str, object], monkeypatch: pytest.MonkeyPatch, bei: str
+) -> None:
+    """Ein Gegenueber, das haengt oder tropft, haelt den Abruf nicht laenger als `ABRUF_FRIST`:
+    der Wachhund trennt die Verbindung, und das ist ein Zeitfehler (also ein gescheiterter Pfad)."""
+    monkeypatch.setattr(impressum, "ABRUF_FRIST", 0.2)
+    tls["fabrik"] = lambda: StehenderSocket(bei)
+    start = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        impressum._https_get("https://firma.de/impressum", "firma.de", OEFFENTLICH)
+
+    assert time.monotonic() - start < 3
+    assert tls["socket"].getrennt == [socket.SHUT_RDWR]  # type: ignore[attr-defined]
+    assert tls["socket"].geschlossen  # type: ignore[attr-defined]
+    # Jeder Schritt hatte hoechstens die Restzeit (nie die vollen 10 s je Lesevorgang): Das ist der
+    # zweite Weg zur Frist, der auch greift, wo ein Abbruch von aussen kein Lesen weckt (Windows).
+    assert tls["verbunden"][0][1] <= 0.2  # type: ignore[index]
+    zeiten = tls["socket"].timeouts  # type: ignore[attr-defined]
+    # Handshake, Kopfzeilen und Rumpf setzen je ihre Restzeit, soweit der Abruf sie erreicht.
+    assert len(zeiten) >= {"handshake": 1, "kopf": 2, "rumpf": 3}[bei]
+    assert all(zeit <= 0.2 for zeit in zeiten)
+
+
+def test_https_get_ein_haengender_abruf_ist_fuer_holen_ein_gescheiterter_pfad(
+    tls: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(impressum, "ABRUF_FRIST", 0.1)
+    tls["fabrik"] = lambda: StehenderSocket("kopf")
+
+    with pytest.raises(ImpressumFehler) as fehler:
+        holen("firma.de", aufloeser=lambda _host: [OEFFENTLICH])
+
+    assert fehler.value.code == "kein_impressum"
+    # Jeder Pfad (vier und die Startseite) bekam seinen Versuch und scheiterte an der Frist.
+    assert len(tls["verbunden"]) == 5  # type: ignore[arg-type]
+
+
+def test_https_get_der_wachhund_wird_nach_dem_abruf_abgestellt(
+    tls: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timer: list[threading.Timer] = []
+
+    class MerkenderTimer(threading.Timer):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            timer.append(self)
+
+    monkeypatch.setattr(impressum.threading, "Timer", MerkenderTimer)
+    tls["antwort"] = _http("200 OK", ["Content-Type: text/html", "Content-Length: 1"], b"x")
+
+    impressum._https_get("https://firma.de/", "firma.de", OEFFENTLICH)
+    tls["antwort"] = b"keine Antwort"
+    with pytest.raises(http.client.HTTPException):
+        impressum._https_get("https://firma.de/", "firma.de", OEFFENTLICH)
+
+    assert len(timer) == 2
+    for wachhund in timer:
+        wachhund.join(1)  # ein abgestellter Timer-Thread ist sofort zu Ende
+        assert not wachhund.is_alive()
+    assert tls["socket"].getrennt == []  # type: ignore[attr-defined]
+
+
 def test_dns_liefert_jede_adresse_einmal_in_der_reihenfolge(monkeypatch: pytest.MonkeyPatch) -> None:
     def getaddrinfo(host: str, port: int, **_kw: object) -> list[tuple[object, ...]]:
         assert (host, port) == ("firma.de", 443)
@@ -888,7 +1346,7 @@ class MerkenderHoler:
     """`AgentUmgebung.impressum` als Faelschung: merkt sich die Domains und liefert eine feste Seite."""
 
     def __init__(self) -> None:
-        self.antwort: tuple[str, str] | ImpressumFehler = (
+        self.antwort: tuple[str, str] | Exception = (
             "https://firma.de/impressum",
             "Impressum\nFirma GmbH",
         )
@@ -896,7 +1354,7 @@ class MerkenderHoler:
 
     def __call__(self, domain: str) -> tuple[str, str]:
         self.domains.append(domain)
-        if isinstance(self.antwort, ImpressumFehler):
+        if isinstance(self.antwort, Exception):
             raise self.antwort
         return self.antwort
 
@@ -1135,3 +1593,128 @@ def test_ohne_angabe_ist_das_echte_holen_der_standard(
         "https://karriere.firma.de/impressum"
     )
     assert aufrufe == ["karriere.firma.de"]
+
+
+# --- Das Werkzeug: hoechstens ein echter Abruf je Bewerbung und Domain -----------------------------------
+
+
+def _geholt(repo: ZentraleRepository, application_id: str) -> list[EventRecord]:
+    return [e for e in repo.list_events(application_id) if e.event_type == "impressum.geholt"]
+
+
+def test_werkzeug_holt_je_bewerbung_und_domain_hoechstens_einmal(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, holer: MerkenderHoler
+) -> None:
+    application_id = _in_arbeit(repo, umgebung, url="https://karriere.firma.de/jobs/1")
+
+    erst = impressum_holen(repo, umgebung, application_id=application_id)
+    zweit = impressum_holen(repo, umgebung, application_id=application_id)
+    ausdruecklich = impressum_holen(
+        repo, umgebung, application_id=application_id, domain=" WWW.Karriere.Firma.DE. "
+    )
+
+    assert erst == zweit == ausdruecklich
+    assert erst == {
+        "hinweis": FREMDER_TEXT,  # auch die gespeicherte Antwort traegt ihn
+        "domain": "karriere.firma.de",
+        "url": "https://firma.de/impressum",
+        "text": "Impressum\nFirma GmbH",
+    }
+    assert holer.domains == ["karriere.firma.de"]
+    (ereignis,) = _geholt(repo, application_id)
+    assert ereignis.actor == "hermes"
+    assert ereignis.payload == {
+        "domain": "karriere.firma.de",
+        "url": "https://firma.de/impressum",
+        "text": "Impressum\nFirma GmbH",
+    }
+
+
+def test_werkzeug_zweiter_aufruf_beruehrt_weder_aufloeser_noch_netz(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    netz = FalschesNetz(seiten={"https://firma.de/impressum": IMPRESSUM})
+    umgebung = replace(
+        umgebung, impressum=lambda domain: holen(domain, aufloeser=netz.aufloeser, abrufer=netz.abrufer)
+    )
+    application_id = _in_arbeit(repo, umgebung, url=ARBEITSAGENTUR, anzeige=ANZEIGE + " www.firma.de")
+
+    erst = impressum_holen(repo, umgebung, application_id=application_id)
+    aufgeloest, abgerufen = list(netz.aufgeloest), list(netz.abgerufen)
+    zweit = impressum_holen(repo, umgebung, application_id=application_id)
+    dritt = impressum_holen(repo, umgebung, application_id=application_id, domain="firma.de")
+
+    assert aufgeloest == ["firma.de"] and len(abgerufen) == 1
+    assert zweit == erst and dritt == erst
+    assert netz.aufgeloest == aufgeloest and netz.abgerufen == abgerufen
+    assert "Angaben gemäß § 5 DDG" in str(erst["text"])
+
+
+@pytest.mark.parametrize("code", ["kein_impressum", "nicht_oeffentlich"])
+def test_werkzeug_auch_ein_fehler_ist_der_eine_abruf(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, holer: MerkenderHoler, code: str
+) -> None:
+    application_id = _in_arbeit(repo, umgebung, url="https://karriere.firma.de/jobs/1")
+    holer.antwort = ImpressumFehler(code)
+
+    fehler: list[AgentFehler] = []
+    for _ in range(3):
+        with pytest.raises(AgentFehler) as erfasst:
+            impressum_holen(repo, umgebung, application_id=application_id)
+        fehler.append(erfasst.value)
+
+    assert {(f.code, f.meldung) for f in fehler} == {(code, ImpressumFehler(code).meldung)}
+    assert holer.domains == ["karriere.firma.de"]
+    (ereignis,) = _geholt(repo, application_id)
+    assert (ereignis.actor, ereignis.payload) == ("hermes", {"domain": "karriere.firma.de", "fehler": code})
+
+
+def test_werkzeug_jede_weitere_kandidaten_domain_wird_einmal_geholt(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, holer: MerkenderHoler
+) -> None:
+    anzeige = ANZEIGE + " www.firma.de und https://karriere.zweite-firma.de/jobs"
+    application_id = _in_arbeit(repo, umgebung, url=ARBEITSAGENTUR, anzeige=anzeige)
+
+    for domain in ("firma.de", "karriere.zweite-firma.de", "firma.de", "karriere.zweite-firma.de"):
+        impressum_holen(repo, umgebung, application_id=application_id, domain=domain)
+
+    assert holer.domains == ["firma.de", "karriere.zweite-firma.de"]
+    assert [e.payload["domain"] for e in _geholt(repo, application_id)] == [
+        "firma.de",
+        "karriere.zweite-firma.de",
+    ]
+
+
+def test_werkzeug_ein_unerwarteter_fehler_im_abruf_zaehlt_als_der_eine_versuch(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, holer: MerkenderHoler
+) -> None:
+    application_id = _in_arbeit(repo, umgebung, url="https://karriere.firma.de/jobs/1")
+    holer.antwort = RuntimeError("Fehler in der Zentrale")
+
+    with pytest.raises(RuntimeError):  # geht weiter nach oben, wo Task 6 ihn protokolliert
+        impressum_holen(repo, umgebung, application_id=application_id)
+    with pytest.raises(AgentFehler) as wiederholt:
+        impressum_holen(repo, umgebung, application_id=application_id)
+
+    assert wiederholt.value.code == "kein_impressum"
+    assert holer.domains == ["karriere.firma.de"]
+
+
+def test_werkzeug_beantwortet_nur_mit_allgemeinen_saetzen_nie_mit_dem_text_des_netzfehlers(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    geheim = "geheimer-text-aus-dem-netz 10.0.0.5"
+    netz = FalschesNetz(
+        seiten={f"https://firma.de{pfad}": OSError(geheim) for pfad in ("/impressum", "/imprint")}
+    )
+    umgebung = replace(
+        umgebung, impressum=lambda domain: holen(domain, aufloeser=netz.aufloeser, abrufer=netz.abrufer)
+    )
+    application_id = _in_arbeit(repo, umgebung, url=ARBEITSAGENTUR, anzeige=ANZEIGE + " www.firma.de")
+
+    with pytest.raises(AgentFehler) as fehler:
+        impressum_holen(repo, umgebung, application_id=application_id)
+
+    assert fehler.value.code == "kein_impressum"
+    assert geheim not in str(fehler.value) and "10.0.0.5" not in str(fehler.value)
+    assert geheim not in str(_geholt(repo, application_id)[0].payload)
