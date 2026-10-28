@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -180,6 +181,208 @@ def test_textaufruf_wird_zum_fehler() -> None:
     assert normal.errors == [] and normal.text == "Hier ist die Antwort."
 
 
+# --- Transkripte der Claude-CLI --------------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Ein leeres HOME (posix: HOME, Windows: USERPROFILE); `Path.home()` liest beides bei jedem Aufruf."""
+    ordner = tmp_path / "home"
+    ordner.mkdir()
+    monkeypatch.setenv("HOME", str(ordner))
+    monkeypatch.setenv("USERPROFILE", str(ordner))
+    assert Path.home() == ordner
+    return ordner
+
+
+class TranskriptShim(FalscherShim):
+    """Wie die echte CLI: jeder Aufruf legt ein Transkript im Ordner des Arbeitsverzeichnisses ab
+    (`~/.claude/projects/<kodierter Pfad>/`), das der Shim je Aufruf neu anlegt (Name enthaelt
+    `claude-shim-`)."""
+
+    ShimError = ShimError
+
+    def _run(self, **kwargs: Any) -> str:
+        projekte = Path.home() / ".claude" / "projects"
+        for name in ("-tmp-claude-shim-abc", "other"):
+            (projekte / name).mkdir(parents=True, exist_ok=True)
+        (projekte / "-tmp-claude-shim-abc" / "x.jsonl").write_text("{}", encoding="utf-8")
+        (projekte / "other" / "keep.jsonl").write_text("{}", encoding="utf-8")
+        return super()._run(**kwargs)
+
+
+def _zustand(home: Path) -> set[str]:
+    return {pfad.relative_to(home).as_posix() for pfad in home.rglob("*")}
+
+
+def _mit_zustand(home: Path) -> None:
+    """Zustand der CLI, den die Huelle nie anfasst: Anmeldung, Einstellungen, fremde Projekte."""
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+    (home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+    (home / ".claude.json").write_text("{}", encoding="utf-8")
+
+
+def test_transkripte_der_aufrufe_werden_nach_jedem_aufruf_entfernt(home: Path) -> None:
+    _mit_zustand(home)
+    shim = TranskriptShim()
+    huelle.transkripte_aufraeumen(shim)
+
+    assert shim.run_claude(system_prompt="s", transcript="t") == "antwort"
+
+    projekte = home / ".claude" / "projects"
+    # Weg: der Ordner dieses Aufrufs samt Inhalt. Geblieben: alles andere.
+    assert not (projekte / "-tmp-claude-shim-abc").exists()
+    assert (projekte / "other" / "keep.jsonl").is_file()
+    for bleibt in (".claude/.credentials.json", ".claude/settings.json", ".claude.json"):
+        assert (home / bleibt).is_file(), bleibt
+    # Der Aufruf kam unveraendert beim Shim an.
+    assert shim.aufrufe == [{"system_prompt": "s", "transcript": "t"}]
+
+
+def test_nur_ordner_mit_der_marke_werden_entfernt(home: Path) -> None:
+    projekte = home / ".claude" / "projects"
+    projekte.mkdir(parents=True)
+    (projekte / "-work-claude-shim-x1").mkdir()  # Marke mitten im Namen
+    (projekte / "-work-claude-shim-x1" / "a.jsonl").write_text("{}", encoding="utf-8")
+    (projekte / "-work-claude-system-x2").mkdir()  # Datei des Shims, aber kein Arbeitsordner
+    (projekte / "claude_shim_ohne_marke").mkdir()
+    (projekte / "claude-shim-datei").write_text("kein Ordner", encoding="utf-8")
+    shim = FalscherShim()
+    huelle.transkripte_aufraeumen(shim)
+
+    shim.run_claude(system_prompt="s")
+
+    assert sorted(pfad.name for pfad in projekte.iterdir()) == [
+        "-work-claude-system-x2",
+        "claude-shim-datei",
+        "claude_shim_ohne_marke",
+    ]
+
+
+def test_ohne_claude_ordner_ist_aufraeumen_still(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    shim = FalscherShim()
+    huelle.transkripte_aufraeumen(shim)
+
+    assert shim.run_claude(system_prompt="s") == "antwort"
+
+    assert _zustand(home) == set()
+    assert capsys.readouterr().err == ""
+
+
+def test_transkripte_gehen_auch_nach_einem_cli_fehler_weg(home: Path) -> None:
+    shim = TranskriptShim(fehler=ShimError("cli tot"))
+    huelle.transkripte_aufraeumen(shim)
+
+    # Die Ausnahme des Shims kommt unveraendert an, und das Aufraeumen lief trotzdem.
+    with pytest.raises(ShimError, match="cli tot"):
+        shim.run_claude(system_prompt="s")
+
+    projekte = home / ".claude" / "projects"
+    assert not (projekte / "-tmp-claude-shim-abc").exists()
+    assert (projekte / "other" / "keep.jsonl").is_file()
+
+
+def test_transkripte_gehen_auch_bei_budget_ablehnung_weg(home: Path) -> None:
+    """Reihenfolge wie in `main`: das Aufraeumen sitzt ueber dem Budget-Waechter. Auch ein
+    abgelehnter Aufruf raeumt auf (Reste eines frueheren, abgebrochenen Aufrufs)."""
+    projekte = home / ".claude" / "projects"
+    (projekte / "-tmp-claude-shim-alt").mkdir(parents=True)
+    shim, budget = TranskriptShim(), FalschesBudget(erlaubt=False)
+    huelle.eingebaute_werkzeuge_aus(shim)
+    huelle.umhuellen(shim, budget, "bewerbung-claw")
+    huelle.transkripte_aufraeumen(shim)
+
+    with pytest.raises(ShimError, match=r"^budget: abgelehnt"):
+        shim.run_claude(system_prompt="s")
+
+    assert shim.aufrufe == []
+    assert not (projekte / "-tmp-claude-shim-alt").exists()
+
+
+def test_aufraeumfehler_aendert_das_ergebnis_nicht(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def verweigert(pfad: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Zugriff verweigert", "/geheimer/pfad/claude-shim-x")
+
+    monkeypatch.setattr(huelle.shutil, "rmtree", verweigert)
+    shim = TranskriptShim()
+    huelle.transkripte_aufraeumen(shim)
+
+    # Der Aufruf liefert seine Antwort; der Fehler steht nur als Typ im Protokoll, ohne Pfad.
+    assert shim.run_claude(system_prompt="s") == "antwort"
+
+    fehler = capsys.readouterr().err
+    assert "PermissionError" in fehler
+    assert "geheimer" not in fehler and "claude-shim-x" not in fehler
+    assert (home / ".claude" / "projects" / "-tmp-claude-shim-abc").is_dir()
+
+
+def test_aufraeumfehler_verdraengt_den_cli_fehler_nicht(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def verweigert(pfad: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Zugriff verweigert")
+
+    monkeypatch.setattr(huelle.shutil, "rmtree", verweigert)
+    shim = TranskriptShim(fehler=ShimError("cli tot"))
+    huelle.transkripte_aufraeumen(shim)
+
+    with pytest.raises(ShimError, match="cli tot"):
+        shim.run_claude(system_prompt="s")
+
+
+def test_unlesbares_projektverzeichnis_aendert_das_ergebnis_nicht(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (home / ".claude" / "projects").mkdir(parents=True)
+    original = Path.iterdir
+
+    def kaputt(self: Path) -> Any:
+        if self.name == "projects":
+            raise PermissionError(13, "Zugriff verweigert")
+        return original(self)
+
+    monkeypatch.setattr(Path, "iterdir", kaputt)
+    shim = FalscherShim()
+    huelle.transkripte_aufraeumen(shim)
+
+    assert shim.run_claude(system_prompt="s") == "antwort"
+    assert "PermissionError" in capsys.readouterr().err
+
+
+def test_laeuft_noch_ein_aufruf_bleibt_dessen_transkript_stehen(home: Path) -> None:
+    """Der Shim ist ein ThreadingHTTPServer: Raeumte Aufruf B auf, waehrend A noch laeuft,
+    verloere A sein Transkript mitten im Schreiben. Aufgeraeumt wird, wenn kein Aufruf laeuft."""
+    projekte = home / ".claude" / "projects"
+    a_laeuft, a_darf_enden = threading.Event(), threading.Event()
+
+    class ZweiAufrufe(TranskriptShim):
+        def _run(self, **kwargs: Any) -> str:
+            if kwargs.get("name") == "a":
+                (projekte / "-tmp-claude-shim-a").mkdir(parents=True)
+                a_laeuft.set()
+                assert a_darf_enden.wait(timeout=10)
+                return "a"
+            return "b"
+
+    shim = ZweiAufrufe()
+    huelle.transkripte_aufraeumen(shim)
+    ergebnisse: list[str] = []
+    faden = threading.Thread(target=lambda: ergebnisse.append(shim.run_claude(name="a")))
+    faden.start()
+    assert a_laeuft.wait(timeout=10)
+
+    assert shim.run_claude(name="b") == "b"  # B endet, A laeuft noch
+    assert (projekte / "-tmp-claude-shim-a").is_dir()
+
+    a_darf_enden.set()
+    faden.join(timeout=10)
+    assert ergebnisse == ["a"]
+    assert not (projekte / "-tmp-claude-shim-a").exists()  # nach dem letzten Aufruf weg
+
+
 # --- main ------------------------------------------------------------------------------------
 
 
@@ -227,6 +430,25 @@ def test_main_haengt_budget_werkzeugschalter_und_textabfang_ein(
     assert shim.aufrufe[0]["disable_builtin_tools"] is True
     assert budget.log == [("pruefen", "bewerbung-claw"), ("buchen", "bewerbung-claw", "ok")]
     assert shim.werkzeuge.parse_reply is not original_parse
+
+
+def test_main_haengt_das_aufraeumen_der_transkripte_ueber_das_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: Path
+) -> None:
+    _umgebung(monkeypatch, tmp_path)
+    shim, budget = TranskriptShim(), FalschesBudget()
+    monkeypatch.setattr(huelle, "_laden", lambda pfad, name: shim)
+    monkeypatch.setitem(sys.modules, "claude_budget", budget)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    huelle.main()
+
+    shim.run_claude(system_prompt="s", transcript="t")
+
+    projekte = home / ".claude" / "projects"
+    assert not (projekte / "-tmp-claude-shim-abc").exists()
+    assert (projekte / "other" / "keep.jsonl").is_file()
+    assert budget.log == [("pruefen", "bewerbung-claw"), ("buchen", "bewerbung-claw", "ok")]
+    assert shim.aufrufe[0]["disable_builtin_tools"] is True
 
 
 def test_main_ohne_agent_oder_budgetordner_startet_nicht(

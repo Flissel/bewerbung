@@ -1020,9 +1020,11 @@ def test_shim_nur_mit_werkzeugen_eigenem_budget_und_ohne_schreibrechte() -> None
             "bind": {"create_host_path": False},
         }
     ]
-    # Wurzel nur lesend; die Claude-CLI schreibt in HOME (/home/node) und /tmp (tmpfs).
+    # Wurzel nur lesend; die Claude-CLI schreibt in HOME (/home/node) und /tmp (tmpfs). Je
+    # Aufruf legt sie dort ein Transkript ab; die Huelle raeumt es ab (shim_huelle.py), die
+    # 256m sind Spielraum, falls einmal etwas liegen bleibt.
     assert shim["read_only"] is True
-    assert shim["tmpfs"] == ["/tmp:size=256m", "/home/node:size=64m"]
+    assert shim["tmpfs"] == ["/tmp:size=256m", "/home/node:size=256m"]
     # init raeumt die Claude-CLI-Kindprozesse ab.
     assert shim["init"] is True
     pruefung = shim["healthcheck"]

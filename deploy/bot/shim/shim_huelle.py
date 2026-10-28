@@ -11,6 +11,12 @@ umhuellt `run_claude()`:
   CLI-Aufruf und wird einzeln gebucht. Lehnt der Waechter ab, beginnt die Fehlermeldung mit
   "budget: abgelehnt"; daran erkennt der Treiber in claw das Kontingent.
 - `textaufrufe_abfangen`: ein als Text geschriebener Werkzeugaufruf wird zum Fehler.
+- `transkripte_aufraeumen`: die Claude-CLI legt je Aufruf ein Transkript unter
+  ~/.claude/projects/<kodierter Arbeitsordner>/ ab (der Shim startet sie in einem frischen
+  `claude-shim-*`-Ordner, ohne Sitzungs-Flag). Bei bis zu 200 Aufrufen am Tag fuellte das HOME
+  (tmpfs) in wenigen Tagen, und jeder Aufruf scheiterte mit ENOSPC. Darum raeumt die Huelle nach
+  jedem Aufruf (auch nach einem Fehler) genau diese Ordner ab; alles andere in ~/.claude
+  (Anmeldung, Einstellungen) bleibt.
 
 Ohne `SHIM_TOOL_CALLS=1` startet die Huelle nicht: Der Shim gaebe Hermes sonst keine
 Werkzeugaufrufe zurueck, und der Lauf bliebe ohne Wirkung.
@@ -34,7 +40,9 @@ import functools
 import importlib.util
 import os
 import re
+import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from types import ModuleType
@@ -42,6 +50,9 @@ from typing import Any, Mapping
 
 HIER = Path(__file__).resolve().parent
 STANDARD_SHIM = HIER / "claude_code_openai_shim.py"
+# Der Shim legt den Arbeitsordner je Aufruf mit diesem Praefix an (tempfile, "claude-shim-"); die CLI
+# kodiert den Pfad in den Namen ihres Transkript-Ordners ("/tmp/claude-shim-x" -> "-tmp-claude-shim-x").
+TRANSKRIPT_MARKE = "claude-shim-"
 
 
 def agent_aus_umgebung(umgebung: Mapping[str, str]) -> str:
@@ -112,6 +123,54 @@ def umhuellen(shim: ModuleType, budget: Any, agent: str) -> None:
     shim.run_claude = run_claude
 
 
+def transkripte_entfernen() -> None:
+    """Entfernt unter ~/.claude/projects die Ordner, deren Name `claude-shim-` enthaelt (die
+    Transkripte der Shim-Aufrufe). Andere Ordner, Dateien und alles Uebrige in ~/.claude bleiben.
+    Fehler im Einzelnen werden nur mit ihrem Typ gemeldet (kein Pfad, kein Inhalt) und nie geworfen."""
+    try:
+        projekte = Path.home() / ".claude" / "projects"
+        eintraege = list(projekte.iterdir())
+    except FileNotFoundError:
+        return
+    except Exception as exc:  # noqa: BLE001 - Aufraeumen darf nie den Aufruf stoeren
+        sys.stderr.write(f"transkripte: aufraeumen fehlgeschlagen: {type(exc).__name__}\n")
+        return
+    for eintrag in eintraege:
+        try:
+            if TRANSKRIPT_MARKE in eintrag.name and eintrag.is_dir() and not eintrag.is_symlink():
+                shutil.rmtree(eintrag)
+        except Exception as exc:  # noqa: BLE001 - best effort, ein Ordner darf die anderen nicht aufhalten
+            sys.stderr.write(f"transkripte: aufraeumen fehlgeschlagen: {type(exc).__name__}\n")
+
+
+def transkripte_aufraeumen(shim: ModuleType) -> None:
+    """Ersetzt shim.run_claude durch eine Fassung, die nach jedem Aufruf (im `finally`, also auch nach
+    einem Fehler) die Transkripte der Shim-Aufrufe entfernt. Sitzt ueber dem Budget-Waechter, damit
+    es auch bei dessen Ablehnung laeuft; die Ausnahme oder Antwort des Aufrufs aendert es nie.
+
+    Der Shim ist ein ThreadingHTTPServer: Laeuft noch ein anderer Aufruf, wuerde das Aufraeumen
+    dessen Transkript mitten im Schreiben loeschen. Darum raeumt nur der letzte endende Aufruf auf,
+    und das unter der Sperre, damit kein neuer Aufruf waehrenddessen seinen Ordner anlegt."""
+    original = shim.run_claude
+    sperre = threading.Lock()
+    laufend = 0
+
+    @functools.wraps(original)
+    def run_claude(**kwargs: Any) -> Any:
+        nonlocal laufend
+        with sperre:
+            laufend += 1
+        try:
+            return original(**kwargs)
+        finally:
+            with sperre:
+                laufend -= 1
+                if laufend == 0:
+                    transkripte_entfernen()
+
+    shim.run_claude = run_claude
+
+
 def textaufrufe_abfangen(werkzeuge: ModuleType) -> None:
     """Macht einen als Text geschriebenen Aufruf ('name({...})') zum Fehler, damit der Shim in
     Runde 1 einmal nach einem gueltigen <tool_calls>-Block fragt, statt ihn als Endantwort
@@ -157,11 +216,16 @@ def main() -> None:
     sys.path.insert(0, str(HIER))
     import claude_budget
 
-    # Erst die Werkzeuge aus, dann das Budget darueber: der Waechter ruft die innere Fassung.
+    # Erst die Werkzeuge aus, dann das Budget darueber: der Waechter ruft die innere Fassung. Ganz
+    # aussen das Aufraeumen der Transkripte: es laeuft nach jedem Aufruf, auch nach einer Ablehnung.
     eingebaute_werkzeuge_aus(shim)
     umhuellen(shim, claude_budget, agent)
+    transkripte_aufraeumen(shim)
     textaufrufe_abfangen(shim.load_tools_module())
-    sys.stderr.write(f"budget-waechter aktiv fuer {agent} (shim: {shim_pfad}, eingebaute Werkzeuge aus)\n")
+    sys.stderr.write(
+        f"budget-waechter aktiv fuer {agent} (shim: {shim_pfad}, eingebaute Werkzeuge aus, "
+        "Transkripte werden aufgeraeumt)\n"
+    )
     shim.main()
 
 

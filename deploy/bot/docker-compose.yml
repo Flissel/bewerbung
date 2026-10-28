@@ -419,8 +419,11 @@ services:
     networks: [bewerbung-agent, bewerbung-shim-aus]
     read_only: true
     # Wurzel nur lesend; /tmp und HOME (/home/node, Konfiguration und Zwischenspeicher
-    # der Claude-CLI) sind kleine tmpfs.
-    tmpfs: ["/tmp:size=256m", "/home/node:size=64m"]
+    # der Claude-CLI) sind tmpfs. Die CLI legt je Aufruf ein Transkript unter
+    # /home/node/.claude/projects/ ab; shim_huelle.py raeumt es nach dem Aufruf ab. Die
+    # 256m sind Spielraum, falls einmal etwas liegen bleibt (sonst scheiterte jeder
+    # Aufruf mit ENOSPC, bis der Container neu startet).
+    tmpfs: ["/tmp:size=256m", "/home/node:size=256m"]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     # Antwortet GET /v1/models, laeuft der Shim.
