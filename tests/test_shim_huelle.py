@@ -33,6 +33,26 @@ def _laden() -> ModuleType:
 
 huelle = _laden()
 
+# Das echte HOME dieses Rechners, vor jeder Fixture festgehalten (nur zum Vergleichen, nie zum Zugriff).
+_ECHTES_HOME = Path.home()
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Ein leeres HOME fuer JEDEN Test dieser Datei (posix: HOME, Windows: USERPROFILE; `Path.home()`
+    liest beides bei jedem Aufruf). `main()` und `transkripte_aufraeumen` loeschen unter
+    `~/.claude/projects`; ohne diese Fixture traefe ein Lauf der Tests das echte HOME. Tests, die das
+    HOME brauchen, fordern `home` weiter ausdruecklich an."""
+    ordner = tmp_path / "home"
+    ordner.mkdir()
+    monkeypatch.setenv("HOME", str(ordner))
+    monkeypatch.setenv("USERPROFILE", str(ordner))
+    # Ohne HOME/USERPROFILE (oder bei Abweichung) faellt Python auf pwd bzw. HOMEDRIVE zurueck:
+    # Path.home zusaetzlich festnageln, damit nichts am echten HOME vorbeikommt.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: ordner))
+    assert Path.home() == ordner
+    return ordner
+
 
 class ShimError(RuntimeError):
     pass
@@ -184,15 +204,13 @@ def test_textaufruf_wird_zum_fehler() -> None:
 # --- Transkripte der Claude-CLI --------------------------------------------------------------
 
 
-@pytest.fixture
-def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Ein leeres HOME (posix: HOME, Windows: USERPROFILE); `Path.home()` liest beides bei jedem Aufruf."""
-    ordner = tmp_path / "home"
-    ordner.mkdir()
-    monkeypatch.setenv("HOME", str(ordner))
-    monkeypatch.setenv("USERPROFILE", str(ordner))
-    assert Path.home() == ordner
-    return ordner
+def test_kein_test_dieser_datei_sieht_das_echte_home(tmp_path: Path) -> None:
+    """Waechter: `main()` und `transkripte_aufraeumen` loeschen unter `Path.home()`. Auf dem Rechner
+    des Entwicklers laeuft womoeglich ein echter Shim mit denselben `claude-shim-`-Ordnern: kein Test
+    darf je gegen das echte HOME laufen (die autouse-Fixture `home` biegt es um)."""
+    assert Path.home().is_relative_to(tmp_path)
+    assert Path.home() != _ECHTES_HOME
+    assert Path(os.path.expanduser("~")).is_relative_to(tmp_path)
 
 
 class TranskriptShim(FalscherShim):
