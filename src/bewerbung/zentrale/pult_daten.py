@@ -26,6 +26,7 @@ Sache der Anzeige.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, fields
 from datetime import datetime
@@ -52,6 +53,8 @@ from bewerbung.zentrale.versandziel import (
     ziel_danach_gesetzt,
     ziel_pruefen,
 )
+
+_LOG = logging.getLogger(__name__)
 
 FEEDBACK_ERFASST = "feedback.erfasst"
 QUELLE_PULT = "pult"
@@ -259,6 +262,10 @@ def _pruefnotiz(
             if eintrag["fassung"] == fassung
         }
     except Exception:  # noqa: BLE001 - eine kaputte Notiz haelt die Liste nicht auf
+        # Die Karte bleibt, aber ohne Notiz fehlen Felix die Fragen: der Grund gehoert ins Protokoll.
+        _LOG.warning(
+            "Pruefnotiz zu %s (Fassung %s) nicht lesbar", application_id, fassung, exc_info=True
+        )
         return None
     daten = notiz.als_dict()
     daten["fragen"] = [

@@ -6,6 +6,7 @@ erfunden.
 """
 
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
@@ -1447,17 +1448,23 @@ def test_pruefnotiz_und_antworten_gehoeren_zur_fassung(pult: _Pult) -> None:
 
 
 def test_eine_kaputte_pruefnotiz_haelt_die_karte_nicht_auf(
-    pult: _Pult, monkeypatch: pytest.MonkeyPatch
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     def kaputt(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("Ereignis unlesbar")
 
     monkeypatch.setattr(pruefnotiz, "pruefnotiz_fuer_fassung", kaputt)
 
-    karte = _karte(pult)
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.pult_daten"):
+        karte = _karte(pult)
 
     assert karte.pruefnotiz is None
     assert karte.application_id == pult.application_id
+    # Die Karte bleibt, aber der Grund fehlender Fragen darf nicht verschwinden.
+    (eintrag,) = [r for r in caplog.records if r.name == "bewerbung.zentrale.pult_daten"]
+    assert eintrag.levelno == logging.WARNING
+    assert pult.application_id in eintrag.getMessage()
+    assert eintrag.exc_info is not None and eintrag.exc_info[0] is RuntimeError
 
 
 # --- Lauf fuer das Pult (H2, Task 7) -----------------------------------------------------
