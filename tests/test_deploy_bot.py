@@ -8,8 +8,12 @@ import yaml
 
 _REPO = Path(__file__).resolve().parents[1]
 BOT = _REPO / "deploy" / "bot"
-# Alle Dienste aus dem Image der Zentrale (H4 bringt den Versanddienst dazu).
+# Dienste der Zentrale ohne Profil: `up -d` startet sie (H4 brachte den Versanddienst dazu).
 ZENTRALE = ("zentrale-ui", "zentrale-tick", "versand")
+# H2: Dienste im Profil `hermes`; `up -d` startet sie nicht, nur `--profile hermes up -d`.
+HERMES = ("agent", "shim", "claw")
+# Alles, was aus dem Image der Zentrale laeuft: die drei Dienste oben und der Agent-Dienst.
+ZENTRALE_IMAGE = (*ZENTRALE, "agent")
 
 
 def _compose() -> dict:
@@ -31,7 +35,8 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
     assert compose["name"] == "bewerbung-bot"
     # job-scraper (Meilenstein 2) bleibt; seine Definition prueft
     # deploy/bot/job-scraper/test/betrieb.test.mjs.
-    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "versand", "job-scraper"}
+    # H2 bringt agent, shim und claw im Profil `hermes` dazu (eigene Tests unten).
+    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "versand", "job-scraper", *HERMES}
     for name in ZENTRALE:
         dienst = dienste[name]
         assert dienst["container_name"].startswith("bewerbung-")
@@ -67,10 +72,15 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
         "bewerbung-tick": {"name": "bewerbung-tick"},
         "bewerbung-versand": {"name": "bewerbung-versand", "internal": True},
         "bewerbung-versand-aus": {"name": "bewerbung-versand-aus"},
+        # H2: intern (Treiber, Shim und Agent-Dienst unter sich) und je ein Ausgang.
+        "bewerbung-agent": {"name": "bewerbung-agent", "internal": True},
+        "bewerbung-agent-aus": {"name": "bewerbung-agent-aus"},
+        "bewerbung-shim-aus": {"name": "bewerbung-shim-aus"},
     }
     assert compose["volumes"] == {
         "zentrale-daten": {"name": "bewerbung-zentrale-daten"},
         "versand-daten": {"name": "bewerbung-versand-daten"},
+        "claw-daten": {"name": "bewerbung-claw-daten"},
     }
 
 
@@ -609,18 +619,26 @@ def test_eingang_ist_optional_und_nur_im_tick() -> None:
     assert "/daten/eingang" in kommentar and "IMAP" in kommentar
 
 
-def test_alle_zentrale_dienste_nutzen_das_image_von_meilenstein_5() -> None:
-    """Final-Review I2: der Bau erzeugt `bewerbung-bot/zentrale:m5`. Stuende in
-    Compose noch `:m4`, startete `up -d` das alte Image (pull_policy: never)
-    oder der Bau ueberschriebe den Tag des Rueckfall-Images. UI, Tick und
-    Versanddienst teilen sich dasselbe Image."""
+def test_alle_zentrale_dienste_nutzen_das_image_von_h2() -> None:
+    """Final-Review I2 (M5), fortgeschrieben fuer H2: der Bau erzeugt
+    `bewerbung-bot/zentrale:m6` (Schema 7, Agent-Dienst, mcp). Stuende in Compose
+    noch `:m5`, startete `up -d` das alte Image (pull_policy: never) oder der Bau
+    ueberschriebe den Tag des Rueckfall-Images; `/healthz` meldete bei einem
+    Image-Mix 503. UI, Tick, Versanddienst und Agent-Dienst teilen sich dasselbe
+    Image."""
     dienste = _compose()["services"]
 
-    assert ZENTRALE == ("zentrale-ui", "zentrale-tick", "versand")
-    for name in ZENTRALE:
-        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m5", name
+    assert ZENTRALE_IMAGE == ("zentrale-ui", "zentrale-tick", "versand", "agent")
+    for name in ZENTRALE_IMAGE:
+        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m6", name
+    # Gebaut wird es genau einmal (zentrale-ui); die anderen drei nehmen es nur.
+    assert "build" in dienste["zentrale-ui"]
+    for name in ("zentrale-tick", "versand", "agent"):
+        assert "build" not in dienste[name], name
+        assert dienste[name]["pull_policy"] == "never", name
     text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "zentrale:m3" not in text and "zentrale:m4" not in text
+    for alt in ("m3", "m4", "m5"):
+        assert f"zentrale:{alt}" not in text, alt
 
 
 def test_sicherung_archiviert_auch_die_anhaenge_aus_dem_eingang() -> None:
@@ -748,3 +766,281 @@ def test_versand_eintraege_im_beispiel_sind_leer_und_erklaert() -> None:
     assert "versand-probe" in kommentar
     # Keine echte E-Mail-Adresse im Beispiel (Probe- und Versandadresse stehen nur auf der VM).
     assert re.search(r"[^\s@:]+@[^\s@]+\.[A-Za-z]", kommentar) is None
+
+
+# --- H2 Task 9: Hermes-Dienste (agent, shim, claw) im Profil `hermes` ------------------------
+
+
+def _bind_lesend(quelle: str, ziel: str) -> dict:
+    """Bind-Mount in Langform: nur lesend, und ein fehlender Ordner laesst den Start
+    scheitern, statt dass Docker ihn leer und root-eigen anlegt."""
+    return {
+        "type": "bind",
+        "source": quelle,
+        "target": ziel,
+        "read_only": True,
+        "bind": {"create_host_path": False},
+    }
+
+
+def _haengen_an(compose: dict, netz: str) -> list[str]:
+    return sorted(
+        name for name, dienst in compose["services"].items() if netz in dienst.get("networks", [])
+    )
+
+
+def test_hermes_dienste_im_profil_und_ohne_ports() -> None:
+    """Hermes laeuft nur mit `--profile hermes`: `up -d` (und der Timer des
+    Job-Scrapers) laesst agent, shim und claw aus. Alle drei ohne Host-Port, ohne
+    Docker-Socket, ohne Sonderrechte am Host."""
+    dienste = _compose()["services"]
+
+    for name in HERMES:
+        dienst = dienste[name]
+        assert dienst["profiles"] == ["hermes"], name
+        assert dienst["container_name"] == f"bewerbung-{name}", name
+        assert dienst["restart"] == "unless-stopped", name
+        assert dienst["cap_drop"] == ["ALL"], name
+        assert dienst["security_opt"] == ["no-new-privileges:true"], name
+        # Nur ueber Netze erreichbar; kein Host-Port, auch nicht an Loopback.
+        assert "ports" not in dienst and "expose" not in dienst, name
+        # Es gilt USER aus dem Dockerfile bzw. (claw) der Nutzerwechsel von s6-overlay.
+        assert "user" not in dienst, name
+        for verboten in ("privileged", "network_mode", "pid", "ipc", "devices", "volumes_from"):
+            assert verboten not in dienst, (name, verboten)
+        assert "docker.sock" not in json.dumps(dienst), name
+    # Die Dienste der Zentrale bleiben im Standardlauf; der Scraper hat sein eigenes Profil.
+    for name in ZENTRALE:
+        assert "profiles" not in dienste[name], name
+    assert dienste["job-scraper"]["profiles"] == ["job"]
+
+
+def test_agent_dienst_ist_gehaertet_und_gesund() -> None:
+    agent = _compose()["services"]["agent"]
+
+    assert agent["command"] == [
+        "bewerbung", "agent-dienst", "--host", "0.0.0.0", "--port", "8770",
+    ]
+    # init raeumt soffice.bin ab (die Werkzeuge rendern mit LibreOffice wie der Tick).
+    assert agent["init"] is True
+    # Wurzel nur lesend; beschreibbar sind /daten (Volume der Zentrale) und /tmp
+    # (LibreOffice-Profil und HOME je Aufruf, dazu der Zwischenspeicher fuer Impressen).
+    assert agent["read_only"] is True
+    assert agent["tmpfs"] == ["/tmp:size=512m"]
+    assert agent["environment"]["BEWERBUNG_IM_CONTAINER"] == "1"
+    # Healthcheck ueber GET /healthz ohne Schluessel (503 bei Image-Mix oder altem Schema).
+    pruefung = agent["healthcheck"]
+    assert pruefung["test"][:3] == ["CMD", "python", "-c"]
+    assert "http://127.0.0.1:8770/healthz" in pruefung["test"][3]
+    assert pruefung["retries"] >= 1
+    for schluessel in ("interval", "timeout", "start_period"):
+        assert re.fullmatch(r"\d+s", pruefung[schluessel]), schluessel
+
+
+def test_claw_nur_am_internen_agentennetz_und_skills_nur_lesend() -> None:
+    compose = _compose()
+    claw = compose["services"]["claw"]
+
+    # Kein Weg nach draussen: das einzige Netz ist intern.
+    assert claw["networks"] == ["bewerbung-agent"]
+    assert compose["networks"]["bewerbung-agent"]["internal"] is True
+    # Eigenes Volume fuer Hermes (HERMES_HOME), die Skills des Repos nur lesend.
+    assert claw["volumes"] == ["claw-daten:/opt/data", "../../skills:/skills:ro"]
+    assert "/skills:ro" in claw["volumes"][1]
+    # Weder Daten der Zentrale noch Profil, Vorlagen, Kandidaten, Scraper-Daten oder Docker-Socket.
+    gesamt = json.dumps(claw)
+    for fremd in (
+        "zentrale-daten", "versand-daten", "/profil", "/vorlagen", "/kandidaten",
+        "scraper-daten", "docker.sock", "/daten",
+    ):
+        assert fremd not in gesamt, fremd
+    # s6-overlay (/init als Prozess 1) wechselt den Nutzer: genau die dafuer noetigen Rechte.
+    assert claw["cap_add"] == ["CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER"]
+    # Kein `init: true`: Docker-init waere Prozess 1 und s6-overlay verweigerte den Start.
+    assert "init" not in claw
+    assert claw["depends_on"] == ["agent", "shim"]
+    assert claw["build"] == {
+        "context": "./claw",
+        "args": {"HERMES_IMAGE": "bewerbung-bot/hermes-agent:fcbdeca1"},
+    }
+    assert claw["image"] == "bewerbung-bot/claw:h2"
+    assert claw["environment"] == {
+        "AGENT_URL": "http://agent:8770",
+        "BEWERBUNG_AGENT_KEY": "${BEWERBUNG_AGENT_KEY:-}",
+        "HERMES_UID": "1000",
+        "HERMES_GID": "1000",
+    }
+
+
+def test_ausgang_nur_fuer_shim_und_agent() -> None:
+    """Shim (Anthropic) und Agent-Dienst (Impressum-Seiten) sind die einzigen mit
+    Weg nach draussen, je ueber ein eigenes Netz; Hermes (claw) hat keinen."""
+    compose = _compose()
+    dienste, netze = compose["services"], compose["networks"]
+
+    assert netze["bewerbung-agent"] == {"name": "bewerbung-agent", "internal": True}
+    assert netze["bewerbung-agent-aus"] == {"name": "bewerbung-agent-aus"}
+    assert netze["bewerbung-shim-aus"] == {"name": "bewerbung-shim-aus"}
+    assert dienste["agent"]["networks"] == ["bewerbung-agent", "bewerbung-agent-aus"]
+    assert dienste["shim"]["networks"] == ["bewerbung-agent", "bewerbung-shim-aus"]
+    assert _haengen_an(compose, "bewerbung-agent") == ["agent", "claw", "shim"]
+    assert _haengen_an(compose, "bewerbung-agent-aus") == ["agent"]
+    assert _haengen_an(compose, "bewerbung-shim-aus") == ["shim"]
+    # Wer an einem Netz ohne `internal` haengt, kommt nach draussen: nur diese zwei.
+    mit_ausgang = {
+        name
+        for name in HERMES
+        if any(not netze[netz].get("internal") for netz in dienste[name]["networks"])
+    }
+    assert mit_ausgang == {"agent", "shim"}
+    # Die Netze der Zentrale und des Scrapers bleiben ohne Hermes-Dienst, und die neuen
+    # ohne Dienst der Zentrale: der Tick erreicht den Agent-Dienst nicht und umgekehrt.
+    neue = {"bewerbung-agent", "bewerbung-agent-aus", "bewerbung-shim-aus"}
+    for name in (*ZENTRALE, "job-scraper"):
+        assert not neue & set(dienste[name]["networks"]), name
+    for name in HERMES:
+        assert set(dienste[name]["networks"]) <= neue, name
+
+
+def test_agent_liest_profil_vorlagen_kandidaten_nur_lesend() -> None:
+    agent = _compose()["services"]["agent"]
+
+    # Das Datenvolume der Zentrale ist beschreibbar (Ereignisse, Fakten, Notizen); Profil,
+    # Vorlagen und Kandidaten des Scrapers nur lesend, ohne Anlegen leerer Ordner.
+    assert agent["volumes"] == [
+        "zentrale-daten:/daten",
+        _bind_lesend("/home/debian/bewerbung-bot/profil", "/profil"),
+        _bind_lesend("/home/debian/bewerbung-bot/vorlagen", "/vorlagen"),
+        _bind_lesend("/home/debian/bewerbung-bot/scraper-daten/kandidaten", "/kandidaten"),
+    ]
+    assert agent["environment"] == {
+        "BEWERBUNG_IM_CONTAINER": "1",
+        "BEWERBUNG_DATABASE": "/daten/zentrale.sqlite3",
+        "BEWERBUNG_PROFILE": "/profil/master.yaml",
+        "BEWERBUNG_KANDIDATEN": "/kandidaten",
+        "BEWERBUNG_BRIEF_VORLAGE": "/vorlagen/briefbasis.docx",
+        "BEWERBUNG_AGENT_KEY": "${BEWERBUNG_AGENT_KEY:-}",
+    }
+    # Nie die ganzen Scraper-Daten (Verlauf, Portale): nur der Ordner der Kandidaten.
+    for eintrag in agent["volumes"][1:]:
+        assert eintrag["read_only"] is True
+        assert eintrag["source"] != "/home/debian/bewerbung-bot/scraper-daten"
+
+
+def test_agentschluessel_nur_in_agent_und_claw_und_leer_im_beispiel() -> None:
+    """Der Schluessel (Kopf X-Agent-Key) gilt nur zwischen agent und claw. Er steht in
+    bot.env auf der VM; das Beispiel zeigt ihn leer und erklaert ihn."""
+    dienste = _compose()["services"]
+
+    for name, definition in dienste.items():
+        erwartet = name in {"agent", "claw"}
+        assert ("BEWERBUNG_AGENT_KEY" in json.dumps(definition)) is erwartet, name
+    for name in ("agent", "claw"):
+        assert dienste[name]["environment"]["BEWERBUNG_AGENT_KEY"] == "${BEWERBUNG_AGENT_KEY:-}"
+    # Der Agent-Dienst bekommt den Pult-Schluessel (Freigabe) nicht.
+    assert "BEWERBUNG_PULT_KEY" not in json.dumps(dienste["agent"])
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_AGENT_KEY")] == ["BEWERBUNG_AGENT_KEY="]
+    index = zeilen.index("BEWERBUNG_AGENT_KEY=")
+    assert zeilen[index - 1].startswith("#")
+    kommentar = "\n".join(zeilen[max(0, index - 10) : index])
+    assert "Felix erzeugt den Wert selbst" in kommentar
+    assert "openssl rand -hex 32" in kommentar
+    assert "agent" in kommentar and "claw" in kommentar
+    # Leer: der Agent-Dienst antwortet auf jeden Aufruf mit 503 (ausser /healthz).
+    assert "503" in kommentar
+    # Der Kopf der Datei zaehlt auf, was zentrale-tick liest; der Agentenschluessel gehoert nicht dazu.
+    kopf = zeilen[: next(i for i, z in enumerate(zeilen) if z and not z.startswith("#"))]
+    assert "BEWERBUNG_AGENT_KEY" not in "\n".join(kopf)
+
+
+def test_kein_versand_oder_benachrichtigungsgeheimnis_in_hermes_diensten() -> None:
+    """Nichts geht ohne Freigabe hinaus: agent, shim und claw haben weder
+    Versand- noch Benachrichtigungskonten, -passwoerter oder -schluessel, keinen Pult-Schluessel
+    und keine Verbindung zu den Netzen von Versand und Tick."""
+    compose = _compose()
+    dienste = compose["services"]
+
+    for name in HERMES:
+        gesamt = json.dumps(dienste[name])
+        for verboten in (
+            "VERSAND", "BENACHRICHTIGUNG", "SMTP", "DURCHSICHT", "BEWERBUNG_PULT_KEY",
+            "BEWERBUNG_BASIS_URL", "BEWERBUNG_EINGANG", "bewerbung-versand", "bewerbung-tick",
+            "bewerbung-ui", "versand-daten",
+        ):
+            assert verboten not in gesamt, (name, verboten)
+    # Und umgekehrt: Der Versanddienst erreicht keinen Hermes-Dienst, und die Zentrale
+    # bekommt weder Agent- noch Tokenwerte.
+    for name in (*ZENTRALE, "job-scraper"):
+        gesamt = json.dumps(dienste[name])
+        assert "BEWERBUNG_AGENT_KEY" not in gesamt, name
+        assert "claude-token" not in gesamt, name
+
+
+def test_token_nur_als_env_file_des_shims() -> None:
+    """Der Anmelde-Token der Claude-CLI steht nur in /home/debian/bewerbung-bot/claude-token
+    (0600, von Felix angelegt) und kommt als env_file in den Shim: nie als Wert in der
+    Compose-Datei, in keiner Umgebung, nicht im Beispiel."""
+    dienste = _compose()["services"]
+
+    assert dienste["shim"]["env_file"] == [
+        {"path": "/home/debian/bewerbung-bot/claude-token", "required": False}
+    ]
+    for name, definition in dienste.items():
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in definition.get("environment", {}), name
+        if name != "shim":
+            assert "env_file" not in definition, name
+            assert "claude-token" not in json.dumps(definition), name
+    # Auch kein Verweis `${CLAUDE_CODE_OAUTH_TOKEN}` und kein Wert irgendwo in der Datei
+    # oder im Beispiel (Kommentare duerfen den Namen erklaeren).
+    for pfad in (BOT / "docker-compose.yml", BOT / ".env.beispiel"):
+        assert not [z for z in _regeln(pfad) if "CLAUDE_CODE_OAUTH_TOKEN" in z], pfad.name
+
+
+def test_shim_nur_mit_werkzeugen_eigenem_budget_und_ohne_schreibrechte() -> None:
+    shim = _compose()["services"]["shim"]
+
+    # Die drei fremden Dateien liegen auf der VM und kommen als benannter Kontext `fremd`.
+    assert shim["build"] == {
+        "context": "./shim",
+        "additional_contexts": {"fremd": "/home/debian/bewerbung-bot/shim-fremd"},
+    }
+    assert shim["image"] == "bewerbung-bot/shim:2.1.268"
+    assert shim["environment"] == {
+        "SHIM_TOOL_CALLS": "1",
+        "VIBEMIND_AGENT": "bewerbung-claw",
+        "VIBEMIND_BUDGET_DIR": "/budget",
+    }
+    # Zaehldateien des Tagesbudgets: das einzige beschreibbare Bind, ohne Anlegen des Ordners.
+    assert shim["volumes"] == [
+        {
+            "type": "bind",
+            "source": "/home/debian/bewerbung-bot/shim-budget",
+            "target": "/budget",
+            "bind": {"create_host_path": False},
+        }
+    ]
+    # Wurzel nur lesend; die Claude-CLI schreibt in HOME (/home/node) und /tmp (tmpfs).
+    assert shim["read_only"] is True
+    assert shim["tmpfs"] == ["/tmp:size=256m", "/home/node:size=64m"]
+    # init raeumt die Claude-CLI-Kindprozesse ab.
+    assert shim["init"] is True
+    pruefung = shim["healthcheck"]
+    assert pruefung["test"][:3] == ["CMD", "python3", "-c"]
+    assert "http://127.0.0.1:8125/v1/models" in pruefung["test"][3]
+    assert pruefung["retries"] >= 1
+    for schluessel in ("interval", "timeout", "start_period"):
+        assert re.fullmatch(r"\d+s", pruefung[schluessel]), schluessel
+
+
+def test_compose_kopf_nennt_die_hermes_dienste_und_raeumt_nichts_ab() -> None:
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    # Kommentarkopf: alles vor `name:`. Er zeigt, wie das Profil gestartet wird, und nennt
+    # die drei neuen Dienste.
+    kopf = text.split("\nname: ", 1)[0]
+    assert "--profile hermes" in kopf
+    for dienst in HERMES:
+        assert re.search(rf"\b{dienst}\b", kopf), dienst
+    assert "NIEMALS --remove-orphans" in kopf
+    befehle = "\n".join(_regeln(BOT / "docker-compose.yml"))
+    assert "remove-orphans" not in befehle and "prune" not in befehle
