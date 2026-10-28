@@ -12,7 +12,9 @@ Die Wiederholung ist dieselbe Pruefung wie bei der Annahme
 (`entwuerfe.pflichtpruefung`: Faktencheck mit Zahl+Folgewort-Regel,
 verbotene Formulierungen auch im Adressblock, Wortgrenze MAX_WOERTER) — nur
 mit Korpus, Zahl-Kontexten und verbotenen Formulierungen, wie das Profil sie
-jetzt liefert.
+jetzt liefert. Dazu kommen die Fakten der einen Bewerbung (`zusatzfakten`:
+Felix' Antworten, sein Feedback-Text, die Standardwerte; `bewerbungsfakten`),
+damit ein Fakt, den die Annahme kannte, die Wiederholung nicht blockiert.
 
 Bindung: Der Hash des veroeffentlichten Manifests ist die Freigabe-Bindung;
 das Manifest enthaelt den vollstaendigen Brieftext. Das PDF liegt als eigenes
@@ -72,6 +74,7 @@ from bewerbung.processing.publish import (
 )
 from bewerbung.processing.validation import validate_outcome
 from bewerbung.render import RenderError
+from bewerbung.zentrale.bewerbungsfakten import vereinige
 from bewerbung.zentrale.datenbank import (
     ArtifactPublicationConflictError,
     ArtifactPublicationPreconditionError,
@@ -107,6 +110,7 @@ __all__ = [
     "VerbotQuelle",
     "WerkstattVerarbeitung",
     "ZahlKontextQuelle",
+    "ZusatzQuelle",
     "baue_anschreiben_pdf",
     "eingabe_anbieter",
 ]
@@ -115,6 +119,8 @@ PdfBauer = Callable[[str, Brief, Absender, Path], Path]
 KorpusQuelle = Callable[[Path], set[str]]
 ZahlKontextQuelle = Callable[[Path], set[tuple[str, str]]]
 VerbotQuelle = Callable[[Path], tuple[str, ...]]
+# Die Texte, die fuer genau diese Bewerbung (application_id) zusaetzlich als belegt gelten.
+ZusatzQuelle = Callable[[str], tuple[str, ...]]
 EingabeAnbieter = Callable[[str, str, int], tuple[ProcessingRequestV1, Path]]
 
 
@@ -183,6 +189,7 @@ class WerkstattVerarbeitung:
         zahl_kontexte: ZahlKontextQuelle,
         verboten: VerbotQuelle,
         pdf_bauen: PdfBauer = baue_anschreiben_pdf,
+        zusatzfakten: ZusatzQuelle = lambda _application_id: (),
     ) -> None:
         self._repository = repository
         self._output_root = Path(output_root)
@@ -191,6 +198,7 @@ class WerkstattVerarbeitung:
         self._zahl_kontexte = zahl_kontexte
         self._verboten = verboten
         self._pdf_bauen = pdf_bauen
+        self._zusatzfakten = zusatzfakten
 
     async def process(
         self,
@@ -365,14 +373,18 @@ class WerkstattVerarbeitung:
         self, request: ProcessingRequestV1, entwurf: Entwurf
     ) -> tuple[Pflichtbefund | None, list[str]]:
         """Dieselbe Pflichtpruefung wie bei der Annahme, gegen das Profil von
-        jetzt. Ein unlesbares Profil ist ein Befund, kein Absturz: Die
-        Bewerbung endet veroeffentlicht in `blockiert`."""
+        jetzt und die Fakten dieser einen Bewerbung (`zusatzfakten`). Ein
+        unlesbares Profil (oder unlesbare Standardwerte) ist ein Befund, kein
+        Absturz: Die Bewerbung endet veroeffentlicht in `blockiert`."""
         try:
             korpus = self._korpus(self._profil_verzeichnis)
             zahl_kontexte = self._zahl_kontexte(self._profil_verzeichnis)
             verboten = self._verboten(self._profil_verzeichnis)
+            zusatz = self._zusatzfakten(request.application_id)
         except (profil.ProfileError, OSError) as fehler:
             return None, [f"profil_nicht_lesbar: {type(fehler).__name__}: {fehler}"]
+        # Dieselbe Vereinigung wie bei der Annahme (`bewerbungsfakten.pruef_fakten`).
+        korpus, zahl_kontexte = vereinige(korpus, zahl_kontexte, zusatz)
         pflicht = pflichtpruefung(
             entwurf.anschreiben,
             entwurf.brief,

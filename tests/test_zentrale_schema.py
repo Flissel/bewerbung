@@ -21,7 +21,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     assert {
         "schema_migrations",
         "jobs",
@@ -36,6 +36,10 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         "workflow_checkpoints",
         "effects",
         "durchsicht_eingang",
+        "laeufe",
+        "lauf_bewertungen",
+        "lauf_schritte",
+        "agent_puls",
     } <= names
 
 
@@ -85,8 +89,8 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 6
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert SCHEMA_VERSION == 7
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempotently(
@@ -177,7 +181,7 @@ def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempoten
         "legacy",
         0,
     )
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
@@ -244,7 +248,7 @@ def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
         "result_code", "last_error_code",
     } <= columns
     assert tuple(row) == ("command-1", 0, None, None)
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
@@ -361,7 +365,7 @@ def test_v5_migration_preserves_v4_approval_and_is_idempotent(tmp_path: Path) ->
     assert 'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL' in normalized_index_sql
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6]
+    )] == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_v5_migration_rolls_back_columns_index_and_marker_on_late_failure(
@@ -648,7 +652,7 @@ def test_concurrent_repository_open_upgrades_v3_without_locking(
                     executor.map(lambda _unused: open_from_separate_connection(), range(2))
                 )
 
-        assert versions == [6, 6]
+        assert versions == [7, 7]
 
 
 @pytest.mark.parametrize(
@@ -772,8 +776,17 @@ def _eingang_einfuegen(connection: sqlite3.Connection, **werte: object) -> None:
     )
 
 
+def _v6_herstellen(connection: sqlite3.Connection) -> None:
+    """Eine aktuelle Datenbank auf den Stand von Schema 6 zuruecksetzen."""
+    for tabelle in ('lauf_schritte', 'lauf_bewertungen', 'agent_puls', 'laeufe'):
+        connection.execute(f'DROP TABLE {tabelle}')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 7')
+    connection.commit()
+
+
 def _v5_herstellen(connection: sqlite3.Connection) -> None:
     """Eine aktuelle Datenbank auf den Stand von Schema 5 zuruecksetzen."""
+    _v6_herstellen(connection)
     connection.execute('DROP TABLE durchsicht_eingang')
     connection.execute('DELETE FROM schema_migrations WHERE version = 6')
     connection.commit()
@@ -860,7 +873,7 @@ def test_v5_datenbank_wird_verlustfrei_auf_6_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6]
+    )] == [1, 2, 3, 4, 5, 6, 7]
     assert [
         tuple(row)
         for row in connection.execute(
@@ -885,4 +898,244 @@ def test_v6_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> No
     ).fetchone() is None
     assert connection.execute(
         "SELECT type FROM sqlite_master WHERE name = 'durchsicht_eingang'"
+    ).fetchone()['type'] == 'view'
+
+
+_LAEUFE_SPALTEN = {
+    # (Name, Typ, NOT NULL, Primaerschluessel)
+    "laeufe": [
+        ("lauf_id", "TEXT", 0, 1),
+        ("status", "TEXT", 1, 0),
+        ("ziel", "INTEGER", 1, 0),
+        ("angefordert_am", "TEXT", 1, 0),
+        ("angefordert_von", "TEXT", 1, 0),
+        ("gestartet_am", "TEXT", 0, 0),
+        ("auswahl_fertig_am", "TEXT", 0, 0),
+        ("auswahl_begruendung", "TEXT", 0, 0),
+        ("beendet_am", "TEXT", 0, 0),
+        ("ende_grund", "TEXT", 0, 0),
+    ],
+    "lauf_bewertungen": [
+        ("lauf_id", "TEXT", 1, 1),
+        ("job_id", "TEXT", 1, 2),
+        ("firma", "TEXT", 1, 0),
+        ("rolle", "TEXT", 1, 0),
+        ("score", "REAL", 1, 0),
+        ("ergebnis", "TEXT", 1, 0),
+        ("absagegrund", "TEXT", 0, 0),
+        ("application_id", "TEXT", 0, 0),
+        ("bewertet_am", "TEXT", 1, 0),
+    ],
+    "lauf_schritte": [
+        ("schritt_id", "INTEGER", 0, 1),
+        ("lauf_id", "TEXT", 1, 0),
+        ("art", "TEXT", 1, 0),
+        ("application_id", "TEXT", 0, 0),
+        ("begonnen_am", "TEXT", 1, 0),
+        ("beendet_am", "TEXT", 0, 0),
+        ("ausgang", "TEXT", 0, 0),
+        ("exit_code", "INTEGER", 0, 0),
+        ("dauer_s", "REAL", 0, 0),
+        ("modellaufrufe", "INTEGER", 0, 0),
+        ("pruefrunden", "INTEGER", 1, 0),
+    ],
+    "agent_puls": [
+        ("agent", "TEXT", 0, 1),
+        ("zustand", "TEXT", 1, 0),
+        ("grund", "TEXT", 0, 0),
+        ("lauf_id", "TEXT", 0, 0),
+        ("gesehen_am", "TEXT", 1, 0),
+    ],
+}
+
+
+def _bewerbung_anlegen(connection: sqlite3.Connection, application_id: str = 'app-1') -> None:
+    connection.execute(
+        "INSERT INTO applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (application_id, 'job-1', 'Acme', 'Engineer', 'portal', 'neu', 'run-1', 0,
+         '2026-08-17T00:00:00+00:00', '2026-08-17T00:00:00+00:00'),
+    )
+
+
+def _einfuegen(connection: sqlite3.Connection, tabelle: str, zeile: dict[str, object]) -> None:
+    spalten = ", ".join(zeile)
+    platzhalter = ", ".join("?" for _ in zeile)
+    connection.execute(
+        f"INSERT INTO {tabelle} ({spalten}) VALUES ({platzhalter})", tuple(zeile.values())
+    )
+
+
+def _lauf_einfuegen(
+    connection: sqlite3.Connection, lauf_id: str = 'hl-20261027-a1b2c3', **werte: object
+) -> None:
+    zeile: dict[str, object] = {
+        'lauf_id': lauf_id,
+        'status': 'angefordert',
+        'ziel': 5,
+        'angefordert_am': '2026-10-27T08:00:00+00:00',
+        'angefordert_von': 'felix',
+    }
+    zeile.update(werte)
+    _einfuegen(connection, 'laeufe', zeile)
+
+
+def test_v7_legt_die_lauftabellen_an(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+
+    for tabelle, erwartet in _LAEUFE_SPALTEN.items():
+        spalten = [
+            (row['name'], row['type'], row['notnull'], row['pk'])
+            for row in connection.execute(f'PRAGMA table_info({tabelle})')
+        ]
+        assert spalten == erwartet, tabelle
+    fremdschluessel = {
+        tabelle: sorted(
+            (row['from'], row['table'], row['to'])
+            for row in connection.execute(f'PRAGMA foreign_key_list({tabelle})')
+        )
+        for tabelle in ('lauf_bewertungen', 'lauf_schritte', 'agent_puls')
+    }
+    assert fremdschluessel == {
+        'lauf_bewertungen': [
+            ('application_id', 'applications', 'application_id'),
+            ('lauf_id', 'laeufe', 'lauf_id'),
+        ],
+        'lauf_schritte': [
+            ('application_id', 'applications', 'application_id'),
+            ('lauf_id', 'laeufe', 'lauf_id'),
+        ],
+        'agent_puls': [],
+    }
+    sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'lauf_schritte'"
+    ).fetchone()['sql']
+    assert 'AUTOINCREMENT' in sql.upper()
+    assert connection.execute(
+        "SELECT dflt_value FROM pragma_table_info('lauf_schritte') WHERE name = 'pruefrunden'"
+    ).fetchone()['dflt_value'] == '0'
+
+
+def test_v7_prueft_eintraege(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    _lauf_einfuegen(connection)
+
+    def bewertung(**werte: object) -> None:
+        zeile: dict[str, object] = {
+            'lauf_id': 'hl-20261027-a1b2c3', 'job_id': 'job-1', 'firma': 'Acme',
+            'rolle': 'Engineer', 'score': 4.2, 'ergebnis': 'angelegt',
+            'bewertet_am': '2026-10-27T08:01:00+00:00',
+        }
+        zeile.update(werte)
+        _einfuegen(connection, 'lauf_bewertungen', zeile)
+
+    def schritt(**werte: object) -> None:
+        zeile: dict[str, object] = {
+            'lauf_id': 'hl-20261027-a1b2c3', 'art': 'auswahl',
+            'begonnen_am': '2026-10-27T08:02:00+00:00',
+        }
+        zeile.update(werte)
+        _einfuegen(connection, 'lauf_schritte', zeile)
+
+    def puls(**werte: object) -> None:
+        zeile: dict[str, object] = {
+            'agent': 'hermes', 'zustand': 'bereit', 'gesehen_am': '2026-10-27T08:03:00+00:00',
+        }
+        zeile.update(werte)
+        _einfuegen(connection, 'agent_puls', zeile)
+
+    bewertung(application_id='app-1')
+    schritt()
+    puls()
+    ungueltig = (
+        lambda: _lauf_einfuegen(connection, 'hl-1', status='fertig!'),
+        lambda: _lauf_einfuegen(connection, 'hl-2', ziel=0),
+        lambda: _lauf_einfuegen(connection, 'hl-3', ziel=6),
+        lambda: _lauf_einfuegen(connection, 'hl-4', angefordert_von=None),
+        lambda: _lauf_einfuegen(connection, 'hl-20261027-a1b2c3'),  # schon vorhanden
+        lambda: bewertung(job_id='job-1'),  # (lauf_id, job_id) schon vorhanden
+        lambda: bewertung(job_id='job-2', ergebnis='erfunden'),
+        lambda: bewertung(job_id='job-3', lauf_id='hl-gibt-es-nicht'),
+        lambda: bewertung(job_id='job-4', application_id='app-gibt-es-nicht'),
+        lambda: schritt(art='lesen'),
+        lambda: schritt(ausgang='kaputt'),
+        lambda: schritt(lauf_id='hl-gibt-es-nicht'),
+        lambda: schritt(application_id='app-gibt-es-nicht'),
+        lambda: puls(zustand='schlaeft'),
+        lambda: puls(),  # Agent schon vorhanden
+    )
+    for einfuegen in ungueltig:
+        with pytest.raises(sqlite3.IntegrityError):
+            einfuegen()
+    for ziel in (1, 5):
+        _lauf_einfuegen(connection, f'hl-ziel-{ziel}', ziel=ziel)
+    for ausgang in ('ok', 'fehler', 'kontingent', 'zeitlimit'):
+        schritt(ausgang=ausgang)
+    assert connection.execute('SELECT COUNT(*) FROM laeufe').fetchone()[0] == 3
+    assert connection.execute('SELECT COUNT(*) FROM lauf_bewertungen').fetchone()[0] == 1
+    assert connection.execute('SELECT COUNT(*) FROM lauf_schritte').fetchone()[0] == 5
+    assert connection.execute('SELECT MIN(pruefrunden) FROM lauf_schritte').fetchone()[0] == 0
+    assert connection.execute('SELECT COUNT(*) FROM agent_puls').fetchone()[0] == 1
+
+
+def test_v6_datenbank_wird_verlustfrei_auf_7_gehoben(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    connection.execute(
+        "INSERT INTO events (application_id, run_id, event_type, actor, payload_json, created_at) "
+        "VALUES ('app-1', 'run-1', 'durchsicht.go', 'operator', '{}', '2026-08-17T00:00:00+00:00')"
+    )
+    _eingang_einfuegen(connection, application_id='app-1', zuordnung='kennung')
+    connection.commit()
+    _v6_herstellen(connection)
+    vorher = {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in ('applications', 'events', 'approvals', 'commands', 'durchsicht_eingang')
+    }
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 6
+
+    initialize_schema(connection)
+    _lauf_einfuegen(connection)
+    connection.commit()
+    initialize_schema(connection)
+
+    nachher = {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in vorher
+    }
+    assert nachher == vorher
+    assert [row['version'] for row in connection.execute(
+        'SELECT version FROM schema_migrations ORDER BY version'
+    )] == [1, 2, 3, 4, 5, 6, 7]
+    assert [
+        tuple(row) for row in connection.execute('SELECT lauf_id, status, ziel FROM laeufe')
+    ] == [('hl-20261027-a1b2c3', 'angefordert', 5)]
+
+
+def test_v7_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _v6_herstellen(connection)
+    # Die letzte Tabelle der Migration ist blockiert: Die drei davor sind schon
+    # angelegt und muessen mit zurueckgenommen werden.
+    connection.execute('CREATE VIEW agent_puls AS SELECT 1 AS blockiert')
+    connection.commit()
+
+    with pytest.raises(sqlite3.OperationalError):
+        initialize_schema(connection)
+
+    assert not connection.in_transaction
+    assert connection.execute(
+        'SELECT 1 FROM schema_migrations WHERE version = 7'
+    ).fetchone() is None
+    tabellen = {
+        row['name']
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert tabellen.isdisjoint({'laeufe', 'lauf_bewertungen', 'lauf_schritte', 'agent_puls'})
+    assert connection.execute(
+        "SELECT type FROM sqlite_master WHERE name = 'agent_puls'"
     ).fetchone()['type'] == 'view'

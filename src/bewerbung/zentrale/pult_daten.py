@@ -3,8 +3,11 @@ schreibt (H1, Spec §4 Schritt 5/6, §5.3).
 
 Lesen:
   offene_bewerbungen     Karten der Bewerbungen, die auf Felix' Entscheidung
-                         warten, die aelteste zuerst
+                         warten, die aelteste zuerst (H2: mit Pruefnotiz und
+                         Felix' Antworten auf deren Fragen)
   entschiedene_bewerbungen  Verlauf der Entscheidungen aus dem Pult
+  lauf_uebersicht_darstellung  der Hermes-Lauf und Hermes' Zustand (H2); die
+                         Daten kommen aus `laeufe`, hier werden die Texte bereinigt
 
 Schreiben (nur ein Ereignis, keine Entscheidung):
   feedback_erfassen      `feedback.erfasst`; umgesetzt wird es in der
@@ -23,11 +26,14 @@ Sache der Anzeige.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, fields
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from bewerbung.zentrale import durchsicht, entwuerfe, zustellung
+from bewerbung.zentrale import durchsicht, entwuerfe, laeufe, pruefnotiz, zustellung
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import (
     _LEBENDIG_PARAMETER,
@@ -47,6 +53,8 @@ from bewerbung.zentrale.versandziel import (
     ziel_danach_gesetzt,
     ziel_pruefen,
 )
+
+_LOG = logging.getLogger(__name__)
 
 FEEDBACK_ERFASST = "feedback.erfasst"
 QUELLE_PULT = "pult"
@@ -94,7 +102,10 @@ class PultKarte:
     Gruss, `entwuerfe.brieftext`), leer wenn der Entwurf nicht lesbar ist.
     `seit` ist der Zeitpunkt, zu dem die Fassung zur Freigabe vorlag.
     `feedback_offen_seit` ist der Zeitpunkt des neuesten noch offenen Feedbacks
-    zu dieser Fassung (dieselbe Regel wie `offenes_feedback`), sonst None."""
+    zu dieser Fassung (dieselbe Regel wie `offenes_feedback`), sonst None.
+    `pruefnotiz` ist die Notiz, die Hermes an den Entwurf dieser Fassung gehaengt
+    hat (`Pruefnotiz.als_dict()`), mit Felix' neuester Antwort je Frage in
+    `fragen[].antwort` (None, solange er nicht geantwortet hat); None ohne Notiz."""
 
     application_id: str
     firma: str
@@ -113,6 +124,7 @@ class PultKarte:
     wartet_auf_durchsicht: bool
     seit: str
     feedback_offen_seit: str | None
+    pruefnotiz: dict[str, object] | None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -232,6 +244,37 @@ def _was_neu(
     return tuple(text for text in (_einzeilig(zeile) for zeile in zeilen) if text)
 
 
+def _pruefnotiz(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> dict[str, object] | None:
+    """Die Pruefnotiz zum Entwurf dieser Fassung samt den Antworten, die Felix zu
+    genau dieser Fassung gegeben hat (die neueste je Frage). Notiz und Antworten
+    prueft schon das Schreiben (`pruefnotiz.pruefnotiz_aus_eingabe`,
+    `antworten_erfassen`): einzeilig, ohne Steuerzeichen. Ist etwas nicht lesbar,
+    steht keine Notiz da, die Karte bleibt."""
+    try:
+        notiz = pruefnotiz.pruefnotiz_fuer_fassung(repository, application_id, fassung)
+        if notiz is None:
+            return None
+        antworten = {
+            eintrag["frage_id"]: eintrag["antwort"]
+            for eintrag in pruefnotiz.antworten(repository, application_id)
+            if eintrag["fassung"] == fassung
+        }
+    except Exception:  # noqa: BLE001 - eine kaputte Notiz haelt die Liste nicht auf
+        # Die Karte bleibt, aber ohne Notiz fehlen Felix die Fragen: der Grund gehoert ins Protokoll.
+        _LOG.warning(
+            "Pruefnotiz zu %s (Fassung %s) nicht lesbar", application_id, fassung, exc_info=True
+        )
+        return None
+    daten = notiz.als_dict()
+    daten["fragen"] = [
+        {"id": frage.id, "frage": frage.frage, "antwort": antworten.get(frage.id)}
+        for frage in notiz.fragen
+    ]
+    return daten
+
+
 def _versand(
     repository: ZentraleRepository, application_id: str, kanal_aufnahme: str
 ) -> dict[str, str | None]:
@@ -334,9 +377,55 @@ def offene_bewerbungen(
                 ),
                 seit=zeile["seit"],
                 feedback_offen_seit=feedback_seit.get(application_id),
+                pruefnotiz=_pruefnotiz(repository, application_id, fassung),
             )
         )
     return karten
+
+
+# --- Hermes-Lauf -----------------------------------------------------------------------
+
+
+def _text_oder_none(wert: object) -> str | None:
+    return None if wert is None else (_einzeilig(wert) or None)
+
+
+def _lauf_bereinigt(lauf: dict[str, Any]) -> dict[str, Any]:
+    """Der Lauf aus `laeufe.lauf_zusammenfassung` mit bereinigten Texten: Firma und
+    Rolle stammen aus der Anzeige, Begruendung und Grund von Hermes."""
+    return {
+        **lauf,
+        "begruendung": _text_oder_none(lauf["begruendung"]),
+        "ende_grund": _text_oder_none(lauf["ende_grund"]),
+        "bewerbungen": [
+            {
+                **eintrag,
+                "firma": _einzeilig(eintrag["firma"]),
+                "rolle": _einzeilig(eintrag["rolle"]),
+            }
+            for eintrag in lauf["bewerbungen"]
+        ],
+    }
+
+
+def lauf_darstellung(repository: ZentraleRepository, lauf: laeufe.Lauf) -> dict[str, Any]:
+    """Ein Lauf, wie die Pult-API ihn zeigt (`laeufe.lauf_zusammenfassung`)."""
+    return _lauf_bereinigt(laeufe.lauf_zusammenfassung(repository, lauf))
+
+
+def lauf_uebersicht_darstellung(
+    repository: ZentraleRepository, *, jetzt: datetime | None = None
+) -> dict[str, Any]:
+    """`laeufe.lauf_uebersicht`, wie die Pult-API es zeigt: `lauf` (siehe
+    `lauf_darstellung`), `hermes` (der `grund` ist Text vom Treiber) und
+    `neuer_lauf_moeglich`. Nur lesend."""
+    uebersicht = laeufe.lauf_uebersicht(repository, jetzt=jetzt)
+    lauf, hermes = uebersicht["lauf"], uebersicht["hermes"]
+    return {
+        **uebersicht,
+        "lauf": None if lauf is None else _lauf_bereinigt(lauf),
+        "hermes": {**hermes, "grund": _text_oder_none(hermes["grund"])},
+    }
 
 
 # --- Verlauf ---------------------------------------------------------------------------

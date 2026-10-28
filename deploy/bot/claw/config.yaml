@@ -1,0 +1,24 @@
+model:
+  default: claude-code
+  provider: custom
+  base_url: http://shim:8125/v1
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+  nudge_interval: 0
+  flush_min_turns: 0
+skills:
+  creation_nudge_interval: 0
+  external_dirs:
+    - /skills
+curator:
+  enabled: false
+agent:
+  max_turns: 60
+mcp_servers:
+  bewerbung:
+    url: http://agent:8770/mcp
+    headers:
+      X-Agent-Key: "${BEWERBUNG_AGENT_KEY}"
+    timeout: 180
+    connect_timeout: 15

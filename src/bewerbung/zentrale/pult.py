@@ -10,6 +10,10 @@ Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
   POST /bewerbungen/{id}/nicht-bewerben           {fassung, bindung, von, grund?}
   POST /bewerbungen/{id}/feedback                 {fassung, von, kommentar?, text?}
   POST /bewerbungen/{id}/versandziel              {fassung, kanal, an?, von}
+  POST /bewerbungen/{id}/antworten                {fassung, antworten: [{frage_id, antwort}], von}
+  GET  /laeufe/aktuell                            der Hermes-Lauf und Hermes' Zustand
+  POST /laeufe                                    {von}: neuer Lauf, 201 {"lauf": ...}
+  POST /laeufe/{lauf_id}/abbrechen                {von}: 200 {"lauf": ...}
 
 `versand_an` ist das Versandziel, das die Karte zeigte (`versand.an`; beim Portal
 `""`): Es wird mit der Freigabe bestaetigt und muss zum aktuellen Ziel passen,
@@ -18,12 +22,19 @@ bestaetigt (die heutige sales-ui kennt es nicht). `versandziel` setzt es neu,
 solange ueber die Fassung nicht entschieden ist (sonst 409 `schon_entschieden`):
 Antwort `{"status": "gesetzt", "versand": {kanal, an, warnung}}`.
 
+`antworten` haelt Felix' Antworten auf die offenen Fragen der Pruefnotiz fest (1 bis 5
+je Aufruf, alle oder keine): Antwort `{"status": "erfasst", "anzahl": n}`. Die Karte
+zeigt Notiz und Antworten (`pruefnotiz`). Die Laeufe liest und startet das Pult hier,
+ausgefuehrt werden sie von Hermes (`laeufe`).
+
 Jede Fehlerantwort ist JSON `{"detail": "<Code>"}` (Vertrag des Marketing-Pults,
 dessen Client die sales-ui weiterverwendet): 401 `unauthorized`, 503
 `misconfigured: BEWERBUNG_PULT_KEY` (kein Schluessel konfiguriert: alles zu), 404
-`unbekannt` (nur auf Routen mit Kennung), 409 `fassung_veraltet` | `schon_entschieden` | `wartet_auf_durchsicht`
-| `nicht_offen` | `versandziel_geaendert`, 422 `eingabe_ungueltig`, 500 `fehler`. Nie steht darin ein
-Ausnahmetext, ein Pfad, ein Token oder der Schluessel.
+`unbekannt` (nur auf Routen mit Kennung; bei `antworten` `bewerbung_unbekannt`) | `lauf_unbekannt`,
+409 `fassung_veraltet` | `schon_entschieden` | `wartet_auf_durchsicht` | `nicht_offen` |
+`versandziel_geaendert` | `lauf_laeuft` | `lauf_nicht_offen`, 422 `eingabe_ungueltig` |
+`frage_unbekannt` | `antwort_ungueltig`, 500 `fehler`. Nie steht darin ein Ausnahmetext, ein
+Pfad, ein Token oder der Schluessel.
 
 Der Router enthaelt nur Schluessel, Abbildung der Ausnahmen und Eingabemodelle;
 die Daten kommen aus `pult_daten`, das Entscheiden aus `freigaben`.
@@ -44,7 +55,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .datenbank import ZentraleRepository
 from .freigaben import ApprovalError, PultAblehnung, entscheiden_ohne_token
+from .laeufe import LaufFehler, lauf_abbrechen, lauf_anfordern
 from .modelle import CommandRecord
+from .pruefnotiz import MAX_FRAGEN, AntwortFehler, antworten_erfassen
 from .pult_daten import (
     _VON,
     AKTEUR_PRAEFIX,
@@ -52,6 +65,8 @@ from .pult_daten import (
     _optionaler_text,
     entschiedene_bewerbungen,
     feedback_erfassen,
+    lauf_darstellung,
+    lauf_uebersicht_darstellung,
     offene_bewerbungen,
     versand_darstellung,
     versandziel_im_pult_setzen,
@@ -66,6 +81,8 @@ MAX_ADRESSE = 254
 # waere beim Binden ein OverflowError (500) statt eines Eingabefehlers.
 _MAX_FASSUNG = 2**31 - 1
 _SCHLUESSEL_KOPF = "x-pult-key"
+# Welche Antwort zu welchem Fehler gehoert; ein anderer Code ist ein Fehler im Code (500).
+_LAUF_STATUS = {"lauf_laeuft": 409, "lauf_unbekannt": 404, "lauf_nicht_offen": 409}
 _LOG = logging.getLogger(__name__)
 
 
@@ -132,6 +149,33 @@ class _Versandziel(BaseModel):
     von: _Von
 
 
+class _Lauf(BaseModel):
+    """Neuer Lauf und Abbrechen: nur wer es tut. Das Ziel (Vorgabe 5) gibt es noch
+    nicht als Eingabe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    von: _Von
+
+
+class _Antwort(BaseModel):
+    """Eine Antwort auf eine Frage der Pruefnotiz. Ob die Frage existiert und die
+    Antwort taugt, prueft `antworten_erfassen`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    frage_id: str
+    antwort: str
+
+
+class _Antworten(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fassung: _Fassung
+    antworten: Annotated[list[_Antwort], Field(min_length=1, max_length=MAX_FRAGEN)]
+    von: _Von
+
+
 def pult_router(
     open_repository: Callable[[], Iterator[ZentraleRepository]],
     *,
@@ -178,6 +222,13 @@ def pult_router(
                     raise
                 except PultAblehnung as ablehnung:
                     return _antwort(409, ablehnung.grund)
+                # Vor ValueError: AntwortFehler ist ein ValueError, hat aber einen eigenen Code.
+                except AntwortFehler as ausnahme:
+                    veraltet = ausnahme.code == "fassung_veraltet"
+                    return _antwort(409 if veraltet else 422, ausnahme.code)
+                except LaufFehler as ausnahme:
+                    status = _LAUF_STATUS.get(ausnahme.code)
+                    return fehler(request) if status is None else _antwort(status, ausnahme.code)
                 except KeyError:
                     return _antwort(404, "unbekannt") if mit_kennung else fehler(request)
                 except ApprovalError:
@@ -302,6 +353,35 @@ def pult_router(
             von=anfrage.von,
         )
         return {"status": "gesetzt", "versand": versand_darstellung(ziel)}
+
+    @router.post("/bewerbungen/{application_id}/antworten", response_model=None)
+    def antworten(application_id: str, anfrage: _Antworten, repository: Repository) -> Response:
+        try:
+            anzahl = antworten_erfassen(
+                repository,
+                application_id,
+                fassung=anfrage.fassung,
+                antworten=[(eintrag.frage_id, eintrag.antwort) for eintrag in anfrage.antworten],
+                von=anfrage.von,
+            )
+        except KeyError:
+            # Wie bei den anderen Routen mit Kennung, aber mit dem Code, den die Seite kennt.
+            return _antwort(404, "bewerbung_unbekannt")
+        return JSONResponse({"status": "erfasst", "anzahl": anzahl})
+
+    @router.get("/laeufe/aktuell")
+    def lauf_aktuell(repository: Repository) -> dict[str, Any]:
+        return lauf_uebersicht_darstellung(repository)
+
+    @router.post("/laeufe", status_code=201)
+    def lauf_neu(anfrage: _Lauf, repository: Repository) -> dict[str, Any]:
+        lauf = lauf_anfordern(repository, von=f"{AKTEUR_PRAEFIX}{anfrage.von}")
+        return {"lauf": lauf_darstellung(repository, lauf)}
+
+    @router.post("/laeufe/{lauf_id}/abbrechen")
+    def lauf_beenden(lauf_id: str, anfrage: _Lauf, repository: Repository) -> dict[str, Any]:
+        lauf = lauf_abbrechen(repository, lauf_id, von=f"{AKTEUR_PRAEFIX}{anfrage.von}")
+        return {"lauf": lauf_darstellung(repository, lauf)}
 
     return router
 

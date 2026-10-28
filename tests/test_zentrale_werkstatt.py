@@ -621,3 +621,121 @@ def test_unsicherer_versionsordner_vermerkt_den_grund(
         ("werkstatt", {"code": "rendern_fehlgeschlagen", "art": "ValueError", "artifact_version": 1})
     ]
     _keine_inhalte(repository, application_id)
+
+
+# --- H2 Task 2: Fakten der einen Bewerbung zaehlen auch in der Werkstatt ---------------
+
+# "2026" steht weder im Testkorpus noch im Testprofil: die Annahme kennt es nur
+# ueber den Zusatzkorpus, die Werkstatt nur ueber `zusatzfakten`.
+TEXT_EINTRITT = TEXT_GUT + "\n\nIch kann ab dem 01.12.2026 beginnen."
+EINTRITT_FAKT = "Frühester Eintritt 01.12.2026"
+
+
+def _zusatz_kaputt(_application_id: str) -> tuple[str, ...]:
+    raise profil_modul.ProfileError("standardwerte.yaml: gehaltswunsch_brutto_jahr kaputt")
+
+
+def _mit_fakt_eingereicht(tmp_path: Path) -> tuple[ZentraleRepository, Path, str]:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    profil = profil_anlegen(tmp_path / "profil")
+    application_id = neue_bewerbung(repository)
+    assert entwurf_einreichen(
+        repository,
+        application_id,
+        TEXT_EINTRITT,
+        BRIEF,
+        korpus={*KORPUS, "2026"},
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    return repository, profil, application_id
+
+
+def test_werkstatt_blockiert_den_fakt_ohne_zusatzfakten(tmp_path: Path) -> None:
+    repository, profil, application_id = _mit_fakt_eingereicht(tmp_path)
+
+    ergebnis = tick(werkstatt_runtime(repository, tmp_path / "applications", profil))
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert repository.get_application(application_id).status is ApplicationStatus.BLOCKIERT
+    manifest = _manifest(_artefakte(repository, application_id))
+    assert "unbelegt (jahr): 2026" in manifest["review"]["issues"]
+
+
+def test_werkstatt_akzeptiert_fakt_der_bewerbung(tmp_path: Path) -> None:
+    repository, profil, application_id = _mit_fakt_eingereicht(tmp_path)
+    gefragt: list[str] = []
+
+    def zusatzfakten(gesuchte: str) -> tuple[str, ...]:
+        gefragt.append(gesuchte)
+        return (EINTRITT_FAKT,)
+
+    ergebnis = tick(
+        werkstatt_runtime(
+            repository, tmp_path / "applications", profil, zusatzfakten=zusatzfakten
+        )
+    )
+
+    assert ergebnis.code == "awaiting_documents_approval"
+    assert {e.decision for e in ergebnis.approvals} == {"approve", "revise", "reject"}
+    assert gefragt == [application_id]  # genau diese Bewerbung, einmal je Verarbeitung
+    assert (
+        repository.get_application(application_id).status
+        is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+    )
+    manifest = _manifest(_artefakte(repository, application_id))
+    assert manifest["validation"]["status"] == "pruefbereit"
+    assert "01.12.2026" in manifest["draft"]["cover_letter"]
+    assert _blockgruende(repository, application_id) == []
+
+
+def test_werkstatt_nimmt_zahl_kontexte_aus_den_zusatzfakten(tmp_path: Path) -> None:
+    """Der Fakt belegt die Zahl mit ihrem Folgewort, nicht die Zahl allein."""
+    repository, profil, application_id = _eingereicht(tmp_path)
+    ohne_kontext = {"zahl_kontexte": frozenset()}
+
+    blockiert = tick(
+        werkstatt_runtime(
+            repository,
+            tmp_path / "applications",
+            profil,
+            zusatzfakten=lambda _a: ("12 Jahre im Einsatz",),
+            **ohne_kontext,
+        )
+    )
+    assert blockiert.code == "blocked"
+    assert (
+        "unbelegt (zahl): 12 Agenten – im Profil nur mit anderem Wort"
+        in _manifest(_artefakte(repository, application_id))["review"]["issues"]
+    )
+
+    zweite = tmp_path / "zweite"
+    zweite.mkdir()
+    repository, profil, application_id = _eingereicht(zweite)
+    belegt = tick(
+        werkstatt_runtime(
+            repository,
+            zweite / "applications",
+            profil,
+            zusatzfakten=lambda _a: ("12 Agenten im Einsatz",),
+            **ohne_kontext,
+        )
+    )
+    assert belegt.code == "awaiting_documents_approval"
+
+
+def test_unlesbare_zusatzfakten_blockieren_wie_ein_unlesbares_profil(tmp_path: Path) -> None:
+    repository, profil, application_id = _eingereicht(tmp_path)
+
+    ergebnis = tick(
+        werkstatt_runtime(
+            repository, tmp_path / "applications", profil, zusatzfakten=_zusatz_kaputt
+        )
+    )
+
+    assert (ergebnis.code, ergebnis.approvals) == ("blocked", ())
+    assert _blockgruende(repository, application_id) == [
+        ("werkstatt", {"code": "profil_nicht_lesbar", "artifact_version": 1})
+    ]
+    issues = _manifest(_artefakte(repository, application_id))["review"]["issues"]
+    assert any(zeile.startswith("profil_nicht_lesbar: ProfileError:") for zeile in issues)

@@ -874,3 +874,136 @@ def test_zentrale_start_im_container_ohne_zugriffsprotokoll(monkeypatch, tmp_pat
     assert calls == [
         {"host": "0.0.0.0", "port": 8765, "log_level": "info", "access_log": False}
     ]
+
+
+# --- H2 Task 2: entwurf-einreichen nimmt die Fakten der Bewerbung dazu ------------------
+
+_EINTRITT_TEXT = "Mit Python habe ich Automatisierung umgesetzt. Ich kann ab dem 01.12.2026 beginnen."
+
+
+def _bewerbung_mit_antwort_vorbereiten(tmp_path):
+    """A wartet auf die Unterlagenfreigabe und hat noch keine Antwort; B ist neu.
+    Das Profil ist ein echtes Verzeichnis (kein Austausch von fakten.korpus): es
+    belegt Python und Automatisierung, aber kein Jahr 2026."""
+    from bot_hilfen import (
+        BRIEF,
+        bis_zur_unterlagenfreigabe,
+        neue_bewerbung,
+        profil_anlegen,
+    )
+    from bewerbung.zentrale.entwuerfe import entwurf_fuer_version
+    from bewerbung.zentrale.pruefnotiz import pruefnotiz_aus_eingabe, pruefnotiz_setzen
+
+    datenbank = tmp_path / "zentrale.sqlite3"
+    profil_dir = tmp_path / "profil"
+    profil_anlegen(profil_dir)
+    repository = ZentraleRepository.open(datenbank)
+    a, _ = bis_zur_unterlagenfreigabe(repository, tmp_path / "applications", profil_dir / "master.yaml")
+    b = neue_bewerbung(repository, url="https://jobs.example.test/stelle/2", firma="Zweite GmbH")
+    entwurf = entwurf_fuer_version(repository, a, 1)
+    pruefnotiz_setzen(
+        repository,
+        a,
+        entwurf_sha256=entwurf.sha256,
+        notiz=pruefnotiz_aus_eingabe(
+            {"zusammenfassung": "Geprüft.", "fragen": ["Wann ist der früheste Eintritt?"]}
+        ),
+    )
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps(BRIEF.als_dict(), ensure_ascii=False), encoding="utf-8")
+    anschreiben = tmp_path / "anschreiben.txt"
+    anschreiben.write_text(_EINTRITT_TEXT, encoding="utf-8")
+    return repository, datenbank, profil_dir, brief, anschreiben, a, b
+
+
+def _entwurf_einreichen_aufrufen(datenbank, profil_dir, brief, anschreiben, application_id):
+    return cli.main(
+        [
+            "entwurf-einreichen",
+            application_id,
+            str(anschreiben),
+            "--brief",
+            str(brief),
+            "--database",
+            str(datenbank),
+            "--profil-verzeichnis",
+            str(profil_dir),
+        ]
+    )
+
+
+def test_cli_entwurf_einreichen_nimmt_fakten_der_bewerbung(tmp_path, capsys):
+    from bewerbung.zentrale.pruefnotiz import antworten_erfassen
+
+    repository, datenbank, profil_dir, brief, anschreiben, a, b = (
+        _bewerbung_mit_antwort_vorbereiten(tmp_path)
+    )
+
+    # Ohne Antwort ist das Jahr unbelegt.
+    ohne = _entwurf_einreichen_aufrufen(datenbank, profil_dir, brief, anschreiben, a)
+    assert ohne == 1
+    assert "unbelegt (jahr): 2026" in capsys.readouterr().err
+
+    antworten_erfassen(
+        repository,
+        a,
+        fassung=1,
+        antworten=[("f1", "Frühester Eintritt 01.12.2026")],
+        von="felix",
+    )
+
+    # Mit der Antwort besteht derselbe Text — fuer A ...
+    mit = _entwurf_einreichen_aufrufen(datenbank, profil_dir, brief, anschreiben, a)
+    ausgabe = capsys.readouterr()
+    assert (mit, ausgabe.err) == (0, "")
+    assert "Entwurf angenommen" in ausgabe.out
+    # ... aber nicht fuer B: die Antwort gehoert zu A.
+    fuer_b = _entwurf_einreichen_aufrufen(datenbank, profil_dir, brief, anschreiben, b)
+    assert fuer_b == 1
+    assert "unbelegt (jahr): 2026" in capsys.readouterr().err
+    repository.connection.close()
+
+
+def test_entwurf_eingaben_nimmt_die_fakten_dazu_und_legt_keine_datenbank_an(tmp_path):
+    from types import SimpleNamespace
+
+    from bewerbung import fakten
+    from bewerbung.zentrale.pruefnotiz import antworten_erfassen
+
+    repository, datenbank, profil_dir, brief, anschreiben, a, b = (
+        _bewerbung_mit_antwort_vorbereiten(tmp_path)
+    )
+    antworten_erfassen(
+        repository, a, fassung=1, antworten=[("f1", "Frühester Eintritt 01.12.2026")], von="felix"
+    )
+    repository.connection.close()
+
+    def eingaben(application_id, datenbank_pfad=datenbank):
+        return cli._entwurf_eingaben(
+            SimpleNamespace(
+                application_id=application_id,
+                anschreiben=str(anschreiben),
+                brief=str(brief),
+                database=str(datenbank_pfad),
+                profil_verzeichnis=str(profil_dir),
+            )
+        )
+
+    # Ohne Datenbank gibt es keine Bewerbung und keine Fakten, und es entsteht keine.
+    keine = tmp_path / "keine" / "zentrale.sqlite3"
+    _, _, korpus_ohne, kontexte_ohne, _ = eingaben(a, keine)
+    assert korpus_ohne == fakten.korpus(profil_dir)
+    assert kontexte_ohne == fakten.zahl_kontexte(profil_dir)
+    assert not keine.exists() and not keine.parent.exists()
+
+    (profil_dir / "standardwerte.yaml").write_text(
+        "gehaltswunsch_brutto_jahr: 72000\n", encoding="utf-8"
+    )
+    _, _, korpus_a, kontexte_a, verboten_a = eingaben(a)
+    _, _, korpus_b, kontexte_b, verboten_b = eingaben(b)
+
+    # Die Antwort gilt fuer A, der Standardwert fuer jede Bewerbung.
+    assert {"2026", "72.000"} <= korpus_a
+    assert "2026" not in korpus_b and "72.000" in korpus_b
+    assert ("72.000", "euro") in kontexte_a and ("72.000", "euro") in kontexte_b
+    assert verboten_a == verboten_b == fakten.verbotene_formulierungen(profil_dir)

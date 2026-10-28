@@ -359,12 +359,20 @@ def _endliche_schwelle(text: str) -> float:
 def _entwurf_eingaben(args):
     """Anschreiben, Brief und Profilwerte fuer entwurf-einreichen und
     entwurf-ueberarbeiten: (text, brief, korpus, zahl_kontexte, verboten), oder
-    None nach einer FEHLER-Zeile auf stderr."""
+    None nach einer FEHLER-Zeile auf stderr.
+
+    Korpus und Zahl-Kontexte enthalten ausser dem Profil die Fakten der einen
+    Bewerbung (Felix' Antworten, sein Feedback-Text, die Standardwerte;
+    `zentrale.bewerbungsfakten`) — dieselben wie bei den Werkzeugen des Agenten
+    und in der Werkstatt. Die Datenbank wird dafuer nur gelesen, wenn es sie
+    schon gibt: Es entsteht keine, bloss weil die Eingaben unbrauchbar sind."""
     import json as _json
 
     from . import fakten
     from .anschreiben import AnschreibenFehler, Brief
     from .pruefung import profilverzeichnis_aus_umgebung
+    from .zentrale.bewerbungsfakten import pruef_fakten
+    from .zentrale.datenbank import ZentraleRepository
 
     profil_verzeichnis = (
         Path(args.profil_verzeichnis)
@@ -385,9 +393,19 @@ def _entwurf_eingaben(args):
                 f"(Zeile {fehler.lineno}, Spalte {fehler.colno})"
             ) from None
         brief = Brief.aus_dict(brief_daten)
-        korpus = fakten.korpus(profil_verzeichnis)
-        zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
-        verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
+        datenbank = Path(args.database)
+        if datenbank.is_file():
+            repository = ZentraleRepository.open(datenbank)
+            try:
+                pruef = pruef_fakten(repository, profil_verzeichnis, args.application_id)
+            finally:
+                repository.connection.close()
+            korpus, zahl_kontexte, verboten = pruef.korpus, pruef.zahl_kontexte, pruef.verboten
+        else:
+            # Ohne Datenbank gibt es keine Bewerbung und damit keine Fakten.
+            korpus = fakten.korpus(profil_verzeichnis)
+            zahl_kontexte = fakten.zahl_kontexte(profil_verzeichnis)
+            verboten = fakten.verbotene_formulierungen(profil_verzeichnis)
     except (OSError, ValueError, AnschreibenFehler, profil.ProfileError) as fehler:
         print(f"FEHLER  {fehler}", file=sys.stderr)
         return None
@@ -997,6 +1015,72 @@ def cmd_versand_dienst(args) -> int:
     return 0
 
 
+def cmd_agent_dienst(args) -> int:
+    """Startet den Agent-Dienst (Container agent): den MCP-Server fuer Hermes und die
+    Treiber-Routen. Bindet wie zentrale-start nur an Loopback, im Container
+    (BEWERBUNG_IM_CONTAINER=1) auch an 0.0.0.0: nach aussen gibt es keinen Port, nur das
+    interne Netz bewerbung-agent. Ein leerer BEWERBUNG_AGENT_KEY ist erlaubt: Der Dienst
+    startet und antwortet mit 503 (ausser /healthz)."""
+    erlaubt = {"127.0.0.1", "localhost"}
+    if os.environ.get("BEWERBUNG_IM_CONTAINER") == "1":
+        erlaubt.add("0.0.0.0")
+    if args.host not in erlaubt:
+        print(
+            "FEHLER  Der Agent-Dienst bindet nur an 127.0.0.1 oder localhost "
+            "(im Container mit BEWERBUNG_IM_CONTAINER=1 zusaetzlich 0.0.0.0).",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Wie der Pult-Schluessel in zentrale-start: Ab hier lebt der Schluessel nur im
+    # App-Objekt, jeder spaetere Kindprozess (LibreOffice beim Rendern) erbte sonst
+    # os.environ. Auch bei einem Fehlstart ist er danach weg.
+    schluessel = os.environ.pop("BEWERBUNG_AGENT_KEY", "").strip()
+    pflicht = ("BEWERBUNG_DATABASE", "BEWERBUNG_PROFILE", "BEWERBUNG_KANDIDATEN")
+    fehlend = [name for name in pflicht if not (os.environ.get(name) or "").strip()]
+    if fehlend:
+        print(f"FEHLER  Umgebungsvariable fehlt: {', '.join(fehlend)}", file=sys.stderr)
+        return 2
+
+    try:
+        import uvicorn
+
+        from .zentrale.agent_dienst import baue_app, protokoll_einrichten
+    except ModuleNotFoundError as fehler:
+        if (fehler.name or "").split(".")[0] != "mcp":
+            raise
+        print(
+            "FEHLER  Das Extra 'agent' fehlt (uv sync --extra agent): das Paket mcp ist nicht installiert.",
+            file=sys.stderr,
+        )
+        return 1
+    from .zentrale.agent_werkzeuge import AgentUmgebung, heute_berlin
+
+    # BEWERBUNG_PROFILE zeigt auf die master.yaml, die Werkzeuge brauchen den Ordner.
+    # Der Container laeuft in UTC; das Datum im Brief (und die Sperrfrist) gilt in Deutschland.
+    umgebung = AgentUmgebung(
+        profil_dir=Path(os.environ["BEWERBUNG_PROFILE"].strip()).parent,
+        kandidaten_dir=Path(os.environ["BEWERBUNG_KANDIDATEN"].strip()),
+        heute=heute_berlin,
+    )
+    # Ohne das bliebe die Zeile je Werkzeugaufruf unsichtbar: uvicorn konfiguriert nur
+    # seine eigenen Logger.
+    protokoll_einrichten()
+    uvicorn.run(
+        baue_app(
+            datenbank=Path(os.environ["BEWERBUNG_DATABASE"].strip()),
+            umgebung=umgebung,
+            schluessel=schluessel,
+        ),
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        # Kein Zugriffsprotokoll: der Dienst loggt selbst nur Werkzeug, Ergebnis, Dauer.
+        access_log=False,
+    )
+    return 0
+
+
 def _umgebungswert(name: str) -> str:
     wert = (os.environ.get(name) or "").strip()
     if not wert:
@@ -1228,8 +1312,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     aufnehmen.add_argument("--report", required=True)
     aufnehmen.add_argument("--kanal", required=True, choices=["email", "portal"])
-    # Startwert der Spec (§7 Schritt 4); aufnahme.SCHWELLE ist derselbe Wert.
-    aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=4.0)
+    from .zentrale import aufnahme
+
+    # Vorgabe ist die Untergrenze der Zentrale (3,5); der Startwert der Spec (§7 Schritt 4) war 4,0.
+    aufnehmen.add_argument("--schwelle", type=_endliche_schwelle, default=aufnahme.SCHWELLE)
     aufnehmen.add_argument("--database", default=_standard_datenbank())
 
     versandziel_parser = subparsers.add_parser(
@@ -1311,6 +1397,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Vorgabe: 127.0.0.1, im Container (BEWERBUNG_IM_CONTAINER=1) 0.0.0.0",
     )
     versand_dienst.add_argument("--port", type=int, default=8790)
+
+    agent_dienst = subparsers.add_parser(
+        "agent-dienst",
+        help="Agent-Dienst starten (Container agent: MCP-Werkzeuge fuer Hermes, Treiber-Routen)",
+    )
+    agent_dienst.add_argument("--host", default="127.0.0.1")
+    agent_dienst.add_argument("--port", type=int, default=8770)
 
     versand_probe = subparsers.add_parser(
         "versand-probe",
@@ -1441,6 +1534,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_zentrale_tick(args)
     if args.command == "versand-dienst":
         return cmd_versand_dienst(args)
+    if args.command == "agent-dienst":
+        return cmd_agent_dienst(args)
     if args.command == "versand-probe":
         return cmd_versand_probe(args)
     if args.command == "bewerbung-archivieren":

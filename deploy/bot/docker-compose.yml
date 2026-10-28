@@ -12,10 +12,17 @@
 #   Bauen:  ... --profile job build job-scraper
 #   Lauf:   ... --profile job run --rm job-scraper      (macht bewerbung-scraper.timer)
 #
+# Hermes (H2) steht im Profil `hermes`: die Dienste agent, shim und claw. Ohne
+# `--profile hermes` laesst `up -d` sie aus; die Zentrale laeuft unveraendert weiter.
+#
+#   Bauen:  ... --profile hermes build shim claw   (agent nutzt das Image der Zentrale)
+#   Start:  ... --profile hermes up -d agent shim claw
+#   Stopp:  ... --profile hermes stop agent shim claw
+#
 # NIEMALS --remove-orphans, kein `docker system prune`, kein `image prune`.
-# Spaetere Meilensteine fuegen hier Dienste hinzu (Zentrale, Bot, Versand),
-# jeweils mit eigenem Netz unter `networks:`. Der Dienst job-scraper bleibt
-# dabei, wie er ist: keine gemeinsamen Netze, keine gemeinsamen Volumes.
+# Spaetere Meilensteine fuegen hier Dienste hinzu (Zentrale, Bot, Versand,
+# Hermes), jeweils mit eigenem Netz unter `networks:`. Der Dienst job-scraper
+# bleibt dabei, wie er ist: keine gemeinsamen Netze, keine gemeinsamen Volumes.
 
 name: bewerbung-bot
 
@@ -57,7 +64,8 @@ services:
 
   # ---- Zentrale (Meilenstein 3) ---------------------------------------------
   #
-  # Drei Dienste aus EINEM Image (deploy/bot/zentrale/Dockerfile):
+  # Drei Dienste aus EINEM Image (deploy/bot/zentrale/Dockerfile; ab H2 nimmt
+  # es auch der Agent-Dienst `agent`, siehe unten):
   #
   #   zentrale-ui    Web-UI mit den Freigabe-Routen. Host-Port nur auf
   #                  127.0.0.1:18765; ins Tailnet holt ihn `tailscale serve`
@@ -96,7 +104,7 @@ services:
       args:
         UID: ${BOT_UID:-1000}
         GID: ${BOT_GID:-1000}
-    image: bewerbung-bot/zentrale:m5
+    image: bewerbung-bot/zentrale:m6
     container_name: bewerbung-zentrale-ui
     restart: unless-stopped
     # init raeumt Waisen ab (Prozess 1 im Container ist sonst Python).
@@ -132,7 +140,7 @@ services:
       start_period: 20s
 
   zentrale-tick:
-    image: bewerbung-bot/zentrale:m5
+    image: bewerbung-bot/zentrale:m6
     pull_policy: never
     container_name: bewerbung-zentrale-tick
     restart: unless-stopped
@@ -233,7 +241,7 @@ services:
   # Probe-Mail an die eigene Adresse (aendert keinen Zustand), im Tick-Container:
   #   docker exec bewerbung-zentrale-tick bewerbung versand-probe <application_id>
   versand:
-    image: bewerbung-bot/zentrale:m5
+    image: bewerbung-bot/zentrale:m6
     pull_policy: never
     container_name: bewerbung-versand
     restart: unless-stopped
@@ -270,11 +278,213 @@ services:
       retries: 3
       start_period: 20s
 
+  # ---- Hermes schreibt und prueft (H2) --------------------------------------
+  #
+  # Drei Dienste im Profil `hermes` (Plan 2026-10-27-hermes-h2-schreiber-pruefer.md):
+  #
+  #   agent  Agent-Dienst (`bewerbung agent-dienst`): die MCP-Werkzeuge, mit
+  #          denen Hermes Stellen waehlt, Anschreiben schreibt und prueft, dazu
+  #          die Treiber-Routen. Dasselbe Image wie die Zentrale, eigener
+  #          Befehl. Kein Code-Pfad zu Freigabe, Versand oder Benachrichtigung:
+  #          Hermes legt Fassungen vor, freigeben kann nur Felix.
+  #   shim   Claude-Shim (OpenAI-kompatibel, Port 8125) mit Tagesbudget. Auf der
+  #          VM laeuft kein Modell: die Claude-CLI ruft das Abo in der Cloud auf.
+  #   claw   Hermes Agent plus Treiber (deploy/bot/claw/): ein `hermes -z`-Aufruf
+  #          je Schritt. Hermes liest fremde Anzeigen und hat darum kein Internet.
+  #
+  # Kein Host-Port, drei Netze:
+  #   bewerbung-agent      `internal: true`, ohne Weg nach draussen. Verbindet
+  #                        claw (Aufrufe an agent und shim), agent und shim.
+  #   bewerbung-agent-aus  Ausgang des Agent-Dienstes (Impressum-Seiten per
+  #                        HTTPS). Nur `agent` haengt dort.
+  #   bewerbung-shim-aus   Ausgang des Shims (Claude-CLI zu Anthropic). Nur
+  #                        `shim` haengt dort.
+  # claw haengt allein am internen Netz: Was er tut, geht durch agent (Werkzeuge)
+  # und shim (Modell). Ein Dienst allein auf einem internen Netz kaeme nie nach
+  # draussen, darum je ein eigenes Ausgangsnetz fuer agent und shim.
+  #
+  # Geheimnisse: Der Schluessel BEWERBUNG_AGENT_KEY (Kopf X-Agent-Key) steht nur
+  # in agent und claw. Der Token der Claude-CLI steht nur in der Datei
+  # claude-token (env_file des Shims, 0600, legt Felix selbst an). Versand-,
+  # Benachrichtigungs- und Pult-Zugaenge bekommt keiner der drei.
+  #
+  # Vor dem ersten Start einmal auf der VM (Eigentuemer debian, uid 1000):
+  #   mkdir -p ~/bewerbung-bot/shim-budget ~/bewerbung-bot/shim-fremd
+  # Die Bind-Mounts unten haben create_host_path: false; fehlt ein Ordner,
+  # scheitert der Start, statt dass Docker ihn leer und root-eigen anlegt.
+
+  agent:
+    # Das Profil haelt den Dienst aus `up -d` heraus.
+    profiles: ["hermes"]
+    # Das Image entsteht nur lokal (build bei zentrale-ui), nie aus einer Registry.
+    image: bewerbung-bot/zentrale:m6
+    pull_policy: never
+    container_name: bewerbung-agent
+    restart: unless-stopped
+    # init raeumt soffice.bin ab: die Werkzeuge rendern das Anschreiben mit
+    # LibreOffice wie der Tick (render.py beendet es nach dem Zeitlimit per SIGKILL).
+    init: true
+    command: ["bewerbung", "agent-dienst", "--host", "0.0.0.0", "--port", "8770"]
+    environment:
+      # Erlaubt 0.0.0.0 - gemeint ist die Schnittstelle IM Container (kein Host-Port).
+      BEWERBUNG_IM_CONTAINER: "1"
+      BEWERBUNG_DATABASE: /daten/zentrale.sqlite3
+      BEWERBUNG_PROFILE: /profil/master.yaml
+      # Die Kandidaten des Job-Scrapers (Anzeigen, als fremder Text), nur lesend.
+      BEWERBUNG_KANDIDATEN: /kandidaten
+      BEWERBUNG_BRIEF_VORLAGE: /vorlagen/briefbasis.docx
+      # Aus --env-file ~/bewerbung-bot/bot.env; fehlt er, kommt er leer an. Der
+      # Dienst startet trotzdem und antwortet dann auf jeden Aufruf mit 503
+      # (ausser /healthz). Er steht nur hier und in claw.
+      BEWERBUNG_AGENT_KEY: ${BEWERBUNG_AGENT_KEY:-}
+    volumes:
+      # Dieselbe Datenbank wie UI und Tick: hier landen Bewertungen, Fakten und
+      # Pruefnotizen von Hermes als Ereignisse.
+      - zentrale-daten:/daten
+      # Profil, Vorlagen und Kandidaten nur lesend (Hermes schreibt nie ins
+      # Profil). create_host_path: false - fehlt ein Ordner, scheitert der Start.
+      - type: bind
+        source: /home/debian/bewerbung-bot/profil
+        target: /profil
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /home/debian/bewerbung-bot/vorlagen
+        target: /vorlagen
+        read_only: true
+        bind:
+          create_host_path: false
+      # Nur der Ordner der Kandidaten, nicht die ganzen Scraper-Daten.
+      - type: bind
+        source: /home/debian/bewerbung-bot/scraper-daten/kandidaten
+        target: /kandidaten
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [bewerbung-agent, bewerbung-agent-aus]
+    read_only: true
+    # Wie der Tick: LibreOffice legt Profil und HOME je Aufruf unter /tmp an.
+    tmpfs: ["/tmp:size=512m"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # GET /healthz ohne Schluessel; 503 bei unbrauchbarer Datenbank oder einem
+    # Image-Mix (Schema).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8770/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  shim:
+    profiles: ["hermes"]
+    # Gebaut aus deploy/bot/shim/. Die drei fremden Dateien (Shim, Werkzeugmodul,
+    # Budgetzaehler) gehoeren nicht ins Repo: sie liegen auf der VM in
+    # ~/bewerbung-bot/shim-fremd/ (deploy/bot/shim/fremd_uebertragen.ps1) und
+    # kommen als benannter Kontext `fremd` in den Bau. Der Tag ist die Version
+    # der Claude-CLI im Image.
+    build:
+      context: ./shim
+      additional_contexts:
+        fremd: /home/debian/bewerbung-bot/shim-fremd
+    image: bewerbung-bot/shim:2.1.268
+    container_name: bewerbung-shim
+    restart: unless-stopped
+    # init raeumt die Kindprozesse der Claude-CLI ab (der Shim startet sie je Aufruf).
+    init: true
+    # Der Token der Claude-CLI (CLAUDE_CODE_OAUTH_TOKEN) steht nur in dieser Datei,
+    # nie in der Compose-Datei, nie in bot.env. required: false - ohne die Datei
+    # bleibt jeder Compose-Aufruf gueltig (auch der des Scraper-Timers); der Shim
+    # bricht dann beim Start mit Exit 78 und einer lesbaren Meldung ab.
+    env_file:
+      - path: /home/debian/bewerbung-bot/claude-token
+        required: false
+    environment:
+      # Ohne diesen Schalter startet die Huelle (shim_huelle.py) nicht: Hermes
+      # braucht die Werkzeugaufrufe. Die eingebauten Werkzeuge der Claude-CLI
+      # sind dabei immer aus (--tools "").
+      SHIM_TOOL_CALLS: "1"
+      # Budget-Agent mit Tagesgrenze (deploy/bot/shim/agent_budget.yaml).
+      VIBEMIND_AGENT: bewerbung-claw
+      VIBEMIND_BUDGET_DIR: /budget
+    volumes:
+      # Zaehldateien des Tagesbudgets; sie gehoeren debian (uid 1000, wie USER
+      # node im Image). Einziges beschreibbares Bind des Shims.
+      - type: bind
+        source: /home/debian/bewerbung-bot/shim-budget
+        target: /budget
+        bind:
+          create_host_path: false
+    networks: [bewerbung-agent, bewerbung-shim-aus]
+    read_only: true
+    # Wurzel nur lesend; /tmp und HOME (/home/node, Konfiguration und Zwischenspeicher
+    # der Claude-CLI) sind tmpfs. Die CLI legt je Aufruf ein Transkript unter
+    # /home/node/.claude/projects/ ab; shim_huelle.py raeumt es nach dem Aufruf ab. Die
+    # 256m sind Spielraum, falls einmal etwas liegen bleibt (sonst scheiterte jeder
+    # Aufruf mit ENOSPC, bis der Container neu startet).
+    tmpfs: ["/tmp:size=256m", "/home/node:size=256m"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # Antwortet GET /v1/models, laeuft der Shim.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8125/v1/models', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  claw:
+    profiles: ["hermes"]
+    # Gebaut aus deploy/bot/claw/ auf dem Hermes-Image, das die VM selbst baut
+    # (Flissel/hermes-agent, Stand fcbdeca1eb); ein anderes Image gibt es nicht.
+    build:
+      context: ./claw
+      args:
+        HERMES_IMAGE: bewerbung-bot/hermes-agent:fcbdeca1
+    image: bewerbung-bot/claw:h2
+    container_name: bewerbung-claw
+    restart: unless-stopped
+    # KEIN `init: true`: Das Hermes-Image startet s6-overlay (/init) als Prozess 1
+    # und verweigert den Start, wenn Docker-init davor sitzt. s6 raeumt Waisen selbst ab.
+    depends_on: [agent, shim]
+    environment:
+      # Der Treiber erreicht den Agent-Dienst unter diesem Namen (die MCP-Anbindung
+      # in claw/config.yaml zeigt auf denselben).
+      AGENT_URL: http://agent:8770
+      # Aus --env-file ~/bewerbung-bot/bot.env (Kopf X-Agent-Key in der
+      # MCP-Anbindung); leer = agent antwortet mit 503. Der einzige Schluessel hier.
+      BEWERBUNG_AGENT_KEY: ${BEWERBUNG_AGENT_KEY:-}
+      # Kennung des Nutzers hermes im Container; 1000 ist die von debian auf der VM.
+      HERMES_UID: "1000"
+      HERMES_GID: "1000"
+    volumes:
+      # HERMES_HOME: Profil, Konfiguration (vom Treiber bei jedem Start aus dem
+      # Image kopiert) und Sitzungen. Weder Daten der Zentrale noch Profil noch
+      # Vorlagen: Hermes sieht nur, was ihm der Agent-Dienst als Werkzeug gibt.
+      - claw-daten:/opt/data
+      # Die Skills des Repos (../../skills relativ zu dieser Datei), nur lesend:
+      # Hermes darf sie nicht aendern.
+      - ../../skills:/skills:ro
+    networks: [bewerbung-agent]
+    # s6-overlay startet als root und wechselt auf den Nutzer hermes. Dafuer genau
+    # diese Rechte: CHOWN (Volume), SETUID und SETGID (Wechsel), DAC_OVERRIDE und
+    # FOWNER (Dateien anderer Eigentuemer). Alles andere ist weg, und
+    # no-new-privileges verhindert jeden Gewinn nach dem Wechsel. Die Wurzel bleibt
+    # beschreibbar (s6-overlay legt seinen Laufzeitzustand an).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]
+
 volumes:
   zentrale-daten:
     name: bewerbung-zentrale-daten
   versand-daten:
     name: bewerbung-versand-daten
+  # HERMES_HOME des Containers claw (Konfiguration, Sitzungen); Skills und Fakten
+  # liegen nicht hier.
+  claw-daten:
+    name: bewerbung-claw-daten
 
 networks:
   bewerbung-scraper:
@@ -290,3 +500,13 @@ networks:
   # Ausgang des Versanddienstes zu Gmail; nur `versand` haengt hier.
   bewerbung-versand-aus:
     name: bewerbung-versand-aus
+  # H2: claw, shim und agent unter sich; intern, kein Weg nach draussen.
+  bewerbung-agent:
+    name: bewerbung-agent
+    internal: true
+  # Ausgang des Agent-Dienstes (Impressum-Seiten per HTTPS); nur `agent` haengt hier.
+  bewerbung-agent-aus:
+    name: bewerbung-agent-aus
+  # Ausgang des Shims (Claude-CLI zu Anthropic); nur `shim` haengt hier.
+  bewerbung-shim-aus:
+    name: bewerbung-shim-aus
