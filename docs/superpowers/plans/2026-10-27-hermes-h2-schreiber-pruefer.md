@@ -99,6 +99,7 @@ Fahrplan: `docs/superpowers/plans/2026-10-20-hermes-pruefer-fahrplan.md`, Zeile 
 - **Schritte:**
   - Ein offener Schritt verfällt nach 45 min (`SCHRITT_VERFALL`); der Treiber bricht Hermes nach 40 min ab.
   - Höchstens 2 Fehlversuche je Auswahl und je Bewerbung (`MAX_FEHLVERSUCHE`). `kontingent` zählt nie als Fehlversuch.
+  - Nach 12 Schritten mit Ausgang `kontingent` (`MAX_KONTINGENT_SCHRITTE`) endet der Lauf als `abgebrochen` (`ende_grund` `kontingent_erschoepft`). Bewerbungen in `neu` ohne eingereichten Entwurf werden archiviert, wie bei einem Abbruch.
 - **Neue Ereignistypen:**
 
   | Typ | Nutzlast | Woran |
@@ -150,7 +151,7 @@ Fahrplan: `docs/superpowers/plans/2026-10-20-hermes-pruefer-fahrplan.md`, Zeile 
 3. **Lauf hängt:** Treiber oder Hermes stirbt, oder der Container fehlt ganz. Erwartet:
    - Der offene Schritt verfällt nach 45 min.
    - Nach 2 Fehlversuchen geht es weiter oder der Lauf endet.
-   - Felix kann abbrechen; seine neuen Bewerbungen werden archiviert.
+   - Felix kann abbrechen; seine neuen Bewerbungen werden archiviert, ausser denen mit eingereichtem Entwurf (die Werkstatt verarbeitet sie, Felix sieht die Karte).
    - Nach 5 min ohne Puls steht „Hermes nicht erreichbar“.
 
    Tests in Task 1 und Task 7.
@@ -742,10 +743,13 @@ def test_cli_ohne_pflichtvariable_exit_2(monkeypatch): ...
       - `begruendung` ist `auswahl_begruendung`;
       - **`stand`** je Bewerbung:
 
-        | Wert | Wann |
+        | Wert | Wann (in dieser Reihenfolge) |
         |---|---|
-        | `vorgelegt` | `entwurf.eingereicht` liegt vor |
-        | `aufgegeben` | archiviert |
+        | `aufgegeben` | Status `archiviert` und ein Ereignis `hermes.aufgegeben` liegt vor |
+        | `archiviert` | Status `archiviert` ohne dieses Ereignis (etwa von Felix im Pult) |
+        | `blockiert` | Status `blockiert` |
+        | `vorgelegt` | Status `wartet_auf_unterlagenfreigabe` oder jeder spätere Status |
+        | `wird_verarbeitet` | `entwurf.eingereicht` liegt vor, Status `neu` oder `verarbeitung_laeuft` (die Werkstatt hat noch keine Karte gemacht) |
         | `in_arbeit` | offener Schritt |
         | `offen` | sonst |
 
@@ -814,7 +818,7 @@ def test_neue_routen_brauchen_den_pult_schluessel(tmp_path): ...
       | `PAUSE_S` | 60 |
       | `KONTINGENT_PAUSE_S` | 1800 |
       | `SCHRITT_ZEITLIMIT_S` | 2400 |
-      | `KONTINGENT_MUSTER` | `("budget: abgelehnt", "usage limit", "rate_limit", " 429")` |
+      | `KONTINGENT_MUSTER` | Tupel kompilierter Regexe, Groß-/Kleinschreibung egal (Ruling): `budget: abgelehnt`, `usage limit`, `rate[ _-]?limit`, `429` nur als HTTP-Zahl (nach `http`, `status`, `code` oder `error`, nicht als `line 429`) oder vor `Too Many Requests`. Ein Muster, das auch einen Programmfehler träfe, ließe Hermes ihn endlos wiederholen. |
       | `TOOLSET` | `"mcp-bewerbung"` |
       | `SKILLS` | `"bewerbung-lauf,bewerbung-durchsicht"` |
 
@@ -833,7 +837,7 @@ def test_neue_routen_brauchen_den_pult_schluessel(tmp_path): ...
       - **Mit Aufgabe:**
         1. Puls `arbeitet` mit `lauf_id`.
         2. Hermes ausführen.
-        3. `kontingent = exit_code != 0 and any(m in ausgabe_ende for m in KONTINGENT_MUSTER)`.
+        3. `kontingent = exit_code != 0 and kontingent_erkannt(ausgabe_ende)` (ein Treffer von `KONTINGENT_MUSTER`).
         4. `ende` melden.
       - **Wartezeit danach:**
         - bei `kontingent`: Puls `pausiert` mit Grund `kontingent`, dann `KONTINGENT_PAUSE_S`;
@@ -1015,7 +1019,7 @@ def test_budget_nur_bewerbung_claw_200(): ...
       - `SHIM_TOOL_CALLS=1`, `VIBEMIND_AGENT=bewerbung-claw`, `VIBEMIND_BUDGET_DIR=/budget`.
     - **Volumes:** Bind `/home/debian/bewerbung-bot/shim-budget` → `/budget` mit `create_host_path: false`.
     - **Härtung:**
-      - `read_only: true`, `tmpfs: ["/tmp:size=256m", "/home/node:size=64m"]`;
+      - `read_only: true`, `tmpfs: ["/tmp:size=256m", "/home/node:size=256m"]` (Ruling: Die Claude-CLI legt je Aufruf ein Transkript unter `/home/node/.claude/projects/` ab, `shim_huelle.py` räumt es danach ab; die 256m sind Spielraum, falls etwas liegen bleibt, sonst scheiterte jeder Aufruf mit ENOSPC);
       - `cap_drop: [ALL]`, `no-new-privileges`;
       - Healthcheck: `python3` urllib auf `http://127.0.0.1:8125/v1/models`.
     - Netze: `bewerbung-agent`, `bewerbung-shim-aus`.
@@ -1133,25 +1137,38 @@ def test_token_nur_als_env_file_des_shims(): ...                # CLAUDE_CODE_OA
 7. **Repo und Bau:**
    - `git -C ~/bewerbung-bot/repo pull --ff-only`.
    - Bauen und Neustart nur, wenn der Tick ruht:
-     - `docker compose --env-file ~/bewerbung-bot/bot.env build`;
+     - `docker compose --env-file ~/bewerbung-bot/bot.env --profile hermes build` (ohne das Profil bauen `agent`, `shim` und `claw` nicht);
      - `… up -d zentrale-ui zentrale-tick versand`;
      - `… --profile hermes up -d agent shim claw`.
    - **Prüfen:**
      - `/healthz` meldet überall Schema 7;
-     - `docker logs bewerbung-claw` zeigt den Puls `bereit`.
+     - `docker logs bewerbung-claw` zeigt `treiber bereit` (die Logzeile beim Start des Treibers; der Puls `bereit` steht in der Zentrale, nicht im Log).
    - Nie `--remove-orphans`.
-8. **Rauchtest:** `docker exec bewerbung-claw hermes -p bewerbung -z "Rufe lauf_lesen auf und antworte nur mit dem Wert von lauf." -t mcp-bewerbung` → `None`. Damit sind Werkzeugaufruf, Shim und Schlüssel bewiesen.
+8. **Rauchtest:** `docker exec -u hermes bewerbung-claw hermes -p bewerbung -z "Rufe lauf_lesen auf und antworte nur mit dem Wert von lauf." -t mcp-bewerbung` → `None`. Damit sind Werkzeugaufruf, Shim und Schlüssel bewiesen.
 
    **Kontingent-Probe:**
    1. `touch ~/bewerbung-bot/shim-budget/STOP`.
-   2. Den Rauchtest wiederholen. Hermes scheitert, und die Ausgabe enthält ein Muster aus `KONTINGENT_MUSTER`. Wenn nicht: Muster anpassen und als Ruling vermerken.
+   2. Den Rauchtest wiederholen (wieder mit `-u hermes`). Hermes scheitert, und die Ausgabe enthält ein Muster aus `KONTINGENT_MUSTER`. Wenn nicht: Muster anpassen und als Ruling vermerken.
    3. `STOP` löschen.
 
    **Falls `--skills` ohne das Toolset `skills` nicht vorlädt**, wird das als Ruling vermerkt:
    - `-t mcp-bewerbung,skills` statt nur `mcp-bewerbung`;
    - der Schreibschutz `:ro` bleibt.
 9. **sales-claw:** `deploy/update.sh`, danach muss `smoke.sh` grün sein.
-10. **Nachweis (Spec §9 Punkt 2):**
+10. **Durchsicht entscheiden.** Ist `BENACHRICHTIGUNG_DURCHSICHT_AN` in `bot.env` gesetzt, ginge jede Fassung, die Hermes vorlegt, als Durchsicht-Mail an die Prüfadresse, und die GO-Sperre hielte jede Karte, bis die Prüferin GO gegeben hat. Felix entscheidet **vor dem ersten Lauf**:
+    - Prüfadresse leeren (Spec §8 „Umschalten“): Hermes' Karten gehen direkt zu Felix; oder
+    - bewusst behalten: dann läuft die Durchsicht wie bisher, auch für Hermes' Fassungen.
+
+    Die Entscheidung und ihren Zeitpunkt festhalten. Nach einer Änderung von `bot.env` `zentrale-ui` und `zentrale-tick` neu starten (`up -d`, Schritt 7): Beide lesen den Schalter.
+11. **Infrastruktur vorab prüfen** (einmal, vor dem ersten Lauf; sonst verbrennt ein Infrastrukturfehler Stellen, die nur an Rendern oder Netz scheiterten):
+    - **Rendern:** im Container `agent` den echten Seitenzähler (derselbe, den `entwurf_pruefen` benutzt) einmal auf einen kurzen Brief anwenden, damit LibreOffice wirklich rendert:
+      `docker exec bewerbung-agent python -c "from pathlib import Path; from bewerbung.anschreiben import Brief; from bewerbung.zentrale.agent_werkzeuge import seiten_zaehlen; b = Brief(empfaenger=('Test GmbH', 'Teststraße 1', '12345 Teststadt'), datum='Teststadt, 01.01.2026', betreff='Bewerbung als Test', anrede='Sehr geehrte Damen und Herren,', gruss='Mit freundlichen Grüßen'); print(seiten_zaehlen(Path('/profil'))('Ein kurzer Absatz.', b))"`.
+      Erwartet: `1`. Ein `AgentFehler` `seite_nicht_pruefbar` (LibreOffice, Schriften, `/tmp`) wird behoben, bevor ein Lauf startet.
+    - **Impressum:** einen Abruf für eine echte Firmen-Domain, ebenfalls im Container `agent`:
+      `docker exec bewerbung-agent python -c "from bewerbung.zentrale.impressum import holen; url, text = holen('<firmen-domain>'); print(url, len(text))"`.
+      Erwartet: URL und Textlänge; kein `ImpressumFehler` (`nicht_oeffentlich`, `kein_impressum`) und kein Netzfehler.
+    - Scheitert eines von beiden, wird es behoben, bevor ein Lauf startet.
+12. **Nachweis (Spec §9 Punkt 2):**
     - Felix drückt „Neuer Lauf“.
     - **Erwartet:**
       - bis zu 5 Karten, alle mit bestandener Pflichtprüfung und Prüfnotiz;
@@ -1159,7 +1176,7 @@ def test_token_nur_als_env_file_des_shims(): ...                # CLAUDE_CODE_OA
     - **Zusätzlich festhalten:**
       - den Tagesstand des Budgets: `docker exec bewerbung-shim python3 -c "import claude_budget, json; print(json.dumps(claude_budget.tagesstand()))"` im Ordner `/opt/shim`;
       - in claude.ai sieht Felix nach, ob Extra Usage entstanden ist.
-11. **Abschluss:**
+13. **Abschluss:**
     - Claim schließen.
     - Fahrplan-Zeile H2 auf „erledigt“ mit Datum und Messwerten.
-    - **Rückweg:** `… --profile hermes stop agent shim claw`; die Zentrale läuft unverändert weiter. Schema 7 bleibt, das ist abwärts harmlos.
+    - **Rückweg:** `… --profile hermes stop agent shim claw`; mehr nicht. Schema 7 bleibt, und das Zentrale-Image `m6` bleibt drauf: Ein `m5`-Image meldet auf einer Schema-7-Datenbank `/healthz` 503. Das Image also nicht zurückdrehen, nur die Hermes-Dienste stoppen. Die Zentrale läuft unverändert weiter.
