@@ -6,7 +6,7 @@ from __future__ import annotations
 import inspect
 import json
 from collections.abc import Callable, Iterator
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ from bewerbung.zentrale.agent_werkzeuge import (
     auswahl_abschliessen,
     bewertung_einreichen,
     datum_vorschlag,
+    heute_berlin,
     kandidaten_holen,
     lauf_lesen,
     profil_lesen,
@@ -857,6 +858,24 @@ def test_datum_vorschlag_aus_adresse(tmp_path: Path) -> None:
     assert datum_vorschlag(profil, HEUTE) == "München, 27.10.2026"
     assert datum_vorschlag(ohne_plz, HEUTE) is None
     assert datum_vorschlag(profil, date(2027, 1, 5)) == "München, 05.01.2027"
+
+
+@pytest.mark.parametrize(
+    ("utc", "erwartet"),
+    [
+        (datetime(2026, 10, 27, 23, 30, tzinfo=timezone.utc), date(2026, 10, 28)),  # MEZ
+        (datetime(2026, 10, 27, 22, 30, tzinfo=timezone.utc), date(2026, 10, 27)),
+        (datetime(2026, 7, 14, 22, 30, tzinfo=timezone.utc), date(2026, 7, 15)),  # MESZ
+        (datetime(2026, 7, 14, 21, 30, tzinfo=timezone.utc), date(2026, 7, 14)),
+        (datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc), date(2027, 1, 1)),
+    ],
+)
+def test_heute_berlin_ist_das_datum_in_deutschland(
+    utc: datetime, erwartet: date, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert heute_berlin(utc) == erwartet
+    monkeypatch.setattr(agent_werkzeuge, "_jetzt", lambda: utc)
+    assert heute_berlin() == erwartet
 
 
 def test_datum_vorschlag_ohne_lesbares_profil_ist_none(tmp_path: Path) -> None:

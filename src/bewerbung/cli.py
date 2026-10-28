@@ -1054,12 +1054,14 @@ def cmd_agent_dienst(args) -> int:
             file=sys.stderr,
         )
         return 1
-    from .zentrale.agent_werkzeuge import AgentUmgebung
+    from .zentrale.agent_werkzeuge import AgentUmgebung, heute_berlin
 
     # BEWERBUNG_PROFILE zeigt auf die master.yaml, die Werkzeuge brauchen den Ordner.
+    # Der Container laeuft in UTC; das Datum im Brief (und die Sperrfrist) gilt in Deutschland.
     umgebung = AgentUmgebung(
         profil_dir=Path(os.environ["BEWERBUNG_PROFILE"].strip()).parent,
         kandidaten_dir=Path(os.environ["BEWERBUNG_KANDIDATEN"].strip()),
+        heute=heute_berlin,
     )
     # Ohne das bliebe die Zeile je Werkzeugaufruf unsichtbar: uvicorn konfiguriert nur
     # seine eigenen Logger.

@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,7 +34,7 @@ from starlette.testclient import TestClient
 
 from bot_hilfen import profil_anlegen
 from bewerbung import cli
-from bewerbung.zentrale import agent_dienst, laeufe
+from bewerbung.zentrale import agent_dienst, agent_werkzeuge, laeufe
 from bewerbung.zentrale.agent_dienst import MAX_RUMPF, PULS_AGENT, WERKZEUGE, baue_app
 from bewerbung.zentrale.agent_werkzeuge import AgentUmgebung
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -990,6 +990,27 @@ def test_cli_startet_mit_umgebung_und_entfernt_den_schluessel(
     (lauf,) = aufgezeichnet["run"]
     assert (lauf["host"], lauf["port"]) == ("127.0.0.1", 8770)
     assert lauf["access_log"] is False
+
+
+def test_cli_briefdatum_ist_das_datum_in_deutschland(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Die Zentrale laeuft in UTC: kurz vor Mitternacht UTC ist in Deutschland schon der
+    naechste Tag, und der Brief traegt das deutsche Datum."""
+    aufgezeichnet = _start_aufzeichnen(monkeypatch)
+    _umgebung_setzen(monkeypatch, tmp_path)
+    assert cli.main(["agent-dienst"]) == 0
+    umgebung = aufgezeichnet["app"][0]["umgebung"]
+
+    monkeypatch.setattr(
+        agent_werkzeuge, "_jetzt", lambda: datetime(2026, 10, 27, 23, 30, tzinfo=timezone.utc)
+    )
+    assert umgebung.heute() == date(2026, 10, 28)
+
+    monkeypatch.setattr(
+        agent_werkzeuge, "_jetzt", lambda: datetime(2026, 10, 27, 22, 30, tzinfo=timezone.utc)
+    )
+    assert umgebung.heute() == date(2026, 10, 27)  # 23:30 MEZ: noch derselbe Tag
 
 
 def test_cli_leerer_schluessel_startet_trotzdem(

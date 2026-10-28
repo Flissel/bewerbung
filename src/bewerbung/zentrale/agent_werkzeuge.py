@@ -75,6 +75,7 @@ from bewerbung.zentrale.entwuerfe import (
     entwurf_sha256,
     pflichtpruefung,
 )
+from bewerbung.zentrale.durchsicht import berliner_zeit
 from bewerbung.zentrale.impressum import ImpressumFehler, domain_normalisieren, domains_aus_anzeige
 from bewerbung.zentrale.impressum import holen as impressum_abrufen
 from bewerbung.zentrale.kandidaten import KandidatenZeile
@@ -152,7 +153,8 @@ ImpressumHolen = Callable[[str], tuple[str, str]]
 @dataclass(frozen=True)
 class AgentUmgebung:
     """Woher die Werkzeuge ihre Dateien nehmen. `heute` ist austauschbar, damit
-    Tests und Sperrfrist ein festes Datum sehen. `seiten` zaehlt die Seiten eines
+    Tests und Sperrfrist ein festes Datum sehen; der Dienst gibt `heute_berlin` mit,
+    denn das Datum im Brief ist das deutsche. `seiten` zaehlt die Seiten eines
     Briefs; ohne Angabe rendert `seiten_zaehlen(profil_dir)` ihn wirklich. `impressum`
     holt die Impressum-Seite einer Domain; ohne Angabe ist es `impressum.holen` (das
     echte Netz), Tests geben eine Faelschung mit."""
@@ -162,6 +164,17 @@ class AgentUmgebung:
     heute: Callable[[], date] = date.today
     seiten: SeitenZaehler | None = None
     impressum: ImpressumHolen | None = None
+
+
+def _jetzt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def heute_berlin(jetzt: datetime | None = None) -> date:
+    """Der heutige Tag in Deutschland (Europe/Berlin, mit Sommerzeit). Die Zentrale laeuft
+    in UTC: Zwischen 22 und 24 Uhr UTC ist es in Deutschland schon der naechste Tag, und
+    der Brief traegt das deutsche Datum. `jetzt` mit Zeitzone ist fuer Tests."""
+    return berliner_zeit(_jetzt() if jetzt is None else jetzt).date()
 
 
 # --- Eingaben pruefen ---------------------------------------------------------------------
