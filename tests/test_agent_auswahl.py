@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -26,8 +27,15 @@ from bewerbung.zentrale.agent_werkzeuge import (
     lauf_lesen,
     profil_lesen,
 )
-from bewerbung.zentrale.aufnahme import MAX_ANZEIGE_ZEICHEN, SCHWELLE, job_id_fuer, nimm_auf
+from bewerbung.zentrale.aufnahme import (
+    MAX_ANZEIGE_ZEICHEN,
+    SCHWELLE,
+    job_id_fuer,
+    nimm_auf,
+    sperrfrist_laeuft,
+)
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.versandziel import versandziel_lesen
 
 HEUTE = date(2026, 10, 27)
@@ -483,6 +491,68 @@ def test_ungueltiger_kandidat_ist_ein_agentfehler_kein_absturz(
     assert fehler.value.code == "kandidat_ungueltig"
     assert _anzahl(repo, "lauf_bewertungen") == 0
     assert _anzahl(repo, "jobs") == 0
+
+
+def _aufnehmen_und_abbrechen(repo: ZentraleRepository, lauf_id: str) -> Callable[..., object]:
+    """`nimm_auf`, nach dem der Lauf abgebrochen wird: so endet ein Lauf in der Luecke zwischen
+    der Aufnahme (die Bewerbung steht) und dem Vermerk der Bewertung."""
+    echte_aufnahme = agent_werkzeuge.nimm_auf
+
+    def aufnehmen(*args: Any, **kwargs: Any) -> object:
+        ergebnis = echte_aufnahme(*args, **kwargs)
+        laeufe.lauf_abbrechen(repo, lauf_id, von="felix")
+        return ergebnis
+
+    return aufnehmen
+
+
+def test_lauf_endet_zwischen_aufnahme_und_vermerk_dann_bleibt_keine_geisterbewerbung(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`lauf_abbrechen` kennt die frisch angelegte Bewerbung nicht (sie steht noch in keiner
+    Bewertung). Die Antwort ist der Fehler, die Bewerbung aber wird archiviert, statt als Geist
+    in `neu` zu bleiben, und sie sperrt die Firma nicht."""
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+    monkeypatch.setattr(agent_werkzeuge, "nimm_auf", _aufnehmen_und_abbrechen(repo, lauf_id))
+
+    with pytest.raises(AgentFehler) as fehler:
+        _einreichen(repo, umgebung, lauf_id, 1)
+
+    assert fehler.value.code == "lauf_nicht_offen"
+    application_id = "bw-" + _id(1)
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None and bewerbung.status is ApplicationStatus.ARCHIVIERT
+    (aufgegeben,) = [
+        e for e in repo.list_events(application_id) if e.event_type == laeufe.AUFGEGEBEN
+    ]
+    assert aufgegeben.actor == "hermes"
+    assert aufgegeben.payload["grund"] == "Lauf beendet waehrend der Bewertung"
+    assert not sperrfrist_laeuft(repo, "Firma1 GmbH", HEUTE)
+    assert _anzahl(repo, "lauf_bewertungen") == 0
+
+
+def test_scheitert_auch_das_aufgeben_bleibt_die_urspruengliche_antwort(
+    repo: ZentraleRepository,
+    umgebung: AgentUmgebung,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("Datenbank weg")
+
+    monkeypatch.setattr(agent_werkzeuge, "nimm_auf", _aufnehmen_und_abbrechen(repo, lauf_id))
+    monkeypatch.setattr(laeufe, "bewerbung_aufgeben", kaputt)
+
+    with caplog.at_level("WARNING", logger=agent_werkzeuge._LOG.name):
+        with pytest.raises(AgentFehler) as fehler:
+            _einreichen(repo, umgebung, lauf_id, 1)
+
+    assert fehler.value.code == "lauf_nicht_offen"
+    assert "RuntimeError" in caplog.text and "bw-" + _id(1) in caplog.text
 
 
 # --- Lauf lesen, Auswahl abschliessen --------------------------------------------------------
