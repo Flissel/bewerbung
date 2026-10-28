@@ -1050,6 +1050,32 @@ def test_beispiel_des_briefs_im_skill_hat_die_felder_der_zentrale() -> None:
     assert 1 <= len(brief.empfaenger) <= 6
 
 
+def test_skill_buendelt_bewertungen_nicht() -> None:
+    """Der Lauf legt die Bewerbungen in der Reihenfolge der Aufrufe an, bis das Ziel erreicht
+    ist: Gebuendelte `bewertung_einreichen` haben keine feste Reihenfolge, also kaeme nicht
+    die beste zuerst."""
+    text = " ".join(_skill().split())  # Zeilenumbrueche im Markdown zaehlen nicht
+    kopf = text.split(" ## ", 1)[0]  # der Teil vor den Grundregeln: die Regel zu den Zuegen
+
+    assert "alle `bewertung_einreichen`" not in text
+    assert "`bewertung_einreichen` nicht bündeln" in kopf
+    assert "ab 3,5 meldest du einzeln, die beste zuerst, eine je Zug" in kopf
+    # Andere Werkzeuge duerfen weiter gebuendelt werden.
+    assert "alle `anzeige_lesen`" in kopf
+
+
+def test_skill_grundregel_1_gilt_fuer_angaben_ueber_den_nutzer() -> None:
+    """Firma, Stelle und Adresse der Anzeige sind erlaubt und fuer den Brief noetig; verboten sind
+    nur unbelegte Angaben ueber den Nutzer."""
+    regel = " ".join(_abschnitt(_skill(), "Grundregeln").split("\n2. ", 1)[0].split())
+
+    assert regel.startswith("1. **Angaben über den Nutzer")
+    assert "profil_lesen" in regel and "fakten_dieser_bewerbung" in regel
+    erlaubt = regel.split("Erlaubt und nötig", 1)[1]
+    for wort in ("Firma", "Stelle", "Anschrift", "Adresse", "Anzeige", "Impressum"):
+        assert wort in erlaubt, wort
+
+
 def test_skill_enthaelt_keine_angaben_ueber_eine_person() -> None:
     """skills/ ist versioniert und oeffentlich (skills/README.md): Persoenliches gehoert nach profil/."""
     text = _skill()

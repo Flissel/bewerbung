@@ -14,7 +14,7 @@ offen; die Skills ziehen mit.
 
 - **Heute:** die Claude-Code-Sitzungen, die Bewertungen und Anschreiben schreiben. Die Anleitung `Desktop\Bewerbung\Durchsicht\werkzeuge\anleitung_neue_bewerbung.md` verweist darauf.
 - **Ab Meilenstein 4:** Hermes Agent (Entscheidung 19.10.2026), in zwei getrennten Containern:
-  - `bewerbung-claw`, der Schreiber. Bekommt den Ordner schreibgeschützt eingehängt, zusammen mit `profil/`.
+  - `bewerbung-claw`, der Schreiber. Bekommt den Ordner schreibgeschützt eingehängt, aber kein `profil/`: Das Profil sieht er nur über das Werkzeug `profil_lesen` der Zentrale.
   - `bewerbung-lerner`. Passt `bewerbung-durchsicht` nach jeder Durchsichtsrunde an.
   - Einzelheiten: `docs/superpowers/plans/2026-10-19-was-fehlt.md` §2.
 
