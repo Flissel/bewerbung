@@ -12,7 +12,10 @@ ganzen Lauf oder ein Anschreiben fuer eine Bewerbung. Es laeuft immer nur ein
 Schritt; er verfaellt nach `SCHRITT_VERFALL` (der Treiber bricht schon nach 40
 Minuten selbst ab). Je Auswahl und je Bewerbung zaehlen hoechstens
 `MAX_FEHLVERSUCHE` Fehlversuche (`fehler`, `zeitlimit`); ein erschoepftes
-`kontingent` ist keiner, der Treiber wartet und fragt wieder.
+`kontingent` ist keiner, der Treiber wartet und fragt wieder. Damit ein Konto, das
+nie frei wird, den Lauf nicht ewig offen haelt, endet er nach
+`MAX_KONTINGENT_SCHRITTE` solchen Schritten als `abgebrochen` (`ende_grund`
+`kontingent_erschoepft`).
 
 Was Hermes tut, kommt ueber die Werkzeuge (Task 3 bis 5) in die Tabellen:
 `bewertung_vermerken` haelt jede Bewertung fest, `auswahl_fertig_am` setzt die
@@ -43,6 +46,9 @@ from bewerbung.zentrale.modelle import ApplicationStatus
 
 SCHRITT_VERFALL = timedelta(minutes=45)
 MAX_FEHLVERSUCHE = 2
+# Ein Konto, das nie wieder frei wird, soll den Lauf nicht ewig offen halten: Hat er
+# so viele Schritte mit Ausgang `kontingent` hinter sich, endet er (`aufgabe_holen`).
+MAX_KONTINGENT_SCHRITTE = 12
 AUFGEGEBEN = "hermes.aufgegeben"
 # Unter diesem Namen meldet der Treiber seinen Puls; das Pult liest ihn von dort.
 PULS_AGENT = "bewerbung-claw"
@@ -258,6 +264,15 @@ def _eingereicht(verbindung: sqlite3.Connection, application_id: str) -> bool:
     )
 
 
+def _kontingent_schritte(verbindung: sqlite3.Connection, lauf_id: str) -> int:
+    """Beendete Schritte des Laufs mit Ausgang `kontingent` (Auswahl und Schreiben)."""
+    zeile = verbindung.execute(
+        "SELECT COUNT(*) FROM lauf_schritte WHERE lauf_id = ? AND ausgang = 'kontingent'",
+        (lauf_id,),
+    ).fetchone()
+    return int(zeile[0])
+
+
 def _aufgeben(
     repository: ZentraleRepository,
     application_id: str,
@@ -315,6 +330,28 @@ def _aufgeben(
     )
 
 
+def _angelegte_archivieren(
+    repository: ZentraleRepository, lauf_id: str, *, grund: str, von: str, stempel: str
+) -> None:
+    """Archiviert, was ein endender Lauf zurueckliesse: die angelegten Bewerbungen, die noch
+    `neu` sind und denen Hermes noch keinen Entwurf eingereicht hat (Abbruch,
+    Kontingent erschoepft). Mit eingereichtem Entwurf ist eine Bewerbung nicht mehr Sache
+    von Hermes - dieselbe Regel wie in `aufgabe_holen`: die Werkstatt verarbeitet den Entwurf,
+    und Felix soll ihn sehen, statt dass er mit dem Lauf verbrennt. In der Transaktion des
+    Aufrufers."""
+    verbindung = repository.connection
+    for application_id, status in _angelegte(verbindung, lauf_id):
+        if status == ApplicationStatus.NEU.value and not _eingereicht(verbindung, application_id):
+            _aufgeben(
+                repository,
+                application_id,
+                grund=grund,
+                von=von,
+                stempel=stempel,
+                lauf_id=lauf_id,
+            )
+
+
 # --- Lauf anlegen und lesen ------------------------------------------------------------
 
 
@@ -352,7 +389,8 @@ def letzter_lauf(repository: ZentraleRepository) -> Lauf | None:
 
 def lauf_abbrechen(repository: ZentraleRepository, lauf_id: str, *, von: str) -> Lauf:
     """Beendet einen offenen Lauf und archiviert seine angelegten Bewerbungen, die
-    noch `neu` sind (`hermes.aufgegeben`, Grund "Lauf abgebrochen"). Ein
+    noch `neu` sind und denen Hermes noch keinen Entwurf eingereicht hat
+    (`hermes.aufgegeben`, Grund "Lauf abgebrochen"; siehe `_angelegte_archivieren`). Ein
     offener Schritt bleibt offen: Der Treiber meldet sein Ende selbst."""
     _text(von, "von")
     stempel = _zeitpunkt(None).isoformat()
@@ -363,16 +401,9 @@ def lauf_abbrechen(repository: ZentraleRepository, lauf_id: str, *, von: str) ->
         if lauf.status not in _OFFEN:
             raise LaufFehler("lauf_nicht_offen")
         _lauf_schliessen(verbindung, lauf_id, "abgebrochen", f"abgebrochen_von:{von}", stempel)
-        for application_id, status in _angelegte(verbindung, lauf_id):
-            if status == ApplicationStatus.NEU.value:
-                _aufgeben(
-                    repository,
-                    application_id,
-                    grund="Lauf abgebrochen",
-                    von=von,
-                    stempel=stempel,
-                    lauf_id=lauf_id,
-                )
+        _angelegte_archivieren(
+            repository, lauf_id, grund="Lauf abgebrochen", von=von, stempel=stempel
+        )
         abgebrochen = _lauf_lesen(verbindung, lauf_id)
         assert abgebrochen is not None
         return abgebrochen
@@ -473,13 +504,15 @@ def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = No
 
     Reihenfolge: (1) ohne offenen Lauf nichts; (2) ein offener Schritt verfaellt
     nach `SCHRITT_VERFALL` (Ausgang `zeitlimit`), ein frischer sperrt alles
-    Weitere; (3) `angefordert` wird `laeuft`; (4) solange die Auswahl nicht fertig
-    ist, kommt sie (nach `MAX_FEHLVERSUCHE` Fehlversuchen endet der Lauf, oder
-    die Auswahl gilt mit dem, was da ist, als abgeschlossen); (5) ohne angelegte
-    Bewerbung ist der Lauf fertig; (6) die angelegten Bewerbungen kommen nach
-    Score zum Schreiben, ausser sie sind vorgelegt oder nicht mehr `neu`; nach
-    `MAX_FEHLVERSUCHE` Fehlversuchen gibt die Zentrale die Bewerbung auf;
-    (7) bleibt nichts offen, ist der Lauf fertig."""
+    Weitere; (3) hat der Lauf `MAX_KONTINGENT_SCHRITTE` Schritte mit Ausgang
+    `kontingent`, endet er als `abgebrochen` (`kontingent_erschoepft`) und archiviert
+    seine Bewerbungen ohne eingereichten Entwurf wie ein Abbruch; (4) `angefordert`
+    wird `laeuft`; (5) solange die Auswahl nicht fertig ist, kommt sie (nach
+    `MAX_FEHLVERSUCHE` Fehlversuchen endet der Lauf, oder die Auswahl gilt mit dem,
+    was da ist, als abgeschlossen); (6) ohne angelegte Bewerbung ist der Lauf
+    fertig; (7) die angelegten Bewerbungen kommen nach Score zum Schreiben, ausser
+    sie sind vorgelegt oder nicht mehr `neu`; nach `MAX_FEHLVERSUCHE` Fehlversuchen
+    gibt die Zentrale die Bewerbung auf; (8) bleibt nichts offen, ist der Lauf fertig."""
     zeitpunkt = _zeitpunkt(jetzt)
     stempel = zeitpunkt.isoformat()
     with schreibtransaktion(repository) as verbindung:
@@ -502,6 +535,19 @@ def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = No
             else:
                 frischer_schritt = True
         if frischer_schritt:
+            return _NICHTS
+
+        if _kontingent_schritte(verbindung, lauf.lauf_id) >= MAX_KONTINGENT_SCHRITTE:
+            _lauf_schliessen(
+                verbindung, lauf.lauf_id, "abgebrochen", "kontingent_erschoepft", stempel
+            )
+            _angelegte_archivieren(
+                repository,
+                lauf.lauf_id,
+                grund="Kontingent erschoepft",
+                von="zentrale",
+                stempel=stempel,
+            )
             return _NICHTS
 
         if lauf.status == "angefordert":
@@ -656,13 +702,30 @@ def puls_lesen(repository: ZentraleRepository, agent: str) -> Puls | None:
 
 
 def _stand(repository: ZentraleRepository, application_id: str, status: str) -> str:
-    """Wo eine angelegte Bewerbung steht: `vorgelegt` (Entwurf liegt vor, auch wenn
-    sie danach archiviert wurde), `aufgegeben` (archiviert), `in_arbeit` (ein
-    Schreib-Schritt laeuft) oder `offen`."""
-    if _eingereicht(repository.connection, application_id):
-        return "vorgelegt"
+    """Wo eine angelegte Bewerbung steht, in dieser Reihenfolge:
+
+    - `aufgegeben`: archiviert, und es gibt ein `hermes.aufgegeben`-Ereignis (Hermes, die
+      Zentrale oder ein Abbruch haben sie aufgegeben); sonst `archiviert` (etwa von Felix
+      im Pult);
+    - `blockiert`: der Zustand `blockiert`;
+    - `vorgelegt`: `wartet_auf_unterlagenfreigabe` oder jeder spaetere Zustand;
+    - `wird_verarbeitet`: der Entwurf ist eingereicht (`entwurf.eingereicht`), die Werkstatt
+      hat ihn aber noch nicht zur Karte gemacht (`neu` oder `verarbeitung_laeuft`);
+    - `in_arbeit`: ein Schreib-Schritt laeuft;
+    - `offen`: sonst."""
+    verbindung = repository.connection
     if status == ApplicationStatus.ARCHIVIERT.value:
-        return "aufgegeben"
+        aufgegeben = verbindung.execute(
+            "SELECT 1 FROM events WHERE application_id = ? AND event_type = ? LIMIT 1",
+            (application_id, AUFGEGEBEN),
+        ).fetchone()
+        return "archiviert" if aufgegeben is None else "aufgegeben"
+    if status == ApplicationStatus.BLOCKIERT.value:
+        return "blockiert"
+    if status not in (ApplicationStatus.NEU.value, ApplicationStatus.VERARBEITUNG_LAEUFT.value):
+        return "vorgelegt"
+    if _eingereicht(verbindung, application_id):
+        return "wird_verarbeitet"
     if offener_schritt(repository, application_id) is not None:
         return "in_arbeit"
     return "offen"

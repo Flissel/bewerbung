@@ -18,6 +18,7 @@ from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.laeufe import (
     AUFGEGEBEN,
     MAX_FEHLVERSUCHE,
+    MAX_KONTINGENT_SCHRITTE,
     PULS_AGENT,
     PULS_VERALTET,
     SCHRITT_VERFALL,
@@ -383,6 +384,71 @@ def test_schreiben_kontingent_ist_kein_fehlversuch(repo: ZentraleRepository) -> 
     assert aufgabe_holen(repo).application_id == bewerbung
 
 
+def test_kontingent_obergrenze_beendet_den_lauf_beim_schreiben(repo: ZentraleRepository) -> None:
+    """Ein Konto, das nie wieder frei wird, haelt den Lauf nicht ewig offen: Nach
+    `MAX_KONTINGENT_SCHRITTE` Schritten mit Ausgang `kontingent` endet er. Die Bewerbungen ohne
+    eingereichten Entwurf werden archiviert wie beim Abbruch, die mit Entwurf bleiben."""
+    assert MAX_KONTINGENT_SCHRITTE == 12
+    lauf_id, (ohne, mit) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    entwurf_ablegen(repo, mit)
+
+    for _ in range(MAX_KONTINGENT_SCHRITTE):
+        aufgabe = aufgabe_holen(repo)
+        assert (aufgabe.art, aufgabe.application_id) == ("schreiben", ohne)
+        assert _beenden(repo, aufgabe.schritt_id, kontingent=True) == "kontingent"
+    assert offener_lauf(repo) is not None  # zwoelf sind erlaubt, erst der naechste Aufruf beendet
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    assert offener_lauf(repo) is None
+    ende = letzter_lauf(repo)
+    assert ende is not None and ende.lauf_id == lauf_id
+    assert (ende.status, ende.ende_grund) == ("abgebrochen", "kontingent_erschoepft")
+    assert ende.beendet_am is not None
+    assert _status(repo, ohne) is ApplicationStatus.ARCHIVIERT
+    (aufgegeben,) = _ereignisse(repo, ohne, AUFGEGEBEN)
+    assert aufgegeben.payload == {"lauf_id": lauf_id, "grund": "Kontingent erschoepft"}
+    assert _status(repo, mit) is ApplicationStatus.NEU  # der Entwurf liegt vor: nicht verbrennen
+    assert _ereignisse(repo, mit, AUFGEGEBEN) == []
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+    assert not repo.connection.in_transaction
+
+
+def test_kontingent_obergrenze_gilt_auch_in_der_auswahl(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+
+    for _ in range(MAX_KONTINGENT_SCHRITTE):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe.art == "auswahl"
+        _beenden(repo, aufgabe.schritt_id, kontingent=True)
+
+    assert aufgabe_holen(repo) == Aufgabe("nichts")
+
+    ende = letzter_lauf(repo)
+    assert ende is not None and ende.lauf_id == lauf.lauf_id
+    assert (ende.status, ende.ende_grund) == ("abgebrochen", "kontingent_erschoepft")
+
+
+def test_unter_der_kontingent_obergrenze_geht_es_weiter(repo: ZentraleRepository) -> None:
+    lauf_anfordern(repo, von="felix")
+    for _ in range(MAX_KONTINGENT_SCHRITTE - 1):
+        _beenden(repo, aufgabe_holen(repo).schritt_id, kontingent=True)
+
+    assert aufgabe_holen(repo).art == "auswahl"
+    assert offener_lauf(repo).status == "laeuft"  # type: ignore[union-attr]
+
+
+def test_fehlversuche_zaehlen_nicht_zur_kontingent_obergrenze(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    for _ in range(MAX_KONTINGENT_SCHRITTE - 1):
+        _beenden(repo, aufgabe_holen(repo).schritt_id, kontingent=True)
+    assert _fehlschlag(repo, aufgabe_holen(repo)) == "fehler"
+
+    aufgabe = aufgabe_holen(repo)  # 11 Kontingent-Schritte und ein Fehler: noch offen
+
+    assert (aufgabe.art, aufgabe.application_id) == ("schreiben", bewerbung)
+
+
 def test_schreiben_zwei_fehlversuche_archiviert_und_weiter(repo: ZentraleRepository) -> None:
     lauf_id, (tief, hoch) = _bis_zur_fertigen_auswahl(repo, [4.2, 4.8])
     for _ in range(MAX_FEHLVERSUCHE):
@@ -521,6 +587,22 @@ def test_abbrechen_archiviert_neue_bewerbungen(repo: ZentraleRepository) -> None
     assert _ereignisse(repo, weiter, AUFGEGEBEN) == []
     assert _status(repo, fremde) is ApplicationStatus.NEU
     assert not repo.connection.in_transaction
+
+
+def test_abbrechen_archiviert_keine_bewerbung_mit_eingereichtem_entwurf(
+    repo: ZentraleRepository,
+) -> None:
+    """Dieselbe Regel wie `aufgabe_holen`: Wer einen Entwurf eingereicht hat, ist nicht mehr
+    Sache von Hermes; die Werkstatt verarbeitet ihn, und Felix soll ihn sehen."""
+    lauf_id, (mit_entwurf, ohne_entwurf) = _bis_zur_fertigen_auswahl(repo, [4.5, 4.2])
+    entwurf_ablegen(repo, mit_entwurf)
+
+    lauf_abbrechen(repo, lauf_id, von="felix")
+
+    assert _status(repo, mit_entwurf) is ApplicationStatus.NEU
+    assert _ereignisse(repo, mit_entwurf, AUFGEGEBEN) == []
+    assert _status(repo, ohne_entwurf) is ApplicationStatus.ARCHIVIERT
+    assert len(_ereignisse(repo, ohne_entwurf, AUFGEGEBEN)) == 1
 
 
 def test_abbrechen_laesst_nicht_angelegte_bewertungen_in_ruhe(repo: ZentraleRepository) -> None:
@@ -1041,7 +1123,6 @@ def test_uebersicht_stand_je_bewerbung(repo: ZentraleRepository) -> None:
     )
     entwurf_ablegen(repo, vorgelegt)
     bewerbung_aufgeben(repo, aufgegeben, grund="Anzeige weg", von="hermes")
-    # Wie `vorgelegt`, und danach archiviert: `entwurf.eingereicht` geht vor.
     entwurf_ablegen(repo, beides)
     bewerbung_aufgeben(repo, beides, grund="Felix mag nicht", von="hermes")
     aufgabe = aufgabe_holen(repo)
@@ -1059,12 +1140,14 @@ def test_uebersicht_stand_je_bewerbung(repo: ZentraleRepository) -> None:
     ]
     schluessel = {"application_id", "firma", "rolle", "score", "stand"}
     assert all(set(e) == schluessel for e in bewerbungen)
+    # `entwurf.eingereicht` allein heisst: die Werkstatt hat ihn noch nicht verarbeitet.
+    # `beides`: Entwurf und danach aufgegeben, das Aufgeben geht vor.
     assert [e["stand"] for e in bewerbungen] == [
-        "vorgelegt",
+        "wird_verarbeitet",
         "aufgegeben",
         "in_arbeit",
         "offen",
-        "vorgelegt",
+        "aufgegeben",
     ]
     assert [e["score"] for e in bewerbungen] == [4.9, 4.7, 4.5, 4.1, 4.0]
     assert bewerbungen[0]["firma"] == "Firma1 GmbH"
@@ -1079,6 +1162,83 @@ def test_uebersicht_stand_in_arbeit_endet_mit_dem_schritt(repo: ZentraleReposito
     _beenden(repo, aufgabe.schritt_id, exit_code=1)
 
     assert lauf_uebersicht(repo)["lauf"]["bewerbungen"][0]["stand"] == "offen"
+
+
+def _stand_von(repo: ZentraleRepository, application_id: str) -> str:
+    (eintrag,) = [
+        e
+        for e in lauf_uebersicht(repo)["lauf"]["bewerbungen"]
+        if e["application_id"] == application_id
+    ]
+    return str(eintrag["stand"])
+
+
+def _status_setzen(repo: ZentraleRepository, application_id: str, status: ApplicationStatus) -> None:
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE applications SET status = ? WHERE application_id = ?", (status, application_id)
+        )
+
+
+def test_stand_archiviert_ohne_aufgeben_ereignis_ist_archiviert(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    _status_setzen(repo, bewerbung, ApplicationStatus.ARCHIVIERT)  # etwa von Felix im Pult
+    assert _stand_von(repo, bewerbung) == "archiviert"
+
+
+def test_stand_archiviert_mit_aufgeben_ereignis_ist_aufgegeben(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    bewerbung_aufgeben(repo, bewerbung, grund="Anzeige weg", von="hermes")
+    assert _stand_von(repo, bewerbung) == "aufgegeben"
+
+
+def test_stand_blockiert(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    _status_setzen(repo, bewerbung, ApplicationStatus.BLOCKIERT)
+    assert _stand_von(repo, bewerbung) == "blockiert"
+    # Auch mit eingereichtem Entwurf: der Zustand geht vor.
+    entwurf_ablegen(repo, bewerbung)
+    assert _stand_von(repo, bewerbung) == "blockiert"
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+        ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT,
+        ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE,
+        ApplicationStatus.ABSENDEN_LAEUFT,
+        ApplicationStatus.VERSENDET,
+        ApplicationStatus.VERSAND_UNKLAR,
+    ],
+)
+def test_stand_vorgelegt_ab_der_unterlagenfreigabe(
+    repo: ZentraleRepository, status: ApplicationStatus
+) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    entwurf_ablegen(repo, bewerbung)
+    _status_setzen(repo, bewerbung, status)
+    assert _stand_von(repo, bewerbung) == "vorgelegt"
+
+
+@pytest.mark.parametrize("status", [ApplicationStatus.NEU, ApplicationStatus.VERARBEITUNG_LAEUFT])
+def test_stand_wird_verarbeitet_mit_entwurf_in_neu_oder_verarbeitung(
+    repo: ZentraleRepository, status: ApplicationStatus
+) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    assert _stand_von(repo, bewerbung) == "offen"
+    entwurf_ablegen(repo, bewerbung)
+    _status_setzen(repo, bewerbung, status)
+    assert _stand_von(repo, bewerbung) == "wird_verarbeitet"
+
+
+def test_stand_in_arbeit_und_offen_ohne_entwurf(repo: ZentraleRepository) -> None:
+    _, (bewerbung,) = _bis_zur_fertigen_auswahl(repo, [4.5])
+    assert _stand_von(repo, bewerbung) == "offen"
+    aufgabe = aufgabe_holen(repo)
+    assert _stand_von(repo, bewerbung) == "in_arbeit"
+    _beenden(repo, aufgabe.schritt_id, exit_code=1)
+    assert _stand_von(repo, bewerbung) == "offen"
 
 
 def test_uebersicht_nennt_begruendung_und_gestartet_am(repo: ZentraleRepository) -> None:
