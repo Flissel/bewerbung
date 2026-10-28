@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import date
 from pathlib import Path
+
+import pytest
 
 from bewerbung.zentrale.aufnahme import MAX_ANZEIGE_ZEICHEN, job_id_fuer
 from bewerbung.zentrale.kandidaten import KandidatenZeile, lesen
@@ -116,11 +119,64 @@ def test_alte_dateien_und_fremde_namen_werden_ignoriert(tmp_path: Path) -> None:
     assert [zeile.titel for zeile in breiter] == ["Rolle 1", "Rolle 2"]
 
 
-def test_fehlender_ordner_ist_leer(tmp_path: Path) -> None:
-    assert lesen(tmp_path / "gibt-es-nicht", heute=HEUTE) == (
+def test_fehlender_ordner_ist_leer_aber_nicht_still(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ordner = tmp_path / "gibt-es-nicht"
+
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.kandidaten"):
+        ergebnis = lesen(ordner, heute=HEUTE)
+
+    assert ergebnis == (
         [],
-        {"gelesen": 0, "ohne_pflichtfelder": 0, "unbrauchbar": 0, "doppelt": 0},
+        {"gelesen": 0, "ohne_pflichtfelder": 0, "unbrauchbar": 0, "doppelt": 0, "ordner_unlesbar": 1},
     )
+    (eintrag,) = caplog.records
+    assert eintrag.levelno == logging.WARNING
+    assert str(ordner) in eintrag.getMessage() and "FileNotFoundError" in eintrag.getMessage()
+
+
+def test_ordner_der_keiner_ist_zaehlt_als_unlesbar(tmp_path: Path) -> None:
+    datei = tmp_path / "kandidaten"
+    datei.write_text("kein Ordner", encoding="utf-8")
+
+    zeilen, zaehler = lesen(datei, heute=HEUTE)
+
+    assert zeilen == [] and zaehler["ordner_unlesbar"] == 1
+
+
+def test_leerer_ordner_ist_nicht_unlesbar(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.kandidaten"):
+        zeilen, zaehler = lesen(tmp_path, heute=HEUTE)
+
+    assert zeilen == []
+    assert "ordner_unlesbar" not in zaehler and "datei_unlesbar" not in zaehler
+    assert caplog.records == []
+
+
+def test_unlesbare_datei_wird_protokolliert_und_gezaehlt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _datei(tmp_path, "20261026T040312Z.jsonl", [_zeile(1)])
+    gut = _datei(tmp_path, "20261025T040312Z.jsonl", [_zeile(2)])
+    echtes_lesen = Path.read_text
+
+    def lesen_mit_fehler(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "20261026T040312Z.jsonl":
+            raise PermissionError("kein Zugriff")
+        return echtes_lesen(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", lesen_mit_fehler)
+
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.kandidaten"):
+        zeilen, zaehler = lesen(tmp_path, heute=HEUTE)
+
+    assert [zeile.titel for zeile in zeilen] == ["Rolle 2"]  # die lesbare Datei zaehlt weiter
+    assert zaehler["datei_unlesbar"] == 1 and "ordner_unlesbar" not in zaehler
+    (eintrag,) = caplog.records
+    assert "20261026T040312Z.jsonl" in eintrag.getMessage()
+    assert "PermissionError" in eintrag.getMessage()
+    assert gut.name not in eintrag.getMessage()
 
 
 def test_unbrauchbare_adresse_zaehlt_als_ohne_pflichtfelder(tmp_path: Path) -> None:

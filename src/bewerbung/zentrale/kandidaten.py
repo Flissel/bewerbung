@@ -16,6 +16,7 @@ Bewertung zu scheitern.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -27,6 +28,8 @@ from bewerbung.zentrale.aufnahme import (
     _firmenschluessel,
     job_id_fuer,
 )
+
+_LOG = logging.getLogger(__name__)
 
 # Der Stempel steht fuer den Lauf des Scrapers; andere Namen im Ordner sind fremd.
 _DATEINAME = re.compile(r"(\d{4})(\d{2})(\d{2})T\d{6}Z\.jsonl", re.ASCII)
@@ -50,11 +53,9 @@ class KandidatenZeile:
 
 
 def _dateien(ordner: Path, fruehestens: date) -> list[Path]:
-    """Die Kandidatendateien ab `fruehestens`, neueste zuerst."""
-    try:
-        eintraege = list(ordner.iterdir())
-    except OSError:
-        return []
+    """Die Kandidatendateien ab `fruehestens`, neueste zuerst. Ein Ordner, der fehlt oder
+    sich nicht lesen laesst, ist ein `OSError` (`lesen` meldet ihn)."""
+    eintraege = list(ordner.iterdir())
     treffer: list[Path] = []
     for eintrag in eintraege:
         passt = _DATEINAME.fullmatch(eintrag.name)
@@ -129,16 +130,29 @@ def lesen(
     - `doppelt`: davon eine Stelle, die schon aus einer neueren Datei (oder
       weiter oben in derselben) vorliegt. Die erste Fundstelle gewinnt, also die
       neueste.
+
+    Ein fehlender oder unlesbarer Ordner sieht sonst aus wie "keine neuen Stellen".
+    Darum steht er im Protokoll (Pfad und Fehlertyp, nie Inhalt) und im Zaehler
+    `ordner_unlesbar: 1`; eine einzelne Datei, die sich nicht lesen laesst, zaehlt in
+    `datei_unlesbar`. Beide Zaehler gibt es nur, wenn so etwas vorkam.
     """
     zaehler = {"gelesen": 0, "ohne_pflichtfelder": 0, "unbrauchbar": 0, "doppelt": 0}
     zeilen: list[KandidatenZeile] = []
     gesehen: set[str] = set()
-    for datei in _dateien(ordner, heute - timedelta(days=tage)):
+    try:
+        dateien = _dateien(ordner, heute - timedelta(days=tage))
+    except OSError as fehler:
+        _LOG.warning("Kandidatenordner nicht lesbar: %s (%s)", ordner, type(fehler).__name__)
+        zaehler["ordner_unlesbar"] = 1
+        dateien = []
+    for datei in dateien:
         try:
             # Zeilen nur an "\n" trennen: JSON-Text darf U+2028 und Verwandte
             # enthalten, die str.splitlines() mitten im Wert zerschneiden wuerde.
             inhalt = datei.read_text(encoding="utf-8", errors="replace").split("\n")
-        except OSError:
+        except OSError as fehler:
+            _LOG.warning("Kandidatendatei nicht lesbar: %s (%s)", datei, type(fehler).__name__)
+            zaehler["datei_unlesbar"] = zaehler.get("datei_unlesbar", 0) + 1
             continue
         for text in inhalt:
             try:

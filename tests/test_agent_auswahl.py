@@ -798,6 +798,21 @@ def test_kandidaten_holen_ohne_dateien_ist_leer(repo: ZentraleRepository, umgebu
     assert antwort["gezaehlt"]["gelesen"] == 0 and antwort["gezaehlt"]["uebrig"] == 0
 
 
+def test_kandidaten_holen_zeigt_einen_fehlenden_ordner(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Die Fixture legt den Ordner nicht an: Hermes soll sehen, dass er fehlt, statt einer
+    leeren Liste, die nach "keine neuen Stellen" aussieht."""
+    assert not umgebung.kandidaten_dir.exists()
+
+    fehlt = kandidaten_holen(repo, umgebung)
+    umgebung.kandidaten_dir.mkdir()
+    leer = kandidaten_holen(repo, umgebung)
+
+    assert fehlt["gezaehlt"]["ordner_unlesbar"] == 1  # type: ignore[index]
+    assert "ordner_unlesbar" not in leer["gezaehlt"]  # type: ignore[operator]
+
+
 @pytest.mark.parametrize("wert", [0, -1, 61, 100, True, 2.5, "5", None])
 def test_kandidaten_holen_prueft_max_anzahl(
     repo: ZentraleRepository, umgebung: AgentUmgebung, wert: object

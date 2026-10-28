@@ -372,7 +372,9 @@ def kandidaten_holen(
     Bewerbung, mit Ranking unter der Schwelle (schon als zu schwach bewertet), ohne
     die im offenen Lauf schon bewerteten (sie wuerden `schon_bewertet` ergeben) und
     ohne Stellen mit laufender Sperrfrist. Je Stelle nur der Anfang der Anzeige;
-    den ganzen Text gibt `anzeige_lesen`."""
+    den ganzen Text gibt `anzeige_lesen`. `gezaehlt` fuehrt die Zaehler von
+    `kandidaten.lesen` weiter; `ordner_unlesbar: 1` heisst, dass der Kandidatenordner fehlt
+    oder sich nicht lesen laesst (die leere Liste hat dann keinen Fund als Grund)."""
     if type(max_anzahl) is not int or not 1 <= max_anzahl <= MAX_ANZAHL:
         raise _ungueltig(f"max_anzahl muss eine ganze Zahl von 1 bis {MAX_ANZAHL} sein")
     heute = umgebung.heute()
