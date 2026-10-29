@@ -718,6 +718,57 @@ def test_zentrale_start_pult_schluessel_wird_auch_bei_fehlstart_nicht_geloggt(
     assert "geheimer-testwert" not in ausgabe.out + ausgabe.err
 
 
+def test_zentrale_start_reicht_eingang_schluessel_weiter_und_entfernt_ihn_aus_der_umgebung(
+    monkeypatch, tmp_path
+):
+    """Wie der Pult-Schluessel (A1, Eingangs-API): Er lebt nach dem Start nur noch im
+    App-Objekt, kein spaeterer Kindprozess erbt ihn. Der Pult-Schluessel bleibt getrennt."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    beim_start: list[bool] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            run=lambda app, **options: beim_start.append("BEWERBUNG_EINGANG_KEY" in os.environ)
+        ),
+    )
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", "  eingang-testwert  ")
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", "pult-testwert")
+
+    exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
+
+    assert exit_code == 0
+    assert aufrufe[0]["eingang_schluessel"] == "eingang-testwert"
+    assert aufrufe[0]["pult_schluessel"] == "pult-testwert"
+    assert beim_start == [False]
+    assert "BEWERBUNG_EINGANG_KEY" not in os.environ
+
+
+def test_zentrale_start_ohne_eingang_schluessel_uebergibt_leer(monkeypatch, tmp_path):
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.delenv("BEWERBUNG_EINGANG_KEY", raising=False)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert aufrufe[0]["eingang_schluessel"] == ""
+
+
+def test_zentrale_start_eingang_schluessel_wird_auch_bei_fehlstart_nicht_geloggt(
+    monkeypatch, tmp_path, capsys
+):
+    _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.delenv("BEWERBUNG_IM_CONTAINER", raising=False)
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", "geheimer-eingang-testwert")
+
+    exit_code = cli.main(
+        ["zentrale-start", "--database", str(tmp_path / "z.sqlite3"), "--host", "0.0.0.0"]
+    )
+
+    assert exit_code == 1
+    ausgabe = capsys.readouterr()
+    assert "geheimer-eingang-testwert" not in ausgabe.out + ausgabe.err
+
+
 @pytest.mark.parametrize(
     ("wert", "erwartet"),
     [

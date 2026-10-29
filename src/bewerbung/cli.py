@@ -325,6 +325,9 @@ def cmd_zentrale_start(args) -> int:
     # App-Objekt, jeder spaetere Kindprozess erbte sonst os.environ. Leer = Pult
     # geschlossen (alle Pult-Routen 503).
     pult_schluessel = os.environ.pop("BEWERBUNG_PULT_KEY", "").strip()
+    # Ebenso der Schluessel der Eingangs-API (A1); ein eigener, nie der des Pults. Leer =
+    # Eingang geschlossen (alle Eingangsrouten 503).
+    eingang_schluessel = os.environ.pop("BEWERBUNG_EINGANG_KEY", "").strip()
     # Compose setzt den Schalter aus ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}: "1",
     # wenn eine Pruefadresse eingerichtet ist, sonst leer. Die Adresse selbst
     # kommt nie in diesen Container.
@@ -336,6 +339,7 @@ def cmd_zentrale_start(args) -> int:
             artifact_root=Path(args.artifacts),
             pult_schluessel=pult_schluessel,
             durchsicht_aktiv=durchsicht_aktiv,
+            eingang_schluessel=eingang_schluessel,
         ),
         host=args.host,
         port=args.port,
