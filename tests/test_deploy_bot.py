@@ -395,6 +395,7 @@ HERMES_DATEIEN = (
     "claw/config.yaml",
     "claw/auftraege/auswahl.md",
     "claw/auftraege/schreiben.md",
+    "claw/auftraege/auswerten.md",
     "shim/Dockerfile",
     "shim/start.sh",
     "shim/shim_huelle.py",

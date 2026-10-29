@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -709,6 +709,55 @@ def test_treiber_aufgabe_ende_puls(client: TestClient, datenbank: Path) -> None:
         repository.connection.close()
     assert spaeter is not None
     assert (spaeter.zustand, spaeter.grund, spaeter.lauf_id) == ("pausiert", "kontingent", None)
+
+
+def test_treiber_route_liefert_lauf_id_null(
+    client: TestClient, datenbank: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Die Auswertung der Antworten gehoert zu keinem Lauf: `lauf_id` kommt als JSON `null`,
+    und das Ende des Schritts wird ohne Lauf angenommen."""
+    abend = datetime(2026, 11, 10, 19, 0, tzinfo=timezone.utc)  # 20:00 Uhr in Berlin
+    repository = _repository(datenbank)
+    try:
+        with repository.connection:
+            repository.connection.execute(
+                "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
+                "kandidaten_json, gemeldet_am) VALUES ('<m1@firma.example>', 'gmail', "
+                "'personal@firma.example', 'felix@example.org', 'Ihre Bewerbung', "
+                "'2026-11-10T09:00:00+01:00', 'Mailtext', '[]', ?)",
+                ((abend - timedelta(hours=10)).isoformat(),),
+            )
+    finally:
+        repository.connection.close()
+    echte = laeufe.aufgabe_holen
+    monkeypatch.setattr(laeufe, "aufgabe_holen", lambda repository: echte(repository, jetzt=abend))
+
+    antwort = client.post("/treiber/aufgabe")
+
+    assert antwort.status_code == 200
+    assert antwort.json() == {
+        "art": "auswerten",
+        "lauf_id": None,
+        "schritt_id": 1,
+        "application_id": None,
+        "ziel": None,
+    }
+    assert '"lauf_id":null' in antwort.text.replace(" ", "")
+
+    # Eine offene Auswertung sperrt die naechste Aufgabe; ohne Einordnung endet sie als `fehler`.
+    assert client.post("/treiber/aufgabe").json()["art"] == "nichts"
+    ende = client.post(
+        "/treiber/schritt/1/ende",
+        json={"exit_code": 0, "dauer_s": 3.5, "modellaufrufe": 2, "kontingent": False, "zeitlimit": False},
+    )
+    assert (ende.status_code, ende.json()) == (200, {"ausgang": "fehler"})
+    repository = _repository(datenbank)
+    try:
+        schritt = laeufe.schritt_lesen(repository, 1)
+    finally:
+        repository.connection.close()
+    assert schritt is not None
+    assert (schritt.art, schritt.lauf_id, schritt.ausgang) == ("auswerten", None, "fehler")
 
 
 def test_ende_ohne_ziel_ist_fehler_und_kontingent_zaehlt_vor_zeitlimit(

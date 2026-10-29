@@ -53,6 +53,8 @@ SCHREIBEN = {
     "application_id": "app-4711",
     "ziel": None,
 }
+# Die Auswertung der Antworten gehoert zu keinem Lauf: `lauf_id` ist null.
+AUSWERTEN = {"art": "auswerten", "lauf_id": None, "schritt_id": 9, "application_id": None, "ziel": None}
 
 
 class FalscheApi:
@@ -205,10 +207,51 @@ def test_auftrag_setzt_lauf_und_bewerbung() -> None:
         assert "None" not in text
 
 
+def test_dockerfile_kopiert_den_auftrag_jeder_art() -> None:
+    """Ohne die Datei im Abbild scheitert der Auftrag der Art im Container (FileNotFoundError)."""
+    dockerfile = (_CLAW / "Dockerfile").read_text(encoding="utf-8")
+    kopiert = {
+        name
+        for zeile in dockerfile.splitlines()
+        if zeile.startswith("COPY ") and zeile.rstrip().endswith("/opt/bewerbung/auftraege/")
+        for name in re.findall(r"auftraege/(\w+\.md)", zeile)
+    }
+
+    assert kopiert == {f"{art}.md" for art in treiber.ARTEN}
+
+
 def test_auftrag_unbekannte_art_ist_ein_fehler() -> None:
     for art in ("nichts", "unbekannt", "", "../auswahl"):
         with pytest.raises(ValueError):
             treiber.auftrag(art, AUSWAHL, _AUFTRAEGE)
+
+
+def test_arten_und_pflichtfelder() -> None:
+    assert treiber.ARTEN == ("auswahl", "schreiben", "auswerten")
+    assert treiber._PFLICHTFELDER == {
+        "auswahl": ("lauf_id", "schritt_id", "ziel"),
+        "schreiben": ("lauf_id", "schritt_id", "application_id"),
+        "auswerten": ("schritt_id",),
+    }
+
+
+def test_auftrag_auswerten_hat_keine_platzhalter() -> None:
+    erwartet = (
+        "Ordne die neuen Antworten auf Bewerbungen ein.\n"
+        "Arbeite nach dem Skill bewerbung-lauf, Abschnitt „Auswerten“. "
+        "Nutze nur die Werkzeuge des Servers bewerbung.\n"
+        "Beende, wenn antworten_lesen keine Mail mehr liefert."
+    )
+
+    text = treiber.auftrag("auswerten", AUSWERTEN, _AUFTRAEGE)
+
+    assert text == erwartet
+    assert (_AUFTRAEGE / "auswerten.md").read_text(encoding="utf-8").strip() == erwartet
+    # Der Auftrag haengt von keinem Feld der Aufgabe ab: weder Lauf noch Bewerbung noch Ziel.
+    assert treiber.auftrag("auswerten", {"art": "auswerten", "schritt_id": 9}, _AUFTRAEGE) == erwartet
+    assert treiber.auftrag("auswerten", {**AUSWAHL, "art": "auswerten"}, _AUFTRAEGE) == erwartet
+    assert LAUF not in text and "None" not in text
+    assert "{" not in text and "}" not in text
 
 
 # --- Config ----------------------------------------------------------------------------------
@@ -352,6 +395,71 @@ def test_schreiben_nennt_die_bewerbung_im_auftrag_und_im_log(
     assert [a.getMessage() for a in caplog.records] == [
         "schritt 8 schreiben app-4711 ausgang=ok dauer=240.0s aufrufe=-"
     ]
+
+
+def test_treiber_auswerten_ohne_lauf_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    api = FalscheApi(AUSWERTEN)
+    lauf = FalscherLauf(_ergebnis(0, dauer=30.0), usage={"api_calls": 5})
+
+    with caplog.at_level(logging.DEBUG):
+        wartezeit = _durchgang(api, lauf, tmp_path)
+
+    # Der Puls kennt keinen Lauf (`lauf_id` None), der Treiber fragt sofort wieder.
+    assert api.pulse == [("arbeitet", None, None)]
+    assert wartezeit.sekunden == 0
+    (befehl, zeitlimit), = lauf.aufrufe
+    assert zeitlimit == 2400
+    assert befehl[:5] == [
+        "hermes", "-p", "bewerbung", "-z", treiber.auftrag("auswerten", AUSWERTEN, _AUFTRAEGE)
+    ]  # fmt: skip
+    assert befehl[befehl.index("-t") + 1] == "mcp-bewerbung"
+    assert api.enden == [
+        (9, {"exit_code": 0, "dauer_s": 30.0, "modellaufrufe": 5, "kontingent": False, "zeitlimit": False})
+    ]
+    assert list(tmp_path.iterdir()) == []  # die Usage-Datei ist weggeraeumt
+    assert [aufnahme.getMessage() for aufnahme in caplog.records] == [
+        "schritt 9 auswerten - ausgang=ok dauer=30.0s aufrufe=5"
+    ]
+
+
+def test_auswerten_braucht_nur_den_schritt(tmp_path: Path) -> None:
+    # Die Zentrale schickt `lauf_id` als null; fehlt das Feld ganz oder steht ein Unfug darin,
+    # spielt es keine Rolle: Die Auswertung gehoert zu keinem Lauf.
+    for aufgabe in (
+        {"art": "auswerten", "schritt_id": 9},
+        {**AUSWERTEN, "lauf_id": 12},
+        {**AUSWERTEN, "lauf_id": LAUF},
+    ):
+        api = FalscheApi(aufgabe)
+        lauf = FalscherLauf(_ergebnis())
+
+        _durchgang(api, lauf, tmp_path)
+
+        assert len(lauf.aufrufe) == 1, aufgabe
+        assert api.pulse == [("arbeitet", None, None)], aufgabe
+        assert [schritt for schritt, _ in api.enden] == [9], aufgabe
+
+
+def test_auswerten_kontingent_pausiert_ohne_lauf(tmp_path: Path) -> None:
+    api = FalscheApi(AUSWERTEN)
+    lauf = FalscherLauf(_ergebnis(1, ausgabe="Fehler 502: budget: abgelehnt (tagesgrenze)"))
+    geschlafen: list[float] = []
+
+    wartezeit = _durchgang(api, lauf, tmp_path)
+    treiber.warten(api, wartezeit, schlafen=geschlafen.append)
+
+    assert api.enden[0][1]["kontingent"] is True
+    assert (wartezeit.sekunden, wartezeit.zustand, wartezeit.grund, wartezeit.lauf_id) == (
+        1800,
+        "pausiert",
+        "kontingent",
+        None,
+    )
+    assert api.pulse[0] == ("arbeitet", None, None)
+    assert set(api.pulse[1:]) == {("pausiert", "kontingent", None)}
+    assert geschlafen == [60] * 30
 
 
 def test_protokoll_enthaelt_weder_auftrag_noch_ausgabe(
@@ -621,6 +729,9 @@ _NICHT_GESTARTET = {
         ({**SCHREIBEN, "application_id": None}, 8),
         ({**SCHREIBEN, "lauf_id": 12}, 8),
         # kein Schritt, den man beenden koennte
+        ({**AUSWERTEN, "schritt_id": None}, None),
+        ({**AUSWERTEN, "schritt_id": "9"}, None),
+        ({**AUSWERTEN, "schritt_id": True}, None),
         ({**AUSWAHL, "schritt_id": None}, None),
         ({**SCHREIBEN, "schritt_id": "8"}, None),
         ({**SCHREIBEN, "schritt_id": True}, None),
@@ -987,9 +1098,11 @@ def test_skill_hat_die_abschnitte_auf_die_die_auftraege_verweisen() -> None:
 
     assert ueberschriften == [
         "Grundregeln", "Werkzeuge", "Auswahl", "Bewertung", "Schreiben",
-        "Vollständigkeit", "Prüfnotiz", "Brief",
+        "Vollständigkeit", "Prüfnotiz", "Brief", "Auswerten",
     ]  # fmt: skip
-    for art in ("auswahl", "schreiben"):
+    # Jede Art, die der Treiber kennt, hat einen Auftrag, der auf einen Abschnitt des Skills verweist.
+    assert sorted(path.stem for path in _AUFTRAEGE.glob("*.md")) == sorted(treiber.ARTEN)
+    for art in treiber.ARTEN:
         verweis = re.search(r"Abschnitt „(\w+)“", (_AUFTRAEGE / f"{art}.md").read_text(encoding="utf-8"))
         assert verweis is not None
         assert verweis.group(1) in ueberschriften

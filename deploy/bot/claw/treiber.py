@@ -10,6 +10,10 @@ wieder. Das Ende ist nur eine Tatsachenmeldung (Exit-Code, Dauer, Modellaufrufe,
 Zeitlimit); ob der Schritt gelungen ist, entscheidet allein die Zentrale. Der Treiber sieht nie,
 was Hermes getan hat, und er hat keinen Weg zu Freigabe oder Versand.
 
+Arten: `auswahl` und `schreiben` gehoeren zu einem Lauf (`lauf_id`). `auswerten` (die gemeldeten
+Antworten auf Bewerbungen einordnen) kommt ab 20 Uhr Berliner Zeit, hat nur einen Schritt und
+keinen Lauf: `lauf_id` ist dann null, Puls und Pause tragen keinen.
+
 Kontingent: Lehnt der Shim ab (Tagesgrenze, Abo-Kontingent), endet Hermes mit einem Fehler, in
 dessen Ausgabe eines der `KONTINGENT_MUSTER` steht. Dann meldet der Treiber `kontingent` (das
 zaehlt in der Zentrale nie als Fehlversuch) und pausiert `KONTINGENT_PAUSE_S`. Dabei pulst er
@@ -77,12 +81,14 @@ KONTINGENT_MUSTER = (
 ENDE_WARTEZEITEN_S = (10, 30, 60, 120, 300)
 TOOLSET = "mcp-bewerbung"
 SKILLS = "bewerbung-lauf,bewerbung-durchsicht"
-ARTEN = ("auswahl", "schreiben")
+ARTEN = ("auswahl", "schreiben", "auswerten")
 
 # Was die Zentrale je Art mitliefern muss, damit ein Auftrag und ein Ende daraus werden.
+# `auswerten` (die Antworten auf Bewerbungen einordnen) gehoert zu keinem Lauf: kein `lauf_id`.
 _PFLICHTFELDER = {
     "auswahl": ("lauf_id", "schritt_id", "ziel"),
     "schreiben": ("lauf_id", "schritt_id", "application_id"),
+    "auswerten": ("schritt_id",),
 }
 # Ende fuer einen Schritt, den der Treiber nicht ausfuehren kann: Die Zentrale schliesst ihn als `fehler`.
 _ENDE_NICHT_GESTARTET: Mapping[str, Any] = {
@@ -134,7 +140,8 @@ def config_einrichten(vorlage: Path, hermes_home: Path, profil: str) -> Path:
 
 def auftrag(art: str, aufgabe: Mapping[str, Any], ordner: Path) -> str:
     """Der Auftragstext fuer Hermes: `<ordner>/<art>.md` mit lauf_id, ziel und application_id
-    der Aufgabe. Eine unbekannte Art ist ein ValueError (auch ein Pfad wie `../x`)."""
+    der Aufgabe (`auswerten` hat keine Platzhalter). Eine unbekannte Art ist ein ValueError
+    (auch ein Pfad wie `../x`)."""
     if art not in ARTEN:
         raise ValueError(f"unbekannte Art: {art!r}")
     vorlage = (ordner / f"{art}.md").read_text(encoding="utf-8")
@@ -348,7 +355,9 @@ def _durchgang(
             _ende_melden(api, schritt_id, _ENDE_NICHT_GESTARTET, schlafen)
         return Wartezeit(PAUSE_S)
 
-    art, lauf_id, schritt_id = aufgabe["art"], aufgabe["lauf_id"], aufgabe["schritt_id"]
+    art, schritt_id = aufgabe["art"], aufgabe["schritt_id"]
+    # Die Auswertung der Antworten gehoert zu keinem Lauf: Puls und Pause tragen dann keinen.
+    lauf_id = None if art == "auswerten" else aufgabe["lauf_id"]
     _puls_still(api, "arbeitet", None, lauf_id)
     usage_datei = tmp / f"usage-{schritt_id}.json"
     try:

@@ -17,6 +17,13 @@ nie frei wird, den Lauf nicht ewig offen haelt, endet er nach
 `MAX_KONTINGENT_SCHRITTE` solchen Schritten als `abgebrochen` (`ende_grund`
 `kontingent_erschoepft`).
 
+Neben den Laeufen gibt es die Auswertung der Antworten (A1): Ab `AUSWERTUNG_AB` Berliner
+Ortszeit bekommt der Treiber einen Schritt `auswerten`, solange gemeldete Mails
+(`antworten.uneingeordnet`) auf ihre Einordnung warten. Er gehoert zu keinem Lauf
+(`lauf_id` NULL), kommt auch ohne offenen Lauf und geht allem vor, was zu einem Lauf
+gehoert. Er sperrt und verfaellt wie jeder Schritt; scheitern an einem Berliner Kalendertag
+`MAX_FEHLVERSUCHE` Auswertungen (`fehler`, `zeitlimit`), ruht sie bis zum naechsten Tag.
+
 Was Hermes tut, kommt ueber die Werkzeuge (Task 3 bis 5) in die Tabellen:
 `bewertung_vermerken` haelt jede Bewertung fest, `auswahl_fertig_am` setzt die
 Auswahl, `entwurf.eingereicht` ist das Ziel eines Schreib-Schritts. Dieses Modul
@@ -37,10 +44,12 @@ from __future__ import annotations
 import secrets
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal, cast
 
+from bewerbung.zentrale import antworten
 from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
+from bewerbung.zentrale.durchsicht import berliner_zeit
 from bewerbung.zentrale.entwuerfe import EINGEREICHT
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -49,6 +58,9 @@ MAX_FEHLVERSUCHE = 2
 # Ein Konto, das nie wieder frei wird, soll den Lauf nicht ewig offen halten: Hat er
 # so viele Schritte mit Ausgang `kontingent` hinter sich, endet er (`aufgabe_holen`).
 MAX_KONTINGENT_SCHRITTE = 12
+# Ab dieser Berliner Ortszeit (`durchsicht.berliner_zeit`) ordnet Hermes die gemeldeten
+# Antworten ein, solange welche uneingeordnet sind (Schritt `auswerten`, siehe `aufgabe_holen`).
+AUSWERTUNG_AB = time(20, 0)
 AUFGEGEBEN = "hermes.aufgegeben"
 # Unter diesem Namen meldet der Treiber seinen Puls; das Pult liest ihn von dort.
 PULS_AGENT = "bewerbung-claw"
@@ -57,7 +69,7 @@ PULS_AGENT = "bewerbung-claw"
 PULS_VERALTET = timedelta(minutes=5)
 
 LaufStatus = Literal["angefordert", "laeuft", "fertig", "abgebrochen"]
-SchrittArt = Literal["auswahl", "schreiben"]
+SchrittArt = Literal["auswahl", "schreiben", "auswerten"]
 Ergebnis = Literal["angelegt", "unter_schwelle", "sperrfrist", "bewerbung_existiert", "lauf_voll"]
 PulsZustand = Literal["bereit", "arbeitet", "pausiert"]
 
@@ -95,7 +107,7 @@ class Lauf:
 @dataclass(frozen=True)
 class Schritt:
     schritt_id: int
-    lauf_id: str
+    lauf_id: str | None  # None bei `auswerten`: Die Auswertung gehoert zu keinem Lauf
     art: SchrittArt
     application_id: str | None
     begonnen_am: str
@@ -110,9 +122,11 @@ class Schritt:
 @dataclass(frozen=True)
 class Aufgabe:
     """Was der Treiber als Naechstes tut. `nichts`: warten und spaeter wieder
-    fragen. `auswahl` kommt mit `ziel`, `schreiben` mit `application_id`."""
+    fragen. `auswahl` kommt mit `ziel`, `schreiben` mit `application_id`; `auswerten`
+    gehoert zu keinem Lauf und hat nur den Schritt (`lauf_id`, `application_id` und `ziel`
+    sind None)."""
 
-    art: Literal["nichts", "auswahl", "schreiben"]
+    art: Literal["nichts", "auswahl", "schreiben", "auswerten"]
     lauf_id: str | None = None
     schritt_id: int | None = None
     application_id: str | None = None
@@ -206,7 +220,7 @@ def _lauf_schliessen(
 
 def _schritt_anlegen(
     verbindung: sqlite3.Connection,
-    lauf_id: str,
+    lauf_id: str | None,
     art: SchrittArt,
     application_id: str | None,
     stempel: str,
@@ -271,6 +285,36 @@ def _kontingent_schritte(verbindung: sqlite3.Connection, lauf_id: str) -> int:
         (lauf_id,),
     ).fetchone()
     return int(zeile[0])
+
+
+def _auswertungen_gescheitert(
+    verbindung: sqlite3.Connection, zeitpunkt: datetime, tag: date
+) -> int:
+    """Beendete Auswertungen mit `fehler` oder `zeitlimit`, die am Berliner Kalendertag `tag`
+    begonnen haben; `kontingent` zaehlt nie."""
+    zeilen = verbindung.execute(
+        "SELECT begonnen_am FROM lauf_schritte "
+        "WHERE art = 'auswerten' AND ausgang IN ('fehler', 'zeitlimit') AND begonnen_am >= ?",
+        ((zeitpunkt - timedelta(days=2)).isoformat(),),  # mehr als ein Kalendertag
+    ).fetchall()
+    return sum(
+        1
+        for zeile in zeilen
+        if berliner_zeit(datetime.fromisoformat(zeile["begonnen_am"])).date() == tag
+    )
+
+
+def _auswertung_faellig(repository: ZentraleRepository, zeitpunkt: datetime) -> bool:
+    """Ob jetzt eine Auswertung der Antworten ansteht: Es ist Berliner Ortszeit ab
+    `AUSWERTUNG_AB`, mindestens eine bis jetzt gemeldete Mail ist noch uneingeordnet
+    (`antworten.uneingeordnet`), und heute (Berliner Kalendertag) sind weniger als
+    `MAX_FEHLVERSUCHE` Auswertungen gescheitert."""
+    berlin = berliner_zeit(zeitpunkt)
+    if berlin.time() < AUSWERTUNG_AB:
+        return False
+    if _auswertungen_gescheitert(repository.connection, zeitpunkt, berlin.date()) >= MAX_FEHLVERSUCHE:
+        return False
+    return bool(antworten.uneingeordnet(repository, bis=zeitpunkt.isoformat()))
 
 
 def _aufgeben(
@@ -473,6 +517,17 @@ def offener_schritt(repository: ZentraleRepository, application_id: str) -> int 
     return None if zeile is None else int(zeile["schritt_id"])
 
 
+def offener_auswertungsschritt(repository: ZentraleRepository) -> tuple[int, str] | None:
+    """Der noch nicht beendete Schritt `auswerten` als (schritt_id, begonnen_am), sonst
+    None. Die Werkzeuge der Auswertung (Mailtexte lesen, Mails einordnen) gelten nur,
+    solange er besteht; `begonnen_am` begrenzt die Mails, die er einordnen soll."""
+    zeile = repository.connection.execute(
+        "SELECT schritt_id, begonnen_am FROM lauf_schritte "
+        "WHERE art = 'auswerten' AND beendet_am IS NULL ORDER BY schritt_id DESC LIMIT 1"
+    ).fetchone()
+    return None if zeile is None else (int(zeile["schritt_id"]), str(zeile["begonnen_am"]))
+
+
 def pruefrunde_zaehlen(
     repository: ZentraleRepository, schritt_id: int, *, hoechstens: int | None = None
 ) -> int:
@@ -500,31 +555,34 @@ def pruefrunde_zaehlen(
 
 
 def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = None) -> Aufgabe:
-    """Die naechste Aufgabe des offenen Laufs, in einer Transaktion.
+    """Die naechste Aufgabe, in einer Transaktion: die Auswertung der Antworten oder die
+    des offenen Laufs.
 
-    Reihenfolge: (1) ohne offenen Lauf nichts; (2) ein offener Schritt verfaellt
-    nach `SCHRITT_VERFALL` (Ausgang `zeitlimit`), ein frischer sperrt alles
-    Weitere; (3) hat der Lauf `MAX_KONTINGENT_SCHRITTE` Schritte mit Ausgang
+    Reihenfolge: (1) ein offener Schritt verfaellt nach `SCHRITT_VERFALL` (Ausgang
+    `zeitlimit`), ein frischer sperrt alles Weitere; das gilt fuer die Schritte des
+    offenen Laufs und fuer die der Auswertung, die zu keinem Lauf gehoeren; (2) ab
+    `AUSWERTUNG_AB` (Berliner Ortszeit) kommt `auswerten`, solange bis jetzt gemeldete
+    Mails uneingeordnet sind und heute weniger als `MAX_FEHLVERSUCHE` Auswertungen
+    scheiterten - auch ohne offenen Lauf und vor allem, was zum Lauf gehoert; (3) ohne
+    offenen Lauf nichts; (4) hat der Lauf `MAX_KONTINGENT_SCHRITTE` Schritte mit Ausgang
     `kontingent`, endet er als `abgebrochen` (`kontingent_erschoepft`) und archiviert
-    seine Bewerbungen ohne eingereichten Entwurf wie ein Abbruch; (4) `angefordert`
-    wird `laeuft`; (5) solange die Auswahl nicht fertig ist, kommt sie (nach
+    seine Bewerbungen ohne eingereichten Entwurf wie ein Abbruch; (5) `angefordert`
+    wird `laeuft`; (6) solange die Auswahl nicht fertig ist, kommt sie (nach
     `MAX_FEHLVERSUCHE` Fehlversuchen endet der Lauf, oder die Auswahl gilt mit dem,
-    was da ist, als abgeschlossen); (6) ohne angelegte Bewerbung ist der Lauf
-    fertig; (7) die angelegten Bewerbungen kommen nach Score zum Schreiben, ausser
+    was da ist, als abgeschlossen); (7) ohne angelegte Bewerbung ist der Lauf
+    fertig; (8) die angelegten Bewerbungen kommen nach Score zum Schreiben, ausser
     sie sind vorgelegt oder nicht mehr `neu`; nach `MAX_FEHLVERSUCHE` Fehlversuchen
-    gibt die Zentrale die Bewerbung auf; (8) bleibt nichts offen, ist der Lauf fertig."""
+    gibt die Zentrale die Bewerbung auf; (9) bleibt nichts offen, ist der Lauf fertig."""
     zeitpunkt = _zeitpunkt(jetzt)
     stempel = zeitpunkt.isoformat()
     with schreibtransaktion(repository) as verbindung:
         lauf = _offener_lauf(verbindung)
-        if lauf is None:
-            return _NICHTS
 
         frischer_schritt = False
         for offen in verbindung.execute(
             "SELECT schritt_id, begonnen_am FROM lauf_schritte "
-            "WHERE lauf_id = ? AND beendet_am IS NULL ORDER BY schritt_id",
-            (lauf.lauf_id,),
+            "WHERE beendet_am IS NULL AND (art = 'auswerten' OR lauf_id = ?) ORDER BY schritt_id",
+            (None if lauf is None else lauf.lauf_id,),
         ).fetchall():
             if zeitpunkt - datetime.fromisoformat(offen["begonnen_am"]) > SCHRITT_VERFALL:
                 verbindung.execute(
@@ -535,6 +593,13 @@ def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = No
             else:
                 frischer_schritt = True
         if frischer_schritt:
+            return _NICHTS
+
+        if _auswertung_faellig(repository, zeitpunkt):
+            schritt_id = _schritt_anlegen(verbindung, None, "auswerten", None, stempel)
+            return Aufgabe("auswerten", None, schritt_id)
+
+        if lauf is None:
             return _NICHTS
 
         if _kontingent_schritte(verbindung, lauf.lauf_id) >= MAX_KONTINGENT_SCHRITTE:
@@ -609,8 +674,9 @@ def schritt_beenden(
     """Schliesst einen Schritt und liefert seinen Ausgang: `kontingent`, sonst
     `zeitlimit`, sonst `ok`, wenn das Ziel des Schritts erreicht ist (Auswahl:
     `auswahl_fertig_am` gesetzt; Schreiben: `entwurf.eingereicht` liegt vor oder
-    die Bewerbung ist archiviert), sonst `fehler`. Der Exit-Code allein
-    entscheidet nichts. Ein schon beendeter Schritt bleibt, wie er ist."""
+    die Bewerbung ist archiviert; Auswerten: keine Mail, die bis zum Beginn des
+    Schritts gemeldet war, ist noch uneingeordnet), sonst `fehler`. Der Exit-Code
+    allein entscheidet nichts. Ein schon beendeter Schritt bleibt, wie er ist."""
     stempel = _zeitpunkt(None).isoformat()
     with schreibtransaktion(repository) as verbindung:
         schritt = verbindung.execute(
@@ -641,6 +707,9 @@ def schritt_beenden(
 
 def _ziel_erreicht(repository: ZentraleRepository, schritt: sqlite3.Row) -> bool:
     verbindung = repository.connection
+    if schritt["art"] == "auswerten":
+        # Was nach dem Beginn gemeldet wurde, hat der Schritt nie gesehen: Es ist Sache des naechsten.
+        return not antworten.uneingeordnet(repository, bis=schritt["begonnen_am"])
     if schritt["art"] == "auswahl":
         zeile = verbindung.execute(
             "SELECT auswahl_fertig_am FROM laeufe WHERE lauf_id = ?", (schritt["lauf_id"],)
@@ -789,7 +858,8 @@ def lauf_zusammenfassung(repository: ZentraleRepository, lauf: Lauf) -> dict[str
 
 def _schritt_laeuft(repository: ZentraleRepository, jetzt: datetime) -> bool:
     """Gibt es einen offenen Schritt, der juenger ist als `SCHRITT_VERFALL`? Egal in
-    welchem Lauf: Ein Abbruch laesst den Schritt offen, und Hermes rechnet weiter."""
+    welchem Lauf und auch ohne Lauf (die Auswertung der Antworten): Ein Abbruch laesst
+    den Schritt offen, und Hermes rechnet weiter."""
     return any(
         jetzt - datetime.fromisoformat(zeile["begonnen_am"]) < SCHRITT_VERFALL
         for zeile in repository.connection.execute(

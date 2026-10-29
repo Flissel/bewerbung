@@ -254,3 +254,7 @@ Aufbau:
 4. **Konkreter Schluss** mit einem Angebot fürs Gespräch, nicht „Über ein Gespräch würde ich mich freuen“.
 
 Ton, Begriffe und Verbote: `bewerbung-durchsicht` §3 und die Stilregeln aus `profil_lesen`.
+
+## Auswerten
+
+Wird mit den Werkzeugen antworten_lesen und antwort_einordnen ausgebaut.

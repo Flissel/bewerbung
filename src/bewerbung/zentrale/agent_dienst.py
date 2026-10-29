@@ -10,6 +10,9 @@ Routen:
   Werkzeugen aus `agent_werkzeuge` (`WERKZEUGE`). Der Dienst verpackt sie nur.
 - `POST /treiber/aufgabe`, `POST /treiber/schritt/{id}/ende`, `POST /treiber/puls`:
   die naechste Aufgabe holen, einen Schritt beenden, den Puls des Treibers melden.
+  Die Aufgabe ist `asdict(Aufgabe)`: `art`, `lauf_id`, `schritt_id`, `application_id`, `ziel`;
+  nicht belegte Felder sind JSON `null`, bei der Art `auswerten` (Antworten einordnen, zu
+  keinem Lauf gehoerig) auch `lauf_id`.
 - `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 8}`, 503
   bei unbrauchbarer Datenbank oder abweichender Schema-Version (Image-Mix).
 
