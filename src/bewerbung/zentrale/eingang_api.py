@@ -24,7 +24,8 @@ BEWERBUNG_EINGANG_KEY` (kein Schluessel konfiguriert: alles zu), 401 `unauthoriz
 
 Reihenfolge: erst der Schluessel, dann der Rumpf. Bei 503 und 401 wird der Rumpf nicht
 gelesen; danach wird er mit laufender Grenze gelesen (`Content-Length` fehlt bei chunked und
-koennte luegen) und der Route wieder vorgelegt.
+koennte luegen) und der Route wieder vorgelegt. Das Lesen und Wiederholen ist `rumpf`, derselbe
+Baustein wie im Agent-Dienst.
 
 Der Router enthaelt nur Schluessel, Rumpfgrenze, Abbildung der Ausnahmen und Eingabemodell;
 die Daten und ihre Pruefung liegen in `antworten`. Er erlaubt nur diese zwei Routen: keine
@@ -33,7 +34,6 @@ Entscheidung, keine Aktion nach aussen.
 
 import logging
 from collections.abc import Callable, Coroutine, Iterator
-from contextlib import aclosing
 from datetime import datetime, timezone
 from hmac import compare_digest
 from typing import Annotated, Any
@@ -45,10 +45,10 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
-from starlette.types import Message, Receive
 
 from .antworten import PORTAL_ABSENDER, EingangFehler, mail_melden, warteliste
 from .datenbank import ZentraleRepository
+from .rumpf import rumpf_lesen, rumpf_wiederholen
 
 MAX_RUMPF = 256 * 1024
 
@@ -60,40 +60,6 @@ _LOG = logging.getLogger(__name__)
 
 def _antwort(status_code: int, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"detail": detail})
-
-
-async def _rumpf_lesen(request: Request) -> bytes | None:
-    """Der Rumpf, oder None, wenn er `MAX_RUMPF` Byte ueberschreitet (dann wird nicht
-    weitergelesen)."""
-    try:
-        if int(request.headers.get("content-length", "0")) > MAX_RUMPF:
-            return None
-    except ValueError:
-        pass  # Unlesbare Angabe: zaehlt nicht, mitgezaehlt wird trotzdem.
-    teile: list[bytes] = []
-    gelesen = 0
-    async with aclosing(request.stream()) as strom:
-        async for stueck in strom:
-            gelesen += len(stueck)
-            if gelesen > MAX_RUMPF:
-                return None
-            teile.append(stueck)
-    return b"".join(teile)
-
-
-def _rumpf_wiederholen(rumpf: bytes, receive: Receive) -> Receive:
-    """Ein `receive`, das den gelesenen Rumpf noch einmal liefert; danach gilt das echte
-    (es meldet das Ende der Verbindung)."""
-    geliefert = False
-
-    async def wiederholt() -> Message:
-        nonlocal geliefert
-        if not geliefert:
-            geliefert = True
-            return {"type": "http.request", "body": rumpf, "more_body": False}
-        return await receive()
-
-    return wiederholt
 
 
 class _Mail(BaseModel):
@@ -144,13 +110,15 @@ def eingang_router(
                 if gesendet is None or not compare_digest(gesendet.encode("latin-1"), erwartet):
                     return _antwort(401, "unauthorized")
                 try:
-                    rumpf = await _rumpf_lesen(request)
+                    rumpf = await rumpf_lesen(
+                        request.scope, request.receive, hoechstens=MAX_RUMPF
+                    )
                 except ClientDisconnect:
                     # Die Gegenseite ist weg; die Antwort liest niemand mehr.
                     return _antwort(400, "abgebrochen")
                 if rumpf is None:
                     return _antwort(413, "rumpf_zu_gross")
-                vorgelegt = Request(request.scope, _rumpf_wiederholen(rumpf, request.receive))
+                vorgelegt = Request(request.scope, rumpf_wiederholen(rumpf, request.receive))
                 try:
                     return await handler(vorgelegt)
                 except RequestValidationError:

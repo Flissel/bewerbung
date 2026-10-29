@@ -60,12 +60,13 @@ from starlette.middleware import Middleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bewerbung.zentrale import agent_werkzeuge, laeufe
 from bewerbung.zentrale.agent_werkzeuge import AgentFehler, AgentUmgebung
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.laeufe import PULS_AGENT
+from bewerbung.zentrale.rumpf import rumpf_lesen, rumpf_wiederholen
 from bewerbung.zentrale.schema import SCHEMA_VERSION
 
 WERKZEUGE: tuple[str, ...] = (
@@ -140,55 +141,19 @@ class _Zugang:
             await _fehlerantwort(401, "schluessel_falsch")(scope, receive, send)
             return
         try:
-            rumpf = await _rumpf_lesen(scope, receive)
+            rumpf = await rumpf_lesen(scope, receive, hoechstens=MAX_RUMPF)
         except ClientDisconnect:
             return
         if rumpf is None:
             await _fehlerantwort(413, "rumpf_zu_gross")(scope, receive, send)
             return
-        await self.app(scope, _rumpf_wiederholen(rumpf, receive), send)
+        await self.app(scope, rumpf_wiederholen(rumpf, receive), send)
 
     def _passt(self, scope: Scope) -> bool:
         # Die Rohbytes der Leitung, nie str: compare_digest wirft bei Nicht-ASCII ein
         # TypeError. Genau ein Kopf; mehrere gelten als falsch.
         gesendet = [wert for name, wert in scope["headers"] if name == SCHLUESSEL_KOPF]
         return len(gesendet) == 1 and hmac.compare_digest(gesendet[0], self.schluessel)
-
-
-async def _rumpf_lesen(scope: Scope, receive: Receive) -> bytes | None:
-    """Der Rumpf, oder None, wenn er `MAX_RUMPF` Byte ueberschreitet (dann wird nicht
-    weitergelesen)."""
-    for name, wert in scope["headers"]:
-        if name == b"content-length":
-            try:
-                if int(wert) > MAX_RUMPF:
-                    return None
-            except ValueError:
-                pass
-            break
-    teile: list[bytes] = []
-    gelesen = 0
-    async for stueck in Request(scope, receive).stream():
-        gelesen += len(stueck)
-        if gelesen > MAX_RUMPF:
-            return None
-        teile.append(stueck)
-    return b"".join(teile)
-
-
-def _rumpf_wiederholen(rumpf: bytes, receive: Receive) -> Receive:
-    """Ein `receive`, das den gelesenen Rumpf noch einmal liefert; danach gilt das echte
-    (es meldet das Ende der Verbindung)."""
-    geliefert = False
-
-    async def wiederholt() -> Message:
-        nonlocal geliefert
-        if not geliefert:
-            geliefert = True
-            return {"type": "http.request", "body": rumpf, "more_body": False}
-        return await receive()
-
-    return wiederholt
 
 
 # --- MCP: die elf Werkzeuge -------------------------------------------------------------------
