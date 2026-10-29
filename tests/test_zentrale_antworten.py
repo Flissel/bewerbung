@@ -1,0 +1,763 @@
+"""Antwort-Mails und Warteliste (A1, Task 1, Schema 8): wer auf eine Antwort
+wartet, was Sales melden darf, wie Hermes eine Mail einordnet und wann "keine
+Antwort" gilt."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from bot_hilfen import neue_bewerbung
+from bewerbung.zentrale import antworten
+from bewerbung.zentrale.antworten import (
+    ARTEN,
+    EINGEORDNET,
+    ENTSCHEIDUNGEN,
+    ERFOLG,
+    KEINE,
+    KEINE_ANTWORT_NACH,
+    LAUSCHEN_BIS,
+    PORTAL_ABSENDER,
+    SOFORT,
+    AntwortMail,
+    EingangFehler,
+    Wartend,
+    einordnen,
+    keine_antwort_setzen,
+    mail_melden,
+    uneingeordnet,
+    warteliste,
+)
+from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.modelle import ApplicationStatus, EventRecord, NewApplication
+from bewerbung.zentrale.versandziel import EREIGNIS_BESTAETIGT, versandziel_setzen
+
+JETZT = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Iterator[ZentraleRepository]:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    yield repository
+    repository.connection.close()
+
+
+# --- Bausteine ------------------------------------------------------------------------
+
+
+def _versendet(
+    repo: ZentraleRepository,
+    nr: int,
+    *,
+    vor: timedelta = timedelta(days=5),
+    jetzt: datetime | None = None,
+    an: str | None = "auto",
+    url: str | None = None,
+    anzeige: str | None = None,
+    status: str = "versendet",
+    effekt_art: str = "send",
+    effekt_zustand: str = "completed",
+) -> str:
+    """Eine Bewerbung, die vor `vor` versendet wurde: Status und Versand-Effekt, wie
+    `finish_send_effect` sie hinterlaesst. `an="auto"`: eine Adresse je Nummer."""
+    jetzt = jetzt or datetime.now(timezone.utc)
+    werte: dict[str, object] = {"url": url or f"https://jobs.example.test/stelle/{nr}"}
+    if anzeige is not None:
+        werte["anzeigentext"] = anzeige
+    application_id = neue_bewerbung(repo, firma=f"Firma{nr} GmbH", **werte)
+    adresse = f"bewerbung@firma{nr}.example.org" if an == "auto" else an
+    if adresse is not None:
+        versandziel_setzen(
+            repo, application_id, kanal="email", an=adresse, quelle="cli", von="operator"
+        )
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    gesendet = (jetzt - vor).isoformat()
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE applications SET status = ?, updated_at = ? WHERE application_id = ?",
+            (status, gesendet, application_id),
+        )
+        repo.connection.execute(
+            "INSERT INTO effects (effect_key, application_id, run_id, effect_type, binding_sha256, "
+            "state, receipt_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"sha256:{nr:064x}",
+                application_id,
+                bewerbung.run_id,
+                effekt_art,
+                f"sha256:{nr + 1000:064x}",
+                effekt_zustand,
+                f"receipt-{nr}",
+                gesendet,
+                gesendet,
+            ),
+        )
+    return application_id
+
+
+def _altimport(repo: ZentraleRepository, nr: int = 1) -> str:
+    """Eine importierte Altbewerbung: `versendet`, aber ohne Versand-Effekt."""
+    application_id = f"bw-alt-{nr}"
+    repo.import_legacy_application(
+        NewApplication(
+            application_id=application_id,
+            job_id=f"job-alt-{nr}",
+            company=f"Alt{nr} GmbH",
+            role="Entwickler",
+            channel="email",
+            run_id=f"lauf-alt-{nr}",
+        ),
+        ApplicationStatus.VERSENDET,
+        sent_on="2026-10-20",
+    )
+    return application_id
+
+
+def _melden(
+    repo: ZentraleRepository, bewerbungen: list[str], message_id: str = "<m1@firma.example>", **werte: object
+) -> str:
+    """Eine Mail melden, die zu diesen Bewerbungen passen koennte."""
+    angaben: dict[str, object] = {
+        "postfach": "gmail",
+        "message_id": message_id,
+        "von": "personal@firma.example",
+        "an": "felix@example.org",
+        "betreff": "Ihre Bewerbung",
+        "datum": "2026-10-28T09:30:00+01:00",
+        "text": "Wir laden Sie zu einem Gespräch ein.",
+        "kalender": None,
+        "kandidaten": bewerbungen,
+    }
+    angaben.update(werte)
+    return mail_melden(repo, **angaben)  # type: ignore[arg-type]
+
+
+def _mail(repo: ZentraleRepository, message_id: str) -> sqlite3.Row:
+    zeile = repo.connection.execute(
+        "SELECT * FROM antwort_mails WHERE message_id = ?", (message_id,)
+    ).fetchone()
+    assert zeile is not None
+    return zeile
+
+
+def _anzahl_mails(repo: ZentraleRepository) -> int:
+    return int(repo.connection.execute("SELECT COUNT(*) FROM antwort_mails").fetchone()[0])
+
+
+def _eingeordnet(repo: ZentraleRepository, application_id: str, art: str, nr: int) -> None:
+    """Eine Mail zu dieser Bewerbung melden und mit dieser Art einordnen."""
+    message_id = f"<{art}-{nr}@firma.example>"
+    _melden(repo, [application_id], message_id, text=f"Mailtext zur Art {art}")
+    einordnen(
+        repo,
+        _mail(repo, message_id)["mail_id"],
+        art=art,
+        application_id=application_id,
+        zitat=f"Art {art}",
+    )
+
+
+def _ids(liste: list[Wartend]) -> list[str]:
+    return [eintrag.application_id for eintrag in liste]
+
+
+# --- Konstanten -----------------------------------------------------------------------
+
+
+def test_konstanten_stehen_wie_im_vertrag() -> None:
+    assert ARTEN == (
+        "eingangsbestaetigung", "absage", "einladung", "testaufgabe",
+        "rueckfrage", "feedback", "unklar", "fremd",
+    )
+    assert ENTSCHEIDUNGEN == ("absage", "einladung", "testaufgabe")
+    assert ERFOLG == ("einladung", "testaufgabe")
+    assert SOFORT == ("einladung", "testaufgabe", "rueckfrage")
+    assert KEINE_ANTWORT_NACH == timedelta(days=30)
+    assert LAUSCHEN_BIS == timedelta(days=90)
+    assert EINGEORDNET == "antwort.eingeordnet"
+    assert KEINE == "antwort.keine"
+    assert PORTAL_ABSENDER == (
+        "personio.de", "personio.com", "join.com", "greenhouse.io", "lever.co",
+        "smartrecruiters.com", "softgarden.io", "softgarden.de", "recruitee.com",
+        "myworkdayjobs.com", "workday.com", "successfactors.com", "successfactors.eu",
+        "dvinci-hr.com", "onlyfy.jobs", "rexx-systems.com", "ashbyhq.com", "bamboohr.com",
+        "workable.com", "concludis.de", "kenjo.io", "jobvite.com", "teamtailor.com",
+    )
+
+
+def test_ereignisname_des_impressums_stimmt_mit_dem_der_werkzeuge_ueberein() -> None:
+    """`antworten` darf `agent_werkzeuge` nicht laden (Importkreis), kennt den Namen
+    des Ereignisses also selbst. Weicht er ab, faende die Warteliste keine Impressen."""
+    from bewerbung.zentrale.agent_werkzeuge import IMPRESSUM_EREIGNIS
+
+    assert antworten._IMPRESSUM_EREIGNIS == IMPRESSUM_EREIGNIS
+
+
+def test_antworten_haengt_auf_modulebene_nicht_an_laeufe_und_pult_daten() -> None:
+    """Task 3 laesst `laeufe` das Modul laden, und `pult_daten` haengt an `laeufe`:
+    Ein Import von beiden auf Modulebene waere ein Kreis."""
+    code = (
+        "import sys, bewerbung.zentrale.antworten\n"
+        "geladen = [m for m in ('laeufe', 'pult_daten', 'agent_werkzeuge') "
+        "if 'bewerbung.zentrale.' + m in sys.modules]\n"
+        "print(geladen)\n"
+        "sys.exit(1 if geladen else 0)\n"
+    )
+    ergebnis = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert ergebnis.returncode == 0, ergebnis.stdout + ergebnis.stderr
+
+
+# --- Warteliste -----------------------------------------------------------------------
+
+
+def test_warteliste_nur_versendete_mit_effekt_bis_90_tage(repo: ZentraleRepository) -> None:
+    frisch = _versendet(repo, 1, vor=timedelta(days=5), jetzt=JETZT)
+    portal = _versendet(repo, 2, vor=timedelta(days=40), jetzt=JETZT, an=None)
+    tag90 = _versendet(repo, 3, vor=timedelta(days=90), jetzt=JETZT)
+    _versendet(repo, 4, vor=timedelta(days=90, seconds=1), jetzt=JETZT)
+    _versendet(repo, 5, vor=timedelta(days=91), jetzt=JETZT)
+    _altimport(repo)
+    _versendet(repo, 6, jetzt=JETZT, status="archiviert")
+    _versendet(repo, 7, jetzt=JETZT, effekt_zustand="effect_uncertain")
+    _versendet(repo, 8, jetzt=JETZT, effekt_art="portal")
+    _versendet(repo, 9, jetzt=JETZT, status="wartet_auf_absendefreigabe", effekt_zustand="reserved")
+    # Zwei abgeschlossene Versand-Effekte derselben Bewerbung: sie steht trotzdem einmal da.
+    zweimal = _versendet(repo, 10, vor=timedelta(days=3), jetzt=JETZT)
+    bewerbung = repo.get_application(zweimal)
+    assert bewerbung is not None
+    with repo.connection:
+        repo.connection.execute(
+            "INSERT INTO effects (effect_key, application_id, run_id, effect_type, binding_sha256, "
+            "state, receipt_ref, created_at, updated_at) VALUES (?, ?, ?, 'send', ?, 'completed', "
+            "'receipt-zwei', ?, ?)",
+            (f"sha256:{99:064x}", zweimal, bewerbung.run_id, f"sha256:{98:064x}",
+             (JETZT - timedelta(days=2)).isoformat(), (JETZT - timedelta(days=2)).isoformat()),
+        )
+
+    liste = warteliste(repo, jetzt=JETZT)
+
+    # die Aeltesten zuerst
+    assert _ids(liste) == [tag90, portal, frisch, zweimal]
+    eintrag = liste[2]
+    assert eintrag == Wartend(
+        application_id=frisch,
+        firma="Firma1 GmbH",
+        rolle="Automation Engineer (m/w/d)",
+        domains=eintrag.domains,
+        gesendet_am=(JETZT - timedelta(days=5)).isoformat(),
+        an="bewerbung@firma1.example.org",
+    )
+    assert liste[1].an is None
+
+
+def test_warteliste_ohne_jetzt_zaehlt_ab_der_aktuellen_zeit(repo: ZentraleRepository) -> None:
+    gerade_noch = _versendet(repo, 1, vor=timedelta(days=89, hours=23))
+    _versendet(repo, 2, vor=timedelta(days=90, hours=1))
+
+    assert _ids(warteliste(repo)) == [gerade_noch]
+
+
+def test_warteliste_jetzt_braucht_eine_zeitzone(repo: ZentraleRepository) -> None:
+    with pytest.raises(ValueError):
+        warteliste(repo, jetzt=datetime(2026, 10, 29, 12, 0))
+
+
+def test_warteliste_ohne_entscheidung_bestaetigung_bleibt(repo: ZentraleRepository) -> None:
+    bleiben = {art: _versendet(repo, nr) for nr, art in enumerate(
+        ("eingangsbestaetigung", "rueckfrage", "feedback", "unklar", "fremd"), start=1
+    )}
+    fallen = {art: _versendet(repo, nr) for nr, art in enumerate(ENTSCHEIDUNGEN, start=10)}
+    erst_bestaetigt = _versendet(repo, 20)
+    for nr, (art, application_id) in enumerate({**bleiben, **fallen}.items()):
+        _eingeordnet(repo, application_id, art, nr)
+    _eingeordnet(repo, erst_bestaetigt, "eingangsbestaetigung", 100)
+    assert erst_bestaetigt in _ids(warteliste(repo))
+    _eingeordnet(repo, erst_bestaetigt, "absage", 101)
+
+    assert set(_ids(warteliste(repo))) == set(bleiben.values())
+
+
+def test_warteliste_domains_aus_an_impressum_anzeige(repo: ZentraleRepository) -> None:
+    anzeige = (
+        "Wir suchen Verstärkung. Mehr zu uns auf https://firma-eins.de/jobs und www.fuenf.de. "
+        "Bewerbung bitte an jobs@Firma-Eins.DE."
+    )
+    application_id = _versendet(
+        repo, 1, an="jobs@Firma-Eins.DE", url="https://www.karriere-vier.de/stellen/1", anzeige=anzeige
+    )
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    repo.append_event(
+        application_id, bewerbung.run_id, antworten._IMPRESSUM_EREIGNIS, "hermes",
+        {"domain": "Impressum-Zwei.de", "url": "https://impressum-zwei.de/impressum", "text": "Impressum"},
+    )
+    repo.append_event(
+        application_id, bewerbung.run_id, antworten._IMPRESSUM_EREIGNIS, "hermes",
+        {"domain": "kaputt-drei.de", "fehler": "kein_impressum"},
+    )
+
+    (eintrag,) = warteliste(repo)
+
+    # Die Domain der Adresse zuerst, dann die des Impressums, dann die der Anzeige;
+    # Doppelte (firma-eins.de steht in der Adresse und in der Anzeige) nur einmal.
+    assert eintrag.domains == ("firma-eins.de", "impressum-zwei.de", "karriere-vier.de", "fuenf.de")
+    assert eintrag.an == "jobs@firma-eins.de"
+
+
+def test_warteliste_domains_ohne_adresse_und_ohne_impressum(repo: ZentraleRepository) -> None:
+    _versendet(repo, 1, an=None, url="https://www.karriere-vier.de/stellen/1")
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.an is None
+    assert eintrag.domains == ("karriere-vier.de",)
+
+
+def test_warteliste_an_ist_die_bestaetigte_adresse(repo: ZentraleRepository) -> None:
+    application_id = _versendet(repo, 1, an="alt@firma-alt.example.org")
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    repo.append_event(
+        application_id, bewerbung.run_id, EREIGNIS_BESTAETIGT, "felix",
+        {"fassung": bewerbung.artifact_version, "kanal": "email", "an": "bestaetigt@firma-neu.example.org"},
+    )
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.an == "bestaetigt@firma-neu.example.org"
+    assert eintrag.domains[0] == "firma-neu.example.org"
+
+
+# --- Mail melden ----------------------------------------------------------------------
+
+
+def test_melden_speichert_die_mail_und_beschneidet_die_kandidaten(repo: ZentraleRepository) -> None:
+    erste = _versendet(repo, 1)
+    zweite = _versendet(repo, 2)
+    kalender = {
+        "start": "2026-11-03T10:00:00+01:00",
+        "ende": "2026-11-03T10:30:00+01:00",
+        "organisator": "hr@firma1.example.org",
+    }
+    vorher = datetime.now(timezone.utc)
+
+    ergebnis = _melden(
+        repo, [erste, "bw-gibt-es-nicht", zweite, erste], postfach="gmx", kalender=kalender
+    )
+
+    nachher = datetime.now(timezone.utc)
+    assert ergebnis == "angenommen"
+    zeile = _mail(repo, "<m1@firma.example>")
+    assert (
+        zeile["postfach"], zeile["von"], zeile["an"], zeile["betreff"], zeile["datum"], zeile["text"]
+    ) == (
+        "gmx", "personal@firma.example", "felix@example.org", "Ihre Bewerbung",
+        "2026-10-28T09:30:00+01:00", "Wir laden Sie zu einem Gespräch ein.",
+    )
+    assert json.loads(zeile["kandidaten_json"]) == [erste, zweite]
+    assert json.loads(zeile["kalender_json"]) == kalender
+    assert vorher <= datetime.fromisoformat(zeile["gemeldet_am"]) <= nachher
+    assert (
+        zeile["eingeordnet_am"], zeile["application_id"], zeile["art"], zeile["zitat"],
+        zeile["sofort_reserviert_am"], zeile["sofort_gesendet_am"],
+    ) == (None, None, None, None, None, None)
+
+
+def test_melden_ohne_kalender_speichert_keinen(repo: ZentraleRepository) -> None:
+    _melden(repo, [_versendet(repo, 1)], kalender=None)
+
+    assert _mail(repo, "<m1@firma.example>")["kalender_json"] is None
+
+
+def test_melden_nimmt_die_grenzwerte_an(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    kandidaten = [wartend] + [f"bw-fremd-{nr}" for nr in range(19)]
+
+    ergebnis = _melden(
+        repo,
+        kandidaten,
+        "m" * 998,
+        von="v" * 320,
+        an="a" * 320,
+        betreff="b" * 998,
+        text="x" * 20_000,
+        datum="2026-10-28T08:30:00Z",
+        kalender={"start": "s" * 320, "ende": "e" * 320, "organisator": "o" * 320},
+    )
+
+    assert ergebnis == "angenommen"
+    assert json.loads(_mail(repo, "m" * 998)["kandidaten_json"]) == [wartend]
+
+
+def test_melden_doppelt_bekannt_ohne_aenderung(repo: ZentraleRepository) -> None:
+    erste = _versendet(repo, 1)
+    zweite = _versendet(repo, 2)
+    assert _melden(repo, [erste]) == "angenommen"
+    vorher = tuple(_mail(repo, "<m1@firma.example>"))
+
+    # Dieselbe message_id, sonst alles anders: nichts wird geaendert.
+    ergebnis = _melden(
+        repo, [zweite], postfach="vibemind", betreff="Anderer Betreff", text="Anderer Text"
+    )
+
+    assert ergebnis == "bekannt"
+    assert _anzahl_mails(repo) == 1
+    assert tuple(_mail(repo, "<m1@firma.example>")) == vorher
+
+    # Auch wenn die Bewerbung inzwischen entschieden ist und nicht mehr wartet,
+    # beantwortet eine wiederholte Meldung sich mit "bekannt" (Wiederholung nach Zeitueberschreitung).
+    einordnen(
+        repo, vorher[0], art="absage", application_id=erste, zitat="Wir laden Sie zu einem Gespräch ein."
+    )
+    assert erste not in _ids(warteliste(repo))
+    assert _melden(repo, [erste]) == "bekannt"
+    assert _mail(repo, "<m1@firma.example>")["art"] == "absage"
+    assert _mail(repo, "<m1@firma.example>")["text"] is None
+
+
+def test_melden_kandidaten_ausserhalb_der_warteliste_verworfen(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    altimport = _altimport(repo)
+    zu_alt = _versendet(repo, 3, vor=timedelta(days=91))
+    nicht_versendet = _versendet(repo, 4, status="wartet_auf_absendefreigabe", effekt_zustand="reserved")
+    entschieden = _versendet(repo, 5)
+    _eingeordnet(repo, entschieden, "absage", 1)
+    fremde = [altimport, zu_alt, nicht_versendet, entschieden, "bw-gibt-es-nicht"]
+
+    # Nur Fremde: nichts wird gespeichert.
+    with pytest.raises(EingangFehler) as fehler:
+        _melden(repo, fremde, "<fremd@firma.example>")
+    assert fehler.value.code == "kandidaten_unbekannt"
+    assert isinstance(fehler.value, ValueError)
+    mails_davor = _anzahl_mails(repo)
+
+    # Gemischt: Nur die Bewerbung der Warteliste bleibt.
+    assert _melden(repo, [*fremde, wartend], "<gemischt@firma.example>") == "angenommen"
+    assert _anzahl_mails(repo) == mails_davor + 1
+    assert json.loads(_mail(repo, "<gemischt@firma.example>")["kandidaten_json"]) == [wartend]
+    assert repo.connection.execute(
+        "SELECT COUNT(*) FROM antwort_mails WHERE message_id = '<fremd@firma.example>'"
+    ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("feld", "wert"),
+    [
+        ("postfach", "outlook"),
+        ("postfach", None),
+        ("postfach", 5),
+        ("message_id", ""),
+        ("message_id", "m" * 999),
+        ("message_id", None),
+        ("von", "v" * 321),
+        ("von", None),
+        ("an", "a" * 321),
+        ("betreff", "b" * 999),
+        ("betreff", None),
+        ("text", "x" * 20_001),
+        ("text", None),
+        ("datum", "gestern"),
+        ("datum", "2026-10-28T09:30:00"),  # ohne Zone
+        ("datum", "2026-10-28"),
+        ("datum", 20261028),
+        ("kalender", {"start": "a"}),
+        ("kalender", {"start": "a", "ende": "b", "organisator": "c", "ort": "d"}),
+        ("kalender", {"start": "a", "ende": "b", "organisator": 5}),
+        ("kalender", {"start": "a", "ende": "b", "organisator": "o" * 321}),
+        ("kalender", {}),
+        ("kalender", "morgen"),
+        ("kandidaten", []),
+        ("kandidaten", None),
+        ("kandidaten", "bw-eins"),
+        ("kandidaten", [5]),
+        ("kandidaten", ["bw-eins"] * 21),
+    ],
+)
+def test_melden_eingabe_ungueltig(repo: ZentraleRepository, feld: str, wert: object) -> None:
+    wartend = _versendet(repo, 1)
+
+    with pytest.raises(EingangFehler) as fehler:
+        _melden(repo, [wartend], **{feld: wert})
+
+    assert fehler.value.code == "eingabe_ungueltig"
+    assert _anzahl_mails(repo) == 0
+
+
+def test_melden_prueft_die_eingabe_vor_der_warteliste(repo: ZentraleRepository) -> None:
+    with pytest.raises(EingangFehler) as fehler:
+        _melden(repo, ["bw-gibt-es-nicht"], postfach="outlook")
+
+    assert fehler.value.code == "eingabe_ungueltig"
+
+
+# --- Uneingeordnet --------------------------------------------------------------------
+
+
+def test_uneingeordnet_aelteste_zuerst_bis_zur_grenze(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    for nr in (1, 2, 3, 4):
+        _melden(repo, [wartend], f"<m{nr}@firma.example>")
+    zeiten = {
+        "<m1@firma.example>": "2026-10-28T10:00:00+00:00",
+        "<m2@firma.example>": "2026-10-28T08:00:00+00:00",
+        "<m3@firma.example>": "2026-10-28T12:00:00+00:00",
+        "<m4@firma.example>": "2026-10-28T09:00:00+00:00",
+    }
+    with repo.connection:
+        for message_id, zeit in zeiten.items():
+            repo.connection.execute(
+                "UPDATE antwort_mails SET gemeldet_am = ? WHERE message_id = ?", (zeit, message_id)
+            )
+    einordnen(
+        repo, _mail(repo, "<m4@firma.example>")["mail_id"], art="feedback", application_id=wartend, zitat=""
+    )
+
+    mails = uneingeordnet(repo, bis="2026-10-28T10:00:00+00:00")
+
+    assert [mail.message_id for mail in mails] == ["<m2@firma.example>", "<m1@firma.example>"]
+    erste = mails[0]
+    assert isinstance(erste, AntwortMail)
+    assert (erste.postfach, erste.von, erste.an, erste.betreff, erste.datum, erste.text) == (
+        "gmail", "personal@firma.example", "felix@example.org", "Ihre Bewerbung",
+        "2026-10-28T09:30:00+01:00", "Wir laden Sie zu einem Gespräch ein.",
+    )
+    assert json.loads(erste.kandidaten_json) == [wartend]
+    assert erste.kalender_json is None
+    assert (erste.eingeordnet_am, erste.application_id, erste.art, erste.zitat) == (None, None, None, None)
+    assert erste.gemeldet_am == "2026-10-28T08:00:00+00:00"
+    # Die Grenze zaehlt in UTC, auch wenn sie mit anderer Zone angegeben wird (13:00+02:00 = 11:00 UTC).
+    assert [m.message_id for m in uneingeordnet(repo, bis="2026-10-28T13:00:00+02:00")] == [
+        "<m2@firma.example>", "<m1@firma.example>",
+    ]
+    assert [m.message_id for m in uneingeordnet(repo, bis="2026-10-28T23:00:00+00:00")] == [
+        "<m2@firma.example>", "<m1@firma.example>", "<m3@firma.example>",
+    ]
+    assert uneingeordnet(repo, bis="2026-10-28T07:59:59+00:00") == []
+
+
+def test_uneingeordnet_braucht_eine_grenze_mit_zone(repo: ZentraleRepository) -> None:
+    with pytest.raises(ValueError):
+        uneingeordnet(repo, bis="2026-10-28T10:00:00")
+    with pytest.raises(ValueError):
+        uneingeordnet(repo, bis="gestern")
+
+
+# --- Einordnen ------------------------------------------------------------------------
+
+
+def test_einordnen_zitat_muss_in_der_mail_stehen(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    text = "Guten Tag Herr Felix,\nwir laden  Sie gerne\nzu einem Gespräch ein.\n" + "ab " * 200
+    _melden(repo, [wartend], "<a@firma.example>", betreff="Ihre Bewerbung als Entwickler", text=text)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    for zitat in (
+        "Wir sagen ab",  # steht nicht in der Mail
+        "Wir laden Sie gerne zu einem Gespräch ein",  # Gross-/Kleinschreibung zaehlt
+        "ab " * 167,  # steht in der Mail, ist aber 501 Zeichen lang
+    ):
+        with pytest.raises(EingangFehler) as fehler:
+            einordnen(repo, mail_id, art="einladung", application_id=wartend, zitat=zitat)
+        assert fehler.value.code == "zitat_nicht_in_mail"
+    # Ein Fehlschlag aendert nichts: Die Mail wartet weiter, ihr Text ist da, kein Ereignis.
+    zeile = _mail(repo, "<a@firma.example>")
+    assert (zeile["eingeordnet_am"], zeile["art"], zeile["text"]) == (None, None, text)
+    assert [e.event_type for e in repo.list_events(wartend)].count(EINGEORDNET) == 0
+
+    # Leerraum zaehlt nicht: Umbruch und Doppelleerzeichen der Mail passen zu einfachen Leerzeichen.
+    einordnen(
+        repo, mail_id, art="einladung", application_id=wartend,
+        zitat="wir laden Sie gerne zu einem Gespräch ein.",
+    )
+    assert _mail(repo, "<a@firma.example>")["art"] == "einladung"
+
+
+def test_einordnen_zitat_darf_aus_dem_betreff_sein_oder_leer(repo: ZentraleRepository) -> None:
+    erste = _versendet(repo, 1)
+    zweite = _versendet(repo, 2)
+    _melden(repo, [erste], "<a@firma.example>", betreff="Ihre Bewerbung als Entwickler", text="Hallo.")
+    _melden(repo, [zweite], "<b@firma.example>", text="Danke.")
+
+    einordnen(
+        repo, _mail(repo, "<a@firma.example>")["mail_id"], art="rueckfrage", application_id=erste,
+        zitat="Bewerbung als Entwickler",
+    )
+    einordnen(
+        repo, _mail(repo, "<b@firma.example>")["mail_id"], art="eingangsbestaetigung",
+        application_id=zweite, zitat="",
+    )
+
+    assert _mail(repo, "<a@firma.example>")["zitat"] == "Bewerbung als Entwickler"
+    assert _mail(repo, "<b@firma.example>")["zitat"] == ""
+
+
+def test_einordnen_zitat_hoechstens_500_zeichen(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    text = "w" * 600
+    _melden(repo, [wartend], "<a@firma.example>", text=text)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    with pytest.raises(EingangFehler) as fehler:
+        einordnen(repo, mail_id, art="feedback", application_id=wartend, zitat="w" * 501)
+    assert fehler.value.code == "zitat_nicht_in_mail"
+
+    einordnen(repo, mail_id, art="feedback", application_id=wartend, zitat="w" * 500)
+    assert _mail(repo, "<a@firma.example>")["zitat"] == "w" * 500
+
+
+def test_einordnen_nur_kandidaten_und_text_wird_geloescht(repo: ZentraleRepository) -> None:
+    erste = _versendet(repo, 1)
+    zweite = _versendet(repo, 2)
+    dritte = _versendet(repo, 3)  # wartet auch, ist aber kein Kandidat dieser Mail
+    _melden(repo, [erste, zweite], "<a@firma.example>", datum="2026-10-28T09:30:00+01:00")
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    for art, application_id, code in (
+        ("einladung", dritte, "kein_kandidat"),
+        ("einladung", "bw-gibt-es-nicht", "kein_kandidat"),
+        ("absage", None, "kein_kandidat"),  # eine Entscheidung braucht ihre Bewerbung
+        ("fremd", dritte, "kein_kandidat"),  # auch fremd/unklar nur mit einem Kandidaten
+        ("unklar", "bw-gibt-es-nicht", "kein_kandidat"),
+        ("erfunden", erste, "eingabe_ungueltig"),
+        (None, erste, "eingabe_ungueltig"),
+    ):
+        with pytest.raises(EingangFehler) as fehler:
+            einordnen(repo, mail_id, art=art, application_id=application_id, zitat="Gespräch")  # type: ignore[arg-type]
+        assert fehler.value.code == code, (art, application_id)
+    zeile = _mail(repo, "<a@firma.example>")
+    assert (zeile["eingeordnet_am"], zeile["art"], zeile["application_id"]) == (None, None, None)
+    assert zeile["text"] is not None
+
+    vorher = datetime.now(timezone.utc)
+    einordnen(repo, mail_id, art="einladung", application_id=erste, zitat="zu einem Gespräch")
+
+    zeile = _mail(repo, "<a@firma.example>")
+    assert datetime.fromisoformat(zeile["eingeordnet_am"]) >= vorher
+    assert (zeile["art"], zeile["application_id"], zeile["zitat"]) == (
+        "einladung", erste, "zu einem Gespräch",
+    )
+    assert zeile["text"] is None
+    assert zeile["betreff"] == "Ihre Bewerbung"
+    ereignisse = [e for e in repo.list_events(erste) if e.event_type == EINGEORDNET]
+    assert len(ereignisse) == 1
+    assert ereignisse[0].actor == "hermes"
+    assert ereignisse[0].payload == {
+        "mail_id": mail_id,
+        "art": "einladung",
+        "zitat": "zu einem Gespräch",
+        "datum": "2026-10-28T09:30:00+01:00",
+        "postfach": "gmail",
+    }
+    assert not [e for e in repo.list_events(zweite) if e.event_type == EINGEORDNET]
+
+
+def test_einordnen_fremd_und_unklar_mit_und_ohne_bewerbung(repo: ZentraleRepository) -> None:
+    erste = _versendet(repo, 1)
+    zweite = _versendet(repo, 2)
+    for message_id in ("<fremd@firma.example>", "<unklar@firma.example>"):
+        _melden(repo, [erste, zweite], message_id)
+
+    einordnen(
+        repo, _mail(repo, "<fremd@firma.example>")["mail_id"], art="fremd", application_id=None, zitat=""
+    )
+    einordnen(
+        repo, _mail(repo, "<unklar@firma.example>")["mail_id"], art="unklar", application_id=zweite,
+        zitat="Gespräch", von="operator",
+    )
+
+    fremd = _mail(repo, "<fremd@firma.example>")
+    assert (fremd["art"], fremd["application_id"], fremd["text"]) == ("fremd", None, None)
+    assert fremd["eingeordnet_am"] is not None
+    unklar = _mail(repo, "<unklar@firma.example>")
+    assert (unklar["art"], unklar["application_id"], unklar["text"]) == ("unklar", zweite, None)
+    # Ohne Bewerbung gibt es kein Ereignis, mit Bewerbung eines von dem, der einordnet.
+    assert repo.connection.execute(
+        "SELECT COUNT(*) FROM events WHERE event_type = ?", (EINGEORDNET,)
+    ).fetchone()[0] == 1
+    (ereignis,) = [e for e in repo.list_events(zweite) if e.event_type == EINGEORDNET]
+    assert (ereignis.actor, ereignis.payload["art"]) == ("operator", "unklar")
+
+
+def test_einordnen_zweimal_schon_eingeordnet(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>")
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+    einordnen(repo, mail_id, art="rueckfrage", application_id=wartend, zitat="Gespräch")
+
+    for art in ("rueckfrage", "absage"):
+        with pytest.raises(EingangFehler) as fehler:
+            einordnen(repo, mail_id, art=art, application_id=wartend, zitat="Gespräch")
+        assert fehler.value.code == "schon_eingeordnet"
+    with pytest.raises(EingangFehler) as unbekannt:
+        einordnen(repo, mail_id + 100, art="rueckfrage", application_id=wartend, zitat="")
+    assert unbekannt.value.code == "schon_eingeordnet"
+
+    assert _mail(repo, "<a@firma.example>")["art"] == "rueckfrage"
+    assert [e.event_type for e in repo.list_events(wartend)].count(EINGEORDNET) == 1
+    assert wartend in _ids(warteliste(repo))
+
+
+def test_einordnen_entscheidung_nimmt_die_bewerbung_von_der_warteliste(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>")
+
+    einordnen(
+        repo, _mail(repo, "<a@firma.example>")["mail_id"], art="testaufgabe", application_id=wartend,
+        zitat="Gespräch",
+    )
+
+    assert warteliste(repo) == []
+
+
+# --- Keine Antwort --------------------------------------------------------------------
+
+
+def test_keine_antwort_nach_30_tagen_einmal(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    tag29 = _versendet(repo, 1, vor=timedelta(days=29, hours=23), jetzt=jetzt)
+    tag30 = _versendet(repo, 2, vor=KEINE_ANTWORT_NACH, jetzt=jetzt)
+    tag45 = _versendet(repo, 3, vor=timedelta(days=45), jetzt=jetzt)
+    entschieden = _versendet(repo, 4, vor=timedelta(days=45), jetzt=jetzt)
+    _eingeordnet(repo, entschieden, "absage", 1)
+    zu_alt = _versendet(repo, 5, vor=timedelta(days=91), jetzt=jetzt)
+    _altimport(repo)
+
+    def keine(application_id: str) -> list[EventRecord]:
+        return [e for e in repo.list_events(application_id) if e.event_type == KEINE]
+
+    assert keine_antwort_setzen(repo, jetzt=jetzt) == 2
+
+    for application_id in (tag29, entschieden, zu_alt, "bw-alt-1"):
+        assert keine(application_id) == [], application_id
+    for application_id, vor in ((tag30, 30), (tag45, 45)):
+        (ereignis,) = keine(application_id)
+        assert ereignis.actor == "zentrale"
+        assert ereignis.payload == {"gesendet_am": (jetzt - timedelta(days=vor)).isoformat()}
+        assert ereignis.created_at == jetzt.isoformat()
+    # "Keine Antwort" nimmt die Bewerbung nicht von der Warteliste: Eine Antwort nach
+    # 30 Tagen zaehlt weiter, bis die Frist von 90 Tagen ablaeuft.
+    assert {tag30, tag45} <= set(_ids(warteliste(repo, jetzt=jetzt)))
+
+    # Einmal je Bewerbung: Ein zweiter Lauf setzt nichts, ein spaeterer nur das, was neu dazukommt.
+    assert keine_antwort_setzen(repo, jetzt=jetzt) == 0
+    assert keine_antwort_setzen(repo, jetzt=jetzt + timedelta(days=2)) == 1
+    assert len(keine(tag29)) == 1
+    assert len(keine(tag30)) == len(keine(tag45)) == 1
+
+
+def test_keine_antwort_setzen_ohne_jetzt_und_ohne_wartende(repo: ZentraleRepository) -> None:
+    assert keine_antwort_setzen(repo) == 0
+    _versendet(repo, 1, vor=timedelta(days=31))
+
+    assert keine_antwort_setzen(repo) == 1
+    assert keine_antwort_setzen(repo) == 0

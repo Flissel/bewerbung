@@ -10,7 +10,7 @@ Routen:
   Werkzeugen aus `agent_werkzeuge` (`WERKZEUGE`). Der Dienst verpackt sie nur.
 - `POST /treiber/aufgabe`, `POST /treiber/schritt/{id}/ende`, `POST /treiber/puls`:
   die naechste Aufgabe holen, einen Schritt beenden, den Puls des Treibers melden.
-- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 7}`, 503
+- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 8}`, 503
   bei unbrauchbarer Datenbank oder abweichender Schema-Version (Image-Mix).
 
 Schluessel: Alles ausser `/healthz` verlangt den Kopf `X-Agent-Key` (verglichen mit

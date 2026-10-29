@@ -21,7 +21,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
     assert {
         "schema_migrations",
         "jobs",
@@ -40,6 +40,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         "lauf_bewertungen",
         "lauf_schritte",
         "agent_puls",
+        "antwort_mails",
     } <= names
 
 
@@ -89,8 +90,8 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 7
-    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert SCHEMA_VERSION == 8
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempotently(
@@ -181,7 +182,7 @@ def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempoten
         "legacy",
         0,
     )
-    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
@@ -248,7 +249,7 @@ def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
         "result_code", "last_error_code",
     } <= columns
     assert tuple(row) == ("command-1", 0, None, None)
-    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
@@ -365,7 +366,7 @@ def test_v5_migration_preserves_v4_approval_and_is_idempotent(tmp_path: Path) ->
     assert 'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL' in normalized_index_sql
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_v5_migration_rolls_back_columns_index_and_marker_on_late_failure(
@@ -652,7 +653,7 @@ def test_concurrent_repository_open_upgrades_v3_without_locking(
                     executor.map(lambda _unused: open_from_separate_connection(), range(2))
                 )
 
-        assert versions == [7, 7]
+        assert versions == [8, 8]
 
 
 @pytest.mark.parametrize(
@@ -778,9 +779,9 @@ def _eingang_einfuegen(connection: sqlite3.Connection, **werte: object) -> None:
 
 def _v6_herstellen(connection: sqlite3.Connection) -> None:
     """Eine aktuelle Datenbank auf den Stand von Schema 6 zuruecksetzen."""
-    for tabelle in ('lauf_schritte', 'lauf_bewertungen', 'agent_puls', 'laeufe'):
+    for tabelle in ('antwort_mails', 'lauf_schritte', 'lauf_bewertungen', 'agent_puls', 'laeufe'):
         connection.execute(f'DROP TABLE {tabelle}')
-    connection.execute('DELETE FROM schema_migrations WHERE version = 7')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (7, 8)')
     connection.commit()
 
 
@@ -873,7 +874,7 @@ def test_v5_datenbank_wird_verlustfrei_auf_6_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [
         tuple(row)
         for row in connection.execute(
@@ -928,7 +929,7 @@ _LAEUFE_SPALTEN = {
     ],
     "lauf_schritte": [
         ("schritt_id", "INTEGER", 0, 1),
-        ("lauf_id", "TEXT", 1, 0),
+        ("lauf_id", "TEXT", 0, 0),  # ab Schema 8 nullable: der Schritt `auswerten` hat keinen Lauf
         ("art", "TEXT", 1, 0),
         ("application_id", "TEXT", 0, 0),
         ("begonnen_am", "TEXT", 1, 0),
@@ -1109,7 +1110,7 @@ def test_v6_datenbank_wird_verlustfrei_auf_7_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [
         tuple(row) for row in connection.execute('SELECT lauf_id, status, ziel FROM laeufe')
     ] == [('hl-20261027-a1b2c3', 'angefordert', 5)]
@@ -1139,3 +1140,252 @@ def test_v7_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> No
     assert connection.execute(
         "SELECT type FROM sqlite_master WHERE name = 'agent_puls'"
     ).fetchone()['type'] == 'view'
+
+
+_ANTWORT_MAILS_SPALTEN = [
+    # (Name, Typ, NOT NULL, Primaerschluessel)
+    ("mail_id", "INTEGER", 0, 1),
+    ("message_id", "TEXT", 1, 0),
+    ("postfach", "TEXT", 1, 0),
+    ("von", "TEXT", 1, 0),
+    ("an", "TEXT", 1, 0),
+    ("betreff", "TEXT", 1, 0),
+    ("datum", "TEXT", 1, 0),
+    ("text", "TEXT", 0, 0),
+    ("kalender_json", "TEXT", 0, 0),
+    ("kandidaten_json", "TEXT", 1, 0),
+    ("gemeldet_am", "TEXT", 1, 0),
+    ("eingeordnet_am", "TEXT", 0, 0),
+    ("application_id", "TEXT", 0, 0),
+    ("art", "TEXT", 0, 0),
+    ("zitat", "TEXT", 0, 0),
+    ("sofort_reserviert_am", "TEXT", 0, 0),
+    ("sofort_gesendet_am", "TEXT", 0, 0),
+]
+
+
+def _mail_einfuegen(connection: sqlite3.Connection, **werte: object) -> None:
+    zeile: dict[str, object] = {
+        'message_id': '<eins@firma.example>',
+        'postfach': 'gmail',
+        'von': 'personal@firma.example',
+        'an': 'felix@example.org',
+        'betreff': 'Ihre Bewerbung',
+        'datum': '2026-10-28T09:30:00+01:00',
+        'text': 'Vielen Dank fuer Ihre Bewerbung.',
+        'kandidaten_json': '["app-1"]',
+        'gemeldet_am': '2026-10-28T08:35:00+00:00',
+    }
+    zeile.update(werte)
+    _einfuegen(connection, 'antwort_mails', zeile)
+
+
+def _schritt_einfuegen(connection: sqlite3.Connection, **werte: object) -> None:
+    zeile: dict[str, object] = {
+        'lauf_id': 'hl-20261027-a1b2c3', 'art': 'auswahl',
+        'begonnen_am': '2026-10-27T08:02:00+00:00',
+    }
+    zeile.update(werte)
+    _einfuegen(connection, 'lauf_schritte', zeile)
+
+
+def _v7_herstellen(connection: sqlite3.Connection) -> None:
+    """Eine aktuelle Datenbank auf den Stand von Schema 7 zuruecksetzen: ohne
+    `antwort_mails`, `lauf_schritte` wieder mit `lauf_id NOT NULL` und ohne `auswerten`
+    (die Zeilen bleiben; Zeilen der Art `auswerten` passen nicht mehr hinein)."""
+    zeilen = [tuple(row) for row in connection.execute('SELECT * FROM lauf_schritte ORDER BY schritt_id')]
+    connection.execute('DROP TABLE lauf_schritte')
+    connection.execute('DROP TABLE antwort_mails')
+    connection.execute(dict(schema._MIGRATION_7_LAEUFE)['lauf_schritte'])
+    if zeilen:
+        platzhalter = ', '.join('?' for _ in zeilen[0])
+        connection.executemany(f'INSERT INTO lauf_schritte VALUES ({platzhalter})', zeilen)
+    connection.execute('DELETE FROM schema_migrations WHERE version = 8')
+    connection.commit()
+
+
+def test_v8_legt_antwort_mails_an(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+
+    spalten = [
+        (row['name'], row['type'], row['notnull'], row['pk'])
+        for row in connection.execute('PRAGMA table_info(antwort_mails)')
+    ]
+    fremdschluessel = [
+        (row['from'], row['table'], row['to'])
+        for row in connection.execute('PRAGMA foreign_key_list(antwort_mails)')
+    ]
+    sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'antwort_mails'"
+    ).fetchone()['sql']
+
+    assert spalten == _ANTWORT_MAILS_SPALTEN
+    assert fremdschluessel == [('application_id', 'applications', 'application_id')]
+    assert 'AUTOINCREMENT' in sql.upper()
+
+
+def test_v8_prueft_antwort_mails(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    _mail_einfuegen(connection, application_id='app-1', art='einladung', zitat='Einladung')
+
+    ungueltig = (
+        lambda: _mail_einfuegen(connection),  # message_id schon vorhanden
+        lambda: _mail_einfuegen(connection, message_id='<a@x>', postfach='outlook'),
+        lambda: _mail_einfuegen(connection, message_id='<b@x>', art='erfunden'),
+        lambda: _mail_einfuegen(connection, message_id='<c@x>', application_id='app-gibt-es-nicht'),
+        lambda: _mail_einfuegen(connection, message_id='<d@x>', kandidaten_json=None),
+        lambda: _mail_einfuegen(connection, message_id='<e@x>', gemeldet_am=None),
+    )
+    for einfuegen in ungueltig:
+        with pytest.raises(sqlite3.IntegrityError):
+            einfuegen()
+    arten = (
+        None, 'eingangsbestaetigung', 'absage', 'einladung', 'testaufgabe',
+        'rueckfrage', 'feedback', 'unklar', 'fremd',
+    )
+    for nr, art in enumerate(arten):
+        _mail_einfuegen(connection, message_id=f'<ok-{nr}@x>', art=art)
+    for postfach in ('gmail', 'gmx', 'vibemind'):
+        _mail_einfuegen(connection, message_id=f'<{postfach}@x>', postfach=postfach)
+    assert connection.execute('SELECT COUNT(*) FROM antwort_mails').fetchone()[0] == 13
+    assert connection.execute(
+        'SELECT COUNT(*) FROM antwort_mails WHERE sofort_reserviert_am IS NULL AND sofort_gesendet_am IS NULL'
+    ).fetchone()[0] == 13
+
+
+def test_auswerten_schritt_ohne_lauf_und_lauf_schritt_mit_lauf(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    _lauf_einfuegen(connection)
+
+    ungueltig = (
+        # `auswerten` und Lauf schliessen sich aus ...
+        lambda: _schritt_einfuegen(connection, art='auswerten'),
+        # ... und jeder andere Schritt braucht seinen Lauf.
+        lambda: _schritt_einfuegen(connection, art='auswahl', lauf_id=None),
+        lambda: _schritt_einfuegen(connection, art='schreiben', lauf_id=None),
+        lambda: _schritt_einfuegen(connection, art='lesen', lauf_id=None),
+        lambda: _schritt_einfuegen(connection, art='auswerten', lauf_id='hl-gibt-es-nicht'),
+        lambda: _schritt_einfuegen(connection, art='auswahl', lauf_id='hl-gibt-es-nicht'),
+        lambda: _schritt_einfuegen(connection, art='auswerten', lauf_id=None, application_id='app-gibt-es-nicht'),
+        lambda: _schritt_einfuegen(connection, art='auswerten', lauf_id=None, ausgang='kaputt'),
+    )
+    for einfuegen in ungueltig:
+        with pytest.raises(sqlite3.IntegrityError):
+            einfuegen()
+    assert connection.execute('SELECT COUNT(*) FROM lauf_schritte').fetchone()[0] == 0
+
+    _schritt_einfuegen(connection, art='auswerten', lauf_id=None)
+    _schritt_einfuegen(connection, art='auswahl')
+    _schritt_einfuegen(connection, art='schreiben', application_id='app-1')
+    assert [
+        tuple(row) for row in connection.execute('SELECT art, lauf_id FROM lauf_schritte ORDER BY schritt_id')
+    ] == [
+        ('auswerten', None),
+        ('auswahl', 'hl-20261027-a1b2c3'),
+        ('schreiben', 'hl-20261027-a1b2c3'),
+    ]
+
+
+def test_migration_7_nach_8_verlustfrei(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    connection.execute(
+        "INSERT INTO events (application_id, run_id, event_type, actor, payload_json, created_at) "
+        "VALUES ('app-1', 'run-1', 'durchsicht.go', 'operator', '{}', '2026-08-17T00:00:00+00:00')"
+    )
+    _eingang_einfuegen(connection, application_id='app-1', zuordnung='kennung')
+    _lauf_einfuegen(connection)
+    _schritt_einfuegen(
+        connection, beendet_am='2026-10-27T08:05:00+00:00', ausgang='ok', exit_code=0,
+        dauer_s=12.5, modellaufrufe=3,
+    )
+    _schritt_einfuegen(
+        connection, art='schreiben', application_id='app-1', beendet_am='2026-10-27T08:09:00+00:00',
+        ausgang='fehler', exit_code=1, dauer_s=3.25, modellaufrufe=1, pruefrunden=2,
+    )
+    _schritt_einfuegen(connection, art='schreiben', application_id='app-1')  # offen
+    _schritt_einfuegen(connection, art='schreiben', application_id='app-1')  # wird geloescht
+    connection.execute('DELETE FROM lauf_schritte WHERE schritt_id = 4')
+    connection.commit()
+    _v7_herstellen(connection)
+    # Eine v7-Datenbank, in der die Nummer 4 schon vergeben war: AUTOINCREMENT
+    # vergibt sie nie wieder.
+    connection.execute("UPDATE sqlite_sequence SET seq = 4 WHERE name = 'lauf_schritte'")
+    connection.commit()
+    tabellen = ('applications', 'events', 'approvals', 'commands', 'durchsicht_eingang', 'laeufe', 'lauf_schritte')
+    vorher = {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in tabellen
+    }
+    assert len(vorher['lauf_schritte']) == 3
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 7
+    assert [row['notnull'] for row in connection.execute('PRAGMA table_info(lauf_schritte)')][1] == 1
+
+    initialize_schema(connection)
+
+    assert {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in tabellen
+    } == vorher
+    assert [row['version'] for row in connection.execute(
+        'SELECT version FROM schema_migrations ORDER BY version'
+    )] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [
+        (row['name'], row['type'], row['notnull'], row['pk'])
+        for row in connection.execute('PRAGMA table_info(lauf_schritte)')
+    ] == _LAEUFE_SPALTEN['lauf_schritte']
+    assert sorted(
+        (row['from'], row['table'], row['to'])
+        for row in connection.execute('PRAGMA foreign_key_list(lauf_schritte)')
+    ) == [
+        ('application_id', 'applications', 'application_id'),
+        ('lauf_id', 'laeufe', 'lauf_id'),
+    ]
+    assert connection.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+    assert connection.execute('PRAGMA foreign_key_check').fetchall() == []
+    assert connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'lauf_schritte'"
+    ).fetchone()['sql'].upper().count('AUTOINCREMENT') == 1
+    assert connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'lauf_schritte_neu'"
+    ).fetchone() is None
+    # Die Nummern laufen weiter, auch die geloeschte 4 wird nicht neu vergeben.
+    _schritt_einfuegen(connection, art='auswerten', lauf_id=None)
+    connection.commit()
+    assert connection.execute('SELECT MAX(schritt_id) FROM lauf_schritte').fetchone()[0] == 5
+
+    initialize_schema(connection)
+
+    assert connection.execute('SELECT COUNT(*) FROM lauf_schritte').fetchone()[0] == 4
+
+
+def test_v8_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    _lauf_einfuegen(connection)
+    _schritt_einfuegen(connection, application_id='app-1')
+    connection.commit()
+    _v7_herstellen(connection)
+    vorher = [tuple(row) for row in connection.execute('SELECT * FROM lauf_schritte')]
+    # `antwort_mails` ist da, wenn der Umbau von `lauf_schritte` scheitert: Beides
+    # muss zurueckgenommen werden.
+    connection.execute('CREATE VIEW lauf_schritte_neu AS SELECT 1 AS blockiert')
+    connection.commit()
+
+    with pytest.raises(sqlite3.OperationalError):
+        initialize_schema(connection)
+
+    assert not connection.in_transaction
+    assert connection.execute('SELECT 1 FROM schema_migrations WHERE version = 8').fetchone() is None
+    assert connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'antwort_mails'"
+    ).fetchone() is None
+    assert [tuple(row) for row in connection.execute('SELECT * FROM lauf_schritte')] == vorher
+    assert [row['notnull'] for row in connection.execute('PRAGMA table_info(lauf_schritte)')][1] == 1
