@@ -37,7 +37,7 @@ from bewerbung.zentrale.antworten import (
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, EventRecord, NewApplication
-from bewerbung.zentrale.versandziel import EREIGNIS_BESTAETIGT, versandziel_setzen
+from bewerbung.zentrale.versandziel import EREIGNIS_BESTAETIGT, FREEMAIL_DOMAINS, versandziel_setzen
 
 JETZT = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
 
@@ -312,6 +312,42 @@ def test_warteliste_domains_aus_an_impressum_anzeige(repo: ZentraleRepository) -
     # Doppelte (firma-eins.de steht in der Adresse und in der Anzeige) nur einmal.
     assert eintrag.domains == ("firma-eins.de", "impressum-zwei.de", "karriere-vier.de", "fuenf.de")
     assert eintrag.an == "jobs@firma-eins.de"
+
+
+@pytest.mark.parametrize("freemail", sorted(FREEMAIL_DOMAINS))
+def test_warteliste_domains_ohne_freemail_aber_an_bleibt(repo: ZentraleRepository, freemail: str) -> None:
+    """Sonst meldete Sales jeden Absender von gmail.com & Co. als Kandidaten."""
+    adresse = f"firma.jobs@{freemail}"
+    _versendet(repo, 1, an=adresse, url="https://www.karriere-vier.de/stellen/1")
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.an == adresse
+    assert eintrag.domains == ("karriere-vier.de",)
+
+
+def test_warteliste_domains_ohne_jobboersen_und_freemail_aus_jeder_quelle(repo: ZentraleRepository) -> None:
+    anzeige = (
+        "Mehr unter www.web.de und https://www.stepstone.de/job/1 und https://www.firma-eins.de/jobs."
+    )
+    application_id = _versendet(
+        repo, 1, an="bewerbung@jobs.personio.de", url="https://www.karriere-vier.de/stellen/1",
+        anzeige=anzeige,
+    )
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    for domain in ("jobs.personio.de", "Gmail.com", "impressum-zwei.de"):
+        repo.append_event(
+            application_id, bewerbung.run_id, antworten._IMPRESSUM_EREIGNIS, "hermes",
+            {"domain": domain, "url": f"https://{domain}/impressum", "text": "Impressum"},
+        )
+
+    (eintrag,) = warteliste(repo)
+
+    # Weder die Jobboerse (auch als Subdomain) noch der Freemail-Anbieter, ob aus der
+    # Adresse, dem Impressum oder der Anzeige; die Adresse selbst bleibt unveraendert.
+    assert eintrag.an == "bewerbung@jobs.personio.de"
+    assert eintrag.domains == ("impressum-zwei.de", "karriere-vier.de", "firma-eins.de")
 
 
 def test_warteliste_domains_ohne_adresse_und_ohne_impressum(repo: ZentraleRepository) -> None:

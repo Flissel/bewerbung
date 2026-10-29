@@ -42,7 +42,10 @@ FREEMAIL_WARNUNG = "Freemail-Adresse – passt sie zur Firma?"
 # Genau eine Adresse, ASCII-Domain: kein Komma, kein Anzeigename, kein Umbruch.
 # fullmatch statt match/$: "$" liesse einen angehaengten Zeilenumbruch durch.
 _ADRESSE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_FREEMAIL = frozenset(
+# Freemail-Anbieter: Eine Bewerbung an eine solche Adresse bekommt die Warnung
+# `freemail_warnung`, und ihre Domain ist keine Firmen-Domain (`antworten.warteliste`).
+# Nur die Domain selbst zaehlt, keine Subdomain.
+FREEMAIL_DOMAINS = frozenset(
     {
         "gmail.com", "googlemail.com", "gmx.de", "gmx.net", "web.de",
         "t-online.de", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com",
@@ -73,7 +76,7 @@ def freemail_warnung(an: str | None) -> str | None:
     """Warnung, wenn die Domain ein Freemail-Anbieter ist (nur die Domain selbst)."""
     if not an or "@" not in an:
         return None
-    return FREEMAIL_WARNUNG if an.rpartition("@")[2].lower() in _FREEMAIL else None
+    return FREEMAIL_WARNUNG if an.rpartition("@")[2].lower() in FREEMAIL_DOMAINS else None
 
 
 def versandziel_lesen(repository: ZentraleRepository, application_id: str) -> Versandziel:

@@ -10,7 +10,8 @@ einer Bewerbung passen koennten (`mail_melden`); Hermes ordnet sie spaeter ein
   `einladung` oder `testaufgabe`). Eine Eingangsbestaetigung beendet das Warten nicht.
   Importierte Altbewerbungen haben keinen Versand-Effekt und stehen nie darauf. Je Eintrag
   die Domains, an denen Sales die Mail erkennt: die der Empfaengeradresse, der Impressen
-  (`impressum.geholt`) und der Anzeige.
+  (`impressum.geholt`) und der Anzeige - nie die eines Freemail-Anbieters oder einer
+  Jobboerse (`FREEMAIL_DOMAINS`, `ist_jobboerse`); die Adresse selbst steht in `an`.
 - `mail_melden`: prueft die Meldung, beschneidet die Kandidaten auf die Warteliste und
   speichert die Mail. Dieselbe `message_id` ein zweites Mal heisst `bekannt` und aendert
   nichts: Sales darf eine Meldung wiederholen, wenn die Antwort ausblieb.
@@ -44,8 +45,9 @@ from bewerbung.zentrale.datenbank import (
     _utc_now,
     schreibtransaktion,
 )
-from bewerbung.zentrale.impressum import domain_normalisieren, domains_aus_anzeige
+from bewerbung.zentrale.impressum import domain_normalisieren, domains_aus_anzeige, ist_jobboerse
 from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.versandziel import FREEMAIL_DOMAINS
 
 _LOG = logging.getLogger(__name__)
 
@@ -271,7 +273,10 @@ def _impressum_domains(
 
 def _domains(an: str | None, impressum: list[str], url: str, anzeige: str) -> tuple[str, ...]:
     """Erst die Domain der Adresse, dann die der Impressen, dann die der Anzeige; klein
-    geschrieben, ohne `www.`, ohne Doppelte."""
+    geschrieben, ohne `www.`, ohne Doppelte. Nie dabei: Freemail-Anbieter und Jobboersen
+    (samt Subdomains), woher die Domain auch kommt. Sonst meldete Sales jeden Absender von
+    gmail.com oder personio.de als Kandidaten, und dessen Mail landete mit vollem Text bei
+    Hermes. Die Adresse selbst bleibt in `Wartend.an` unveraendert."""
     roh: list[str] = []
     if an is not None and "@" in an:
         roh.append(an.rpartition("@")[2])
@@ -280,8 +285,11 @@ def _domains(an: str | None, impressum: list[str], url: str, anzeige: str) -> tu
     gefunden: list[str] = []
     for eintrag in roh:
         domain = domain_normalisieren(eintrag)
-        if domain is not None and domain not in gefunden:
-            gefunden.append(domain)
+        if domain is None or domain in gefunden:
+            continue
+        if domain in FREEMAIL_DOMAINS or ist_jobboerse(domain):
+            continue
+        gefunden.append(domain)
     return tuple(gefunden)
 
 
