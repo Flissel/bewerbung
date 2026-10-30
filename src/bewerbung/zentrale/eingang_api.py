@@ -15,12 +15,16 @@ Zwei Routen unter `/api/eingang`, beide mit dem Schluessel im Kopf `X-Eingang-Ke
 `text` ist Pflicht und ein Text; hoechstens 20 000 Zeichen. Eine Mail ohne Textteil (etwa
 eine reine Kalendereinladung) meldet Sales mit `""`; `null` oder ein fehlendes Feld ist
 `eingabe_ungueltig`. `kalender` ist `{start, ende, organisator}` oder `null` (oder fehlt).
+Ein anderer Kalender (etwa `organisator: null`) lehnt die Mail nicht ab: Er wird verworfen
+und vermerkt (`antworten.mail_melden`).
 
 Jede Fehlerantwort ist JSON `{"detail": "<Code>"}`: 503 `misconfigured:
 BEWERBUNG_EINGANG_KEY` (kein Schluessel konfiguriert: alles zu), 401 `unauthorized`
 (fehlender oder falscher Schluessel), 413 `rumpf_zu_gross` (Rumpf ueber `MAX_RUMPF` Byte),
 422 `eingabe_ungueltig` | `kandidaten_unbekannt` (keiner der Kandidaten wartet noch), 500
 `fehler`. Nie steht darin ein Ausnahmetext, ein Pfad, ein Mailtext oder der Schluessel.
+Jede 422 steht im Log mit ihrem Code und der `message_id` der Meldung (soweit der Rumpf eine
+lesbare nennt), sonst mit nichts aus dem Rumpf.
 
 Reihenfolge: erst der Schluessel, dann der Rumpf. Bei 503 und 401 wird der Rumpf nicht
 gelesen; danach wird er mit laufender Grenze gelesen (`Content-Length` fehlt bei chunked und
@@ -32,6 +36,7 @@ die Daten und ihre Pruefung liegen in `antworten`. Er erlaubt nur diese zwei Rou
 Entscheidung, keine Aktion nach aussen.
 """
 
+import json
 import logging
 from collections.abc import Callable, Coroutine, Iterator
 from datetime import datetime, timezone
@@ -51,6 +56,8 @@ from .datenbank import ZentraleRepository
 from .rumpf import rumpf_lesen, rumpf_wiederholen
 
 MAX_RUMPF = 256 * 1024
+# So viele Zeichen der `message_id` einer abgelehnten Meldung stehen im Log.
+MAX_LOG_ID = 200
 
 _SCHLUESSEL_KOPF = "x-eingang-key"
 # Diese Codes der Meldung gehen als 422 hinaus; jeder andere waere ein Fehler im Code (500).
@@ -60,6 +67,25 @@ _LOG = logging.getLogger(__name__)
 
 def _antwort(status_code: int, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"detail": detail})
+
+
+def _message_id(rumpf: bytes) -> str | None:
+    """Die `message_id` aus dem Rumpf einer Meldung, wenn der Rumpf JSON mit einer solchen ist;
+    sonst None. Gekuerzt auf `MAX_LOG_ID` Zeichen. Nur diese Kennung: sonst nichts aus dem Rumpf."""
+    try:
+        daten = json.loads(rumpf)
+    except (ValueError, RecursionError):
+        return None
+    kennung = daten.get("message_id") if isinstance(daten, dict) else None
+    return kennung[:MAX_LOG_ID] if isinstance(kennung, str) else None
+
+
+def _abgelehnt(code: str, rumpf: bytes) -> JSONResponse:
+    """Die Antwort 422 `code`, und im Log steht, welche Meldung abgelehnt wurde: der Code und
+    die `message_id`, nie Text, Absender, Betreff oder Schluessel. Die `message_id` kommt von
+    aussen: %r haelt Umbrueche und Steuerzeichen aus dem Log."""
+    _LOG.warning("Eingangs-Meldung abgelehnt: %s, message_id=%r", code, _message_id(rumpf))
+    return _antwort(422, code)
 
 
 class _Mail(BaseModel):
@@ -75,7 +101,9 @@ class _Mail(BaseModel):
     betreff: str
     datum: str
     text: str
-    kalender: dict[str, str] | None = None
+    # Beliebiger Wert: Ein Kalender, der nicht dem Vertrag entspricht, verwirft `mail_melden`
+    # (die Mail bleibt angenommen). Ein strenger Typ hier lehnte die ganze Mail ab.
+    kalender: Any = None
     kandidaten: list[str]
 
 
@@ -122,12 +150,12 @@ def eingang_router(
                 try:
                     return await handler(vorgelegt)
                 except RequestValidationError:
-                    return _antwort(422, "eingabe_ungueltig")
+                    return _abgelehnt("eingabe_ungueltig", rumpf)
                 except StarletteHTTPException:
                     raise
                 except EingangFehler as ausnahme:
                     if ausnahme.code in _MELDE_CODES:
-                        return _antwort(422, ausnahme.code)
+                        return _abgelehnt(ausnahme.code, rumpf)
                     return fehler(request)
                 except Exception:
                     return fehler(request)

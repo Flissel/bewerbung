@@ -451,7 +451,7 @@ def mail_melden(
     betreff: str,
     datum: str,
     text: str,
-    kalender: dict[str, str] | None,
+    kalender: object,
     kandidaten: list[str],
 ) -> Literal["angenommen", "bekannt"]:
     """Eine Mail speichern, die Sales zu wartenden Bewerbungen gefunden hat.
@@ -459,7 +459,12 @@ def mail_melden(
     Geprueft wird die Eingabe (`eingabe_ungueltig`): `postfach` aus `POSTFAECHER`;
     `message_id` 1 bis `MAX_MESSAGE_ID` Zeichen; `von` und `an` bis `MAX_ADRESSE`,
     `betreff` bis `MAX_BETREFF`, `text` bis `MAX_TEXT`; `datum` ISO-8601 mit Zone;
-    `kalender` None oder `{start, ende, organisator}`; 1 bis `MAX_KANDIDATEN` Kandidaten.
+    1 bis `MAX_KANDIDATEN` Kandidaten.
+
+    `kalender` ist None oder `{start, ende, organisator}` (je Text bis `MAX_ADRESSE`). Ein
+    anderer Wert (etwa `organisator` null) lehnt die Mail NICHT ab: Der Kalender ist nur ein
+    Beiwerk, und eine verlorene Einladung kostet mehr. Er wird verworfen (gespeichert wird
+    None) und mit der `message_id`, ohne Inhalt, im Log vermerkt.
 
     Eine bekannte `message_id` ergibt `bekannt` und aendert nichts - auch wenn die
     Kandidaten inzwischen nicht mehr warten. Sonst werden die Kandidaten auf die Warteliste
@@ -474,8 +479,12 @@ def mail_melden(
         _eingabe_text(betreff, MAX_BETREFF),
         _eingabe_datum(datum),
         _eingabe_text(text, MAX_TEXT),
-        _eingabe_kalender(kalender),
     )
+    kalender_verworfen = False
+    try:
+        kalender_json = _eingabe_kalender(kalender)
+    except EingangFehler:
+        kalender_json, kalender_verworfen = None, True
     gemeldet = _eingabe_kandidaten(kandidaten)
     with schreibtransaktion(repository) as verbindung:
         bekannt = verbindung.execute(
@@ -494,8 +503,18 @@ def mail_melden(
               kandidaten_json, gemeldet_am
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (kennung, postfach, *werte, json.dumps(passend, ensure_ascii=False), _utc_now()),
+            (
+                kennung,
+                postfach,
+                *werte,
+                kalender_json,
+                json.dumps(passend, ensure_ascii=False),
+                _utc_now(),
+            ),
         )
+    if kalender_verworfen:
+        # Nur die Kennung: der Kalender selbst ist fremder Text. %r schuetzt das Log vor Umbruechen.
+        _LOG.warning("Kalender zu Mail %r verworfen: entspricht nicht dem Vertrag", kennung)
     return "angenommen"
 
 

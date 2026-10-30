@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -243,6 +244,36 @@ def test_mail_angenommen_dann_bekannt(client: TestClient, datenbank: Path) -> No
     assert _zeilen(datenbank) == [("<m1@firma1.example.org>", json.dumps([kennung]))]
 
 
+def test_rumpf_aus_dem_vertragsbeispiel_wird_angenommen(client: TestClient, datenbank: Path) -> None:
+    """Der Rumpf, wie ihn der Vertrag v1 mit Sales nennt (Prompt "sales-claw: Bewerbungs-Eingang"):
+    genau diese neun Felder, `datum` mit `Z` statt `+00:00`, `kalender` null (keine Einladung), und
+    `text` leer (eine Mail ohne Textteil). Auf der Leitung als JSON-Text, nicht aus einem Dict."""
+    kennung = _versendet(datenbank, 1)
+    rumpf = (
+        '{"postfach": "gmail", "message_id": "<CAF3x9k2@mail.gmail.com>", '
+        '"von": "Personal <personal@beispiel.de>", "an": "felix@example.org", '
+        '"betreff": "Ihre Bewerbung als Automation Engineer", "datum": "2026-11-03T14:02:11Z", '
+        '"text": "", "kalender": null, "kandidaten": ["' + kennung + '"]}'
+    )
+    assert set(json.loads(rumpf)) == {
+        "postfach", "message_id", "von", "an", "betreff", "datum", "text", "kalender", "kandidaten",
+    }  # fmt: skip
+
+    antwort = client.post(
+        MAILS, headers={**K, "Content-Type": "application/json"}, content=rumpf.encode()
+    )
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "angenommen"})
+    assert _zeilen(
+        datenbank, "SELECT postfach, message_id, datum, text, kalender_json FROM antwort_mails"
+    ) == [("gmail", "<CAF3x9k2@mail.gmail.com>", "2026-11-03T14:02:11Z", "", None)]
+    # Die Wiederholung (Netzfehler bei Sales) ist `bekannt`.
+    nochmal = client.post(
+        MAILS, headers={**K, "Content-Type": "application/json"}, content=rumpf.encode()
+    )
+    assert (nochmal.status_code, nochmal.json()) == (200, {"status": "bekannt"})
+
+
 def test_mail_ohne_textteil_geht_mit_leerem_text_durch(
     client: TestClient, datenbank: Path
 ) -> None:
@@ -276,6 +307,38 @@ def test_mail_ohne_kalender_feld_gilt_wie_null(client: TestClient, datenbank: Pa
 
     assert (antwort.status_code, antwort.json()) == (200, {"status": "angenommen"})
     assert _zeilen(datenbank, "SELECT kalender_json FROM antwort_mails") == [(None,)]
+
+
+@pytest.mark.parametrize(
+    "kalender",
+    [
+        {"start": "2026-11-03T10:00:00+01:00", "ende": "2026-11-03T10:30:00+01:00", "organisator": None},
+        {"start": "a", "ende": "b"},
+        {"start": "a", "ende": "b", "organisator": "c", "extra": "d"},
+        {"start": "a", "ende": "b", "organisator": 3},
+        {"start": "a", "ende": "b", "organisator": "o" * 321},
+        "morgen",
+        ["a", "b", "c"],
+        7,
+    ],
+    ids=lambda k: repr(k)[:40],
+)
+def test_kalender_der_nicht_dem_vertrag_entspricht_wird_verworfen_die_mail_nicht_abgelehnt(
+    client: TestClient, datenbank: Path, caplog: pytest.LogCaptureFixture, kalender: Any
+) -> None:
+    """Ein Termin ohne Organisator (`organisator: null`) lehnte die ganze Mail ab, und eine
+    Einladung ging verloren: Jetzt kommt sie ohne Kalender an, und das Verwerfen steht im Log."""
+    kennung = _versendet(datenbank, 1)
+
+    with caplog.at_level(logging.DEBUG):
+        antwort = client.post(MAILS, headers=K, json=_mail([kennung], kalender=kalender))
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "angenommen"})
+    assert _zeilen(datenbank, "SELECT kalender_json, text FROM antwort_mails") == [
+        (None, "Wir laden Sie gern zu einem Gespräch ein.")
+    ]
+    verworfen = [r for r in caplog.records if "Kalender" in r.getMessage()]
+    assert len(verworfen) == 1 and "<m1@firma1.example.org>" in verworfen[0].getMessage()
 
 
 def test_mail_ohne_wartende_kandidaten_422_und_nichts_gespeichert(
@@ -319,10 +382,6 @@ def _ohne(feld: str) -> dict[str, Any]:
         {"text": None},
         {"text": "t" * 20_001},
         {"text": 5},
-        {"kalender": {"start": "a", "ende": "b"}},
-        {"kalender": {"start": "a", "ende": "b", "organisator": "c", "extra": "d"}},
-        {"kalender": {"start": "a", "ende": "b", "organisator": 3}},
-        {"kalender": "morgen"},
         {"kandidaten": []},
         {"kandidaten": "bw-1"},
         {"kandidaten": [1]},
@@ -380,6 +439,107 @@ def test_kein_gueltiger_rumpf_422(client: TestClient, rumpf: bytes) -> None:
     )
 
     assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+
+
+def _abgelehnt(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == "bewerbung.zentrale.eingang_api" and r.levelno == logging.WARNING
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("aenderung", "code"),
+    [
+        ({"postfach": "web"}, "eingabe_ungueltig"),  # die Datenschicht lehnt ab
+        ({"datum": "gestern"}, "eingabe_ungueltig"),
+        ({"von": "a" * 321}, "eingabe_ungueltig"),
+        ({"text": None}, "eingabe_ungueltig"),  # schon das Eingabemodell lehnt ab
+        ({"unbekanntes_feld": "x"}, "eingabe_ungueltig"),
+        ({"kandidaten": "bw-1"}, "eingabe_ungueltig"),
+        ({"kandidaten": ["bw-gibt-es-nicht"]}, "kandidaten_unbekannt"),
+    ],
+    ids=lambda a: next(iter(a)) if isinstance(a, dict) else a,
+)
+def test_jede_abgelehnte_mail_steht_mit_code_und_message_id_im_log(
+    client: TestClient,
+    datenbank: Path,
+    caplog: pytest.LogCaptureFixture,
+    aenderung: dict[str, Any],
+    code: str,
+) -> None:
+    """Sales sah bisher nur "422" und wir gar nichts: Jede abgelehnte Mail wird mit dem Code und
+    ihrer `message_id` protokolliert - nie mit Text, Absender, Betreff, Schluessel."""
+    kennung = _versendet(datenbank, 1)
+    koerper = _mail(
+        [kennung], **{"text": "GEHEIMER-MAILTEXT", "von": "geheim@absender.example", **aenderung}
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        antwort = client.post(MAILS, headers=K, json=koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": code})
+    (eintrag,) = _abgelehnt(caplog)
+    nachricht = eintrag.getMessage()
+    assert code in nachricht and "'<m1@firma1.example.org>'" in nachricht
+    for geheim in ("GEHEIMER-MAILTEXT", "geheim@absender.example", "Ihre Bewerbung", SCHLUESSEL):
+        assert geheim not in caplog.text
+    assert _zeilen(datenbank) == []
+
+
+@pytest.mark.parametrize(
+    ("rumpf", "erwartet"),
+    [
+        (b"{kaputt", "message_id=None"),
+        (b"[]", "message_id=None"),
+        (b'{"postfach": "gmail"}', "message_id=None"),
+        (b'{"message_id": 7, "postfach": "gmail"}', "message_id=None"),
+        (b'{"message_id": "<nur-die-id@x>", "postfach": "gmail"}', "message_id='<nur-die-id@x>'"),
+    ],
+    ids=["kein_json", "liste", "ohne_id", "id_ist_zahl", "nur_id"],
+)
+def test_abgelehnte_meldung_ohne_lesbare_message_id_wird_trotzdem_protokolliert(
+    client: TestClient, caplog: pytest.LogCaptureFixture, rumpf: bytes, erwartet: str
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        antwort = client.post(
+            MAILS, headers={**K, "Content-Type": "application/json"}, content=rumpf
+        )
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    (eintrag,) = _abgelehnt(caplog)
+    assert "eingabe_ungueltig" in eintrag.getMessage() and erwartet in eintrag.getMessage()
+
+
+def test_message_id_im_log_ist_einzeilig_und_gekuerzt(
+    client: TestClient, datenbank: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Die `message_id` kommt von aussen: ein Umbruch darf keine Logzeile vortaeuschen, und eine
+    Kennung von 998 Zeichen fuellt das Log nicht."""
+    kennung = _versendet(datenbank, 1)
+    frech = "<x@y>\nWARNING gefaelschte Zeile " + "z" * 900
+
+    with caplog.at_level(logging.DEBUG):
+        client.post(MAILS, headers=K, json=_mail([kennung], message_id=frech, postfach="web"))
+
+    (eintrag,) = _abgelehnt(caplog)
+    nachricht = eintrag.getMessage()
+    assert "\n" not in nachricht
+    assert "gefaelschte Zeile" in nachricht
+    assert len(nachricht) < 400
+
+
+def test_angenommene_und_bekannte_mails_werden_nicht_als_abgelehnt_protokolliert(
+    client: TestClient, datenbank: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    kennung = _versendet(datenbank, 1)
+
+    with caplog.at_level(logging.DEBUG):
+        client.post(MAILS, headers=K, json=_mail([kennung]))
+        client.post(MAILS, headers=K, json=_mail([kennung]))
+        client.get(WARTELISTE, headers=K)
+
+    assert _abgelehnt(caplog) == []
 
 
 def test_fehler_zeigen_weder_text_noch_schluessel(

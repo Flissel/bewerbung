@@ -628,12 +628,6 @@ def test_melden_kandidaten_ausserhalb_der_warteliste_verworfen(repo: ZentraleRep
         ("datum", "2026-10-28T09:30:00"),  # ohne Zone
         ("datum", "2026-10-28"),
         ("datum", 20261028),
-        ("kalender", {"start": "a"}),
-        ("kalender", {"start": "a", "ende": "b", "organisator": "c", "ort": "d"}),
-        ("kalender", {"start": "a", "ende": "b", "organisator": 5}),
-        ("kalender", {"start": "a", "ende": "b", "organisator": "o" * 321}),
-        ("kalender", {}),
-        ("kalender", "morgen"),
         ("kandidaten", []),
         ("kandidaten", None),
         ("kandidaten", "bw-eins"),
@@ -646,6 +640,73 @@ def test_melden_eingabe_ungueltig(repo: ZentraleRepository, feld: str, wert: obj
 
     with pytest.raises(EingangFehler) as fehler:
         _melden(repo, [wartend], **{feld: wert})
+
+    assert fehler.value.code == "eingabe_ungueltig"
+    assert _anzahl_mails(repo) == 0
+
+
+KALENDER_GEHEIM = "GEHEIMER-KALENDERWERT"
+
+
+@pytest.mark.parametrize(
+    "kalender",
+    [
+        {"start": KALENDER_GEHEIM, "ende": "b", "organisator": None},  # der Fall aus der Praxis
+        {"start": KALENDER_GEHEIM},
+        {"start": KALENDER_GEHEIM, "ende": "b", "organisator": "c", "ort": "d"},
+        {"start": KALENDER_GEHEIM, "ende": "b", "organisator": 5},
+        {"start": "a", "ende": "b", "organisator": "o" * 321},
+        {},
+        KALENDER_GEHEIM,
+        [KALENDER_GEHEIM],
+        5,
+        True,
+    ],
+    ids=lambda k: repr(k)[:40],
+)
+def test_melden_verwirft_einen_kalender_der_nicht_dem_vertrag_entspricht(
+    repo: ZentraleRepository, caplog: pytest.LogCaptureFixture, kalender: object
+) -> None:
+    """Ein Kalender, der nicht `{start, ende, organisator}` als Texte ist (etwa `organisator`
+    null, weil ein Termin keinen hat), ist kein Grund, die Mail abzulehnen: Sie kommt ohne
+    Kalender an, und das Verwerfen steht im Log - mit der `message_id`, nie mit dem Inhalt."""
+    wartend = _versendet(repo, 1)
+
+    with caplog.at_level(logging.DEBUG):
+        ergebnis = _melden(repo, [wartend], kalender=kalender)
+
+    assert ergebnis == "angenommen"
+    zeile = _mail(repo, "<m1@firma.example>")
+    assert zeile["kalender_json"] is None
+    assert zeile["text"] == "Wir laden Sie zu einem Gespräch ein."
+    assert json.loads(zeile["kandidaten_json"]) == [wartend]
+    verworfen = [r for r in caplog.records if "Kalender" in r.getMessage()]
+    assert len(verworfen) == 1 and verworfen[0].levelno == logging.WARNING
+    assert "<m1@firma.example>" in verworfen[0].getMessage()
+    assert KALENDER_GEHEIM not in caplog.text
+
+
+def test_melden_ohne_verworfenen_kalender_protokolliert_nichts(
+    repo: ZentraleRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    wartend = _versendet(repo, 1)
+    kalender = {"start": "2026-11-03T10:00:00+01:00", "ende": "2026-11-03T10:30:00+01:00", "organisator": "hr@firma.example"}
+
+    with caplog.at_level(logging.DEBUG):
+        _melden(repo, [wartend], "<mit@firma.example>", kalender=kalender)
+        _melden(repo, [wartend], "<ohne@firma.example>", kalender=None)
+        # Eine wiederholte Meldung ist `bekannt` und protokolliert den Kalender nicht noch einmal.
+        _melden(repo, [wartend], "<mit@firma.example>", kalender={"start": "a"})
+
+    assert not [r for r in caplog.records if "Kalender" in r.getMessage()]
+    assert json.loads(_mail(repo, "<mit@firma.example>")["kalender_json"]) == kalender
+
+
+def test_melden_ein_verworfener_kalender_macht_andere_fehler_nicht_gut(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+
+    with pytest.raises(EingangFehler) as fehler:
+        _melden(repo, [wartend], kalender={"start": "a"}, postfach="outlook")
 
     assert fehler.value.code == "eingabe_ungueltig"
     assert _anzahl_mails(repo) == 0
