@@ -780,6 +780,29 @@ def cmd_feedback_offen(args) -> int:
     return 0
 
 
+def cmd_auswertung(args) -> int:
+    """Auswertung der versendeten Bewerbungen (A1, Task 6): Einladungsquote, Anteil "keine
+    Antwort", Mediane der Zeit bis zur Bestaetigung und bis zur Entscheidung, dazu die Quote je
+    Stellenart und je Stil-Stand - als JSON (eingerueckt, Umlaute unmaskiert). Nur lesend,
+    braucht keine Zugangsdaten. Exit 2: Datenbank fehlt."""
+    import json
+
+    from .zentrale import messung
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        zusammenfassung = messung.zusammenfassung(repository)
+    finally:
+        repository.connection.close()
+    print(json.dumps(zusammenfassung, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_durchsicht_eingang(args) -> int:
     """Antworten der Pruefenden aus dem IMAP-Eingang (M4 Teil 1, Task 6)
     auflisten, in der Reihenfolge des Empfangs: je Eintrag Nummer, Datum,
@@ -1480,6 +1503,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     feedback_offen.add_argument("--database", default=_standard_datenbank())
 
+    auswertung = subparsers.add_parser(
+        "auswertung",
+        help=(
+            "Einladungsquote, Mediane und Anteil 'keine Antwort' der versendeten Bewerbungen "
+            "als JSON ausgeben (nur lesend)"
+        ),
+    )
+    auswertung.add_argument("--database", default=_standard_datenbank())
+
     durchsicht_eingang = subparsers.add_parser(
         "durchsicht-eingang",
         help=(
@@ -1554,6 +1586,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_durchsicht_offen(args)
     if args.command == "feedback-offen":
         return cmd_feedback_offen(args)
+    if args.command == "auswertung":
+        return cmd_auswertung(args)
     if args.command == "durchsicht-eingang":
         return cmd_durchsicht_eingang(args)
     return 2
