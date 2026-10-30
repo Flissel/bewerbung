@@ -105,7 +105,12 @@ from bewerbung.zentrale.kandidaten import KandidatenZeile
 from bewerbung.zentrale.kandidaten import lesen as kandidaten_lesen
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, Channel
 from bewerbung.zentrale.pruefnotiz import antworten, pruefnotiz_aus_eingabe, pruefnotiz_setzen
-from bewerbung.zentrale.versandziel import adresse_pruefen, versandziel_lesen, versandziel_setzen
+from bewerbung.zentrale.versandziel import (
+    adresse_pruefen,
+    steht_in_anzeige,
+    versandziel_lesen,
+    versandziel_setzen,
+)
 from bewerbung.zentrale.werkstatt import baue_anschreiben_pdf
 
 _LOG = logging.getLogger(__name__)
@@ -937,15 +942,6 @@ def entwurf_pruefen(
     }
 
 
-def _steht_in_anzeige(adresse: str, anzeige: str) -> bool:
-    """Ob die Adresse (klein, ASCII) als ganze Adresse in der Anzeige steht, ohne auf Gross-
-    und Kleinschreibung zu achten. Ein Stueck einer laengeren Adresse zaehlt nicht
-    ("obs@firma.de" in "jobs@firma.de", "jobs@firma.de" in "jobs@firma.de.evil.com"); ein
-    Satzzeichen dahinter schon."""
-    muster = r"(?<![\w.+%-])" + re.escape(adresse) + r"(?![\w+%-]|\.\w)"
-    return re.search(muster, anzeige, re.IGNORECASE | re.ASCII) is not None
-
-
 def _bewerbungsadresse(repository: ZentraleRepository, application_id: str, wert: object) -> str:
     """Die Adresse, wie sie gespeichert wird (klein), oder `ungueltig` (keine einzelne Adresse)
     beziehungsweise `adresse_nicht_in_anzeige`."""
@@ -953,7 +949,7 @@ def _bewerbungsadresse(repository: ZentraleRepository, application_id: str, wert
         adresse = adresse_pruefen(cast(str, wert))
     except ValueError as fehler:
         raise _ungueltig(str(fehler)) from None
-    if not _steht_in_anzeige(adresse, _anzeige(repository, application_id)):
+    if not steht_in_anzeige(adresse, _anzeige(repository, application_id)):
         raise AgentFehler(
             "adresse_nicht_in_anzeige",
             "Die Adresse steht nicht als ganze Adresse in der Anzeige und wird nicht gesetzt",

@@ -250,6 +250,15 @@ def versandziel_in_transaktion_setzen(
     return Versandziel(kanal, adresse, quelle, angelegt)
 
 
+def steht_in_anzeige(adresse: str, anzeige: str) -> bool:
+    """Ob die Adresse (klein, ASCII) als ganze Adresse in der Anzeige steht, ohne auf Gross-
+    und Kleinschreibung zu achten. Ein Stueck einer laengeren Adresse zaehlt nicht
+    ("obs@firma.de" in "jobs@firma.de", "jobs@firma.de" in "jobs@firma.de.evil.com"); ein
+    Satzzeichen dahinter schon."""
+    muster = r"(?<![\w.+%-])" + re.escape(adresse) + r"(?![\w+%-]|\.\w)"
+    return re.search(muster, anzeige, re.IGNORECASE | re.ASCII) is not None
+
+
 def vorschlag_aus_anzeige(
     repository: ZentraleRepository, application_id: str, eigene_adresse: str
 ) -> str | None:
