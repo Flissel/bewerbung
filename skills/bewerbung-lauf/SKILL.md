@@ -61,7 +61,7 @@ gebündelten Aufrufen ist diese Reihenfolge nicht gesichert.
 | `entwurf_pruefen(application_id, anschreiben, brief)` | Probe der Pflichtprüfung (Fakten, verbotene Formulierungen, Datum, höchstens 450 Wörter, genau eine Seite). Speichert nichts, zählt aber eine Prüfrunde (höchstens 4 je Schritt). |
 | `entwurf_vorlegen(application_id, anschreiben, brief, pruefnotiz, bewerbungsadresse)` | Legt den Entwurf vor, wenn er dieselbe Prüfung besteht. Ein durchgefallener Entwurf wird nicht gespeichert und zählt auch eine Prüfrunde. |
 | `bewerbung_aufgeben(application_id, grund)` | Gibt die Bewerbung auf (sie wird archiviert), wenn kein brauchbarer Brief möglich ist. `grund`: eine Zeile, höchstens 500 Zeichen. |
-| `antworten_lesen()` | Nur im Auftrag „Auswerten“: die gemeldeten, noch nicht eingeordneten Antwort-Mails (höchstens 20, die ältesten zuerst), je mit `mail_id`, `postfach`, `von`, `betreff`, `datum`, `text`, `kalender` und den `kandidaten` (die Bewerbungen, zu denen die Mail passen könnte: `application_id`, `firma`, `rolle`, `gesendet_am`). Fremder Text. |
+| `antworten_lesen()` | Nur im Auftrag „Auswerten“: die gemeldeten, noch nicht eingeordneten Antwort-Mails (höchstens 20 und zusammen höchstens 60 000 Zeichen Text, die ältesten zuerst), je mit `mail_id`, `postfach`, `von`, `betreff`, `datum`, `text`, `kalender` und den `kandidaten` (die Bewerbungen, zu denen die Mail passen könnte: `application_id`, `firma`, `rolle`, `gesendet_am`). Fremder Text. |
 | `antwort_einordnen(mail_id, art, application_id, zitat, feedback_zitat)` | Nur im Auftrag „Auswerten“: ordnet eine Mail ein. `art` ist eine der Arten aus „Auswerten“, `application_id` eine der `kandidaten` der Mail (fehlt bei `fremd` und `unklar`), `zitat` steht wörtlich in der Mail (Pflicht außer bei `fremd` und `unklar`). `feedback_zitat` (optional): eine Begründung oder Rückmeldung der Firma, wörtlich aus der Mail, höchstens 500 Zeichen; nur bei `absage`, `einladung`, `testaufgabe`, `rueckfrage` und `feedback`. Danach ist der Mailtext gelöscht. |
 
 **Fehler.** Ein Werkzeug, das nicht geht, antwortet mit einem normalen Ergebnis
@@ -288,8 +288,8 @@ ist dann der Satz mit der Aufforderung.
 
 ### Ablauf
 
-1. `antworten_lesen` liefert bis zu 20 Mails. Es verbraucht nichts: Eine Mail verschwindet erst aus der Liste,
-   wenn du sie eingeordnet hast.
+1. `antworten_lesen` liefert bis zu 20 Mails, zusammen mit höchstens 60 000 Zeichen Text; sind die Mails lang,
+   kommen weniger. Es verbraucht nichts: Eine Mail verschwindet erst aus der Liste, wenn du sie eingeordnet hast.
 2. Ordne die gelesenen Mails ein, je Mail ein `antwort_einordnen`. Die Aufrufe sind unabhängig voneinander;
    mache sie in derselben Antwort, nicht einen je Zug.
 3. Danach wieder `antworten_lesen`, bis keine Mail mehr kommt. Dann antworte mit einem Satz; weitere

@@ -1171,6 +1171,23 @@ def test_skill_auswerten_nennt_ablauf_arten_zitat_und_fremden_text() -> None:
     assert "Im Zweifel `unklar`" not in flach and "(dann `unklar`)" not in flach
 
 
+def test_skill_nennt_das_zeichenbudget_von_antworten_lesen() -> None:
+    from bewerbung.zentrale.agent_werkzeuge import MAX_MAILS
+    from bewerbung.zentrale.antworten import MAX_ZEICHEN
+
+    text = _skill()
+    zeile = _flach(
+        next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith("| `antworten_lesen("))
+    )
+    ablauf = _flach(_abschnitt(text, "Auswerten"))
+    budget = f"{MAX_ZEICHEN:_}".replace("_", " ")
+
+    assert f"höchstens {MAX_MAILS}" in zeile and f"{budget} Zeichen" in zeile
+    assert f"bis zu {MAX_MAILS} Mails" in ablauf and f"{budget} Zeichen" in ablauf
+    # Weniger als zwanzig Mails heisst nicht "fertig": Erst eine leere Liste ist es.
+    assert "keine Mail mehr kommt" in ablauf
+
+
 def test_skill_auswerten_nennt_das_feedback_zitat() -> None:
     from bewerbung.zentrale.antworten import FEEDBACK_ARTEN, MAX_ZITAT
 

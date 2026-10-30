@@ -112,6 +112,9 @@ MAX_BETREFF = 998
 MAX_TEXT = 20_000
 MAX_KANDIDATEN = 20
 MAX_ZITAT = 500
+# Zeichenbudget des Mailtexts, den Hermes je Aufruf von `antworten_lesen` bekommt (die Summe der
+# `text`-Laengen der gelieferten Mails). 20 Mails zu `MAX_TEXT` waeren 400 000 Zeichen.
+MAX_ZEICHEN = 60_000
 
 # Absender der Bewerbungsportale: Mails von dort tragen nicht die Domain der Firma, gehoeren
 # aber zu Bewerbungen. Sales bekommt die Liste mit der Warteliste.
@@ -525,9 +528,13 @@ def _mail(zeile: sqlite3.Row) -> AntwortMail:
     return AntwortMail(**{feld.name: zeile[feld.name] for feld in fields(AntwortMail)})
 
 
-def uneingeordnet(repository: ZentraleRepository, *, bis: str) -> list[AntwortMail]:
+def uneingeordnet(
+    repository: ZentraleRepository, *, bis: str, limit: int | None = None
+) -> list[AntwortMail]:
     """Die gemeldeten Mails ohne Einordnung, gemeldet bis einschliesslich `bis`
-    (ISO-8601 mit Zone, ValueError sonst), die aeltesten zuerst."""
+    (ISO-8601 mit Zone, ValueError sonst), die aeltesten zuerst. `limit` (eine ganze Zahl ab 1,
+    ValueError sonst): hoechstens so viele; die Abfrage holt dann auch nur so viele Zeilen samt
+    Text, nicht alle."""
     if not isinstance(bis, str):
         raise ValueError("bis fehlt")
     try:
@@ -536,11 +543,14 @@ def uneingeordnet(repository: ZentraleRepository, *, bis: str) -> list[AntwortMa
         raise ValueError("bis ist keine Zeit") from None
     if grenze.utcoffset() is None:
         raise ValueError("bis braucht eine Zeitzone")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("limit muss eine ganze Zahl ab 1 sein")
     # `gemeldet_am` steht als UTC-Text; nur gleich geschriebene Zeiten lassen sich als Text vergleichen.
     zeilen = repository.connection.execute(
         f"SELECT {_MAIL_SPALTEN} FROM antwort_mails "
-        "WHERE eingeordnet_am IS NULL AND gemeldet_am <= ? ORDER BY gemeldet_am, mail_id",
-        (grenze.astimezone(timezone.utc).isoformat(),),
+        "WHERE eingeordnet_am IS NULL AND gemeldet_am <= ? ORDER BY gemeldet_am, mail_id "
+        "LIMIT ?",
+        (grenze.astimezone(timezone.utc).isoformat(), -1 if limit is None else limit),
     ).fetchall()
     return [_mail(zeile) for zeile in zeilen]
 

@@ -765,6 +765,26 @@ def test_uneingeordnet_aelteste_zuerst_bis_zur_grenze(repo: ZentraleRepository) 
     assert uneingeordnet(repo, bis="2026-10-28T07:59:59+00:00") == []
 
 
+def test_uneingeordnet_limit_holt_nur_die_aeltesten_zeilen(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    for nr in range(1, 6):
+        _melden(repo, [wartend], f"<m{nr}@firma.example>")
+        with repo.connection:
+            repo.connection.execute(
+                "UPDATE antwort_mails SET gemeldet_am = ? WHERE message_id = ?",
+                (f"2026-10-28T0{nr}:00:00+00:00", f"<m{nr}@firma.example>"),
+            )
+    bis = "2026-10-28T23:00:00+00:00"
+
+    assert [m.message_id for m in uneingeordnet(repo, bis=bis, limit=2)] == [
+        "<m1@firma.example>", "<m2@firma.example>",
+    ]
+    assert len(uneingeordnet(repo, bis=bis, limit=50)) == len(uneingeordnet(repo, bis=bis)) == 5
+    for ungueltig in (0, -1, 1.5, True, "3"):
+        with pytest.raises(ValueError):
+            uneingeordnet(repo, bis=bis, limit=ungueltig)  # type: ignore[arg-type]
+
+
 def test_uneingeordnet_braucht_eine_grenze_mit_zone(repo: ZentraleRepository) -> None:
     with pytest.raises(ValueError):
         uneingeordnet(repo, bis="2026-10-28T10:00:00")

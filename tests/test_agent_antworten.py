@@ -348,6 +348,100 @@ def test_antworten_lesen_liefert_hoechstens_zwanzig_aelteste_zuerst(
     assert antworten_lesen(repo, umgebung)["mails"] == []
 
 
+def _lesen_und_einordnen(repo: ZentraleRepository, umgebung: AgentUmgebung) -> list[list[int]]:
+    """Liest und ordnet ein (`fremd`), bis nichts mehr kommt: die `mail_id`s je Aufruf."""
+    durchgaenge: list[list[int]] = []
+    while True:
+        mails = antworten_lesen(repo, umgebung)["mails"]
+        if not mails:
+            return durchgaenge
+        durchgaenge.append([m["mail_id"] for m in mails])  # type: ignore[index, attr-defined]
+        for mail in mails:  # type: ignore[attr-defined]
+            antwort_einordnen(repo, umgebung, mail_id=mail["mail_id"], art="fremd")
+
+
+def test_antworten_lesen_zeichenbudget_begrenzt_die_mails_je_aufruf(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Zwanzig Mails zu 20 000 Zeichen waeren 400 000 Zeichen in einer Antwort: Das Budget
+    (`antworten.MAX_ZEICHEN`, 60 000 Zeichen Text) schneidet sie. Hermes liest wieder, bis nichts kommt."""
+    assert antworten.MAX_ZEICHEN == 60_000 and agent_werkzeuge.MAX_MAILS == 20
+    bewerbung = _versendet(repo, 1)
+    ids = [
+        _mail(repo, nr, [bewerbung], gemeldet=MORGENS + timedelta(minutes=nr), text="m" * 20_000)
+        for nr in range(1, 8)
+    ]
+    _auswerten(repo)
+
+    erste = antworten_lesen(repo, umgebung)["mails"]
+
+    # Drei Mails sind genau 60 000 Zeichen: Das passt noch, eine vierte nicht mehr.
+    assert [m["mail_id"] for m in erste] == ids[:3]  # type: ignore[attr-defined, index]
+    assert sum(len(m["text"]) for m in erste) == 60_000  # type: ignore[attr-defined, index]
+    # Nichts ist verbraucht: Ohne Einordnung kommen dieselben wieder.
+    assert antworten_lesen(repo, umgebung)["mails"] == erste
+    assert _lesen_und_einordnen(repo, umgebung) == [ids[:3], ids[3:6], ids[6:]]
+
+
+def test_antworten_lesen_zeichenbudget_zaehlt_den_text_nicht_die_mail(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    bewerbung = _versendet(repo, 1)
+    gross = [
+        _mail(repo, nr, [bewerbung], gemeldet=MORGENS + timedelta(minutes=nr), text="g" * 25_000)
+        for nr in (1, 2, 3)
+    ]
+    klein = [
+        _mail(repo, nr, [bewerbung], gemeldet=MORGENS + timedelta(minutes=nr), text="k" * 100)
+        for nr in range(4, 30)
+    ]
+    _auswerten(repo)
+
+    durchgaenge = _lesen_und_einordnen(repo, umgebung)
+
+    # 25 000 + 25 000 passt (50 000), die dritte nicht (75 000); danach die kleinen, zwanzig je Aufruf.
+    assert durchgaenge[0] == gross[:2]
+    assert durchgaenge[1] == [gross[2], *klein[:19]]  # 25 000 + 19 * 100 Zeichen, 20 Mails
+    assert [len(d) for d in durchgaenge] == [2, 20, 7]
+    assert [mail_id for d in durchgaenge for mail_id in d] == [*gross, *klein]
+
+
+def test_antworten_lesen_liefert_mindestens_eine_mail_auch_ueber_dem_budget(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Sonst bliebe eine Mail, die allein ueber dem Budget liegt, fuer immer in der Liste und
+    Hermes kaeme nie zu einer leeren Antwort (`fertig`). (Die Meldung begrenzt den Text auf
+    20 000 Zeichen; die Tabelle kennt keine Grenze.)"""
+    bewerbung = _versendet(repo, 1)
+    riesig = _mail(repo, 1, [bewerbung], gemeldet=MORGENS, text="r" * 70_000)
+    danach = _mail(repo, 2, [bewerbung], gemeldet=MORGENS + timedelta(minutes=1), text="kurz")
+    _auswerten(repo)
+
+    assert _lesen_und_einordnen(repo, umgebung) == [[riesig], [danach]]
+
+
+def test_antworten_lesen_fragt_hoechstens_zwanzig_zeilen_ab(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nicht alle Mails mit ihrem Text laden und dann schneiden: Die Abfrage selbst ist begrenzt."""
+    bewerbung = _versendet(repo, 1)
+    for nr in range(1, 31):
+        _mail(repo, nr, [bewerbung], gemeldet=MORGENS + timedelta(minutes=nr))
+    _auswerten(repo)
+    echt = antworten.uneingeordnet
+    zeilen: list[int] = []
+
+    def beobachten(repository: ZentraleRepository, **kwargs: object) -> list[antworten.AntwortMail]:
+        gefunden = echt(repository, **kwargs)  # type: ignore[arg-type]
+        zeilen.append(len(gefunden))
+        return gefunden
+
+    monkeypatch.setattr(antworten, "uneingeordnet", beobachten)
+
+    assert len(antworten_lesen(repo, umgebung)["mails"]) == 20  # type: ignore[arg-type]
+    assert zeilen == [20]
+
+
 # --- antwort_einordnen ----------------------------------------------------------------
 
 

@@ -1304,7 +1304,12 @@ def _kandidaten_der_mail(
 
 def antworten_lesen(repository: ZentraleRepository, umgebung: AgentUmgebung) -> dict[str, object]:
     """Die gemeldeten, noch nicht eingeordneten Mails, die bis zum Beginn des Auswertungs-Schritts
-    gemeldet waren (die aeltesten zuerst, hoechstens `MAX_MAILS`): `{hinweis: FREMDER_TEXT, mails}`.
+    gemeldet waren (die aeltesten zuerst): `{hinweis: FREMDER_TEXT, mails}`.
+
+    Je Aufruf kommen hoechstens `MAX_MAILS` Mails, und die Summe ihrer `text`-Laengen bleibt bei
+    `antworten.MAX_ZEICHEN` Zeichen oder darunter: Eine Mail, die das Budget sprengte, kommt erst
+    im naechsten Aufruf. Mindestens eine Mail kommt immer (sonst bliebe eine zu lange Mail fuer
+    immer vorn und die Liste nie leer). Die Abfrage holt nur `MAX_MAILS` Zeilen, nicht alle Mails.
 
     Je Mail `{mail_id, postfach, von, betreff, datum, text, kalender, kandidaten}`; `kalender`
     ist `{start, ende, organisator}` oder None, `kandidaten` sind die Bewerbungen, zu denen sie
@@ -1314,7 +1319,14 @@ def antworten_lesen(repository: ZentraleRepository, umgebung: AgentUmgebung) -> 
 
     Nur im offenen, frischen Schritt `auswerten` (`kein_schritt`)."""
     _, begonnen_am = _auswertungsschritt(repository)
-    mails = antwort_mails.uneingeordnet(repository, bis=begonnen_am)[:MAX_MAILS]
+    mails: list[antwort_mails.AntwortMail] = []
+    zeichen = 0
+    for mail in antwort_mails.uneingeordnet(repository, bis=begonnen_am, limit=MAX_MAILS):
+        laenge = len(mail.text or "")
+        if mails and zeichen + laenge > antwort_mails.MAX_ZEICHEN:
+            break
+        mails.append(mail)
+        zeichen += laenge
     return {
         "hinweis": FREMDER_TEXT,
         "mails": [

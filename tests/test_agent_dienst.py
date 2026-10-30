@@ -150,6 +150,14 @@ def test_jedes_werkzeug_hat_beschreibung_und_parameterbeschreibungen(client: Tes
             assert schema.get("description", "").strip(), f"{name}.{parameter}"
 
 
+def test_antworten_lesen_beschreibung_nennt_mailzahl_und_zeichenbudget(client: TestClient) -> None:
+    beschreibung = " ".join(_werkzeuge(client)["antworten_lesen"]["description"].split())
+
+    assert f"höchstens {agent_werkzeuge.MAX_MAILS}" in beschreibung
+    assert f"{antworten.MAX_ZEICHEN:_}".replace("_", " ") + " Zeichen" in beschreibung
+    assert "bis keine" in beschreibung  # wieder aufrufen, bis die Liste leer ist
+
+
 def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
     werkzeuge = _werkzeuge(client)
 
