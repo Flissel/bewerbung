@@ -56,6 +56,11 @@ LEERLAUF = {
     "versand_selbst": 0,
     "versand_rueckfall": 0,
     "versand_fehler": 0,
+    # A1 Task 5: keine Antwort nach 30 Tagen und Sofort-Nachrichten an Felix.
+    "keine_antwort": 0,
+    "sofort_gesendet": 0,
+    "sofort_fehler": 0,
+    "sofort_unklar": 0,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 

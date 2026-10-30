@@ -5,6 +5,7 @@ Antwort" gilt."""
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -29,14 +30,23 @@ from bewerbung.zentrale.antworten import (
     AntwortMail,
     EingangFehler,
     Wartend,
+    antworten_pflegen,
     einordnen,
     keine_antwort_setzen,
     mail_melden,
+    sofort_faellig,
+    sofort_nachricht,
     uneingeordnet,
     warteliste,
 )
+from bewerbung.zentrale.benachrichtigung import BenachrichtigungsFehler
 from bewerbung.zentrale.datenbank import ZentraleRepository
-from bewerbung.zentrale.modelle import ApplicationStatus, EventRecord, NewApplication
+from bewerbung.zentrale.modelle import (
+    ApplicationRecord,
+    ApplicationStatus,
+    EventRecord,
+    NewApplication,
+)
 from bewerbung.zentrale.versandziel import EREIGNIS_BESTAETIGT, FREEMAIL_DOMAINS, versandziel_setzen
 
 JETZT = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
@@ -854,3 +864,317 @@ def test_keine_antwort_setzen_ohne_jetzt_und_ohne_wartende(repo: ZentraleReposit
 
     assert keine_antwort_setzen(repo) == 1
     assert keine_antwort_setzen(repo) == 0
+
+
+# --- Sofort-Nachricht (A1, Task 5) -------------------------------------------------------
+
+
+class _Sender:
+    """Attrappe fuer `Benachrichtiger.senden`: haelt (Betreff, Text) fest, kein SMTP."""
+
+    def __init__(self, fehler: BaseException | None = None) -> None:
+        self.fehler = fehler
+        self.gesendet: list[tuple[str, str]] = []
+
+    def senden(self, betreff: str, text: str, anhaenge: tuple[object, ...] = ()) -> None:
+        if self.fehler is not None:
+            raise self.fehler
+        self.gesendet.append((betreff, text))
+
+
+class _Absturz(BaseException):
+    """Der Prozess endet mitten im Senden (kein `Exception`, wie SIGTERM oder ein Kill)."""
+
+
+NICHTS = {"keine_antwort": 0, "sofort_gesendet": 0, "sofort_fehler": 0, "sofort_unklar": 0}
+
+
+def _sofort_spalten(repo: ZentraleRepository, message_id: str) -> tuple[str | None, str | None]:
+    zeile = _mail(repo, message_id)
+    return zeile["sofort_reserviert_am"], zeile["sofort_gesendet_am"]
+
+
+def _mail_objekt(**werte: object) -> AntwortMail:
+    angaben: dict[str, object] = {
+        "mail_id": 7,
+        "message_id": "<m1@firma.example>",
+        "postfach": "gmail",
+        "von": "Personal <personal@firma.example>",
+        "an": "felix@example.org",
+        "betreff": "Einladung zum Gespräch",
+        "datum": "2026-10-28T09:30:00+01:00",
+        "text": None,
+        "kalender_json": None,
+        "kandidaten_json": '["bw-1"]',
+        "gemeldet_am": "2026-10-28T08:31:00+00:00",
+        "eingeordnet_am": "2026-10-28T08:40:00+00:00",
+        "application_id": "bw-1",
+        "art": "einladung",
+        "zitat": "wir laden Sie zu einem Gespräch ein",
+    }
+    angaben.update(werte)
+    return AntwortMail(**angaben)  # type: ignore[arg-type]
+
+
+def _bewerbung_objekt(
+    firma: str = "Beispiel GmbH", rolle: str = "Automation Engineer"
+) -> ApplicationRecord:
+    return ApplicationRecord(
+        application_id="bw-1",
+        job_id="job-1",
+        company=firma,
+        role=rolle,
+        channel="email",
+        status=ApplicationStatus.VERSENDET,
+        run_id="lauf-1",
+        artifact_version=1,
+        created_at="2026-10-01T08:00:00+00:00",
+        updated_at="2026-10-01T08:00:00+00:00",
+    )
+
+
+def test_sofort_nachricht_einmal_je_einladung_testaufgabe_rueckfrage(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    ids = {art: _versendet(repo, nr, jetzt=jetzt) for nr, art in enumerate(SOFORT, start=1)}
+    for nr, art in enumerate(SOFORT, start=1):
+        _eingeordnet(repo, ids[art], art, nr)
+    sender = _Sender()
+
+    erster = antworten_pflegen(repo, sender, jetzt=jetzt)
+
+    assert erster == {**NICHTS, "sofort_gesendet": 3}
+    # Je Mail genau eine Nachricht, mit der lesbaren Art im Betreff.
+    assert sorted(betreff for betreff, _text in sender.gesendet) == [
+        "Bewerbung: Einladung von Firma1 GmbH – Automation Engineer (m/w/d)",
+        "Bewerbung: Rückfrage von Firma3 GmbH – Automation Engineer (m/w/d)",
+        "Bewerbung: Testaufgabe von Firma2 GmbH – Automation Engineer (m/w/d)",
+    ]
+    for nr, art in enumerate(SOFORT, start=1):
+        reserviert, gesendet = _sofort_spalten(repo, f"<{art}-{nr}@firma.example>")
+        assert reserviert == gesendet == jetzt.isoformat()
+    assert sofort_faellig(repo) == []
+
+    # Einmal je Mail: Ein zweiter und ein spaeterer Lauf senden nichts mehr.
+    for spaeter in (jetzt, jetzt + timedelta(hours=1), None):
+        assert antworten_pflegen(repo, sender, jetzt=spaeter) == NICHTS
+    assert len(sender.gesendet) == 3
+
+
+def test_antworten_pflegen_setzt_auch_keine_antwort_nach_30_tagen(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    alt = _versendet(repo, 1, vor=KEINE_ANTWORT_NACH, jetzt=jetzt)
+    _versendet(repo, 2, vor=timedelta(days=29), jetzt=jetzt)
+
+    assert antworten_pflegen(repo, _Sender(), jetzt=jetzt) == {**NICHTS, "keine_antwort": 1}
+    (ereignis,) = [e for e in repo.list_events(alt) if e.event_type == KEINE]
+    assert ereignis.created_at == jetzt.isoformat()
+    # Auch ohne Benachrichtiger, und einmal je Bewerbung.
+    assert antworten_pflegen(repo, None, jetzt=jetzt) == NICHTS
+
+
+@pytest.mark.parametrize("art", ["eingangsbestaetigung", "absage", "feedback", "unklar", "fremd"])
+def test_keine_sofort_nachricht_bei_absage_bestaetigung_fremd(
+    repo: ZentraleRepository, art: str
+) -> None:
+    jetzt = datetime.now(timezone.utc)
+    zugeordnet = _versendet(repo, 1, jetzt=jetzt)
+    _eingeordnet(repo, zugeordnet, art, 1)
+    # Gemeldet, aber noch nicht eingeordnet: Auch wenn der Text nach einer Einladung klingt,
+    # ist nichts zu melden.
+    offen = _versendet(repo, 2, jetzt=jetzt)
+    _melden(repo, [offen], "<offen@firma.example>", text="Wir laden Sie zu einem Gespräch ein.")
+    sender = _Sender()
+
+    assert sofort_faellig(repo) == []
+    assert antworten_pflegen(repo, sender, jetzt=jetzt) == NICHTS
+    assert sender.gesendet == []
+    assert _sofort_spalten(repo, f"<{art}-1@firma.example>") == (None, None)
+    assert _sofort_spalten(repo, "<offen@firma.example>") == (None, None)
+
+
+@pytest.mark.parametrize("art", ["fremd", "unklar"])
+def test_keine_sofort_nachricht_ohne_bewerbung(repo: ZentraleRepository, art: str) -> None:
+    jetzt = datetime.now(timezone.utc)
+    _melden(repo, [_versendet(repo, 1, jetzt=jetzt)], "<ohne@firma.example>", text="Newsletter")
+    einordnen(
+        repo, _mail(repo, "<ohne@firma.example>")["mail_id"], art=art, application_id=None, zitat=""
+    )
+    sender = _Sender()
+
+    assert sofort_faellig(repo) == []
+    assert antworten_pflegen(repo, sender, jetzt=jetzt) == NICHTS
+    assert sender.gesendet == []
+
+
+def test_sofort_faellig_nur_eingeordnete_ohne_reservierung(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    eins, zwei, drei = (_versendet(repo, nr, jetzt=jetzt) for nr in (1, 2, 3))
+    _eingeordnet(repo, eins, "einladung", 1)
+    _eingeordnet(repo, zwei, "rueckfrage", 2)
+    _eingeordnet(repo, drei, "testaufgabe", 3)
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE antwort_mails SET sofort_reserviert_am = ? WHERE message_id = ?",
+            (jetzt.isoformat(), "<rueckfrage-2@firma.example>"),
+        )
+
+    faellig = sofort_faellig(repo)
+
+    assert [(m.message_id, m.art, m.application_id) for m in faellig] == [
+        ("<einladung-1@firma.example>", "einladung", eins),
+        ("<testaufgabe-3@firma.example>", "testaufgabe", drei),
+    ]
+    assert all(isinstance(m, AntwortMail) and m.text is None for m in faellig)
+
+
+def test_absturz_nach_reservierung_kein_zweiter_versand(tmp_path: Path) -> None:
+    """Review Focus 3: Die Reservierung ist vor dem Senden festgeschrieben. Endet der Prozess
+    mitten im Senden, sendet der naechste Lauf die Mail nicht ein zweites Mal - lieber keine
+    als zwei Nachrichten; `sofort_unklar` zeigt sie nach 10 Minuten."""
+    pfad = tmp_path / "zentrale.sqlite3"
+    repo = ZentraleRepository.open(pfad)
+    jetzt = datetime.now(timezone.utc)
+    bewerbung = _versendet(repo, 1, jetzt=jetzt)
+    _eingeordnet(repo, bewerbung, "einladung", 1)
+
+    with pytest.raises(_Absturz):
+        antworten_pflegen(repo, _Sender(fehler=_Absturz()), jetzt=jetzt)
+    repo.connection.close()
+
+    # Neuer Prozess, neue Verbindung: Die Reservierung hat den Absturz ueberlebt.
+    neu = ZentraleRepository.open(pfad)
+    try:
+        assert _sofort_spalten(neu, "<einladung-1@firma.example>") == (jetzt.isoformat(), None)
+        assert sofort_faellig(neu) == []
+        sender = _Sender()
+        assert antworten_pflegen(neu, sender, jetzt=jetzt + timedelta(minutes=5)) == NICHTS
+        assert antworten_pflegen(neu, sender, jetzt=jetzt + timedelta(minutes=11)) == {
+            **NICHTS,
+            "sofort_unklar": 1,
+        }
+        assert sender.gesendet == []
+        assert _sofort_spalten(neu, "<einladung-1@firma.example>")[1] is None
+    finally:
+        neu.connection.close()
+
+
+def test_sendefehler_wird_nicht_wiederholt(
+    repo: ZentraleRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    jetzt = datetime.now(timezone.utc)
+    erste = _versendet(repo, 1, jetzt=jetzt)
+    zweite = _versendet(repo, 2, jetzt=jetzt)
+    _eingeordnet(repo, erste, "einladung", 1)
+    _eingeordnet(repo, zweite, "testaufgabe", 2)
+    kaputt = _Sender(fehler=BenachrichtigungsFehler("Anmeldung abgelehnt: app-passwort-geheim"))
+
+    with caplog.at_level(logging.DEBUG):
+        erster = antworten_pflegen(repo, kaputt, jetzt=jetzt)
+
+    # Beide scheitern, und der erste Fehler haelt den zweiten nicht auf.
+    assert erster == {**NICHTS, "sofort_fehler": 2}
+    assert "app-passwort-geheim" not in caplog.text
+    assert "BenachrichtigungsFehler" in caplog.text
+    for nr, art in ((1, "einladung"), (2, "testaufgabe")):
+        assert _sofort_spalten(repo, f"<{art}-{nr}@firma.example>") == (jetzt.isoformat(), None)
+
+    # Auch mit einem heilen Benachrichtiger geht nichts mehr hinaus.
+    heil = _Sender()
+    assert antworten_pflegen(repo, heil, jetzt=jetzt + timedelta(minutes=1)) == NICHTS
+    # Unklar ist, was seit mehr als 10 Minuten reserviert und nicht als gesendet vermerkt ist.
+    assert antworten_pflegen(repo, heil, jetzt=jetzt + timedelta(minutes=10)) == NICHTS
+    assert antworten_pflegen(repo, heil, jetzt=jetzt + timedelta(minutes=10, seconds=1)) == {
+        **NICHTS,
+        "sofort_unklar": 2,
+    }
+    assert heil.gesendet == []
+
+
+def test_gesendete_sofort_nachricht_ist_nie_unklar(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    _eingeordnet(repo, _versendet(repo, 1, jetzt=jetzt), "einladung", 1)
+
+    antworten_pflegen(repo, _Sender(), jetzt=jetzt)
+
+    assert antworten_pflegen(repo, _Sender(), jetzt=jetzt + timedelta(days=3)) == NICHTS
+
+
+def test_ohne_benachrichtiger_bleibt_faellig(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    bewerbung = _versendet(repo, 1, jetzt=jetzt)
+    _eingeordnet(repo, bewerbung, "einladung", 1)
+
+    assert antworten_pflegen(repo, None, jetzt=jetzt) == NICHTS
+
+    # Nichts reserviert: Die Mail ist weiter faellig und geht, sobald es einen Benachrichtiger gibt.
+    assert [m.application_id for m in sofort_faellig(repo)] == [bewerbung]
+    assert _sofort_spalten(repo, "<einladung-1@firma.example>") == (None, None)
+    sender = _Sender()
+    assert antworten_pflegen(repo, sender, jetzt=jetzt + timedelta(hours=1)) == {
+        **NICHTS,
+        "sofort_gesendet": 1,
+    }
+    assert len(sender.gesendet) == 1
+
+
+def test_sofort_nachricht_betreff() -> None:
+    assert sofort_nachricht(_mail_objekt(art="rueckfrage"), _bewerbung_objekt())[0] == (
+        "Bewerbung: Rückfrage von Beispiel GmbH – Automation Engineer"
+    )
+    assert sofort_nachricht(_mail_objekt(art="testaufgabe"), _bewerbung_objekt())[0] == (
+        "Bewerbung: Testaufgabe von Beispiel GmbH – Automation Engineer"
+    )
+    assert sofort_nachricht(_mail_objekt(art="einladung"), _bewerbung_objekt())[0] == (
+        "Bewerbung: Einladung von Beispiel GmbH – Automation Engineer"
+    )
+
+
+def test_text_ohne_vollen_mailtext_mit_gmail_link() -> None:
+    # Nach der Einordnung ist `text` NULL; selbst wenn er noch dastaende, gehoert er nicht hinein.
+    mail = _mail_objekt(text="VOLLER MAILTEXT, der nicht in die Nachricht gehoert.")
+
+    _betreff, text = sofort_nachricht(mail, _bewerbung_objekt())
+
+    assert "VOLLER MAILTEXT" not in text
+    for erwartet in (
+        "Beispiel GmbH",
+        "Automation Engineer",
+        "Einladung",
+        "Personal <personal@firma.example>",
+        "Einladung zum Gespräch",
+        "2026-10-28T09:30:00+01:00",
+        "wir laden Sie zu einem Gespräch ein",
+        "https://mail.google.com/mail/u/0/#search/rfc822msgid:%3Cm1%40firma.example%3E",
+    ):
+        assert erwartet in text, erwartet
+    # Bei gmail steht der Link, nicht die rohe message_id.
+    assert "<m1@firma.example>" not in text
+
+
+@pytest.mark.parametrize("postfach", ["gmx", "vibemind"])
+def test_text_ohne_gmail_nennt_die_message_id_statt_des_links(postfach: str) -> None:
+    _betreff, text = sofort_nachricht(_mail_objekt(postfach=postfach), _bewerbung_objekt())
+
+    assert "<m1@firma.example>" in text
+    assert postfach in text
+    assert "mail.google.com" not in text
+
+
+def test_text_entschaerft_fremden_text() -> None:
+    """Absender, Betreff und Zitat sind fremder Text: einzeilig (keine vorgetaeuschten Zeilen
+    der Nachricht) und ohne anklickbare Adressen."""
+    mail = _mail_objekt(
+        von="Personal\nArt: Absage <p@firma.example>",
+        betreff="Betreff\r\n\r\nFirma: Fremd AG",
+        zitat="Termin hier: https://boese.example/login\nbitte sofort",
+    )
+
+    _betreff, text = sofort_nachricht(mail, _bewerbung_objekt())
+
+    zeilen = text.splitlines()
+    assert sum(1 for zeile in zeilen if zeile.startswith("Art:")) == 1
+    assert sum(1 for zeile in zeilen if zeile.startswith("Firma:")) == 1
+    assert "https://boese.example" not in text
+    assert "hxxps[:]//boese.example/login" in text
+    # Der eigene Gmail-Link bleibt anklickbar.
+    assert "https://mail.google.com/mail/u/0/#search/rfc822msgid:" in text

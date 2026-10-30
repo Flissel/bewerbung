@@ -23,6 +23,10 @@ einer Bewerbung passen koennten (`mail_melden`); Hermes ordnet sie spaeter ein
   eines, das dort steht.
 - `keine_antwort_setzen`: nach `KEINE_ANTWORT_NACH` ohne Entscheidung einmal je Bewerbung
   das Ereignis `antwort.keine`. Die Bewerbung bleibt auf der Warteliste.
+- `antworten_pflegen`: der Schritt des Ticks. Setzt `keine_antwort_setzen` und schickt Felix
+  zu jeder eingeordneten Einladung, Testaufgabe und Rueckfrage (`SOFORT`) hoechstens eine
+  Nachricht (`sofort_faellig`, `sofort_nachricht`): erst reservieren und festschreiben, dann
+  senden, nie wiederholen. Der Mailtext ist da schon geloescht; die Nachricht nennt das Zitat.
 
 Fehler der Eingabe sind `EingangFehler` mit einem Code; die Pruefungen und das Schreiben
 laufen unter einer Schreibsperre (`schreibtransaktion`).
@@ -31,6 +35,7 @@ Importe: `laeufe` laedt dieses Modul (Task 3), und `pult_daten` haengt an `laeuf
 holt `warteliste` `pult_daten._versand_an` erst beim Aufruf (Muster:
 `bewerbungsfakten.fakten_texte`). `agent_werkzeuge` wird gar nicht geladen, der Name des
 Impressum-Ereignisses steht in `_IMPRESSUM_EREIGNIS`; ein Test haelt beide gleich.
+`zustellung` (fuer `_anzeigetext`) laedt weder `laeufe` noch `pult_daten`.
 """
 
 from __future__ import annotations
@@ -40,8 +45,10 @@ import logging
 import sqlite3
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Protocol
+from urllib.parse import quote
 
+from bewerbung.zentrale import zustellung
 from bewerbung.zentrale.datenbank import (
     ZentraleRepository,
     _decode_payload,
@@ -49,7 +56,7 @@ from bewerbung.zentrale.datenbank import (
     schreibtransaktion,
 )
 from bewerbung.zentrale.impressum import domain_normalisieren, domains_aus_anzeige, ist_jobboerse
-from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus
 from bewerbung.zentrale.versandziel import FREEMAIL_DOMAINS
 
 _LOG = logging.getLogger(__name__)
@@ -70,9 +77,14 @@ ERFOLG = ("einladung", "testaufgabe")
 # Bei diesen Arten bekommt Felix sofort eine Nachricht.
 SOFORT = ("einladung", "testaufgabe", "rueckfrage")
 POSTFAECHER = ("gmail", "gmx", "vibemind")
+_ART_LESBAR = {"einladung": "Einladung", "testaufgabe": "Testaufgabe", "rueckfrage": "Rückfrage"}
+# Gmail sucht die Mail nach ihrer Message-ID; die url-kodierte `message_id` kommt dahinter.
+GMAIL_SUCHE = "https://mail.google.com/mail/u/0/#search/rfc822msgid:"
 
 KEINE_ANTWORT_NACH = timedelta(days=30)
 LAUSCHEN_BIS = timedelta(days=90)
+# Eine Reservierung der Sofort-Nachricht ohne Vermerk "gesendet" gilt nach dieser Zeit als unklar.
+SOFORT_UNKLAR_NACH = timedelta(minutes=10)
 
 EINGEORDNET = "antwort.eingeordnet"
 KEINE = "antwort.keine"
@@ -564,3 +576,158 @@ def keine_antwort_setzen(repository: ZentraleRepository, *, jetzt: datetime | No
             )
             gesetzt += 1
     return gesetzt
+
+
+# --- Sofort-Nachricht an Felix --------------------------------------------------------
+
+
+class _Sofortsender(Protocol):
+    """Was `antworten_pflegen` vom `benachrichtiger.Benachrichtiger` braucht."""
+
+    def senden(self, betreff: str, text: str) -> None: ...
+
+
+def sofort_faellig(repository: ZentraleRepository) -> list[AntwortMail]:
+    """Die eingeordneten Mails einer `SOFORT`-Art mit Bewerbung, fuer die noch keine
+    Sofort-Nachricht reserviert wurde, die aeltesten zuerst."""
+    arten = ", ".join("?" for _ in SOFORT)
+    zeilen = repository.connection.execute(
+        f"SELECT {_MAIL_SPALTEN} FROM antwort_mails "
+        "WHERE eingeordnet_am IS NOT NULL AND application_id IS NOT NULL "
+        f"AND art IN ({arten}) AND sofort_reserviert_am IS NULL "
+        "ORDER BY eingeordnet_am, mail_id",
+        SOFORT,
+    ).fetchall()
+    return [_mail(zeile) for zeile in zeilen]
+
+
+def sofort_nachricht(mail: AntwortMail, bewerbung: ApplicationRecord) -> tuple[str, str]:
+    """(Betreff, Text) der Sofort-Nachricht zu einer eingeordneten Mail.
+
+    Der Text nennt Firma, Rolle, Art, Absender, Betreff und Datum der Mail und das Zitat der
+    Einordnung - nie den Mailtext (der ist nach der Einordnung geloescht). Bei `gmail` fuehrt
+    ein Link zur Mail, sonst steht die `message_id` da. Absender, Betreff und Zitat sind
+    fremder Text: einzeilig und mit entschaerften Adressen (`zustellung._anzeigetext`), damit
+    sie keine Zeilen der Nachricht vortaeuschen und nichts Anklickbares einschleusen. Der
+    Link zu Gmail ist unsere eigene Adresse mit der url-kodierten `message_id`."""
+    art = _ART_LESBAR.get(mail.art or "")
+    if art is None:
+        raise ValueError("keine Art mit Sofort-Nachricht")
+    firma = zustellung._anzeigetext(bewerbung.company) or "–"
+    rolle = zustellung._anzeigetext(bewerbung.role) or "–"
+    if mail.postfach == "gmail":
+        verweis = ("Mail", f"{GMAIL_SUCHE}{quote(mail.message_id, safe='')}")
+    else:
+        verweis = ("Message-ID", zustellung._anzeigetext(mail.message_id))
+    angaben = [
+        ("Firma", firma),
+        ("Rolle", rolle),
+        ("Art", art),
+        ("Von", zustellung._anzeigetext(mail.von)),
+        ("Betreff", zustellung._anzeigetext(mail.betreff)),
+        ("Datum", zustellung._anzeigetext(mail.datum)),
+        ("Zitat", f"„{zustellung._anzeigetext(mail.zitat)}“"),
+        ("Postfach", mail.postfach),
+        verweis,
+    ]
+    zeilen = [
+        "Eine Antwort auf eine versendete Bewerbung ist eingegangen.",
+        "",
+        *(f"{name + ':':<12}{wert}" for name, wert in angaben),
+    ]
+    return f"Bewerbung: {art} von {firma} – {rolle}", "\n".join(zeilen) + "\n"
+
+
+def _reservieren(repository: ZentraleRepository, mail_id: int, stand: datetime) -> bool:
+    """Reserviert die Sofort-Nachricht und schreibt das fest, bevor etwas gesendet wird.
+    False, wenn sie schon reserviert war."""
+    with schreibtransaktion(repository) as verbindung:
+        geaendert = verbindung.execute(
+            "UPDATE antwort_mails SET sofort_reserviert_am = ? "
+            "WHERE mail_id = ? AND sofort_reserviert_am IS NULL",
+            (stand.isoformat(), mail_id),
+        ).rowcount
+    return geaendert == 1
+
+
+def _sofort_senden(
+    repository: ZentraleRepository,
+    benachrichtiger: _Sofortsender,
+    mail: AntwortMail,
+    stand: datetime,
+) -> bool:
+    """Baut und sendet die (schon reservierte) Nachricht und vermerkt `sofort_gesendet_am`.
+    False bei einem Fehler im Bauen oder Senden; im Log steht nur der Typname - die Meldung
+    kann Adressen und Zugangsdaten tragen."""
+    try:
+        if mail.application_id is None:
+            raise ValueError("Mail ohne Bewerbung")
+        bewerbung = repository.get_application(mail.application_id)
+        if bewerbung is None:
+            raise LookupError("Bewerbung fehlt")
+        betreff, text = sofort_nachricht(mail, bewerbung)
+        benachrichtiger.senden(betreff, text)
+    except Exception as fehler:  # noqa: BLE001 - ein Fehler haelt die anderen Mails nicht auf
+        _LOG.warning(
+            "Sofort-Nachricht zu Mail %s nicht gesendet (%s)", mail.mail_id, type(fehler).__name__
+        )
+        return False
+    with schreibtransaktion(repository) as verbindung:
+        verbindung.execute(
+            "UPDATE antwort_mails SET sofort_gesendet_am = ? WHERE mail_id = ?",
+            (stand.isoformat(), mail.mail_id),
+        )
+    return True
+
+
+def _sofort_unklar(repository: ZentraleRepository, stand: datetime) -> int:
+    """Reservierungen ohne `sofort_gesendet_am`, die mehr als `SOFORT_UNKLAR_NACH` zurueckliegen:
+    Das Senden scheiterte oder der Prozess endete mittendrin, ob die Mail raus ist, wissen wir
+    nicht. Eine nicht lesbare Reservierungszeit zaehlt mit."""
+    zeilen = repository.connection.execute(
+        "SELECT sofort_reserviert_am FROM antwort_mails "
+        "WHERE sofort_reserviert_am IS NOT NULL AND sofort_gesendet_am IS NULL"
+    ).fetchall()
+    unklar = 0
+    for zeile in zeilen:
+        reserviert = _versandzeit(zeile["sofort_reserviert_am"])
+        if reserviert is None or stand - reserviert > SOFORT_UNKLAR_NACH:
+            unklar += 1
+    return unklar
+
+
+def antworten_pflegen(
+    repository: ZentraleRepository,
+    benachrichtiger: _Sofortsender | None,
+    *,
+    jetzt: datetime | None = None,
+) -> dict[str, int]:
+    """Der Teil des Ticks, der sich um die Antworten kuemmert.
+
+    1. `keine_antwort_setzen`.
+    2. Je faelliger Sofort-Nachricht (`sofort_faellig`): `sofort_reserviert_am` setzen und
+       festschreiben, senden (an Felix' eigene Adresse, das erzwingt `Benachrichtiger.senden`),
+       `sofort_gesendet_am` setzen. Hoechstens einmal je Mail: Scheitert das Senden oder endet
+       der Prozess dabei, bleibt die Mail reserviert und wird nie wiederholt - lieber eine
+       Nachricht zu wenig als zwei. Ohne `benachrichtiger` bleibt alles faellig.
+
+    Liefert `keine_antwort` (neu gesetzt), `sofort_gesendet`, `sofort_fehler` (in diesem Aufruf
+    gescheitert) und `sofort_unklar` (reserviert, nicht als gesendet vermerkt, aelter als
+    `SOFORT_UNKLAR_NACH`; die Mail ist dann vielleicht nie angekommen)."""
+    stand = _zeitpunkt(jetzt)
+    keine = keine_antwort_setzen(repository, jetzt=stand)
+    gesendet = fehler = 0
+    if benachrichtiger is not None:
+        for mail in sofort_faellig(repository):
+            if not _reservieren(repository, mail.mail_id, stand):
+                continue  # ein anderer Lauf war schneller
+            if _sofort_senden(repository, benachrichtiger, mail, stand):
+                gesendet += 1
+            else:
+                fehler += 1
+    return {
+        "keine_antwort": keine,
+        "sofort_gesendet": gesendet,
+        "sofort_fehler": fehler,
+        "sofort_unklar": _sofort_unklar(repository, stand),
+    }
