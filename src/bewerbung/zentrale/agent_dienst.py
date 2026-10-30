@@ -237,7 +237,8 @@ _STELLENART = Annotated[
     Literal["ki_automatisierung", "ai_developer", "ai_consulting", "andere"],
     _beschreibung(
         "Die Art der Stelle nach dem Kern ihrer Aufgabe, nicht nach dem Titel: ki_automatisierung, "
-        "ai_developer, ai_consulting oder andere (Pflicht, auch unter der Schwelle)."
+        "ai_developer, ai_consulting oder andere (Pflicht, auch unter der Schwelle). "
+        "Im Zweifel die passendste KI-Art wählen: andere wird nie angelegt."
     ),
 ]
 _MAIL_ID = Annotated[int, _beschreibung("Kennung der Mail, wie antworten_lesen sie liefert.")]

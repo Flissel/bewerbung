@@ -22,9 +22,9 @@ seines Auftrags antwortet mit `kein_schritt`. Stil, Briefform und Absagegründe 
 
 Jede Antwort mit Werkzeugaufrufen ist ein Zug, und ein Schritt hat nur eine feste Zahl davon. Rufe
 unabhängige Werkzeuge in derselben Antwort auf (z. B. alle `anzeige_lesen` eines Blocks), statt eines
-je Zug. **Ausnahme: `bewertung_einreichen` nicht bündeln.** Bewertungen ab 3,5 meldest du einzeln, die
-beste zuerst, eine je Zug: Der Lauf legt die Bewerbungen in der Reihenfolge der Meldungen an, und bei
-gebündelten Aufrufen ist diese Reihenfolge nicht gesichert.
+je Zug. **Ausnahme: `bewertung_einreichen` nicht bündeln.** Bewertungen ab 3,5 meldest du einzeln, nach Fokus geordnet, in der Gruppe die beste zuerst, eine je Zug:
+Der Lauf legt die Bewerbungen in der Reihenfolge der Meldungen an, und bei gebündelten Aufrufen ist diese
+Reihenfolge nicht gesichert.
 
 ## Grundregeln
 
@@ -85,8 +85,8 @@ die Typen: Zahlen als Zahl (`4.0`, nicht `"4,0"`), Objekte als Objekt, Listen al
    Eine schwach gemeldete Stelle taucht in `kandidaten_holen` nicht wieder auf. Die Reihenfolge folgt dem
    Fokus (Abschnitt „Bewertung“), innerhalb einer Gruppe absteigend nach Score, denn der Lauf legt die
    Bewerbungen in der Reihenfolge der Meldungen an, bis das `ziel` erreicht ist (danach antwortet er
-   `lauf_voll`). Bewerte also erst alle, melde dann: Bewertungen ab 3,5 einzeln, die beste zuerst, eine je
-   Zug (nicht bündeln).
+   `lauf_voll`). Bewerte also erst alle, melde dann: Bewertungen ab 3,5 einzeln, nach Fokus geordnet, in der
+   Gruppe die beste zuerst, eine je Zug (nicht bündeln).
 5. Zum Schluss `auswahl_abschliessen`. Werden es weniger als `ziel`, steht der Grund darin
    (`begruendung`, wenige Sätze: wie viele angelegt, woran der Rest scheiterte, z. B. „zu wenig neue
    Kandidaten“ oder „vier mit Absagegrund Senior“). Auch ohne Treffer abschließen.
@@ -149,7 +149,7 @@ Aufgabe, nicht nach dem Titel. Die Zentrale hält sie zur Bewerbung fest; jeden 
 | `ki_automatisierung` | Abläufe und Prozesse mit KI und Software automatisieren (Workflows, Integrationen, Agenten im Betrieb). |
 | `ai_developer` | KI-Anwendungen, Agenten oder Modelle entwickeln; Softwareentwicklung, in der KI den Kern bildet. |
 | `ai_consulting` | KI bei Kunden einführen oder sie dazu beraten (Strategie, Schulung, Lösungsberatung, Pre-Sales). |
-| `andere` | Alles übrige, und im Zweifel. Wird bewertet, aber nicht angelegt (Fokus). |
+| `andere` | Nur, was keiner KI-Art dient. Schwankst du zwischen einer KI-Art und `andere`, wähle die KI-Art: `andere` wird bewertet, aber nie angelegt (Fokus). |
 
 **Fokus** der Auswahl: KI-Automatisierung.
 
