@@ -4,7 +4,8 @@ schreibt (H1, Spec §4 Schritt 5/6, §5.3).
 Lesen:
   offene_bewerbungen     Karten der Bewerbungen, die auf Felix' Entscheidung
                          warten, die aelteste zuerst (H2: mit Pruefnotiz und
-                         Felix' Antworten auf deren Fragen)
+                         Felix' Antworten auf deren Fragen; A2: mit dem Stand
+                         der Autonomie, wenn sie an ist)
   entschiedene_bewerbungen  Verlauf der Entscheidungen aus dem Pult
   lauf_uebersicht_darstellung  der Hermes-Lauf und Hermes' Zustand (H2); die
                          Daten kommen aus `laeufe`, hier werden die Texte bereinigt
@@ -29,11 +30,11 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, fields
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from bewerbung.zentrale import durchsicht, entwuerfe, laeufe, pruefnotiz, zustellung
+from bewerbung.zentrale import autonomie, durchsicht, entwuerfe, laeufe, pruefnotiz, zustellung
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import (
     _LEBENDIG_PARAMETER,
@@ -105,7 +106,19 @@ class PultKarte:
     zu dieser Fassung (dieselbe Regel wie `offenes_feedback`), sonst None.
     `pruefnotiz` ist die Notiz, die Hermes an den Entwurf dieser Fassung gehaengt
     hat (`Pruefnotiz.als_dict()`), mit Felix' neuester Antwort je Frage in
-    `fragen[].antwort` (None, solange er nicht geantwortet hat); None ohne Notiz."""
+    `fragen[].antwort` (None, solange er nicht geantwortet hat); None ohne Notiz.
+    `autonom` ist der Stand der Fassung auf dem Weg zum autonomen Versand
+    (A2, `autonomie.bereitschaft`): {stand, grund, faellig_am, verfaellt_am}.
+    `stand` ist `bereit`, `offene_fragen`, `empfaenger_pruefen` oder `feedback_offen`;
+    `grund` ist bei `empfaenger_pruefen` der Grund der Empfaenger-Regel (etwa
+    `domain_unbelegt`), sonst None; `faellig_am` ist bei `bereit` der Moment, ab dem die
+    Unterlagen autonom freigegeben werden duerfen (None, solange der Tick noch keinen
+    Vermerk geschrieben hat); `verfaellt_am` ist bei `offene_fragen` der Moment, ab dem
+    die Bewerbung wegen unbeantworteter Fragen abgelehnt wird (Pruefnotiz +
+    `FRAGEN_VERFALL`), sonst None. Zeiten sind UTC-ISO. `autonom` ist None, wenn die
+    Autonomie aus ist (`BEWERBUNG_AUTONOM`), wenn die Fassung nicht autonom laufen kann
+    (`nicht_autonom`: nicht von Hermes, Portal, ohne Pruefnotiz) und wenn ihr Stand nicht
+    lesbar ist (die Karte bleibt, der Grund steht im Protokoll)."""
 
     application_id: str
     firma: str
@@ -125,6 +138,7 @@ class PultKarte:
     seit: str
     feedback_offen_seit: str | None
     pruefnotiz: dict[str, object] | None
+    autonom: dict[str, object] | None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -286,6 +300,33 @@ def _versand(
     return versand_darstellung(ziel)
 
 
+def _autonom(repository: ZentraleRepository, application_id: str) -> dict[str, object] | None:
+    """Der Autonomie-Stand der Karte (`PultKarte.autonom`) oder None, wenn die Fassung nicht
+    autonom laufen kann. Scheitert das Lesen, fehlt nur dieser Stand: Die Karte bleibt, und das
+    Protokoll nennt die Bewerbung und den Typ der Ausnahme, nie ihren Text (er kann Adressen und
+    Firmentext enthalten)."""
+    try:
+        stand = autonomie.bereitschaft(repository, application_id)
+        if stand.stand == "nicht_autonom":
+            return None
+        verfaellt_am = None
+        if stand.stand == "offene_fragen" and stand.fragen_seit is not None:
+            # Dieselbe Rechnung wie der Verfall in `autonomie.autonom_schritt`.
+            verfall = autonomie._gespeicherte_zeit(stand.fragen_seit) + autonomie.FRAGEN_VERFALL
+            verfaellt_am = verfall.astimezone(timezone.utc).isoformat()
+    except Exception as fehler:  # noqa: BLE001 - ein kaputter Stand haelt die Liste nicht auf
+        _LOG.warning(
+            "Autonomie-Stand zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
+        )
+        return None
+    return {
+        "stand": stand.stand,
+        "grund": stand.grund,
+        "faellig_am": stand.faellig_am,
+        "verfaellt_am": verfaellt_am,
+    }
+
+
 # --- Karten ----------------------------------------------------------------------------
 
 
@@ -322,6 +363,7 @@ def offene_bewerbungen(
     *,
     artifact_root: Path | None,
     durchsicht_aktiv: bool = False,
+    autonom: bool = False,
 ) -> list[PultKarte]:
     """Alle Bewerbungen in `wartet_auf_unterlagenfreigabe`, ueber deren aktuelle
     Fassung noch nicht entschieden ist (`freigaben._schon_entschieden`; eine
@@ -336,7 +378,10 @@ def offene_bewerbungen(
 
     Die Pruefhinweise stehen im Verarbeitungsergebnis unter `artifact_root`;
     ist es nicht lesbar (oder gibt es keine Artefaktwurzel, `None`), steht
-    `PRUEFHINWEISE_UNLESBAR` statt der Hinweise."""
+    `PRUEFHINWEISE_UNLESBAR` statt der Hinweise.
+
+    `autonom` (BEWERBUNG_AUTONOM=an) fuellt `PultKarte.autonom` mit dem Stand der
+    Autonomie je Karte; ohne ihn bleibt das Feld None und es wird nichts dazu gelesen."""
     try:
         wurzel = None if artifact_root is None else Path(artifact_root).resolve(strict=True)
     except (OSError, ValueError):
@@ -378,6 +423,7 @@ def offene_bewerbungen(
                 seit=zeile["seit"],
                 feedback_offen_seit=feedback_seit.get(application_id),
                 pruefnotiz=_pruefnotiz(repository, application_id, fassung),
+                autonom=_autonom(repository, application_id) if autonom else None,
             )
         )
     return karten

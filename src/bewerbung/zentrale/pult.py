@@ -14,6 +14,8 @@ Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
   GET  /laeufe/aktuell                            der Hermes-Lauf und Hermes' Zustand
   POST /laeufe                                    {von}: neuer Lauf, 201 {"lauf": ...}
   POST /laeufe/{lauf_id}/abbrechen                {von}: 200 {"lauf": ...}
+  GET  /not-aus                                   der Not-Aus (A2): {an, quelle, von, seit, grund}
+  POST /not-aus                                   {an, von, grund?}: setzt oder loest ihn, 200 wie GET
 
 `versand_an` ist das Versandziel, das die Karte zeigte (`versand.an`; beim Portal
 `""`): Es wird mit der Freigabe bestaetigt und muss zum aktuellen Ziel passen,
@@ -26,6 +28,13 @@ Antwort `{"status": "gesetzt", "versand": {kanal, an, warnung}}`.
 je Aufruf, alle oder keine): Antwort `{"status": "erfasst", "anzahl": n}`. Die Karte
 zeigt Notiz und Antworten (`pruefnotiz`). Die Laeufe liest und startet das Pult hier,
 ausgefuehrt werden sie von Hermes (`laeufe`).
+
+Der Not-Aus (`not_aus`) haelt den autonomen Versand und jedes `send.approve` an, solange er an
+ist. `POST /not-aus` schreibt immer einen Eintrag des Pults (`an` muss ein JSON-bool sein,
+`von` wie bei den anderen Routen, `grund` hoechstens eine Zeile). Die Antwort zeigt den Not-Aus,
+der danach gilt: Steht `BEWERBUNG_NOT_AUS` in bot.env (`not_aus_umgebung`), bleibt er an
+(`quelle: "bot.env"`), auch wenn das Pult ihn loest. `autonom` (BEWERBUNG_AUTONOM=an) schaltet
+den Autonomie-Stand auf den Karten ein (`PultKarte.autonom`).
 
 Jede Fehlerantwort ist JSON `{"detail": "<Code>"}` (Vertrag des Marketing-Pults,
 dessen Client die sales-ui weiterverwendet): 401 `unauthorized`, 503
@@ -50,13 +59,14 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .datenbank import ZentraleRepository
 from .freigaben import ApprovalError, PultAblehnung, entscheiden_ohne_token
 from .laeufe import LaufFehler, lauf_abbrechen, lauf_anfordern
 from .modelle import CommandRecord
+from .not_aus import not_aus_lesen, not_aus_setzen
 from .pruefnotiz import MAX_FRAGEN, AntwortFehler, antworten_erfassen
 from .pult_daten import (
     _VON,
@@ -158,6 +168,20 @@ class _Lauf(BaseModel):
     von: _Von
 
 
+class _NotAus(BaseModel):
+    """Den Not-Aus setzen (`an`) oder loesen. `an` muss ein echtes JSON-bool sein (`StrictBool`):
+    Ein Text wie `"false"` oder eine Zahl wuerde sonst still als Setzen oder Loesen gelten
+    (und `not_aus_setzen` wirft bei einem Nicht-bool einen TypeError, der ein 500 waere). Ob `von`
+    und `grund` taugen (`grund`: hoechstens eine Zeile mit `not_aus.MAX_GRUND` Zeichen), prueft
+    `not_aus_setzen`; sein ValueError ist hier ein 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    an: StrictBool
+    von: _Von
+    grund: str | None = None
+
+
 class _Antwort(BaseModel):
     """Eine Antwort auf eine Frage der Pruefnotiz. Ob die Frage existiert und die
     Antwort taugt, prueft `antworten_erfassen`."""
@@ -183,10 +207,15 @@ def pult_router(
     schluessel: str,
     durchsicht_aktiv: bool,
     pdf_kopfzeilen: Mapping[str, str],
+    autonom: bool = False,
+    not_aus_umgebung: bool = False,
 ) -> APIRouter:
     """Der Router fuer `/api/pult`. `schluessel` leer heisst: jede Route 503.
     `durchsicht_aktiv` geht an die Karten und an die Entscheidung, damit beide
-    dieselbe Sperre zeigen. `pdf_kopfzeilen` sind die Kopfzeilen des PDFs."""
+    dieselbe Sperre zeigen. `pdf_kopfzeilen` sind die Kopfzeilen des PDFs.
+    `autonom` (BEWERBUNG_AUTONOM=an) zeigt den Autonomie-Stand auf den Karten,
+    `not_aus_umgebung` (BEWERBUNG_NOT_AUS=1 in bot.env) haelt den Not-Aus an, den das
+    Pult nicht loesen kann; beide kommen aus denselben Funktionen wie beim Tick."""
     erwartet = schluessel.encode("utf-8")
 
     class _PultRoute(APIRoute):
@@ -254,7 +283,10 @@ def pult_router(
             eintraege = [
                 karte.als_dict()
                 for karte in offene_bewerbungen(
-                    repository, artifact_root=artifact_root, durchsicht_aktiv=durchsicht_aktiv
+                    repository,
+                    artifact_root=artifact_root,
+                    durchsicht_aktiv=durchsicht_aktiv,
+                    autonom=autonom,
                 )
             ]
         else:
@@ -382,6 +414,16 @@ def pult_router(
     def lauf_beenden(lauf_id: str, anfrage: _Lauf, repository: Repository) -> dict[str, Any]:
         lauf = lauf_abbrechen(repository, lauf_id, von=f"{AKTEUR_PRAEFIX}{anfrage.von}")
         return {"lauf": lauf_darstellung(repository, lauf)}
+
+    @router.get("/not-aus")
+    def not_aus_anzeigen(repository: Repository) -> dict[str, object]:
+        return not_aus_lesen(repository, umgebung=not_aus_umgebung).als_dict()
+
+    @router.post("/not-aus")
+    def not_aus_aendern(anfrage: _NotAus, repository: Repository) -> dict[str, object]:
+        not_aus_setzen(repository, an=anfrage.an, von=anfrage.von, grund=anfrage.grund)
+        # Der Not-Aus, der jetzt gilt: Steht er in bot.env, bleibt er auch nach dem Loesen an.
+        return not_aus_lesen(repository, umgebung=not_aus_umgebung).als_dict()
 
     return router
 

@@ -847,6 +847,68 @@ def test_zentrale_start_durchsicht_aktiv_aus_der_umgebung(monkeypatch, tmp_path,
     assert aufrufe[0]["durchsicht_aktiv"] is erwartet
 
 
+@pytest.mark.parametrize(
+    ("autonom", "not_aus", "erwartet"),
+    [
+        (None, None, (False, False)),
+        ("", "", (False, False)),
+        ("aus", "0", (False, False)),
+        ("  aus ", " aus ", (False, False)),
+        ("an", None, (True, False)),
+        (" an ", "", (True, False)),
+        (None, "1", (False, True)),
+        ("aus", "an", (False, True)),
+        ("an", "1", (True, True)),
+    ],
+)
+def test_zentrale_start_autonom_und_not_aus_aus_der_umgebung(
+    monkeypatch, tmp_path, autonom, not_aus, erwartet
+):
+    """A2 Task 9: Das Pult liest BEWERBUNG_AUTONOM und BEWERBUNG_NOT_AUS mit denselben Funktionen
+    wie der Tick (`betrieb.autonom_schalter`, `not_aus.umgebung_not_aus`)."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    for name, wert in (("BEWERBUNG_AUTONOM", autonom), ("BEWERBUNG_NOT_AUS", not_aus)):
+        if wert is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, wert)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert (aufrufe[0]["autonom"], aufrufe[0]["not_aus_umgebung"]) == erwartet
+
+
+@pytest.mark.parametrize(
+    ("variable", "andere", "wert"),
+    [
+        ("BEWERBUNG_AUTONOM", "BEWERBUNG_NOT_AUS", "geheim-ja"),
+        ("BEWERBUNG_AUTONOM", "BEWERBUNG_NOT_AUS", "geheim-ein"),
+        ("BEWERBUNG_NOT_AUS", "BEWERBUNG_AUTONOM", "geheim-vielleicht"),
+        ("BEWERBUNG_NOT_AUS", "BEWERBUNG_AUTONOM", "true"),
+    ],
+)
+def test_zentrale_start_verweigert_unbekannte_schalterwerte(
+    monkeypatch, tmp_path, capsys, variable, andere, wert
+):
+    """Wie beim Tick endet ein unbekannter Wert mit Exit 2; die Meldung nennt nur den Namen der
+    Variable, nie den Wert. Der Dienst startet nicht (sonst gaelte ein Tippfehler als "aus")."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    gestartet: list[object] = []
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda app, **options: gestartet.append(app))
+    )
+    monkeypatch.delenv(andere, raising=False)
+    monkeypatch.setenv(variable, wert)
+
+    exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
+
+    assert exit_code == 2
+    assert aufrufe == [] and gestartet == []
+    ausgabe = capsys.readouterr()
+    assert ausgabe.err.startswith("FEHLER") and variable in ausgabe.err
+    assert wert not in ausgabe.out + ausgabe.err
+
+
 def test_notiere_writes_only_sqlite_and_feeds_duplicate_and_follow_up_reads(
     tmp_path, capsys
 ):

@@ -8,11 +8,15 @@ erfunden.
 import json
 import logging
 import sqlite3
+import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from autonomie_hilfen import artefakte_wurzel, hermes_fassung_anlegen
 from bot_hilfen import (
     BRIEF,
     KORPUS,
@@ -29,7 +33,15 @@ from bot_hilfen import (
 
 from bewerbung import cli
 from bewerbung.control.runtime import TickResult
-from bewerbung.zentrale import durchsicht, entwuerfe, laeufe, pruefnotiz, pult_daten, zustellung
+from bewerbung.zentrale import (
+    autonomie,
+    durchsicht,
+    entwuerfe,
+    laeufe,
+    pruefnotiz,
+    pult_daten,
+    zustellung,
+)
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -1540,3 +1552,248 @@ def test_lauf_darstellung_ohne_texte_und_ohne_puls(pult: _Pult) -> None:
         "hermes": {"zustand": "unbekannt", "grund": None, "gesehen_am": None},
         "neuer_lauf_moeglich": True,
     }
+
+
+# --- Autonomie-Stand je Karte (A2, Task 9) -----------------------------------------------
+
+JETZT = datetime(2026, 10, 30, 8, 0, tzinfo=timezone.utc)
+FRAGEN = ("Wie viele Jahre Python?", "Umzug möglich?")
+AUTONOM_SCHLUESSEL = {"stand", "grund", "faellig_am", "verfaellt_am"}
+
+
+@pytest.fixture
+def hermes(tmp_path: Path) -> Iterator[ZentraleRepository]:
+    """Eine leere Datenbank fuer Hermes-Fassungen (`autonomie_hilfen.hermes_fassung_anlegen`)."""
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    yield repository
+    repository.connection.close()
+
+
+def _autonome_karten(
+    repository: ZentraleRepository, tmp_path: Path, **optionen: object
+) -> dict[str, PultKarte]:
+    """Die offenen Karten mit eingeschalteter Autonomie, je `application_id`."""
+    optionen.setdefault("autonom", True)
+    karten = offene_bewerbungen(
+        repository, artifact_root=artefakte_wurzel(tmp_path), **optionen  # type: ignore[arg-type]
+    )
+    return {karte.application_id: karte for karte in karten}
+
+
+def _firma(repository: ZentraleRepository, tmp_path: Path, nr: int, **optionen: object) -> str:
+    """Eine Hermes-Fassung mit eigener Firma, Adresse und Impressum-Domain."""
+    an = optionen.pop("an", f"jobs@firma{nr}.de")
+    return hermes_fassung_anlegen(
+        repository,
+        tmp_path,
+        firma=f"Firma{nr} GmbH",
+        an=an,  # type: ignore[arg-type]
+        impressum=(f"firma{nr}.de", f"Firma{nr} GmbH, Musterstr. {nr}"),
+        **optionen,  # type: ignore[arg-type]
+    )
+
+
+def test_karte_autonom_bereit(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(hermes, tmp_path)
+
+    # Bereit, aber noch ohne Vermerk: die vier Stunden laufen noch nicht.
+    vorher = _autonome_karten(hermes, tmp_path)[application_id]
+    assert vorher.autonom == {
+        "stand": "bereit",
+        "grund": None,
+        "faellig_am": None,
+        "verfaellt_am": None,
+    }
+
+    assert autonomie.bereit_vermerken(hermes, jetzt=JETZT) == 1
+
+    karte = _autonome_karten(hermes, tmp_path)[application_id]
+    assert karte.autonom is not None
+    assert set(karte.autonom) == AUTONOM_SCHLUESSEL
+    assert karte.autonom["stand"] == "bereit"
+    assert karte.autonom["grund"] is None
+    assert karte.autonom["verfaellt_am"] is None
+    faellig = karte.autonom["faellig_am"]
+    assert isinstance(faellig, str)
+    assert datetime.fromisoformat(faellig) == JETZT + autonomie.SENDEVERZOEGERUNG
+    # Dieselbe Zeit, die die Autonomie selbst fuer die Freigabe nimmt.
+    assert faellig == autonomie.bereitschaft(hermes, application_id).faellig_am
+
+
+def test_karte_autonom_empfaenger_pruefen(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(hermes, tmp_path, an="jobs@acme-karriere.de")
+
+    karte = _autonome_karten(hermes, tmp_path)[application_id]
+
+    assert karte.autonom == {
+        "stand": "empfaenger_pruefen",
+        "grund": "domain_unbelegt",
+        "faellig_am": None,
+        "verfaellt_am": None,
+    }
+    # Auch ein Vermerk-Lauf der Autonomie aendert daran nichts: nichts ist bereit.
+    assert autonomie.bereit_vermerken(hermes, jetzt=JETZT) == 0
+    assert _autonome_karten(hermes, tmp_path)[application_id].autonom == karte.autonom
+
+
+def test_karte_autonom_offene_fragen_verfall(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(hermes, tmp_path, fragen=FRAGEN)
+    gefunden = pruefnotiz.pruefnotiz_mit_zeit(hermes, application_id, 1)
+    assert gefunden is not None
+    _, notiz_am = gefunden
+
+    karte = _autonome_karten(hermes, tmp_path)[application_id]
+
+    assert karte.autonom is not None
+    assert set(karte.autonom) == AUTONOM_SCHLUESSEL
+    assert (karte.autonom["stand"], karte.autonom["grund"]) == ("offene_fragen", None)
+    assert karte.autonom["faellig_am"] is None
+    verfaellt = karte.autonom["verfaellt_am"]
+    assert isinstance(verfaellt, str)
+    # 7 Tage nach der Pruefnotiz (UTC), nicht nach "jetzt".
+    assert datetime.fromisoformat(verfaellt) == datetime.fromisoformat(notiz_am) + timedelta(days=7)
+    assert datetime.fromisoformat(verfaellt).utcoffset() == timedelta(0)
+    assert timedelta(days=7) == autonomie.FRAGEN_VERFALL
+
+    # Mit der Antwort auf alle Fragen laeuft nichts mehr ab.
+    pruefnotiz.antworten_erfassen(
+        hermes,
+        application_id,
+        fassung=1,
+        antworten=[("f1", "Sieben Jahre"), ("f2", "Nein")],
+        von="felix",
+    )
+    beantwortet = _autonome_karten(hermes, tmp_path)[application_id]
+    assert beantwortet.autonom is not None
+    assert (beantwortet.autonom["stand"], beantwortet.autonom["verfaellt_am"]) == ("bereit", None)
+
+
+def test_karte_autonom_feedback_offen(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(hermes, tmp_path)
+    feedback_erfassen(
+        hermes, application_id, fassung=1, kommentar="Bitte kürzer.", text=None, von="felix"
+    )
+
+    karte = _autonome_karten(hermes, tmp_path)[application_id]
+
+    assert karte.autonom == {
+        "stand": "feedback_offen",
+        "grund": None,
+        "faellig_am": None,
+        "verfaellt_am": None,
+    }
+
+
+def test_karte_ohne_autonomie(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    """Ist die Autonomie aus (`BEWERBUNG_AUTONOM`), bleibt jede Karte, wie sie war."""
+    application_id = hermes_fassung_anlegen(hermes, tmp_path)
+
+    standard = offene_bewerbungen(hermes, artifact_root=artefakte_wurzel(tmp_path))
+    aus = _autonome_karten(hermes, tmp_path, autonom=False)
+
+    assert [karte.autonom for karte in standard] == [None]
+    assert aus[application_id].autonom is None
+    assert aus[application_id].als_dict()["autonom"] is None
+    # Dieselbe Bewerbung mit eingeschalteter Autonomie ist bereit: der Schalter macht den Unterschied.
+    assert _autonome_karten(hermes, tmp_path)[application_id].autonom is not None
+
+
+def test_karte_nicht_autonom_hat_none(pult: _Pult) -> None:
+    """Eine Fassung, die nicht von Hermes stammt, bleibt auch bei eingeschalteter Autonomie ohne Stand."""
+    assert autonomie.bereitschaft(pult.repository, pult.application_id).stand == "nicht_autonom"
+
+    karte = _karte(pult, autonom=True)
+
+    assert karte.autonom is None
+    assert "autonom" in karte.als_dict() and karte.als_dict()["autonom"] is None
+
+
+def test_karte_autonom_je_karte(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    """Jede Karte zeigt ihren eigenen Stand."""
+    bereit = _firma(hermes, tmp_path, 1)
+    mit_fragen = _firma(hermes, tmp_path, 2, fragen=FRAGEN)
+    fremd = _firma(hermes, tmp_path, 3, an="jobs@firma3-karriere.de")
+    betreiber = _firma(hermes, tmp_path, 4, entwurf_von="betreiber")
+
+    karten = _autonome_karten(hermes, tmp_path)
+
+    assert {kennung: (karte.autonom or {}).get("stand") for kennung, karte in karten.items()} == {
+        bereit: "bereit",
+        mit_fragen: "offene_fragen",
+        fremd: "empfaenger_pruefen",
+        betreiber: None,
+    }
+    assert karten[betreiber].autonom is None
+
+
+def test_karte_autonom_als_dict_ist_json(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(hermes, tmp_path)
+    assert autonomie.bereit_vermerken(hermes, jetzt=JETZT) == 1
+    karte = _autonome_karten(hermes, tmp_path)[application_id]
+
+    daten = karte.als_dict()
+
+    assert set(daten) == {f.name for f in fields(PultKarte)}
+    assert [f.name for f in fields(PultKarte)][-1] == "autonom"
+    assert isinstance(daten["autonom"], dict) and daten["autonom"] is not karte.autonom
+    assert json.loads(json.dumps(daten, ensure_ascii=False)) == daten
+
+
+def test_eine_kaputte_autonomie_haelt_die_liste_nicht_auf(
+    hermes: ZentraleRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Scheitert der Stand einer Bewerbung, fehlt nur ihr Stand; die Karte und alle anderen bleiben.
+    Das Protokoll nennt die Bewerbung und den Typ der Ausnahme, nie ihren Text."""
+    heil = _firma(hermes, tmp_path, 1)
+    kaputt = _firma(hermes, tmp_path, 2)
+    echt = autonomie.bereitschaft
+
+    def bereitschaft(repository: ZentraleRepository, application_id: str) -> object:
+        if application_id == kaputt:
+            raise RuntimeError("geheimer Fehlertext jobs@firma2.de")
+        return echt(repository, application_id)
+
+    monkeypatch.setattr(autonomie, "bereitschaft", bereitschaft)
+
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.pult_daten"):
+        karten = _autonome_karten(hermes, tmp_path)
+
+    assert set(karten) == {heil, kaputt}
+    assert karten[kaputt].autonom is None
+    assert karten[heil].autonom is not None and karten[heil].autonom["stand"] == "bereit"
+    (eintrag,) = [r for r in caplog.records if r.name == "bewerbung.zentrale.pult_daten"]
+    assert eintrag.levelno == logging.WARNING
+    assert kaputt in eintrag.getMessage() and "RuntimeError" in eintrag.getMessage()
+    assert "geheimer Fehlertext" not in caplog.text and "jobs@firma2.de" not in caplog.text
+    assert eintrag.exc_info is None
+
+
+def test_autonomie_stand_wird_nur_bei_eingeschalteter_autonomie_gelesen(
+    hermes: ZentraleRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hermes_fassung_anlegen(hermes, tmp_path)
+
+    def nie(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Autonomie ist aus: kein Stand gelesen")
+
+    monkeypatch.setattr(autonomie, "bereitschaft", nie)
+
+    karten = _autonome_karten(hermes, tmp_path, autonom=False)
+
+    assert [karte.autonom for karte in karten.values()] == [None]
+
+
+def test_pult_daten_und_autonomie_laden_sich_in_jeder_reihenfolge() -> None:
+    """`autonomie.bereitschaft` holt `pult_daten` erst beim Aufruf, `pult_daten` laedt `autonomie`
+    auf Modulebene: Keine Reihenfolge der ersten Importe darf an einem Kreis scheitern."""
+    namen = ("autonomie", "pult_daten", "pult", "web", "betrieb", "tagesuebersicht", "werkstatt")
+    for erster in namen:
+        folge = [erster, *(name for name in namen if name != erster)]
+        code = "".join(f"import bewerbung.zentrale.{name}\n" for name in folge)
+        ergebnis = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        )
+        assert ergebnis.returncode == 0, f"{erster} zuerst:\n{ergebnis.stderr}"
