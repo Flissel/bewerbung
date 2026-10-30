@@ -1240,7 +1240,8 @@ def _einladung_eingeordnet(repository: ZentraleRepository, application_id: str) 
         von="personal@firma.example",
         an="felix@example.org",
         betreff="Ihre Bewerbung",
-        datum="2026-10-28T09:30:00+01:00",
+        # Jung genug fuer die Sofort-Nachricht (`antworten.SOFORT_HOECHSTENS_ALT`).
+        datum=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
         text="Wir laden Sie zu einem Gespräch ein. Der vollständige Mailtext bleibt hier.",
         kalender=None,
         kandidaten=[application_id],

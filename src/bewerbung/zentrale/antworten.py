@@ -31,8 +31,9 @@ einer Bewerbung passen koennten (`mail_melden`); Hermes ordnet sie spaeter ein
   das Ereignis `antwort.keine`. Die Bewerbung bleibt auf der Warteliste.
 - `antworten_pflegen`: der Schritt des Ticks. Setzt `keine_antwort_setzen` und schickt Felix
   zu jeder eingeordneten Einladung, Testaufgabe und Rueckfrage (`SOFORT`) hoechstens eine
-  Nachricht (`sofort_faellig`, `sofort_nachricht`): erst reservieren und festschreiben, dann
-  senden, nie wiederholen. Der Mailtext ist da schon geloescht; die Nachricht nennt das Zitat.
+  Nachricht (`sofort_faellig`, `sofort_nachricht`), nur zu Mails der letzten
+  `SOFORT_HOECHSTENS_ALT`: erst bauen, dann reservieren und festschreiben, dann senden, nie
+  wiederholen. Der Mailtext ist da schon geloescht; die Nachricht nennt das Zitat.
 
 Fehler der Eingabe sind `EingangFehler` mit einem Code; die Pruefungen und das Schreiben
 laufen unter einer Schreibsperre (`schreibtransaktion`).
@@ -92,6 +93,9 @@ KEINE_ANTWORT_NACH = timedelta(days=30)
 LAUSCHEN_BIS = timedelta(days=90)
 # Eine Reservierung der Sofort-Nachricht ohne Vermerk "gesendet" gilt nach dieser Zeit als unklar.
 SOFORT_UNKLAR_NACH = timedelta(minutes=10)
+# Aeltere Mails (nach ihrem `datum`) bekommen nie eine Sofort-Nachricht: Der erste Lauf von Sales
+# holt bis zu 90 Tage nach.
+SOFORT_HOECHSTENS_ALT = timedelta(days=7)
 
 EINGEORDNET = "antwort.eingeordnet"
 KEINE = "antwort.keine"
@@ -671,9 +675,15 @@ class _Sofortsender(Protocol):
     def senden(self, betreff: str, text: str) -> None: ...
 
 
-def sofort_faellig(repository: ZentraleRepository) -> list[AntwortMail]:
+def sofort_faellig(
+    repository: ZentraleRepository, *, jetzt: datetime | None = None
+) -> list[AntwortMail]:
     """Die eingeordneten Mails einer `SOFORT`-Art mit Bewerbung, fuer die noch keine
-    Sofort-Nachricht reserviert wurde, die aeltesten zuerst."""
+    Sofort-Nachricht reserviert wurde, die aeltesten zuerst. Nicht dabei sind Mails, deren
+    `datum` mehr als `SOFORT_HOECHSTENS_ALT` vor `jetzt` liegt (oder nicht lesbar ist): Der
+    erste Lauf von Sales holt bis zu 90 Tage nach, und eine Einladung von vor Wochen ist keine
+    Nachricht mehr wert. Solche Mails werden nie reserviert. `jetzt` braucht eine Zeitzone."""
+    stand = _zeitpunkt(jetzt)
     arten = ", ".join("?" for _ in SOFORT)
     zeilen = repository.connection.execute(
         f"SELECT {_MAIL_SPALTEN} FROM antwort_mails "
@@ -682,7 +692,17 @@ def sofort_faellig(repository: ZentraleRepository) -> list[AntwortMail]:
         "ORDER BY eingeordnet_am, mail_id",
         SOFORT,
     ).fetchall()
-    return [_mail(zeile) for zeile in zeilen]
+    faellig: list[AntwortMail] = []
+    for zeile in zeilen:
+        mail = _mail(zeile)
+        geschrieben = _versandzeit(mail.datum)
+        if geschrieben is None:
+            # `mail_melden` prueft das Datum; eine kaputte Zeile darf die uebrigen nicht aufhalten.
+            _LOG.warning("Datum von Mail %s nicht lesbar", mail.mail_id)
+            continue
+        if stand - geschrieben <= SOFORT_HOECHSTENS_ALT:
+            faellig.append(mail)
+    return faellig
 
 
 def sofort_nachricht(mail: AntwortMail, bewerbung: ApplicationRecord) -> tuple[str, str]:
@@ -734,23 +754,37 @@ def _reservieren(repository: ZentraleRepository, mail_id: int, stand: datetime) 
     return geaendert == 1
 
 
-def _sofort_senden(
-    repository: ZentraleRepository,
-    benachrichtiger: _Sofortsender,
-    mail: AntwortMail,
-    stand: datetime,
-) -> bool:
-    """Baut und sendet die (schon reservierte) Nachricht und vermerkt `sofort_gesendet_am`.
-    False bei einem Fehler im Bauen oder Senden; im Log steht nur der Typname - die Meldung
-    kann Adressen und Zugangsdaten tragen."""
+def _sofort_bauen(repository: ZentraleRepository, mail: AntwortMail) -> tuple[str, str] | None:
+    """(Betreff, Text) der Sofort-Nachricht, oder None, wenn das Bauen scheitert. Das geschieht
+    VOR der Reservierung: Scheitert es, ist nichts reserviert, im Log steht nur eine Warnung
+    (Typname, nie die Meldung - sie kann Adressen tragen), und der naechste Tick versucht es
+    erneut. Eine reservierte Mail wuerde nie gesendet."""
     try:
         if mail.application_id is None:
             raise ValueError("Mail ohne Bewerbung")
         bewerbung = repository.get_application(mail.application_id)
         if bewerbung is None:
             raise LookupError("Bewerbung fehlt")
-        betreff, text = sofort_nachricht(mail, bewerbung)
-        benachrichtiger.senden(betreff, text)
+        return sofort_nachricht(mail, bewerbung)
+    except Exception as fehler:  # noqa: BLE001 - ein Fehler haelt die anderen Mails nicht auf
+        _LOG.warning(
+            "Sofort-Nachricht zu Mail %s nicht gebaut (%s)", mail.mail_id, type(fehler).__name__
+        )
+        return None
+
+
+def _sofort_senden(
+    repository: ZentraleRepository,
+    benachrichtiger: _Sofortsender,
+    mail: AntwortMail,
+    nachricht: tuple[str, str],
+    stand: datetime,
+) -> bool:
+    """Sendet die gebaute und schon reservierte Nachricht und vermerkt `sofort_gesendet_am`.
+    False bei einem Fehler im Senden; im Log steht nur der Typname - die Meldung kann Adressen
+    und Zugangsdaten tragen."""
+    try:
+        benachrichtiger.senden(*nachricht)
     except Exception as fehler:  # noqa: BLE001 - ein Fehler haelt die anderen Mails nicht auf
         _LOG.warning(
             "Sofort-Nachricht zu Mail %s nicht gesendet (%s)", mail.mail_id, type(fehler).__name__
@@ -789,23 +823,28 @@ def antworten_pflegen(
     """Der Teil des Ticks, der sich um die Antworten kuemmert.
 
     1. `keine_antwort_setzen`.
-    2. Je faelliger Sofort-Nachricht (`sofort_faellig`): `sofort_reserviert_am` setzen und
+    2. Je faelliger Sofort-Nachricht (`sofort_faellig`, nur Mails der letzten
+       `SOFORT_HOECHSTENS_ALT`): Betreff und Text bauen, `sofort_reserviert_am` setzen und
        festschreiben, senden (an Felix' eigene Adresse, das erzwingt `Benachrichtiger.senden`),
-       `sofort_gesendet_am` setzen. Hoechstens einmal je Mail: Scheitert das Senden oder endet
-       der Prozess dabei, bleibt die Mail reserviert und wird nie wiederholt - lieber eine
-       Nachricht zu wenig als zwei. Ohne `benachrichtiger` bleibt alles faellig.
+       `sofort_gesendet_am` setzen. Scheitert das Bauen, wird nicht reserviert (nur eine Warnung
+       im Log; der naechste Tick versucht es erneut). Hoechstens einmal je Mail: Scheitert das
+       Senden oder endet der Prozess dabei, bleibt die Mail reserviert und wird nie wiederholt -
+       lieber eine Nachricht zu wenig als zwei. Ohne `benachrichtiger` bleibt alles faellig.
 
     Liefert `keine_antwort` (neu gesetzt), `sofort_gesendet`, `sofort_fehler` (in diesem Aufruf
-    gescheitert) und `sofort_unklar` (reserviert, nicht als gesendet vermerkt, aelter als
-    `SOFORT_UNKLAR_NACH`; die Mail ist dann vielleicht nie angekommen)."""
+    beim Senden gescheitert) und `sofort_unklar` (reserviert, nicht als gesendet vermerkt, aelter
+    als `SOFORT_UNKLAR_NACH`; die Mail ist dann vielleicht nie angekommen)."""
     stand = _zeitpunkt(jetzt)
     keine = keine_antwort_setzen(repository, jetzt=stand)
     gesendet = fehler = 0
     if benachrichtiger is not None:
-        for mail in sofort_faellig(repository):
+        for mail in sofort_faellig(repository, jetzt=stand):
+            nachricht = _sofort_bauen(repository, mail)
+            if nachricht is None:
+                continue  # nicht reserviert: der naechste Tick versucht es erneut
             if not _reservieren(repository, mail.mail_id, stand):
                 continue  # ein anderer Lauf war schneller
-            if _sofort_senden(repository, benachrichtiger, mail, stand):
+            if _sofort_senden(repository, benachrichtiger, mail, nachricht, stand):
                 gesendet += 1
             else:
                 fehler += 1

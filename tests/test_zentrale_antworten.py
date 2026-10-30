@@ -165,10 +165,15 @@ def _anzahl_mails(repo: ZentraleRepository) -> int:
     return int(repo.connection.execute("SELECT COUNT(*) FROM antwort_mails").fetchone()[0])
 
 
-def _eingeordnet(repo: ZentraleRepository, application_id: str, art: str, nr: int) -> None:
-    """Eine Mail zu dieser Bewerbung melden und mit dieser Art einordnen."""
+def _eingeordnet(
+    repo: ZentraleRepository, application_id: str, art: str, nr: int, *, datum: str | None = None
+) -> None:
+    """Eine Mail zu dieser Bewerbung melden und mit dieser Art einordnen. `datum`: wann die
+    Firma sie schrieb; sonst vor einer Stunde (die Sofort-Nachricht gilt nur fuer junge Mails)."""
     message_id = f"<{art}-{nr}@firma.example>"
-    _melden(repo, [application_id], message_id, text=f"Mailtext zur Art {art}")
+    if datum is None:
+        datum = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    _melden(repo, [application_id], message_id, text=f"Mailtext zur Art {art}", datum=datum)
     einordnen(
         repo,
         _mail(repo, message_id)["mail_id"],
@@ -1359,6 +1364,115 @@ def test_sofort_faellig_nur_eingeordnete_ohne_reservierung(repo: ZentraleReposit
         ("<testaufgabe-3@firma.example>", "testaufgabe", drei),
     ]
     assert all(isinstance(m, AntwortMail) and m.text is None for m in faellig)
+
+
+def test_sofort_nachricht_nur_fuer_mails_der_letzten_sieben_tage(repo: ZentraleRepository) -> None:
+    """Der erste Lauf von Sales holt bis zu 90 Tage nach: Felix bekommt keine Sofort-Nachricht
+    zu einer Einladung von vor Wochen, und solche Mails werden nie reserviert."""
+    assert antworten.SOFORT_HOECHSTENS_ALT == timedelta(days=7)
+    jetzt = datetime.now(timezone.utc)
+    ids = [_versendet(repo, nr, jetzt=jetzt) for nr in range(1, 6)]
+    daten = {
+        "frisch": jetzt - timedelta(days=1),
+        "genau": jetzt - timedelta(days=7),  # genau sieben Tage: noch jung
+        "knapp_alt": jetzt - timedelta(days=7, seconds=1),
+        "alt": jetzt - timedelta(days=60),
+        "berlin": (jetzt - timedelta(days=3)).astimezone(timezone(timedelta(hours=1))),
+    }
+    for nr, (name, datum) in enumerate(daten.items(), start=1):
+        _eingeordnet(repo, ids[nr - 1], "einladung", nr, datum=datum.isoformat())
+    sender = _Sender()
+
+    faellig = sofort_faellig(repo, jetzt=jetzt)
+    erster = antworten_pflegen(repo, sender, jetzt=jetzt)
+
+    erwartet = ["<einladung-1@firma.example>", "<einladung-2@firma.example>", "<einladung-5@firma.example>"]
+    assert [m.message_id for m in faellig] == erwartet
+    assert erster == {**NICHTS, "sofort_gesendet": 3}
+    assert len(sender.gesendet) == 3
+    # Die alten Mails sind nie reserviert worden, auch nicht in spaeteren Laeufen.
+    for nr in (3, 4):
+        assert _sofort_spalten(repo, f"<einladung-{nr}@firma.example>") == (None, None)
+    for spaeter in (jetzt, jetzt + timedelta(minutes=30), jetzt + timedelta(days=2)):
+        assert antworten_pflegen(repo, sender, jetzt=spaeter) == NICHTS
+    assert len(sender.gesendet) == 3
+    for nr in (3, 4):
+        assert _sofort_spalten(repo, f"<einladung-{nr}@firma.example>") == (None, None)
+
+
+def test_sofort_faellig_ohne_jetzt_zaehlt_ab_der_aktuellen_zeit(repo: ZentraleRepository) -> None:
+    jetzt = datetime.now(timezone.utc)
+    jung, alt = _versendet(repo, 1, jetzt=jetzt), _versendet(repo, 2, jetzt=jetzt)
+    _eingeordnet(repo, jung, "testaufgabe", 1, datum=(jetzt - timedelta(days=6)).isoformat())
+    _eingeordnet(repo, alt, "testaufgabe", 2, datum=(jetzt - timedelta(days=8)).isoformat())
+
+    assert [m.application_id for m in sofort_faellig(repo)] == [jung]
+    with pytest.raises(ValueError):
+        sofort_faellig(repo, jetzt=datetime(2026, 10, 29, 12, 0))  # ohne Zeitzone
+
+
+def test_sofort_faellig_ohne_lesbares_datum_nicht(
+    repo: ZentraleRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`mail_melden` prueft das Datum; eine kaputte Zeile darf die uebrigen Mails nicht aufhalten."""
+    jetzt = datetime.now(timezone.utc)
+    kaputt, heil = _versendet(repo, 1, jetzt=jetzt), _versendet(repo, 2, jetzt=jetzt)
+    _eingeordnet(repo, kaputt, "einladung", 1)
+    _eingeordnet(repo, heil, "einladung", 2)
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE antwort_mails SET datum = 'gestern' WHERE message_id = ?",
+            ("<einladung-1@firma.example>",),
+        )
+
+    with caplog.at_level(logging.WARNING):
+        faellig = sofort_faellig(repo, jetzt=jetzt)
+
+    assert [m.application_id for m in faellig] == [heil]
+    assert "gestern" not in caplog.text
+
+
+def test_sofort_nachricht_wird_vor_der_reservierung_gebaut(
+    repo: ZentraleRepository, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Scheitert das Bauen (kein Senden), ist nichts passiert: keine Reservierung, nur eine
+    Warnung im Log; der naechste Tick versucht es erneut. Reserviert wuerde die Mail sonst nie
+    gesendet und erschiene nach 10 Minuten als `sofort_unklar`."""
+    jetzt = datetime.now(timezone.utc)
+    kaputt, heil = _versendet(repo, 1, jetzt=jetzt), _versendet(repo, 2, jetzt=jetzt)
+    _eingeordnet(repo, kaputt, "einladung", 1)
+    _eingeordnet(repo, heil, "testaufgabe", 2)
+    echt = antworten.sofort_nachricht
+
+    def bauen(mail: AntwortMail, bewerbung: ApplicationRecord) -> tuple[str, str]:
+        if mail.message_id == "<einladung-1@firma.example>":
+            raise ValueError("Adresse felix@example.org und Passwort geheim")
+        return echt(mail, bewerbung)
+
+    monkeypatch.setattr(antworten, "sofort_nachricht", bauen)
+    sender = _Sender()
+
+    with caplog.at_level(logging.DEBUG):
+        erster = antworten_pflegen(repo, sender, jetzt=jetzt)
+
+    # Die zweite Mail geht trotzdem hinaus; die erste ist weder reserviert noch gesendet.
+    assert erster == {**NICHTS, "sofort_gesendet": 1}
+    assert len(sender.gesendet) == 1
+    assert _sofort_spalten(repo, "<einladung-1@firma.example>") == (None, None)
+    assert "ValueError" in caplog.text and "geheim" not in caplog.text
+    assert [m.application_id for m in sofort_faellig(repo, jetzt=jetzt)] == [kaputt]
+
+    # Auch nach Stunden ist sie nicht "unklar", denn sie war nie reserviert.
+    spaeter = jetzt + timedelta(hours=1)
+    assert antworten_pflegen(repo, sender, jetzt=spaeter) == NICHTS
+    assert _sofort_spalten(repo, "<einladung-1@firma.example>") == (None, None)
+
+    # Der naechste Tick mit heilem Bauen sendet sie, einmal.
+    monkeypatch.setattr(antworten, "sofort_nachricht", echt)
+    assert antworten_pflegen(repo, sender, jetzt=spaeter) == {**NICHTS, "sofort_gesendet": 1}
+    assert len(sender.gesendet) == 2
+    assert _sofort_spalten(repo, "<einladung-1@firma.example>") == (spaeter.isoformat(),) * 2
+    assert antworten_pflegen(repo, sender, jetzt=spaeter + timedelta(hours=1)) == NICHTS
 
 
 def test_absturz_nach_reservierung_kein_zweiter_versand(tmp_path: Path) -> None:
