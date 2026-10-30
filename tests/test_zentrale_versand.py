@@ -54,7 +54,7 @@ from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime, TickResult
 from bewerbung.versanddienst.dienst import Einstellungen
 from bewerbung.versanddienst.speicher import Speicher
-from bewerbung.zentrale import versand
+from bewerbung.zentrale import hinweis, versand
 from bewerbung.zentrale.betrieb import gesperrte_portalbindung
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_einreichen
@@ -284,6 +284,8 @@ def test_vorgabe_mailtext_wortlaut():
         "\n"
         "{gruss}\n"
         "{name}\n"
+        "\n"
+        "{hinweis}\n"
         "\n"
         "--\n"
         "Angaben zur Stelle\n"
@@ -1022,6 +1024,155 @@ def test_vorlage_mit_metadaten_leerzeilen_und_trenner(tmp_path, monkeypatch, vor
     _ohne_angaben(a)
     assert a.bauen().text == ohne
     assert "\n\n\n" not in a.bauen().text
+
+
+# --- Autonomie-Hinweis ({hinweis}, A2 Task 5) ----------------------------------------------
+#
+# `_aufbauen` baut eine Bewerbung, die nicht von Hermes stammt: Ihr Hinweis ist leer. Wo ein Text
+# gebraucht wird, setzt der Test `hinweis.autonomie_hinweis`; den Hinweis aus echten Ereignissen
+# pruefen `tests/test_zentrale_hinweis.py`.
+
+
+def _hinweis_ist(monkeypatch, text: str) -> None:
+    monkeypatch.setattr(hinweis, "autonomie_hinweis", lambda *_argumente: text)
+
+
+def test_mailtext_hinweis_zwischen_gruss_und_angaben(tmp_path, monkeypatch):
+    _hinweis_ist(monkeypatch, hinweis.VOLL)
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE})
+
+    text = a.bauen().text
+
+    assert text == MAILTEXT_OHNE_ANGABEN + "\n" + hinweis.VOLL + "\n\n" + BLOCK_ERIKA
+    # Nach dem Namen, vor der Zeile `--`.
+    assert text.index("Erika Muster") < text.index(hinweis.VOLL) < text.index("\n--\n")
+    assert a.bindung().field_fingerprint == a.bauen().fingerabdruck
+
+
+@pytest.mark.parametrize(
+    ("vorlage", "mit", "ohne"),
+    [
+        # Die Beispiel-Vorlage: Der leere Hinweis laesst genau die Leerzeile vor dem Block stehen.
+        (
+            "{name}\n\n{hinweis}\n\n--\nAngaben zur Stelle\n{metadaten}\n",
+            "Erika Muster\n\n--\nAngaben zur Stelle\n" + ANGABEN_ERIKA,
+            "Erika Muster\n",
+        ),
+        # Hinweis mitten im Text, Angaben dahinter.
+        (
+            "{name}\n\n{hinweis}\n\nDanke\n\n--\n{metadaten}\n",
+            "Erika Muster\n\nDanke\n\n--\n" + ANGABEN_ERIKA,
+            "Erika Muster\n\nDanke\n",
+        ),
+        # Mehr Leerzeilen um den Hinweis: hoechstens eine bleibt.
+        (
+            "{name}\n\n\n{hinweis}\n\n\nDanke\n\n{metadaten}\n",
+            "Erika Muster\n\nDanke\n\n" + ANGABEN_ERIKA,
+            "Erika Muster\n\nDanke\n",
+        ),
+    ],
+)
+def test_mailtext_leerer_hinweis_ohne_leerzeile_mit_metadaten(
+    tmp_path, monkeypatch, vorlage, mit, ohne
+):
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE})
+    a.mailtext.write_bytes(vorlage.encode("utf-8"))
+    assert a.bauen().text == mit
+    _ohne_angaben(a)
+    assert a.bauen().text == ohne
+    assert "\n\n\n" not in a.bauen().text
+
+
+@pytest.mark.parametrize(
+    ("vorlage", "erwartet"),
+    [
+        ("{name}\n\n{hinweis}\n\nDanke\n", "Erika Muster\n\nDanke\n"),
+        ("{name}\n\n\n{hinweis}\n\n\nDanke\n", "Erika Muster\n\nDanke\n"),
+        # Eine einzelne Leerzeile durch den leeren Hinweis ist erlaubt, zwei nicht.
+        ("{name}\n{hinweis}\nDanke\n", "Erika Muster\n\nDanke\n"),
+        ("{name}\n\n{hinweis}\n", "Erika Muster\n\n"),
+    ],
+)
+def test_mailtext_leerer_hinweis_ohne_leerzeile_ohne_metadaten(
+    tmp_path, monkeypatch, vorlage, erwartet
+):
+    """Auch eine Vorlage ohne {metadaten} laesst nach einem leeren Hinweis nie zwei Leerzeilen
+    hintereinander stehen."""
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.mailtext.write_bytes(vorlage.encode("utf-8"))
+    assert a.bauen().text == erwartet
+    assert "\n\n\n" not in a.bauen().text
+
+
+def test_mailtext_hinweis_ohne_metadaten_steht_im_text(tmp_path, monkeypatch):
+    _hinweis_ist(monkeypatch, hinweis.VOLL)
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.mailtext.write_bytes(b"{name}\n\n{hinweis}\n\nDanke\n")
+
+    assert a.bauen().text == f"Erika Muster\n\n{hinweis.VOLL}\n\nDanke\n"
+
+
+def test_vorlage_ohne_hinweis_bleibt_gueltig_und_traegt_ihn_nicht(tmp_path, monkeypatch):
+    """Die Vorlage von vor A2 hat kein {hinweis}: Sie laeuft weiter, der Hinweis fehlt im Text."""
+    _hinweis_ist(monkeypatch, hinweis.VOLL)
+    a = _aufbauen(tmp_path, monkeypatch, stelle={"rolle": ROLLE})
+    a.mailtext.write_bytes(VORLAGE_OHNE_METADATEN.encode("utf-8"))
+
+    assert a.bauen().text == MAILTEXT_OHNE_ANGABEN
+
+
+@pytest.mark.parametrize(
+    "vorlage",
+    [
+        b"{name}\n{hinweis[0]}",
+        b"{name}\n{hinweis!r}",
+        b"{name}\n{hinweis:>20}",
+        b"{name}\n{{hinweis}}",
+        b"{name}\n{hinweis.upper}",
+    ],
+)
+def test_hinweis_ist_ein_platzhalter_aber_nur_nackt(tmp_path, monkeypatch, vorlage):
+    assert "hinweis" in versand.PLATZHALTER
+    a = _aufbauen(tmp_path, monkeypatch)
+    a.mailtext.write_bytes(vorlage)
+    assert a.grund() == "vorlage_fehlt"
+
+
+def test_klammern_im_hinweis_bleiben_woertlich(tmp_path, monkeypatch):
+    _hinweis_ist(monkeypatch, "Mit {name} und {0} {}")
+    a = _aufbauen(tmp_path, monkeypatch)
+
+    assert "\nMit {name} und {0} {}\n" in a.bauen().text
+
+
+def test_fingerabdruck_folgt_dem_hinweis(tmp_path, monkeypatch):
+    a = _aufbauen(tmp_path, monkeypatch)
+    ohne = a.bindung().field_fingerprint
+    abdruecke = {}
+    for text in (hinweis.VOLL, hinweis.BEIGETRAGEN.format(beitrag="Angaben ergänzt")):
+        _hinweis_ist(monkeypatch, text)
+        abdruecke[text] = a.bindung().field_fingerprint
+        # Deterministisch: derselbe Hinweis ergibt denselben Abdruck.
+        assert a.bindung().field_fingerprint == abdruecke[text] == a.bauen().fingerabdruck
+    assert len({ohne, *abdruecke.values()}) == 3
+
+
+def test_send_once_bei_geaendertem_hinweis_blockiert_ohne_dienstaufruf(
+    tmp_path, monkeypatch, attrappe
+):
+    """Hat Felix nach der Freigabe noch etwas getan, aendert sich der Hinweis: Die Bindung ist
+    veraltet, und die Mail mit dem alten Hinweis geht nicht hinaus."""
+    _hinweis_ist(monkeypatch, hinweis.VOLL)
+    a = _aufbauen(tmp_path, monkeypatch)
+    bindung = a.bindung()
+    port = a.versand(attrappe)
+    assert port.prepare(bindung).outcome == "prepared"
+
+    _hinweis_ist(monkeypatch, hinweis.BEIGETRAGEN.format(beitrag="den Empfänger bestätigt"))
+
+    assert port.prepare(bindung) == BLOCKIERT
+    assert port.send_once(bindung, EFFECT_KEY) == BLOCKIERT
+    assert attrappe.aufrufe == [] and a.renderer.vorlagen == []
 
 
 def test_fingerabdruck_mit_angaben_ist_deterministisch(tmp_path, monkeypatch):
