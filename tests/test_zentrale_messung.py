@@ -114,20 +114,20 @@ def _antwort(
     art: str,
     datum: datetime,
     zitat: str = "Zitat aus der Mail",
+    feedback_zitat: object = None,
 ) -> None:
-    """Das Ereignis, das `antworten.einordnen` an die Bewerbung schreibt."""
-    _ereignis(
-        repo,
-        application_id,
-        EINGEORDNET,
-        {
-            "mail_id": next(_MAIL_NUMMER),
-            "art": art,
-            "zitat": zitat,
-            "datum": datum.isoformat(),
-            "postfach": "gmail",
-        },
-    )
+    """Das Ereignis, das `antworten.einordnen` an die Bewerbung schreibt (`feedback_zitat` nur,
+    wenn die Einordnung eines nennt)."""
+    nutzlast: dict[str, object] = {
+        "mail_id": next(_MAIL_NUMMER),
+        "art": art,
+        "zitat": zitat,
+        "datum": datum.isoformat(),
+        "postfach": "gmail",
+    }
+    if feedback_zitat is not None:
+        nutzlast["feedback_zitat"] = feedback_zitat
+    _ereignis(repo, application_id, EINGEORDNET, nutzlast)
 
 
 def _bericht(
@@ -317,6 +317,52 @@ def test_feedback_aelteste_zuerst_auch_ohne_entscheidung(repo: ZentraleRepositor
 
     assert verlauf.feedback == ("Erstes Zitat.", "Zweites Zitat.")
     assert verlauf.entscheidung == "offen"
+
+
+def test_feedback_zitat_der_einordnungen_kommt_ins_feedback(repo: ZentraleRepository) -> None:
+    """Die Begruendung einer Absage (oder einer anderen Antwort) steht neben den Zitaten der Mails
+    der Art `feedback`, in der Reihenfolge der Mails (nach ihrem `datum`)."""
+    application_id = _versendet(repo, 1)
+    _antwort(
+        repo, application_id, "absage", T + timedelta(days=5), "Leider eine Absage.",
+        feedback_zitat="Das Anschreiben war zu allgemein.",
+    )
+    _antwort(repo, application_id, "feedback", T + timedelta(days=6), "Wirkte zu förmlich.")
+    _antwort(
+        repo, application_id, "rueckfrage", T + timedelta(days=2), "Bitte senden Sie Zeugnisse.",
+        feedback_zitat="Der Lebenslauf wirkte lueckenhaft.",
+    )
+    _antwort(repo, application_id, "eingangsbestaetigung", T + timedelta(days=1), "Danke.")
+
+    verlauf = _verlauf(repo, application_id)
+
+    assert verlauf.feedback == (
+        "Der Lebenslauf wirkte lueckenhaft.",
+        "Das Anschreiben war zu allgemein.",
+        "Wirkte zu förmlich.",
+    )
+    assert verlauf.entscheidung == "absage"
+
+
+def test_feedback_zitat_gleich_dem_zitat_der_feedback_mail_nur_einmal(repo: ZentraleRepository) -> None:
+    application_id = _versendet(repo, 1)
+    _antwort(
+        repo, application_id, "feedback", T + timedelta(days=4), "Wirkte zu förmlich.",
+        feedback_zitat="Wirkte zu förmlich.",
+    )
+
+    assert _verlauf(repo, application_id).feedback == ("Wirkte zu förmlich.",)
+
+
+@pytest.mark.parametrize("wert", [5, ["x"], {"a": 1}, "", "  "])
+def test_feedback_zitat_das_kein_text_ist_wird_uebergangen(repo: ZentraleRepository, wert: object) -> None:
+    application_id = _versendet(repo, 1)
+    _antwort(repo, application_id, "absage", T + timedelta(days=4), "Absage.", feedback_zitat=wert)
+
+    verlauf = _verlauf(repo, application_id)
+
+    assert verlauf.feedback == ()
+    assert verlauf.entscheidung == "absage"
 
 
 def test_tage_sind_nie_negativ(repo: ZentraleRepository) -> None:

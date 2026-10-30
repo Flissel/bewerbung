@@ -449,6 +449,8 @@ def test_fremd_und_unklar_brauchen_kein_zitat_und_fremd_keine_bewerbung(
         {"application_id": ["bw-1"]},
         {"zitat": None},
         {"zitat": 5},
+        {"feedback_zitat": 5},
+        {"feedback_zitat": ["Mailtext"]},
     ],
     ids=repr,
 )
@@ -472,6 +474,47 @@ def test_einordnen_prueft_die_typen(
 
     assert fehler.value.code == "ungueltig" and fehler.value.meldung
     assert _zeile(repo, mail) == vorher
+
+
+def test_einordnen_mit_feedback_zitat_ueber_werkzeug(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Die Begruendung einer Absage kommt als `feedback_zitat` mit; die Zentrale prueft sie wie das
+    Zitat (woertlich in der Mail) und legt sie ins Ereignis."""
+    bewerbung = _versendet(repo, 1)
+    absage = "Leider mussten wir uns anders entscheiden."
+    begruendung = "Ihr Anschreiben nannte keine konkreten Projekte."
+    mail = _mail(repo, 1, [bewerbung], text=f"Guten Tag,\n{absage}\n{begruendung}\nViele Grüße")
+    _auswerten(repo)
+    vorher = _zeile(repo, mail)
+
+    fehler = [
+        ({"feedback_zitat": "Das Anschreiben war hervorragend."}, "zitat_nicht_in_mail"),  # erfunden
+        ({"feedback_zitat": "x" * 501}, "zitat_nicht_in_mail"),
+        ({"art": "unklar", "feedback_zitat": begruendung}, "eingabe_ungueltig"),  # Art ohne Rueckmeldung
+        ({"art": "fremd", "application_id": None, "feedback_zitat": begruendung}, "eingabe_ungueltig"),
+        ({"art": "eingangsbestaetigung", "feedback_zitat": begruendung}, "eingabe_ungueltig"),
+    ]  # fmt: skip
+    for abweichung, code in fehler:
+        argumente: dict[str, object] = {
+            "art": "absage", "application_id": bewerbung, "zitat": absage, **abweichung,
+        }
+        with pytest.raises(AgentFehler) as ergebnis:
+            antwort_einordnen(repo, umgebung, mail_id=mail, **argumente)  # type: ignore[arg-type]
+        assert ergebnis.value.code == code, abweichung
+        assert ergebnis.value.meldung, abweichung
+    assert _zeile(repo, mail) == vorher
+    assert _ereignisse(repo, bewerbung) == []
+
+    assert antwort_einordnen(
+        repo, umgebung, mail_id=mail, art="absage", application_id=bewerbung, zitat=absage,
+        feedback_zitat=begruendung,
+    ) == {"eingeordnet": True}
+
+    (ereignis,) = [e for e in repo.list_events(bewerbung) if e.event_type == antworten.EINGEORDNET]
+    assert ereignis.payload["feedback_zitat"] == begruendung
+    assert ereignis.payload["zitat"] == absage
+    assert _zeile(repo, mail)[4] is None  # der Mailtext ist weg
 
 
 def test_mail_bittet_um_einordnung_als_einladung_zitat_gefaelscht(

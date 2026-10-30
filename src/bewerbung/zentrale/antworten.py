@@ -25,7 +25,8 @@ einer Bewerbung passen koennten (`mail_melden`); Hermes ordnet sie spaeter ein
   `MAX_ZITAT` Zeichen, aus Betreff oder Text). Das Zitat ist die Sicherung gegen eine Mail,
   die ihre Einordnung vorgibt: Ohne Zitat (leer, auch nach dem Normalisieren des Leerraums)
   gilt nur `fremd` oder `unklar`; jede andere Art, die etwas entscheidet oder meldet, braucht
-  eines, das dort steht.
+  eines, das dort steht. Ein optionales `feedback_zitat` haelt eine Begruendung oder
+  Rueckmeldung der Firma fest (`FEEDBACK_ARTEN`, gleiche Pruefung); es steht nur im Ereignis.
 - `keine_antwort_setzen`: nach `KEINE_ANTWORT_NACH` ohne Entscheidung einmal je Bewerbung
   das Ereignis `antwort.keine`. Die Bewerbung bleibt auf der Warteliste.
 - `antworten_pflegen`: der Schritt des Ticks. Setzt `keine_antwort_setzen` und schickt Felix
@@ -139,6 +140,8 @@ PORTAL_ABSENDER = (
 _KALENDER_FELDER = frozenset({"start", "ende", "organisator"})
 FREMD = "fremd"
 _FREMD_ODER_UNKLAR = (FREMD, "unklar")
+# Nur bei diesen Arten kann eine Mail eine Begruendung oder Rueckmeldung (`feedback_zitat`) tragen.
+FEEDBACK_ARTEN = ("absage", "einladung", "testaufgabe", "rueckfrage", "feedback")
 
 
 class EingangFehler(ValueError):
@@ -524,6 +527,11 @@ def _leerraum(text: str) -> str:
     return " ".join(text.split())
 
 
+def _steht_in_mail(gesucht: str, mail: sqlite3.Row) -> bool:
+    """Ob `gesucht` (schon mit normalisiertem Leerraum) woertlich in Betreff oder Text der Mail steht."""
+    return gesucht in _leerraum(mail["betreff"]) or gesucht in _leerraum(mail["text"] or "")
+
+
 def einordnen(
     repository: ZentraleRepository,
     mail_id: int,
@@ -531,6 +539,7 @@ def einordnen(
     art: str,
     application_id: str | None,
     zitat: str,
+    feedback_zitat: str | None = None,
     von: str = AKTEUR_HERMES,
 ) -> None:
     """Eine Mail einordnen: `eingeordnet_am`, `art`, `application_id` und `zitat` setzen und
@@ -539,15 +548,26 @@ def einordnen(
     `message_id` und `datum` bleiben. Mit `application_id` folgt das Ereignis `EINGEORDNET`
     (`{mail_id, art, zitat, datum, postfach}`, Akteur `von`) an der Bewerbung.
 
+    `feedback_zitat`: eine Begruendung oder Rueckmeldung der Firma zum Anschreiben oder Profil,
+    woertlich aus der Mail (dieselbe Pruefung wie `zitat`). Sie steht nur im Ereignis, als
+    `feedback_zitat` (nicht in der Tabelle), und fehlt dort, wenn keine genannt wird; `None`,
+    leer oder nur Leerraum gilt als nicht genannt. Erlaubt bei `FEEDBACK_ARTEN`.
+
     Alles unter einer Schreibsperre; bei einem Fehler bleibt die Mail unveraendert:
     `schon_eingeordnet` (auch fuer eine unbekannte `mail_id`), `eingabe_ungueltig` (`art`
-    nicht in `ARTEN`), `kein_kandidat` (`application_id` ist keiner der Kandidaten der Mail;
-    nur bei `fremd` und `unklar` darf sie None sein), `zitat_nicht_in_mail` (laenger als
+    nicht in `ARTEN`; ein `feedback_zitat`, das kein Text ist oder zu einer Art ausserhalb von
+    `FEEDBACK_ARTEN` gehoert), `kein_kandidat` (`application_id` ist keiner der Kandidaten der
+    Mail; nur bei `fremd` und `unklar` darf sie None sein), `zitat_nicht_in_mail` (laenger als
     `MAX_ZITAT` oder, Leerraum nicht gerechnet, nicht woertlich in Betreff oder Text; ein
     Zitat, das nach dem Normalisieren des Leerraums leer ist, gilt nur bei `fremd` und
-    `unklar`, bei jeder anderen Art ist es ebenfalls `zitat_nicht_in_mail`)."""
+    `unklar`, bei jeder anderen Art ist es ebenfalls `zitat_nicht_in_mail`; ebenso ein
+    `feedback_zitat`, das so nicht in der Mail steht)."""
     if not isinstance(von, str) or not von.strip() or not isinstance(zitat, str):
         raise EingangFehler("eingabe_ungueltig")
+    if feedback_zitat is not None and not isinstance(feedback_zitat, str):
+        raise EingangFehler("eingabe_ungueltig")
+    # Leer oder nur Leerraum heisst: keine Rueckmeldung genannt.
+    rueckmeldung = feedback_zitat if feedback_zitat and _leerraum(feedback_zitat) else None
     with schreibtransaktion(repository) as verbindung:
         mail = verbindung.execute(
             "SELECT betreff, text, datum, postfach, kandidaten_json, eingeordnet_am "
@@ -563,16 +583,20 @@ def einordnen(
                 raise EingangFehler("kein_kandidat")
         elif application_id not in json.loads(mail["kandidaten_json"]):
             raise EingangFehler("kein_kandidat")
+        if rueckmeldung is not None and art not in FEEDBACK_ARTEN:
+            raise EingangFehler("eingabe_ungueltig")
         gesucht = _leerraum(zitat)
         if not gesucht:
             # Ohne Zitat nur dort, wo nichts entschieden und nichts gemeldet wird: Sonst nimmt
             # eine Einordnung an, was die Mail vorgibt, ohne dass etwas Wortgetreues dasteht.
             ohne_beleg = art not in _FREMD_ODER_UNKLAR
         else:
-            ohne_beleg = gesucht not in _leerraum(mail["betreff"]) and gesucht not in _leerraum(
-                mail["text"] or ""
-            )
+            ohne_beleg = not _steht_in_mail(gesucht, mail)
         if len(zitat) > MAX_ZITAT or ohne_beleg:
+            raise EingangFehler("zitat_nicht_in_mail")
+        if rueckmeldung is not None and (
+            len(rueckmeldung) > MAX_ZITAT or not _steht_in_mail(_leerraum(rueckmeldung), mail)
+        ):
             raise EingangFehler("zitat_nicht_in_mail")
         stempel = _utc_now()
         verbindung.execute(
@@ -593,19 +617,17 @@ def einordnen(
             bewerbung = verbindung.execute(
                 "SELECT run_id FROM applications WHERE application_id = ?", (application_id,)
             ).fetchone()
+            nutzlast = {
+                "mail_id": mail_id,
+                "art": art,
+                "zitat": zitat,
+                "datum": mail["datum"],
+                "postfach": mail["postfach"],
+            }
+            if rueckmeldung is not None:
+                nutzlast["feedback_zitat"] = rueckmeldung
             repository._insert_event(
-                application_id,
-                bewerbung["run_id"],
-                EINGEORDNET,
-                von,
-                {
-                    "mail_id": mail_id,
-                    "art": art,
-                    "zitat": zitat,
-                    "datum": mail["datum"],
-                    "postfach": mail["postfach"],
-                },
-                stempel,
+                application_id, bewerbung["run_id"], EINGEORDNET, von, nutzlast, stempel
             )
 
 

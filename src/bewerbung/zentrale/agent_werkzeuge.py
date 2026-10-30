@@ -1238,16 +1238,17 @@ def _impressum_antwort(nutzlast: dict[str, object]) -> dict[str, object]:
 _EINGANG_MELDUNGEN: dict[str, str] = {
     "schon_eingeordnet": "Diese Mail ist schon eingeordnet oder unbekannt. Weiter mit der naechsten",
     "eingabe_ungueltig": (
-        f"art muss eine von {', '.join(antwort_mails.ARTEN)} sein und zitat ein Text"
+        f"art muss eine von {', '.join(antwort_mails.ARTEN)} sein und zitat ein Text; "
+        f"feedback_zitat gibt es nur bei {', '.join(antwort_mails.FEEDBACK_ARTEN)}"
     ),
     "kein_kandidat": (
         "application_id ist keiner der Kandidaten dieser Mail. Nur bei fremd und unklar darf sie "
         "fehlen"
     ),
     "zitat_nicht_in_mail": (
-        "Das Zitat steht nicht woertlich in Betreff oder Text der Mail (Leerraum zaehlt nicht), "
-        f"ist laenger als {antwort_mails.MAX_ZITAT} Zeichen oder fehlt (nur bei fremd und unklar "
-        "darf es fehlen). Nimm einen Satz, der dort steht"
+        "Das Zitat oder das feedback_zitat steht nicht woertlich in Betreff oder Text der Mail "
+        f"(Leerraum zaehlt nicht), ist laenger als {antwort_mails.MAX_ZITAT} Zeichen oder fehlt "
+        "(das Zitat darf nur bei fremd und unklar fehlen). Nimm einen Satz, der dort steht"
     ),
 }
 
@@ -1340,18 +1341,27 @@ def antwort_einordnen(
     art: str,
     application_id: str | None = None,
     zitat: str = "",
+    feedback_zitat: str | None = None,
 ) -> dict[str, object]:
     """Ordnet eine Mail ein: `{eingeordnet: True}`. Die Zentrale prueft alles
     (`antworten.einordnen`) und loescht danach den Mailtext; ein `EingangFehler` wird zum
     `AgentFehler` mit demselben Code: `schon_eingeordnet` (auch fuer eine unbekannte `mail_id`),
-    `eingabe_ungueltig` (`art` nicht in `ARTEN`), `kein_kandidat` (`application_id` ist keiner der
-    Kandidaten der Mail; nur bei `fremd` und `unklar` darf sie fehlen), `zitat_nicht_in_mail`.
+    `eingabe_ungueltig` (`art` nicht in `ARTEN`; ein `feedback_zitat` bei einer Art ohne
+    Rueckmeldung), `kein_kandidat` (`application_id` ist keiner der Kandidaten der Mail; nur bei
+    `fremd` und `unklar` darf sie fehlen), `zitat_nicht_in_mail`.
 
     Das Zitat ist die Sicherung gegen eine Mail, die ihre Einordnung vorgibt: Es muss woertlich
     in Betreff oder Text stehen. Fehlen darf es (Vorgabe "", auch nur Leerraum) allein bei `fremd`
     und `unklar`; bei jeder anderen Art ist ein fehlendes Zitat `zitat_nicht_in_mail`, damit eine
-    Einordnung, die die Mail vorgibt, nicht ohne Beleg durchgeht. Nur im offenen, frischen Schritt
-    `auswerten` (`kein_schritt`). Eine leere Kennung gilt als keine; falsche Typen sind `ungueltig`."""
+    Einordnung, die die Mail vorgibt, nicht ohne Beleg durchgeht.
+
+    `feedback_zitat` (optional): eine Begruendung oder Rueckmeldung der Firma zum Anschreiben oder
+    Profil, ebenfalls woertlich aus der Mail und hoechstens `MAX_ZITAT` Zeichen (sonst
+    `zitat_nicht_in_mail`). Erlaubt bei `absage`, `einladung`, `testaufgabe`, `rueckfrage` und
+    `feedback` (sonst `eingabe_ungueltig`); die Messung liest es aus dem Ereignis.
+
+    Nur im offenen, frischen Schritt `auswerten` (`kein_schritt`). Eine leere Kennung gilt als
+    keine; falsche Typen sind `ungueltig`."""
     _auswertungsschritt(repository)
     if type(mail_id) is not int:
         raise _ungueltig("mail_id muss eine ganze Zahl sein")
@@ -1361,10 +1371,18 @@ def antwort_einordnen(
         raise _ungueltig("application_id muss ein Text sein")
     if not isinstance(zitat, str):
         raise _ungueltig("zitat muss ein Text sein")
+    if feedback_zitat is not None and not isinstance(feedback_zitat, str):
+        raise _ungueltig("feedback_zitat muss ein Text sein")
     kennung = application_id if application_id is not None and application_id.strip() else None
     try:
         antwort_mails.einordnen(
-            repository, mail_id, art=art, application_id=kennung, zitat=zitat, von=AKTEUR
+            repository,
+            mail_id,
+            art=art,
+            application_id=kennung,
+            zitat=zitat,
+            feedback_zitat=feedback_zitat,
+            von=AKTEUR,
         )
     except antwort_mails.EingangFehler as fehler:
         meldung = _EINGANG_MELDUNGEN.get(fehler.code, "Die Mail wurde nicht eingeordnet")

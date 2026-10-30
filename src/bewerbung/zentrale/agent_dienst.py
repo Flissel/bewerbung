@@ -518,8 +518,9 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
     @mcp.tool(
         name="antwort_einordnen",
         description=(
-            "Ordnet eine Mail ein: Art, Bewerbung und ein wörtliches Zitat aus der Mail. "
-            "Die Zentrale prüft das Zitat und löscht danach den Mailtext. Nur im Auftrag Auswerten."
+            "Ordnet eine Mail ein: Art, Bewerbung und ein wörtliches Zitat aus der Mail, bei "
+            "einer Begründung oder Rückmeldung der Firma dazu ein feedback_zitat. Die Zentrale "
+            "prüft die Zitate und löscht danach den Mailtext. Nur im Auftrag Auswerten."
         ),
     )
     async def antwort_einordnen(
@@ -540,6 +541,14 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
                 "Pflicht, außer bei fremd und unklar."
             ),
         ] = "",
+        feedback_zitat: Annotated[
+            str | None,
+            _beschreibung(
+                "Optional: eine Begründung oder Rückmeldung der Firma zum Anschreiben oder Profil, "
+                f"wörtlich aus der Mail, höchstens {antwort_mails.MAX_ZITAT} Zeichen. Nur bei "
+                "absage, einladung, testaufgabe, rueckfrage und feedback."
+            ),
+        ] = None,
     ) -> _Ergebnis:
         return await aufruf(
             agent_werkzeuge.antwort_einordnen,
@@ -547,6 +556,7 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
             art=art,
             application_id=application_id,
             zitat=zitat,
+            feedback_zitat=feedback_zitat,
         )
 
     return mcp

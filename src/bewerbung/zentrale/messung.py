@@ -12,8 +12,8 @@ Gelesen werden nur Ereignisse, die andere Module schreiben - nichts hier schreib
   Fehlt der Bericht oder der Score, gilt das Ranking (`rankings.fit` / 20).
 - `merkmale.erfasst` (nach `entwurf_vorlegen`): `woerter` und `stil_stand`; gilt das letzte,
   denn ein Entwurf, der einen noch nicht verarbeiteten ersetzt, bekommt eigene Merkmale.
-- `antwort.eingeordnet` (`antworten.einordnen`): `art`, `zitat` und `datum` - wann die Firma
-  die Mail schrieb, nicht wann sie eingeordnet wurde.
+- `antwort.eingeordnet` (`antworten.einordnen`): `art`, `zitat`, optional `feedback_zitat`
+  und `datum` - wann die Firma die Mail schrieb, nicht wann sie eingeordnet wurde.
 - `antwort.keine` (`antworten.keine_antwort_setzen`).
 
 Aeltere Bewerbungen (vor Task 4) haben weder Stellenart noch Merkmale: Die Felder sind None,
@@ -69,8 +69,9 @@ class Verlauf:
     `gesendet_am`: der Zeitpunkt des Versand-Effekts, wie gespeichert; `wochentag`: 0 (Montag)
     bis 6 (Sonntag) in Berliner Zeit. `bestaetigt_nach_tagen`: Versand bis zur fruehesten
     Eingangsbestaetigung. `entscheidung_nach_tagen`: Versand bis zur fruehesten Entscheidung,
-    None bei `keine` und `offen`. `feedback`: die Zitate der Mails der Art `feedback`, die
-    aeltesten zuerst."""
+    None bei `keine` und `offen`. `feedback`: die Rueckmeldungen der Firma, die aeltesten Mails
+    zuerst - das Zitat jeder Mail der Art `feedback` und das `feedback_zitat` jeder
+    Einordnung, die eines nennt (etwa die Begruendung einer Absage)."""
 
     application_id: str
     firma: str
@@ -107,6 +108,7 @@ class _Antwort:
     ereignis_id: int
     art: str
     zitat: str
+    feedback_zitat: str
 
 
 # --- Lesen ----------------------------------------------------------------------------
@@ -194,9 +196,30 @@ def _antworten(
         if not isinstance(art, str) or datum is None:
             _LOG.warning("Einordnung %s von %s nicht lesbar", ereignis_id, application_id)
             continue
-        zitat = nutzlast.get("zitat")
-        antworten.append(_Antwort(datum, ereignis_id, art, zitat if isinstance(zitat, str) else ""))
+        zitat, rueckmeldung = nutzlast.get("zitat"), nutzlast.get("feedback_zitat")
+        antworten.append(
+            _Antwort(
+                datum,
+                ereignis_id,
+                art,
+                zitat if isinstance(zitat, str) else "",
+                rueckmeldung if isinstance(rueckmeldung, str) else "",
+            )
+        )
     return sorted(antworten, key=lambda a: (a.datum, a.ereignis_id))
+
+
+def _feedback(antworten: Iterable[_Antwort]) -> tuple[str, ...]:
+    """Die Rueckmeldungen der Firma, die aeltesten Mails zuerst: das Zitat jeder Mail der Art
+    `feedback` und das `feedback_zitat` jeder Einordnung, die eines nennt. Nennt eine
+    `feedback`-Mail beides gleichlautend, steht es einmal da."""
+    zitate: list[str] = []
+    for antwort in antworten:
+        if antwort.art == "feedback":
+            zitate.append(antwort.zitat)
+        if antwort.feedback_zitat.strip() and antwort.feedback_zitat not in zitate[-1:]:
+            zitate.append(antwort.feedback_zitat)
+    return tuple(zitate)
 
 
 def _zahl(wert: object) -> float | None:
@@ -260,7 +283,7 @@ def _verlauf(
         entscheidung_nach_tagen=(
             None if entscheidung is None else _tage(versand.gesendet, entscheidung.datum)
         ),
-        feedback=tuple(a.zitat for a in antworten if a.art == "feedback"),
+        feedback=_feedback(antworten),
     )
 
 

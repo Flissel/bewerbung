@@ -898,6 +898,179 @@ def test_einordnen_fremd_und_unklar_mit_und_ohne_bewerbung(repo: ZentraleReposit
     assert (ereignis.actor, ereignis.payload["art"]) == ("operator", "unklar")
 
 
+ABSAGE_TEXT = (
+    "Guten Tag,\nleider haben wir uns für andere Bewerber entschieden.\n"
+    "Ihr Anschreiben war zu allgemein gehalten und nannte keine konkreten Projekte.\n"
+    "Mit freundlichen Grüßen"
+)
+BEGRUENDUNG = "Ihr Anschreiben war zu allgemein gehalten und nannte keine konkreten Projekte."
+
+
+def test_einordnen_feedback_zitat_steht_im_ereignis(repo: ZentraleRepository) -> None:
+    """Eine Absage mit Begruendung: Das Zitat der Absage bleibt, die Begruendung kommt als
+    `feedback_zitat` ins Ereignis (die Messung liest sie von dort)."""
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text=ABSAGE_TEXT)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    einordnen(
+        repo, mail_id, art="absage", application_id=wartend,
+        zitat="leider haben wir uns für andere Bewerber entschieden.",
+        feedback_zitat=BEGRUENDUNG,
+    )
+
+    zeile = _mail(repo, "<a@firma.example>")
+    assert (zeile["art"], zeile["text"]) == ("absage", None)
+    (ereignis,) = [e for e in repo.list_events(wartend) if e.event_type == EINGEORDNET]
+    assert ereignis.payload == {
+        "mail_id": mail_id,
+        "art": "absage",
+        "zitat": "leider haben wir uns für andere Bewerber entschieden.",
+        "feedback_zitat": BEGRUENDUNG,
+        "datum": "2026-10-28T09:30:00+01:00",
+        "postfach": "gmail",
+    }
+
+
+def test_einordnen_feedback_zitat_leerraum_und_betreff_wie_beim_zitat(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(
+        repo, [wartend], "<a@firma.example>", betreff="Absage: zu wenig Erfahrung mit Kubernetes",
+        text=ABSAGE_TEXT,
+    )
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    einordnen(
+        repo, mail_id, art="absage", application_id=wartend, zitat="entschieden",
+        feedback_zitat="zu wenig Erfahrung mit Kubernetes",  # steht im Betreff
+    )
+
+    (ereignis,) = [e for e in repo.list_events(wartend) if e.event_type == EINGEORDNET]
+    assert ereignis.payload["feedback_zitat"] == "zu wenig Erfahrung mit Kubernetes"
+
+    zweite = _versendet(repo, 2)
+    _melden(repo, [zweite], "<b@firma.example>", text=ABSAGE_TEXT)
+    einordnen(
+        repo, _mail(repo, "<b@firma.example>")["mail_id"], art="absage", application_id=zweite,
+        zitat="entschieden",
+        feedback_zitat="Ihr Anschreiben war zu allgemein  gehalten und\nnannte keine konkreten Projekte.",
+    )  # Leerraum zaehlt nicht
+    (zweites,) = [e for e in repo.list_events(zweite) if e.event_type == EINGEORDNET]
+    assert zweites.payload["feedback_zitat"].startswith("Ihr Anschreiben war zu allgemein  gehalten")
+
+
+@pytest.mark.parametrize("feedback_zitat", [None, "", "  \n\t "])
+def test_einordnen_ohne_feedback_zitat_kein_schluessel_im_ereignis(
+    repo: ZentraleRepository, feedback_zitat: str | None
+) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text=ABSAGE_TEXT)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    einordnen(
+        repo, mail_id, art="absage", application_id=wartend, zitat="entschieden",
+        feedback_zitat=feedback_zitat,
+    )
+
+    (ereignis,) = [e for e in repo.list_events(wartend) if e.event_type == EINGEORDNET]
+    assert "feedback_zitat" not in ereignis.payload
+
+
+@pytest.mark.parametrize(
+    "feedback_zitat",
+    [
+        "Ihr Anschreiben war hervorragend.",  # steht nicht in der Mail
+        "ihr anschreiben war zu allgemein gehalten",  # Gross-/Kleinschreibung zaehlt
+        "z" * 501,
+    ],
+)
+def test_einordnen_erfundenes_feedback_zitat_ist_zitat_nicht_in_mail(
+    repo: ZentraleRepository, feedback_zitat: str
+) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text=ABSAGE_TEXT + " " + "z" * 600)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+    vorher = tuple(_mail(repo, "<a@firma.example>"))
+
+    with pytest.raises(EingangFehler) as fehler:
+        einordnen(
+            repo, mail_id, art="absage", application_id=wartend, zitat="entschieden",
+            feedback_zitat=feedback_zitat,
+        )
+
+    assert fehler.value.code == "zitat_nicht_in_mail"
+    # Ein Fehlschlag aendert nichts: Die Mail wartet weiter mit ihrem Text, kein Ereignis.
+    assert tuple(_mail(repo, "<a@firma.example>")) == vorher
+    assert [e.event_type for e in repo.list_events(wartend)].count(EINGEORDNET) == 0
+    assert wartend in _ids(warteliste(repo))
+
+
+def test_einordnen_feedback_zitat_hoechstens_500_zeichen(repo: ZentraleRepository) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text="entschieden " + "f" * 600)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    einordnen(
+        repo, mail_id, art="feedback", application_id=wartend, zitat="entschieden",
+        feedback_zitat="f" * 500,
+    )
+
+    (ereignis,) = [e for e in repo.list_events(wartend) if e.event_type == EINGEORDNET]
+    assert ereignis.payload["feedback_zitat"] == "f" * 500
+
+
+@pytest.mark.parametrize("art", ["absage", "einladung", "testaufgabe", "rueckfrage", "feedback"])
+def test_einordnen_feedback_zitat_erlaubt_bei_diesen_arten(repo: ZentraleRepository, art: str) -> None:
+    assert art in antworten.FEEDBACK_ARTEN
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text=ABSAGE_TEXT)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    einordnen(
+        repo, mail_id, art=art, application_id=wartend, zitat="entschieden", feedback_zitat=BEGRUENDUNG
+    )
+
+    (ereignis,) = [e for e in repo.list_events(wartend) if e.event_type == EINGEORDNET]
+    assert ereignis.payload["feedback_zitat"] == BEGRUENDUNG
+
+
+@pytest.mark.parametrize("art", ["eingangsbestaetigung", "unklar", "fremd"])
+def test_einordnen_feedback_zitat_bei_anderen_arten_ist_eingabe_ungueltig(
+    repo: ZentraleRepository, art: str
+) -> None:
+    """Auch ein wortgetreues Zitat: Eine Bestaetigung, eine unklare oder fremde Mail begruendet nichts."""
+    assert art not in antworten.FEEDBACK_ARTEN
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text=ABSAGE_TEXT)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+    vorher = tuple(_mail(repo, "<a@firma.example>"))
+
+    with pytest.raises(EingangFehler) as fehler:
+        einordnen(
+            repo, mail_id, art=art, application_id=wartend, zitat="entschieden",
+            feedback_zitat=BEGRUENDUNG,
+        )
+
+    assert fehler.value.code == "eingabe_ungueltig"
+    assert tuple(_mail(repo, "<a@firma.example>")) == vorher
+
+
+@pytest.mark.parametrize("wert", [5, ["x"], b"x", True])
+def test_einordnen_feedback_zitat_muss_ein_text_sein(repo: ZentraleRepository, wert: object) -> None:
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>", text=ABSAGE_TEXT)
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    with pytest.raises(EingangFehler) as fehler:
+        einordnen(
+            repo, mail_id, art="absage", application_id=wartend, zitat="entschieden",
+            feedback_zitat=wert,  # type: ignore[arg-type]
+        )
+
+    assert fehler.value.code == "eingabe_ungueltig"
+    assert _mail(repo, "<a@firma.example>")["eingeordnet_am"] is None
+
+
 @pytest.mark.parametrize("mit_bewerbung", [False, True])
 def test_einordnen_fremd_behaelt_nur_die_einordnung(
     repo: ZentraleRepository, mit_bewerbung: bool

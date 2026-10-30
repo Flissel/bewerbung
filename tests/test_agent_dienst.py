@@ -180,7 +180,11 @@ def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
     assert set(einordnen["required"]) == {"mail_id", "art"}
     assert einordnen["properties"]["mail_id"]["type"] == "integer"
     assert einordnen["properties"]["art"]["enum"] == list(antworten.ARTEN)
-    assert set(einordnen["properties"]) == {"mail_id", "art", "application_id", "zitat"}
+    assert set(einordnen["properties"]) == {
+        "mail_id", "art", "application_id", "zitat", "feedback_zitat",
+    }
+    assert "feedback_zitat" not in einordnen["required"]
+    assert str(antworten.MAX_ZITAT) in einordnen["properties"]["feedback_zitat"]["description"]
     assert schema("antworten_lesen").get("properties", {}) == {}
 
     holen = schema("kandidaten_holen")
@@ -288,8 +292,24 @@ def test_antworten_ueber_http_lesen_und_einordnen(client: TestClient, datenbank:
     nochmal = _daten(_aufruf(client, "antworten_lesen"))["mails"]
     assert [(m["mail_id"], m["text"]) for m in nochmal] == [(einladung["mail_id"], satz), (unklar["mail_id"], satz)]
 
+    # Das `feedback_zitat` prueft die Zentrale wie das Zitat und nur fuer Arten mit Rueckmeldung.
+    assert einordnen(
+        einladung, art="einladung", application_id=bewerbung, zitat=satz, feedback_zitat="Kommen Sie vorbei."
+    )["fehler"] == "zitat_nicht_in_mail"
+    assert einordnen(
+        unklar, art="unklar", application_id=bewerbung, zitat=satz, feedback_zitat=satz
+    )["fehler"] == "eingabe_ungueltig"
+
     # Mit wortgetreuem Zitat geht die Einordnung durch; `unklar` braucht keines.
-    assert einordnen(einladung, art="einladung", application_id=bewerbung, zitat=satz) == {"eingeordnet": True}
+    assert einordnen(
+        einladung, art="einladung", application_id=bewerbung, zitat=satz, feedback_zitat=satz
+    ) == {"eingeordnet": True}
+    event = ZentraleRepository.open(datenbank)
+    try:
+        (eingeordnet,) = [e for e in event.list_events(bewerbung) if e.event_type == antworten.EINGEORDNET]
+    finally:
+        event.connection.close()
+    assert eingeordnet.payload["feedback_zitat"] == satz
     assert einordnen(unklar, art="unklar", application_id=bewerbung) == {"eingeordnet": True}
     assert _daten(_aufruf(client, "antworten_lesen"))["mails"] == []
     # Ein Wert ausserhalb der Liste ist schon im Schema abgelehnt (MCP-Fehler, nicht das Werkzeug).
