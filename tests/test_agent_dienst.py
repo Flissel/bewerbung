@@ -3,7 +3,7 @@
 Alles laeuft im Starlette-`TestClient` mit Lifespan (sonst startet der Session-Manager
 des MCP-Servers nicht). Die Werkzeuge selbst sind in `test_agent_auswahl.py` und
 `test_agent_schreiben.py` geprueft; hier geht es um das, was der Dienst darum legt:
-genau die elf Werkzeuge, Fehler als Ergebnis, Schluessel vor dem Rumpf, Grenze fuer den
+genau die dreizehn Werkzeuge, Fehler als Ergebnis, Schluessel vor dem Rumpf, Grenze fuer den
 Rumpf, Werkzeuge ausserhalb der Ereignisschleife und hintereinander, die Treiber-Routen
 und der Befehl `bewerbung agent-dienst`. Kein LibreOffice, kein Netz: `seiten` und
 `impressum` der Umgebung sind Faelschungen.
@@ -34,7 +34,7 @@ from starlette.testclient import TestClient
 
 from bot_hilfen import profil_anlegen
 from bewerbung import cli
-from bewerbung.zentrale import agent_dienst, agent_werkzeuge, laeufe
+from bewerbung.zentrale import agent_dienst, agent_werkzeuge, antworten, laeufe
 from bewerbung.zentrale.agent_dienst import MAX_RUMPF, PULS_AGENT, WERKZEUGE, baue_app
 from bewerbung.zentrale.agent_werkzeuge import AgentUmgebung
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -117,14 +117,27 @@ def _werkzeuge(client: TestClient) -> dict[str, dict[str, Any]]:
     return {eintrag["name"]: eintrag for eintrag in liste}
 
 
-# --- Die elf Werkzeuge --------------------------------------------------------------------
+# --- Die dreizehn Werkzeuge ---------------------------------------------------------------
 
 
-def test_tools_list_genau_die_elf_werkzeuge(client: TestClient) -> None:
+def _auswahl_schritt(datenbank: Path, ziel: int = 2) -> laeufe.Lauf:
+    """Ein offener Lauf mit dem Auswahl-Schritt, den der Treiber vergibt: Erst damit gelten die
+    Werkzeuge der Auswahl."""
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        lauf = laeufe.lauf_anfordern(repository, von="test", ziel=ziel)
+        assert laeufe.aufgabe_holen(repository).art == "auswahl"
+    finally:
+        repository.connection.close()
+    return lauf
+
+
+def test_tools_list_genau_die_dreizehn_werkzeuge(client: TestClient) -> None:
     werkzeuge = _werkzeuge(client)
     namen = set(werkzeuge)
     assert namen == set(WERKZEUGE)
-    assert len(WERKZEUGE) == 11 and len(namen) == 11
+    assert len(WERKZEUGE) == 13 and len(namen) == 13
+    assert {"antworten_lesen", "antwort_einordnen"} <= namen
     # Nichts, was freigibt, versendet oder benachrichtigt.
     assert not any(re.search(r"freigeb|versend|approve|send|token", name) for name in namen)
 
@@ -155,8 +168,20 @@ def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
         "bericht",
         "kanal",
         "groesste_luecke",
+        "stellenart",
     }
     assert "absagegrund" not in bewertung["required"]
+    # Die erlaubten Werte stehen im Schema; das Werkzeug prueft sie trotzdem selbst.
+    stellenart = bewertung["properties"]["stellenart"]
+    assert stellenart["enum"] == list(agent_werkzeuge.STELLENARTEN)
+    assert stellenart["description"].strip()
+
+    einordnen = schema("antwort_einordnen")
+    assert set(einordnen["required"]) == {"mail_id", "art"}
+    assert einordnen["properties"]["mail_id"]["type"] == "integer"
+    assert einordnen["properties"]["art"]["enum"] == list(antworten.ARTEN)
+    assert set(einordnen["properties"]) == {"mail_id", "art", "application_id", "zitat"}
+    assert schema("antworten_lesen").get("properties", {}) == {}
 
     holen = schema("kandidaten_holen")
     assert holen["properties"]["max_anzahl"]["type"] == "integer"
@@ -183,16 +208,24 @@ def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
 # --- Aufrufe ----------------------------------------------------------------------------------
 
 
-def test_tool_call_ueber_http(client: TestClient) -> None:
+def test_tool_call_ueber_http(client: TestClient, datenbank: Path) -> None:
     _initialisieren(client)
+    # Ohne den Schritt der Auswahl gelten ihre Werkzeuge nicht.
+    ohne = _aufruf(client, "lauf_lesen")
+    assert ohne["isError"] is False and _daten(ohne)["fehler"] == "kein_schritt"
+
+    lauf = _auswahl_schritt(datenbank)
     ergebnis = _aufruf(client, "lauf_lesen")
     assert ergebnis["isError"] is False
-    assert _daten(ergebnis) == {"lauf": None, "angelegt": [], "ziel": None, "heute": "2026-10-27"}
+    daten = _daten(ergebnis)
+    assert (daten["angelegt"], daten["ziel"], daten["heute"]) == ([], 2, "2026-10-27")
+    assert daten["lauf"]["lauf_id"] == lauf.lauf_id and daten["lauf"]["status"] == "laeuft"
     # Strukturiert und als Text derselbe Inhalt.
-    assert ergebnis["structuredContent"] == _daten(ergebnis)
+    assert ergebnis["structuredContent"] == daten
 
 
-def test_tool_call_mit_argumenten(client: TestClient) -> None:
+def test_tool_call_mit_argumenten(client: TestClient, datenbank: Path) -> None:
+    _auswahl_schritt(datenbank)
     daten = _daten(_aufruf(client, "kandidaten_holen", max_anzahl=3))
     assert daten["kandidaten"] == []
     profil = _daten(_aufruf(client, "profil_lesen"))
@@ -200,7 +233,55 @@ def test_tool_call_mit_argumenten(client: TestClient) -> None:
     assert profil["datum_vorschlag"] == "München, 27.10.2026"
 
 
-def test_agentfehler_als_ergebnis(client: TestClient) -> None:
+def test_antworten_ueber_http_lesen_und_einordnen(client: TestClient, datenbank: Path) -> None:
+    """Die beiden Werkzeuge der Auswertung ueber den Dienst: Sie gelten im Schritt `auswerten`
+    (den die Zentrale ab 20 Uhr vergibt), nicht in der Auswahl."""
+    abend = datetime.now(timezone.utc).replace(microsecond=0)
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        with repository.connection:
+            repository.connection.execute(
+                "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
+                "kandidaten_json, gemeldet_am) VALUES ('<m1@firma.example>', 'gmail', "
+                "'personal@firma.example', 'felix@example.org', 'Ihre Bewerbung', "
+                "'2026-11-10T09:00:00+01:00', 'Wir laden Sie zum Gespräch ein.', '[]', ?)",
+                ((abend - timedelta(hours=1)).isoformat(),),
+            )
+            repository.connection.execute(
+                "INSERT INTO lauf_schritte (lauf_id, art, application_id, begonnen_am) "
+                "VALUES (NULL, 'auswerten', NULL, ?)",
+                (abend.isoformat(),),
+            )
+    finally:
+        repository.connection.close()
+    _initialisieren(client)
+
+    gelesen = _daten(_aufruf(client, "antworten_lesen"))
+    assert gelesen["hinweis"] == agent_werkzeuge.FREMDER_TEXT
+    (mail,) = gelesen["mails"]
+    assert mail["text"] == "Wir laden Sie zum Gespräch ein." and mail["kandidaten"] == []
+    gesperrt = _daten(_aufruf(client, "kandidaten_holen"))  # Auswahl-Werkzeug im Schritt `auswerten`
+    falsche_art = _daten(_aufruf(client, "antwort_einordnen", mail_id=mail["mail_id"], art="einladung"))
+    ok = _daten(
+        _aufruf(
+            client,
+            "antwort_einordnen",
+            mail_id=mail["mail_id"],
+            art="unklar",
+            zitat="Wir laden Sie zum Gespräch ein.",
+        )
+    )
+
+    assert gesperrt["fehler"] == "kein_schritt"
+    assert falsche_art["fehler"] == "kein_kandidat"  # eine Einladung braucht eine Bewerbung
+    assert ok == {"eingeordnet": True}
+    assert _daten(_aufruf(client, "antworten_lesen"))["mails"] == []
+    # Ein Wert ausserhalb der Liste ist schon im Schema abgelehnt (MCP-Fehler, nicht das Werkzeug).
+    assert _aufruf(client, "antwort_einordnen", mail_id=1, art="termin")["isError"] is True
+
+
+def test_agentfehler_als_ergebnis(client: TestClient, datenbank: Path) -> None:
+    _auswahl_schritt(datenbank)
     ergebnis = _aufruf(client, "anzeige_lesen", kandidat_id="unbekannt")
     # Ein normales Werkzeugergebnis, kein MCP-Fehler.
     assert ergebnis["isError"] is False
@@ -246,7 +327,7 @@ def test_unerwartete_ausnahme_wird_intern_und_steht_im_protokoll(
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": {"name": "lauf_lesen", "arguments": {}},
+                    "params": {"name": "profil_lesen", "arguments": {}},
                 },
                 headers=MCP_KOPF,
             )
@@ -261,7 +342,7 @@ def test_unerwartete_ausnahme_wird_intern_und_steht_im_protokoll(
     assert "Traceback" in caplog.text
     assert "aussen-geheim" in caplog.text
     assert "platte-voll-geheim" in caplog.text
-    assert "lauf_lesen" in caplog.text
+    assert "profil_lesen" in caplog.text
 
 
 def test_ursache_eines_agentfehlers_steht_im_protokoll(
@@ -297,7 +378,7 @@ def test_jeder_aufruf_oeffnet_und_schliesst_das_repository(
         return repository
 
     monkeypatch.setattr(ZentraleRepository, "open", staticmethod(merkend))
-    _aufruf(client, "lauf_lesen")
+    _aufruf(client, "profil_lesen")
     _aufruf(client, "anzeige_lesen", kandidat_id="unbekannt")  # AgentFehler
     assert len(geoeffnet) == 2
     for repository in geoeffnet:
@@ -326,7 +407,7 @@ def test_repository_wird_auch_nach_einer_ausnahme_geschlossen(
         schluessel=SCHLUESSEL,
     )
     for client in _client(app):
-        assert _daten(_aufruf(client, "lauf_lesen")) == {"fehler": "intern"}
+        assert _daten(_aufruf(client, "profil_lesen")) == {"fehler": "intern"}
     (repository,) = geoeffnet
     with pytest.raises(sqlite3.ProgrammingError):
         repository.connection.execute("SELECT 1")
@@ -355,7 +436,7 @@ def test_werkzeug_blockiert_die_ereignisschleife_nicht(
     )
     for client in _client(app):
         with ThreadPoolExecutor(max_workers=1) as pool:
-            laufend = pool.submit(_aufruf, client, "lauf_lesen")
+            laufend = pool.submit(_aufruf, client, "profil_lesen")
             try:
                 assert angekommen.wait(timeout=20)
                 assert client.get("/healthz").status_code == 200
@@ -366,7 +447,7 @@ def test_werkzeug_blockiert_die_ereignisschleife_nicht(
                 assert not laufend.done()
             finally:
                 weiter.set()
-            assert _daten(laufend.result(timeout=20))["heute"] == "2026-10-27"
+            assert _daten(laufend.result(timeout=20))["datum_vorschlag"] == "München, 27.10.2026"
 
 
 def test_werkzeugaufrufe_laufen_hintereinander(datenbank: Path, umgebung: AgentUmgebung) -> None:
@@ -392,8 +473,8 @@ def test_werkzeugaufrufe_laufen_hintereinander(datenbank: Path, umgebung: AgentU
     )
     for client in _client(app):
         with ThreadPoolExecutor(max_workers=4) as pool:
-            ergebnisse = list(pool.map(lambda _: _aufruf(client, "lauf_lesen"), range(4)))
-    assert [_daten(e)["heute"] for e in ergebnisse] == ["2026-10-27"] * 4
+            ergebnisse = list(pool.map(lambda _: _aufruf(client, "profil_lesen"), range(4)))
+    assert [_daten(e)["datum_vorschlag"] for e in ergebnisse] == ["München, 27.10.2026"] * 4
     assert stand["aufrufe"] == 4
     assert stand["hoechstens"] == 1
 

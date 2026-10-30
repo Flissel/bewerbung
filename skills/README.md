@@ -8,7 +8,7 @@ offen; die Skills ziehen mit.
 | Skill | Wofür |
 |---|---|
 | `bewerbung-durchsicht` | Regeln aus der Durchsicht durch die Prüferin: Auswahl, Briefform, Ton, Übernahme ihrer Texte, Lebenslauf, Rückmeldungen einordnen |
-| `bewerbung-lauf` | Ablauf und Grundregeln für Hermes in einem Lauf: Stellen auswählen und bewerten, Anschreiben und Brief schreiben, prüfen, vollständig machen, vorlegen; die elf Werkzeuge des Servers `bewerbung` |
+| `bewerbung-lauf` | Ablauf und Grundregeln für Hermes in einem Lauf: Stellen auswählen und bewerten, Anschreiben und Brief schreiben, prüfen, vollständig machen, vorlegen; abends die Antworten auf versendete Bewerbungen einordnen; die dreizehn Werkzeuge des Servers `bewerbung` |
 
 ## Wer sie liest
 

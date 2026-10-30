@@ -8,8 +8,10 @@ keiner. `seiten_zaehlen` selbst wird gegen einen gefaelschten PDF-Bauer geprueft
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
@@ -33,6 +35,7 @@ from bewerbung.zentrale.agent_werkzeuge import (
     entwurf_pruefen,
     entwurf_vorlegen,
     seiten_zaehlen,
+    stil_stand,
 )
 from bewerbung.zentrale.aufnahme import job_id_fuer
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -161,6 +164,7 @@ def _schreiben(
             bericht="Passt gut zum Profil: Python und Automatisierung.",
             kanal=kanal,
             groesste_luecke="Wenig Cloud-Betrieb",
+            stellenart="ki_automatisierung",
         )
         assert isinstance(ergebnis["application_id"], str)
         angelegt.append(ergebnis["application_id"])
@@ -952,6 +956,125 @@ def test_vorlegen_reihenfolge_notiz_ziel_entwurf(
 
     gesucht = ("pruefnotiz.gesetzt", "versand.ziel_gesetzt", "entwurf.eingereicht")
     assert [t for t in _typen(repo, schreiben.application_id) if t in gesucht] == list(gesucht)
+
+
+def _woerter(text: str) -> int:
+    """Die Wortgrenze zaehlt den ganzen Brief: Empfaenger, Datum, Betreff, Anrede, Text, Gruss."""
+    return len(" ".join([*BRIEF.empfaenger, DATUM, BRIEF.betreff, BRIEF.anrede, text, BRIEF.gruss]).split())
+
+
+def test_merkmale_nach_vorlegen(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    stil = umgebung.profil_dir / "stil"
+    stil.mkdir()
+    (stil / "regeln.md").write_text("Regeln: knapp und sachlich.", encoding="utf-8")
+    schreiben = _schreiben(repo, umgebung)
+    application_id = schreiben.application_id
+
+    # Ein durchgefallener Entwurf hinterlaesst kein Merkmal.
+    assert _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)["vorgelegt"] is False
+    assert _ereignisse(repo, application_id, "merkmale.erfasst") == []
+
+    assert _vorlegen(repo, umgebung, schreiben)["vorgelegt"] is True
+    (erstes,) = _ereignisse(repo, application_id, "merkmale.erfasst")
+    assert erstes.actor == "hermes"
+    assert erstes.payload == {"woerter": _woerter(TEXT), "stil_stand": stil_stand(umgebung.profil_dir)}
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", str(erstes.payload["stil_stand"]))
+    # Es entsteht nach der Annahme (der Entwurf steht schon), nicht davor.
+    folge = [t for t in _typen(repo, application_id) if t in ("entwurf.eingereicht", "merkmale.erfasst")]
+    assert folge == ["entwurf.eingereicht", "merkmale.erfasst"]
+
+    # Aendert sich der Stil und kommt ein laengerer Entwurf, erfasst der naechste beides neu.
+    (stil / "regeln.md").write_text("Regeln: freundlich und kurz.", encoding="utf-8")
+    laenger = TEXT + " Ich freue mich darauf."
+    assert _vorlegen(repo, umgebung, schreiben, anschreiben=laenger)["vorgelegt"] is True
+    erstes_und_zweites = _ereignisse(repo, application_id, "merkmale.erfasst")
+    assert len(erstes_und_zweites) == 2
+    zweites = erstes_und_zweites[1]
+    assert zweites.payload["woerter"] == _woerter(laenger) > _woerter(TEXT)
+    assert zweites.payload["stil_stand"] != erstes.payload["stil_stand"]
+    assert zweites.payload["stil_stand"] == stil_stand(umgebung.profil_dir)
+
+
+def test_merkmale_gehen_nicht_in_andere_ereignisse_und_nicht_in_die_antwort(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _vorlegen(repo, umgebung, schreiben)
+
+    assert set(antwort) == {"vorgelegt", "entwurf_sha256", "verarbeitung_eingereiht"}
+    (eingereicht,) = _ereignisse(repo, schreiben.application_id, "entwurf.eingereicht")
+    assert "woerter" not in eingereicht.payload and "stil_stand" not in eingereicht.payload
+
+
+def test_scheitert_das_erfassen_der_merkmale_bleibt_der_entwurf_vorgelegt(
+    repo: ZentraleRepository,
+    umgebung: AgentUmgebung,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Der Entwurf ist zu diesem Zeitpunkt angenommen; ein Fehler bei der Messung darf Hermes
+    nicht zu einem zweiten Vorlegen verleiten. Er steht im Protokoll (nur der Typ, kein Text)."""
+
+    def kaputt(_profil_dir: Path) -> str:
+        raise OSError("platte-voll-geheim")
+
+    schreiben = _schreiben(repo, umgebung)
+    monkeypatch.setattr(agent_werkzeuge, "stil_stand", kaputt)
+
+    with caplog.at_level("WARNING", logger=agent_werkzeuge._LOG.name):
+        antwort = _vorlegen(repo, umgebung, schreiben)
+
+    assert antwort["vorgelegt"] is True
+    assert _ereignisse(repo, schreiben.application_id, "entwurf.eingereicht")
+    assert _ereignisse(repo, schreiben.application_id, "merkmale.erfasst") == []
+    assert "OSError" in caplog.text and "platte-voll-geheim" not in caplog.text
+
+
+def test_stil_stand_haengt_an_namen_und_inhalt_der_dateien_im_stilordner(tmp_path: Path) -> None:
+    profil = tmp_path / "profil"
+    nichts = "sha256:" + hashlib.sha256(b"").hexdigest()
+
+    assert stil_stand(profil) == nichts  # kein Profilordner
+    stil = profil / "stil"
+    stil.mkdir(parents=True)
+    assert stil_stand(profil) == nichts  # leerer Stilordner: gleich wie fehlender
+    (stil / "b.md").write_text("zwei", encoding="utf-8")
+    (stil / "a.md").write_text("eins", encoding="utf-8")
+    stand = stil_stand(profil)
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", stand) and stand != nichts
+
+    # Dasselbe in anderer Reihenfolge angelegt: gleich. Inhalt oder Name geaendert: anders.
+    anderes = tmp_path / "anderes"
+    (anderes / "stil").mkdir(parents=True)
+    (anderes / "stil" / "a.md").write_text("eins", encoding="utf-8")
+    (anderes / "stil" / "b.md").write_text("zwei", encoding="utf-8")
+    assert stil_stand(anderes) == stand
+    (anderes / "stil" / "b.md").write_text("drei", encoding="utf-8")
+    assert stil_stand(anderes) != stand
+    (anderes / "stil" / "b.md").write_text("zwei", encoding="utf-8")
+    (anderes / "stil" / "b.md").rename(anderes / "stil" / "c.md")
+    assert stil_stand(anderes) != stand
+
+    # Nur Dateien direkt im Stilordner zaehlen: Unterordner, ihr Inhalt, anderes im Profil nicht.
+    (stil / "alt").mkdir()
+    (stil / "alt" / "x.md").write_text("alt", encoding="utf-8")
+    (profil / "master.yaml").write_text("kontakt: {}", encoding="utf-8")
+    assert stil_stand(profil) == stand
+
+
+def test_stil_stand_vermischt_namen_und_inhalt_nicht(tmp_path: Path) -> None:
+    """Die Grenze zwischen Name und Inhalt zaehlt: ("a" mit "bc") ist nicht ("ab" mit "c"), und
+    ("a" mit "", "b" mit "") nicht ("a" mit "b")."""
+    staende = []
+    for nr, dateien in enumerate(({"a": "bc"}, {"ab": "c"}, {"a": "", "b": ""}, {"a": "b"}, {"a": "\0b"})):
+        stil = tmp_path / f"profil{nr}" / "stil"
+        stil.mkdir(parents=True)
+        for name, inhalt in dateien.items():
+            (stil / name).write_text(inhalt, encoding="utf-8")
+        staende.append(stil_stand(stil.parent))
+
+    assert len(set(staende)) == len(staende)
 
 
 def test_vorlegen_unbelegt_reicht_nicht_ein_ohne_ablehnung(

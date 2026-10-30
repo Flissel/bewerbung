@@ -1420,6 +1420,7 @@ def _in_arbeit(
         bericht="Passt gut.",
         kanal="email",
         groesste_luecke="Wenig Cloud",
+        stellenart="andere",
     )
     application_id = ergebnis["application_id"]
     assert isinstance(application_id, str)

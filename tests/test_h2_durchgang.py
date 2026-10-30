@@ -111,6 +111,7 @@ def test_ein_lauf_von_der_auswahl_bis_zur_antwort_auf_die_frage(
         bericht="## Rolle\nAutomation Engineer. Python und Automatisierung passen.",
         kanal="portal",
         groesste_luecke="Wenig Cloud-Betrieb",
+        stellenart="ai_developer",
     )
     application_id = bewertung["application_id"]
     assert isinstance(application_id, str)
@@ -133,6 +134,11 @@ def test_ein_lauf_von_der_auswahl_bis_zur_antwort_auf_die_frage(
         pruefnotiz=NOTIZ,
     )
     assert vorgelegt["vorgelegt"] is True, vorgelegt
+    # Der Bericht der Bewertung traegt die Stellenart, der angenommene Entwurf seine Merkmale.
+    ereignisse = {e.event_type: e for e in repo.list_events(application_id)}
+    assert ereignisse["bewertung.bericht"].payload["stellenart"] == "ai_developer"
+    merkmale = ereignisse["merkmale.erfasst"].payload
+    assert set(merkmale) == {"woerter", "stil_stand"} and merkmale["woerter"] > 0
     assert laeufe.schritt_beenden(
         repo, schreiben.schritt_id, exit_code=0, dauer_s=30.0, modellaufrufe=9, kontingent=False, zeitlimit=False
     ) == "ok"
