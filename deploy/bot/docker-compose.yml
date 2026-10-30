@@ -14,7 +14,11 @@
 #
 # Hermes (H2) steht im Profil `hermes`: die Dienste agent, shim und claw. Ohne
 # `--profile hermes` laesst `up -d` sie aus; die Zentrale laeuft unveraendert weiter.
+# Dasselbe gilt fuer `build`: Ohne das Profil baut es nur die Zentrale (zentrale-ui, das
+# Image `zentrale:m7`, das auch tick, versand und agent nutzen); shim und claw (`claw:a1`)
+# bauen nur mit `--profile hermes build`. Das Profil steht vor dem Unterbefehl.
 #
+#   Bauen:  ... build                              (die Zentrale: ein Image fuer ui, tick, versand, agent)
 #   Bauen:  ... --profile hermes build shim claw   (agent nutzt das Image der Zentrale)
 #   Start:  ... --profile hermes up -d agent shim claw
 #   Stopp:  ... --profile hermes stop agent shim claw
@@ -450,7 +454,7 @@ services:
       context: ./claw
       args:
         HERMES_IMAGE: bewerbung-bot/hermes-agent:fcbdeca1
-    image: bewerbung-bot/claw:h2
+    image: bewerbung-bot/claw:a1
     container_name: bewerbung-claw
     restart: unless-stopped
     # KEIN `init: true`: Das Hermes-Image startet s6-overlay (/init) als Prozess 1

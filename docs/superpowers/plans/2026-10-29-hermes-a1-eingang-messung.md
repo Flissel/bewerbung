@@ -425,11 +425,36 @@ def test_cli_auswertung_json(tmp_path, capsys): ...
 
 ### Task 7: Nachweis (nach Felix' OK, kein neuer Code)
 
-1. Bauen und einspielen mit A6 oder vorab:
-   - **Schlüssel:** Felix erzeugt `BEWERBUNG_EINGANG_KEY` selbst (`printf 'BEWERBUNG_EINGANG_KEY=%s\n' "$(openssl rand -hex 32)" >> ~/bewerbung-bot/bot.env`) und trägt denselben Wert in die sales-claw-`.env` ein.
-   - **Zentrale:** Image `zentrale:m7` (Schema 8, alle Zentrale-Dienste gleichzeitig), nur bauen und neu starten, wenn der Tick ruht.
-2. **Sales-Seite:** Sie ist eingespielt und meldet um 19:45.
-3. **Nachweis:**
-   - Eine echte Antwort einer versendeten Bewerbung erscheint am nächsten Abend eingeordnet. `bewerbung auswertung` zeigt ihren Verlauf.
-   - Bei einer Einladung oder Rückfrage kommt die Sofort-Nachricht.
-4. Den Fahrplan bei A1 auf „erledigt“ setzen, mit Datum.
+Alle `docker compose`-Aufrufe unten mit festem Projektnamen und Pfad, wie im Kopf von `deploy/bot/docker-compose.yml`: `docker compose -p bewerbung-bot -f /home/debian/bewerbung-bot/repo/deploy/bot/docker-compose.yml --env-file ~/bewerbung-bot/bot.env …` (unten gekürzt). Nie `--remove-orphans`.
+
+1. **Schlüssel (Felix selbst):** Felix erzeugt `BEWERBUNG_EINGANG_KEY` (`printf 'BEWERBUNG_EINGANG_KEY=%s\n' "$(openssl rand -hex 32)" >> ~/bewerbung-bot/bot.env`) und trägt denselben Wert in die sales-claw-`.env` ein. Er darf nicht der Wert von `BEWERBUNG_PULT_KEY` sein: Sind beide gesetzt und gleich, startet `zentrale-ui` nicht (Exit 2, `bewerbung zentrale-start`).
+2. **Sicherung, vorher:**
+   - `~/bewerbung-bot/sichere_db.sh` laufen lassen (legt `~/bewerbung-bot/sicherung/zentrale-<Stempel>.sqlite3.gz` samt Prüfsumme ab), und `bot.env` nach `bot.env.vor-a1-<Stempel>` kopieren.
+   - **Probe-Migration v7→v8** auf einer Kopie dieser Sicherung, nie auf der echten Datenbank. Sie braucht das neue Image und läuft darum nach Schritt 3 (Bauen) und vor Schritt 4 (Starten):
+     ```bash
+     mkdir -p ~/bewerbung-bot/probe
+     gunzip -c ~/bewerbung-bot/sicherung/zentrale-<Stempel>.sqlite3.gz > ~/bewerbung-bot/probe/zentrale.sqlite3
+     docker run --rm --network none -u 1000:1000 -v ~/bewerbung-bot/probe:/probe \
+       bewerbung-bot/zentrale:m7 bewerbung auswertung --verlaeufe --database /probe/zentrale.sqlite3
+     ```
+     Erwartet: Exit 0 und JSON. Das Öffnen hebt die Kopie auf Schema 8; die bisher versendeten Bewerbungen stehen in `verlaeufe` als `offen`. Danach `rm -r ~/bewerbung-bot/probe` (personenbezogen). Scheitert die Probe, wird nichts gestartet.
+3. **Bauen** (die laufenden Container bleiben unberührt, bis Schritt 4 sie ersetzt):
+   ```bash
+   docker compose --env-file ~/bewerbung-bot/bot.env build
+   docker compose --env-file ~/bewerbung-bot/bot.env --profile hermes build claw
+   ```
+   Der erste Aufruf baut das Image `zentrale:m7` (Schema 8, Eingangs-API, Auswertung; `zentrale-ui` baut es, `zentrale-tick`, `versand` und `agent` nehmen es nur), der zweite `claw:a1`. Ohne `--profile hermes` baut `build` den Dienst `claw` nicht.
+4. **Starten, nur wenn der Tick ruht** (kein Lauf und kein Versand in Arbeit). Alle Zentrale-Dienste gleichzeitig, denn bei gemischten Images meldet `/healthz` 503 (Schema 8 gegen 7):
+   ```bash
+   … up -d zentrale-ui zentrale-tick versand
+   … --profile hermes up -d agent shim claw
+   ```
+   Prüfen: `/healthz` meldet überall Schema 8; `docker logs bewerbung-claw` zeigt `treiber bereit`.
+5. **Rückweg:** Nur die Hermes-Dienste stoppen: `… --profile hermes stop agent shim claw`. Das Zentrale-Image **nicht** auf `m6` zurückdrehen: Die Datenbank bleibt auf Schema 8, und `/healthz` meldete mit dem alten Image 503. Wiederherstellen aus der Sicherung aus Schritt 2 nur mit Felix.
+6. **Sales-Seite:** Sie ist eingespielt und meldet um 19:45.
+   - **Erster Lauf von Sales:** Er holt bis zu 90 Tage nach (so weit reicht die Warteliste). Mails dieser Zeit werden um 20:00 eingeordnet.
+   - **Sofort-Nachrichten** gibt es nur für Mails der letzten 7 Tage (`SOFORT_HOECHSTENS_ALT`); für ältere Einladungen und Rückfragen nie. Felix bekommt also keine Welle alter Nachrichten.
+7. **Nachweis:**
+   - Eine echte Antwort einer versendeten Bewerbung erscheint am nächsten Abend eingeordnet. `docker exec bewerbung-zentrale-tick bewerbung auswertung --verlaeufe` zeigt ihren Verlauf (`verlaeufe`) und die letzten 20 Einordnungen (`letzte_einordnungen`: `application_id`, `art`, `zitat`, `datum`).
+   - Bei einer Einladung oder Rückfrage der letzten 7 Tage kommt die Sofort-Nachricht.
+8. Den Fahrplan bei A1 auf „erledigt“ setzen, mit Datum.

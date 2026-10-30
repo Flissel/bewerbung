@@ -904,13 +904,24 @@ def test_claw_nur_am_internen_agentennetz_und_skills_nur_lesend() -> None:
         "context": "./claw",
         "args": {"HERMES_IMAGE": "bewerbung-bot/hermes-agent:fcbdeca1"},
     }
-    assert claw["image"] == "bewerbung-bot/claw:h2"
+    assert claw["image"] == "bewerbung-bot/claw:a1"
     assert claw["environment"] == {
         "AGENT_URL": "http://agent:8770",
         "BEWERBUNG_AGENT_KEY": "${BEWERBUNG_AGENT_KEY:-}",
         "HERMES_UID": "1000",
         "HERMES_GID": "1000",
     }
+
+
+def test_claw_image_traegt_den_tag_von_a1() -> None:
+    """A1 bringt einen neuen Skill-Stand und neue Werkzeuge (antworten_lesen, antwort_einordnen):
+    Der Bau der Pruefstufe `h2` ueberschriebe sonst das Image, auf das der Rueckweg zeigt. Der Tag
+    steht nur einmal in Compose, und `h2` kommt dort nirgends mehr vor."""
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert text.count("bewerbung-bot/claw:") == 1
+    assert "bewerbung-bot/claw:a1" in text
+    assert "claw:h2" not in text
 
 
 def test_ausgang_nur_fuer_shim_und_agent() -> None:
@@ -1085,5 +1096,12 @@ def test_compose_kopf_nennt_die_hermes_dienste_und_raeumt_nichts_ab() -> None:
     for dienst in HERMES:
         assert re.search(rf"\b{dienst}\b", kopf), dienst
     assert "NIEMALS --remove-orphans" in kopf
+    # A1: Das Profil gilt auch fuers Bauen. Ohne es baut `build` nur die Zentrale (ein Image fuer
+    # ui, tick, versand und agent); claw und shim bauen nur mit `--profile hermes build`.
+    assert re.search(r"#\s+Bauen:\s+\.\.\. build\b", kopf)
+    assert re.search(r"#\s+Bauen:\s+\.\.\. --profile hermes build\b.*\bclaw\b", kopf)
+    assert re.search(r"#\s+Start:\s+\.\.\. --profile hermes up -d\b", kopf)
+    assert re.search(r"Dasselbe gilt fuer `build`: Ohne das Profil baut es nur die Zentrale", kopf)
+    assert "claw:a1" in kopf
     befehle = "\n".join(_regeln(BOT / "docker-compose.yml"))
     assert "remove-orphans" not in befehle and "prune" not in befehle
