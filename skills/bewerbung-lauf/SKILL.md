@@ -141,7 +141,7 @@ Score, Kanal und der Grund in zwei Sätzen; bei einem Absagegrund dieser Grund.
 `portal`. `groesste_luecke` ist ein Satz, höchstens 300 Zeichen; `absagegrund` höchstens 200.
 
 **Stellenart** (Pflicht bei jeder Bewertung, auch unter 3,5 und mit Absagegrund): genau eine, nach dem Kern der
-Aufgabe, nicht nach dem Titel. Die Zentrale hält sie zur Bewerbung fest; ein anderer Wert ist `ungueltig`.
+Aufgabe, nicht nach dem Titel. Die Zentrale hält sie zur Bewerbung fest; jeden anderen Wert weist der Server ab.
 
 | `stellenart` | Kern der Aufgabe |
 |---|---|
