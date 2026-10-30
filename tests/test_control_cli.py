@@ -61,6 +61,16 @@ LEERLAUF = {
     "sofort_gesendet": 0,
     "sofort_fehler": 0,
     "sofort_unklar": 0,
+    # A2 Task 6: Not-Aus, Zaehler des autonomen Schritts und der taegliche Lauf.
+    "not_aus": False,
+    "autonom_zurueckgehalten": 0,
+    "autonom_vermerkt": 0,
+    "autonom_freigegeben": 0,
+    "autonom_versendet": 0,
+    "autonom_tagesgrenze": 0,
+    "autonom_verfallen": 0,
+    "autonom_fehler": 0,
+    "lauf_angefordert": False,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 

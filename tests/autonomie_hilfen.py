@@ -92,6 +92,7 @@ def hermes_fassung_anlegen(
     entwurf_von: str = AKTEUR_HERMES,
     im_lauf: bool = True,
     mit_pruefnotiz: bool = True,
+    verarbeiten: bool = True,
 ) -> str:
     """Legt eine Bewerbung der Firma `firma` an und fuehrt sie bis
     `wartet_auf_unterlagenfreigabe` (Fassung 1). Liefert die `application_id`.
@@ -102,7 +103,9 @@ def hermes_fassung_anlegen(
       - `mit_pruefnotiz`: die Pruefnotiz mit den Fragen `fragen` (IDs `f1`, `f2`, ...), sonst keine;
       - das Versandziel ist E-Mail an `an` (Quelle `hermes`);
       - `impressum` = (Domain, Text): das geholte Impressum, das die Firma belegt; `None` holt
-        keines, die Domain ist dann nicht belegt.
+        keines, die Domain ist dann nicht belegt;
+      - `verarbeiten`: False laesst die Bewerbung in `neu` mit dem eingereihten `processing.start`
+        stehen. Die Verarbeitung gehoert dann dem Tick des Tests; erst er stellt die Freigaben aus.
 
     Die Anzeige nennt `an` ("Bewerbungen bitte an ..."), ausser `anzeige_mit_adresse` ist False,
     und dazu die Adressen aus `auch_in_anzeige` (fuer Tests, in denen Felix das Ziel auf eine
@@ -168,6 +171,8 @@ def hermes_fassung_anlegen(
             {"domain": domain, "url": f"https://{domain}/impressum", "text": text},
         )
 
+    if not verarbeiten:
+        return application_id
     profil_anlegen(tmp_path / "profil")
     ergebnis = tick(
         werkstatt_runtime(repository, artefakte_wurzel(tmp_path), profil_pfad(tmp_path))
