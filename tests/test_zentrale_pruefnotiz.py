@@ -35,6 +35,7 @@ from bewerbung.zentrale.pruefnotiz import (
     antworten_erfassen,
     pruefnotiz_aus_eingabe,
     pruefnotiz_fuer_fassung,
+    pruefnotiz_mit_zeit,
     pruefnotiz_setzen,
 )
 
@@ -230,6 +231,31 @@ def test_pruefnotiz_haengt_am_entwurf_der_fassung(tmp_path: Path) -> None:
     )
     # Die juengste Notiz zum Entwurf gewinnt.
     assert pruefnotiz_fuer_fassung(repository, application_id, 1) == _notiz("Wohin?")
+
+
+def test_pruefnotiz_mit_zeit_nennt_den_zeitpunkt_der_juengsten_notiz(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id, sha = _eingereicht(repository)
+    assert pruefnotiz_mit_zeit(repository, application_id, 1) is None
+
+    pruefnotiz_setzen(repository, application_id, entwurf_sha256=sha, notiz=_notiz("Wann?"))
+    pruefnotiz_setzen(repository, application_id, entwurf_sha256=sha, notiz=_notiz("Wo?"))
+    neueste = _ereignisse(repository, application_id, PRUEFNOTIZ)[-1]
+
+    assert pruefnotiz_mit_zeit(repository, application_id, 1) == (_notiz("Wo?"), neueste.created_at)
+    # Dieselbe Notiz, die `pruefnotiz_fuer_fassung` liefert; eine Fassung ohne Entwurf hat keine.
+    assert pruefnotiz_fuer_fassung(repository, application_id, 1) == _notiz("Wo?")
+    assert pruefnotiz_mit_zeit(repository, application_id, 2) is None
+
+    # Eine unlesbare juengere Notiz wird uebergangen; die Zeit ist die der lesbaren.
+    repository.append_event(
+        application_id,
+        repository.get_application(application_id).run_id,
+        PRUEFNOTIZ,
+        "test",
+        {"entwurf_sha256": sha, "notiz": {"zusammenfassung": 7, "fragen": "x"}},
+    )
+    assert pruefnotiz_mit_zeit(repository, application_id, 1) == (_notiz("Wo?"), neueste.created_at)
 
 
 def test_pruefnotiz_setzen_kennt_nur_vorhandene_bewerbungen(tmp_path: Path) -> None:

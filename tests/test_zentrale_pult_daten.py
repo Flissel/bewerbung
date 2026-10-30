@@ -1231,6 +1231,31 @@ def test_offenes_feedback_endet_mit_der_entscheidung_per_mail_link(pult: _Pult) 
     assert _karten(pult) == []
 
 
+def test_offenes_feedback_einer_bewerbung(pult: _Pult) -> None:
+    """Mit `application_id` nur das Feedback dieser Bewerbung, nach derselben Regel."""
+    andere, _ = _vorlegen(
+        pult.repository,
+        pult.artefakte,
+        pult.profil,
+        url="https://jobs.example.test/stelle/andere",
+        firma="Andere AG",
+    )
+    feedback_erfassen(
+        pult.repository, pult.application_id, fassung=1, kommentar="eins", text=None, von="felix"
+    )
+    feedback_erfassen(pult.repository, andere, fassung=1, kommentar="zwei", text=None, von="felix")
+
+    assert [e["kommentar"] for e in offenes_feedback(pult.repository)] == ["eins", "zwei"]
+    assert [
+        e["kommentar"] for e in offenes_feedback(pult.repository, application_id=andere)
+    ] == ["zwei"]
+    assert [
+        e["kommentar"]
+        for e in offenes_feedback(pult.repository, application_id=pult.application_id)
+    ] == ["eins"]
+    assert offenes_feedback(pult.repository, application_id="gibt-es-nicht") == []
+
+
 def test_karte_zeigt_seit_wann_feedback_offen_ist(pult: _Pult) -> None:
     """`feedback_offen_seit`: der Zeitpunkt des neuesten offenen Feedbacks zur
     Fassung der Karte (dieselbe Regel wie `offenes_feedback`), sonst None."""

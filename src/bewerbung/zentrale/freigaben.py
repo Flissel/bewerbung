@@ -20,6 +20,9 @@ from bewerbung.zentrale.versandziel import (
 
 # Akteur jeder Entscheidung aus dem Pult (sales-ui): `sales-ui:<von>`.
 AKTEUR_PRAEFIX = "sales-ui:"
+# Akteur der autonomen Freigaben und Vermerke (A2, `autonomie`): keine Person im Pult, darum
+# ohne den Pult-Praefix.
+AKTEUR_AUTONOM = "zentrale:autonom"
 
 ApprovalStage = Literal["documents", "send"]
 ApprovalDecision = Literal["approve", "revise", "reject"]

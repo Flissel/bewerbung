@@ -24,7 +24,7 @@ from typing import Any
 
 from bewerbung.anschreiben import AnschreibenFehler, pruefe_zeichen
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now, schreibtransaktion
-from bewerbung.zentrale.entwuerfe import _ereignisse, entwurf_fuer_version
+from bewerbung.zentrale.entwuerfe import entwurf_fuer_version
 from bewerbung.zentrale.freigaben import AKTEUR_PRAEFIX
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -225,6 +225,38 @@ def _notiz_lesen(wert: object) -> Pruefnotiz | None:
     return Pruefnotiz(zusammenfassung, geprueft, geaendert, quellen, tuple(fragen))
 
 
+def pruefnotiz_mit_zeit(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> tuple[Pruefnotiz, str] | None:
+    """Die juengste Pruefnotiz zum Entwurf dieser Fassung (der Entwurf, den
+    `entwurf_fuer_version` liefert) und der Zeitpunkt, zu dem sie gesetzt wurde
+    (`created_at` des Ereignisses, UTC-ISO), sonst None: ohne Entwurf, ohne Notiz
+    oder wenn die Notiz an einem anderen, aelteren Entwurf haengt. Eine unlesbare
+    Notiz wird uebergangen."""
+    entwurf = entwurf_fuer_version(repository, application_id, fassung)
+    if entwurf is None:
+        return None
+    zeilen = repository.connection.execute(
+        """
+        SELECT payload_json, created_at FROM events
+        WHERE application_id = ? AND event_type = ?
+        ORDER BY event_id DESC
+        """,
+        (application_id, PRUEFNOTIZ),
+    ).fetchall()
+    for zeile in zeilen:
+        try:
+            nutzlast = json.loads(zeile["payload_json"])
+        except ValueError:
+            continue
+        if not isinstance(nutzlast, dict) or nutzlast.get("entwurf_sha256") != entwurf.sha256:
+            continue
+        notiz = _notiz_lesen(nutzlast.get("notiz"))
+        if notiz is not None:
+            return notiz, zeile["created_at"]
+    return None
+
+
 def pruefnotiz_fuer_fassung(
     repository: ZentraleRepository, application_id: str, fassung: int
 ) -> Pruefnotiz | None:
@@ -232,16 +264,8 @@ def pruefnotiz_fuer_fassung(
     `entwurf_fuer_version` liefert), sonst None: ohne Entwurf, ohne Notiz oder
     wenn die Notiz an einem anderen, aelteren Entwurf haengt. Eine unlesbare
     Notiz wird uebergangen."""
-    entwurf = entwurf_fuer_version(repository, application_id, fassung)
-    if entwurf is None:
-        return None
-    for nutzlast in _ereignisse(repository, application_id, PRUEFNOTIZ):
-        if nutzlast is None or nutzlast.get("entwurf_sha256") != entwurf.sha256:
-            continue
-        notiz = _notiz_lesen(nutzlast.get("notiz"))
-        if notiz is not None:
-            return notiz
-    return None
+    gefunden = pruefnotiz_mit_zeit(repository, application_id, fassung)
+    return None if gefunden is None else gefunden[0]
 
 
 # --- Antworten -----------------------------------------------------------------------------

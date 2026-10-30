@@ -669,13 +669,17 @@ def versandziel_im_pult_setzen(
         raise
 
 
-def offenes_feedback(repository: ZentraleRepository) -> list[dict[str, object]]:
+def offenes_feedback(
+    repository: ZentraleRepository, *, application_id: str | None = None
+) -> list[dict[str, object]]:
     """Das Feedback, das noch umzusetzen ist, das aelteste zuerst: `feedback.erfasst`
     zur aktuellen Fassung einer Bewerbung, die noch auf die Unterlagenfreigabe
     wartet und ueber deren Fassung noch nichts verbucht ist (weder Freigeben,
     Ablehnen noch die Ueberarbeitung, die das Feedback umsetzt). Eine neue Fassung
     oder eine Entscheidung beendet es. Je Eintrag application_id, firma, rolle,
-    fassung, kommentar, text (voll, oder None), von und am. Nur lesend."""
+    fassung, kommentar, text (voll, oder None), von und am. Mit `application_id` nur
+    das dieser einen Bewerbung (dieselbe Regel; `autonomie.bereitschaft` fragt so).
+    Nur lesend."""
     zeilen = repository.connection.execute(
         """
         SELECT e.payload_json, e.created_at,
@@ -684,6 +688,7 @@ def offenes_feedback(repository: ZentraleRepository) -> list[dict[str, object]]:
         JOIN applications AS a ON a.application_id = e.application_id
         WHERE e.event_type = ?
           AND a.status = ?
+          AND (? IS NULL OR a.application_id = ?)
           AND NOT EXISTS (
               SELECT 1 FROM approvals
               WHERE approvals.application_id = a.application_id
@@ -694,7 +699,7 @@ def offenes_feedback(repository: ZentraleRepository) -> list[dict[str, object]]:
           )
         ORDER BY e.event_id
         """,
-        (FEEDBACK_ERFASST, _WARTET),
+        (FEEDBACK_ERFASST, _WARTET, application_id, application_id),
     ).fetchall()
     offen: list[dict[str, object]] = []
     for zeile in zeilen:
