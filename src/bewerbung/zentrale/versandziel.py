@@ -49,6 +49,10 @@ FREEMAIL_DOMAINS = frozenset(
     {
         "gmail.com", "googlemail.com", "gmx.de", "gmx.net", "web.de",
         "t-online.de", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com",
+        "gmx.at", "gmx.ch", "gmx.com", "outlook.de", "hotmail.de", "live.de",
+        "live.com", "yahoo.de", "aol.com", "aol.de", "freenet.de", "posteo.de",
+        "mail.de", "arcor.de", "online.de", "me.com", "proton.me",
+        "protonmail.com", "mailbox.org",
     }
 )  # fmt: skip
 _KANAELE = ("email", "portal")

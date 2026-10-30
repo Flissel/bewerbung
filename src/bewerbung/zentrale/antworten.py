@@ -9,9 +9,14 @@ einer Bewerbung passen koennten (`mail_melden`); Hermes ordnet sie spaeter ein
   hoechstens `LAUSCHEN_BIS` versendet und ohne Entscheidung (eine Mail der Art `absage`,
   `einladung` oder `testaufgabe`). Eine Eingangsbestaetigung beendet das Warten nicht.
   Importierte Altbewerbungen haben keinen Versand-Effekt und stehen nie darauf. Je Eintrag
-  die Domains, an denen Sales die Mail erkennt: die der Empfaengeradresse, der Impressen
-  (`impressum.geholt`) und der Anzeige - nie die eines Freemail-Anbieters oder einer
-  Jobboerse (`FREEMAIL_DOMAINS`, `ist_jobboerse`); die Adresse selbst steht in `an`.
+  die Domains, an denen Sales die Mail erkennt: die der Empfaengeradresse und die belegten
+  Domains der Impressen (`belegte_domains`) - nie die eines Freemail-Anbieters, einer
+  Jobboerse oder eines Portal-Absenders (`FREEMAIL_DOMAINS`, `ist_jobboerse`,
+  `PORTAL_ABSENDER`); die Adresse selbst steht in `an`. Die Domains der Anzeige gehoeren nicht
+  dazu (siehe `warteliste`).
+- `belegte_domains`: die Domains der erfolgreich geholten Impressen einer Bewerbung, deren
+  Impressum den Firmennamen der Bewerbung enthaelt. Nur ein Impressum, das die Firma nennt,
+  belegt, dass die Domain ihr gehoert.
 - `mail_melden`: prueft die Meldung, beschneidet die Kandidaten auf die Warteliste und
   speichert die Mail. Dieselbe `message_id` ein zweites Mal heisst `bekannt` und aendert
   nichts: Sales darf eine Meldung wiederholen, wenn die Antwort ausblieb.
@@ -49,13 +54,14 @@ from typing import Literal, Protocol
 from urllib.parse import quote
 
 from bewerbung.zentrale import zustellung
+from bewerbung.zentrale.aufnahme import _firmenschluessel
 from bewerbung.zentrale.datenbank import (
     ZentraleRepository,
     _decode_payload,
     _utc_now,
     schreibtransaktion,
 )
-from bewerbung.zentrale.impressum import domain_normalisieren, domains_aus_anzeige, ist_jobboerse
+from bewerbung.zentrale.impressum import domain_normalisieren, ist_jobboerse
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus
 from bewerbung.zentrale.versandziel import FREEMAIL_DOMAINS
 
@@ -192,8 +198,6 @@ class _Versand:
     rolle: str
     run_id: str
     fassung: int
-    url: str
-    anzeige: str
     gesendet_am: str
     gesendet: datetime
 
@@ -224,11 +228,9 @@ def _wartende(repository: ZentraleRepository, stand: datetime) -> list[_Versand]
     zeilen = repository.connection.execute(
         f"""
         SELECT a.application_id, a.company, a.role, a.run_id, a.artifact_version,
-               COALESCE(j.url, '') AS url, COALESCE(j.description, '') AS anzeige,
                e.updated_at AS gesendet_am
         FROM applications AS a
         JOIN effects AS e ON e.application_id = a.application_id AND e.run_id = a.run_id
-        LEFT JOIN jobs AS j ON j.job_id = a.job_id
         WHERE e.effect_type = 'send' AND e.state = 'completed' AND a.status = ?
           AND NOT EXISTS (
             SELECT 1 FROM antwort_mails AS m
@@ -255,20 +257,18 @@ def _wartende(repository: ZentraleRepository, stand: datetime) -> list[_Versand]
                 rolle=zeile["role"],
                 run_id=zeile["run_id"],
                 fassung=zeile["artifact_version"],
-                url=zeile["url"],
-                anzeige=zeile["anzeige"],
                 gesendet_am=zeile["gesendet_am"],
                 gesendet=gesendet,
             )
     return sorted(juengste.values(), key=lambda v: (v.gesendet, v.application_id))
 
 
-def _impressum_domains(
+def _impressen(
     repository: ZentraleRepository, application_ids: set[str]
-) -> dict[str, list[str]]:
-    """Die Domains der erfolgreich geholten Impressen je Bewerbung (aelteste zuerst). Ein
-    Abruf, der scheiterte (`{domain, fehler}`), zaehlt nicht."""
-    ergebnis: dict[str, list[str]] = {}
+) -> dict[str, list[tuple[str, str]]]:
+    """Die erfolgreich geholten Impressen je Bewerbung als (Domain, Text), die aeltesten
+    zuerst. Ein Abruf, der scheiterte (`{domain, fehler}`), oder ohne Text zaehlt nicht."""
+    ergebnis: dict[str, list[tuple[str, str]]] = {}
     zeilen = repository.connection.execute(
         "SELECT application_id, payload_json FROM events WHERE event_type = ? ORDER BY event_id",
         (_IMPRESSUM_EREIGNIS,),
@@ -280,31 +280,82 @@ def _impressum_domains(
             nutzlast = _decode_payload(zeile["payload_json"])
         except ValueError:
             continue
-        domain = nutzlast.get("domain")
-        if isinstance(domain, str) and not isinstance(nutzlast.get("fehler"), str):
-            ergebnis.setdefault(zeile["application_id"], []).append(domain)
+        domain, text = nutzlast.get("domain"), nutzlast.get("text")
+        if isinstance(domain, str) and isinstance(text, str) and not isinstance(
+            nutzlast.get("fehler"), str
+        ):
+            ergebnis.setdefault(zeile["application_id"], []).append((domain, text))
     return ergebnis
 
 
-def _domains(an: str | None, impressum: list[str], url: str, anzeige: str) -> tuple[str, ...]:
-    """Erst die Domain der Adresse, dann die der Impressen, dann die der Anzeige; klein
-    geschrieben, ohne `www.`, ohne Doppelte. Nie dabei: Freemail-Anbieter und Jobboersen
-    (samt Subdomains), woher die Domain auch kommt. Sonst meldete Sales jeden Absender von
-    gmail.com oder personio.de als Kandidaten, und dessen Mail landete mit vollem Text bei
-    Hermes. Die Adresse selbst bleibt in `Wartend.an` unveraendert."""
-    roh: list[str] = []
-    if an is not None and "@" in an:
-        roh.append(an.rpartition("@")[2])
-    roh.extend(impressum)
-    roh.extend(domains_aus_anzeige(url, anzeige))
+def _ist_portal_absender(domain: str) -> bool:
+    """Ob die (normalisierte) Domain ein Absender der Bewerbungsportale ist: eine aus
+    `PORTAL_ABSENDER` oder deren Subdomain."""
+    return any(domain == portal or domain.endswith("." + portal) for portal in PORTAL_ABSENDER)
+
+
+def _firmendomain(roh: str) -> str | None:
+    """Die Domain, klein geschrieben und ohne `www.`, oder None, wenn `roh` keine Domain ist
+    oder sie keiner Firma gehoert: ein Freemail-Anbieter (nur die Domain selbst), eine Jobboerse
+    oder ein Portal-Absender (samt Subdomains). Sonst meldete Sales jeden Absender von gmail.com
+    oder personio.de als Kandidaten, und dessen Mail landete mit vollem Text bei Hermes."""
+    domain = domain_normalisieren(roh)
+    if domain is None or domain in FREEMAIL_DOMAINS:
+        return None
+    if ist_jobboerse(domain) or _ist_portal_absender(domain):
+        return None
+    return domain
+
+
+def _belegt(firma: str, impressen: list[tuple[str, str]]) -> tuple[str, ...]:
+    """Die Domains der Impressen, deren Text den Firmennamen enthaelt, in der Reihenfolge der
+    Abrufe und ohne Doppelte. Verglichen wird der Firmenschluessel der Aufnahme
+    (`aufnahme._firmenschluessel`: NFKC, Gross-/Kleinschreibung, Satzzeichen und Rechtsform
+    entfallen) des Namens mit dem des Texts, als Teilzeichenkette. Ein leerer Schluessel
+    belegt nichts: Er stuende in jedem Text."""
+    schluessel = _firmenschluessel(firma)
+    if not schluessel:
+        return ()
     gefunden: list[str] = []
-    for eintrag in roh:
-        domain = domain_normalisieren(eintrag)
+    for roh, text in impressen:
+        domain = _firmendomain(roh)
         if domain is None or domain in gefunden:
             continue
-        if domain in FREEMAIL_DOMAINS or ist_jobboerse(domain):
-            continue
-        gefunden.append(domain)
+        if schluessel in _firmenschluessel(text):
+            gefunden.append(domain)
+    return tuple(gefunden)
+
+
+def belegte_domains(repository: ZentraleRepository, application_id: str) -> tuple[str, ...]:
+    """Die Domains, die zur Firma einer Bewerbung gehoeren, weil ein Impressum es belegt: die
+    Domains der erfolgreichen Abrufe (`impressum.geholt` mit Text, aelteste zuerst), deren
+    Impressum den Firmennamen der Bewerbung nennt (siehe `_belegt`). Klein geschrieben, ohne
+    `www.`, ohne Doppelte, nie ein Freemail-Anbieter, eine Jobboerse oder ein Portal-Absender.
+    Leer, wenn es die Bewerbung nicht gibt oder nichts belegt ist."""
+    zeile = repository.connection.execute(
+        "SELECT company FROM applications WHERE application_id = ?", (application_id,)
+    ).fetchone()
+    if zeile is None:
+        return ()
+    impressen = _impressen(repository, {application_id})
+    return _belegt(zeile["company"], impressen.get(application_id, []))
+
+
+def _domains(an: str | None, belegt: tuple[str, ...]) -> tuple[str, ...]:
+    """Erst die Domain der Empfaengeradresse, dann die belegten Domains der Impressen; ohne
+    Doppelte. Die Adresse selbst bleibt in `Wartend.an` unveraendert.
+
+    Die Domains der Anzeige fehlen mit Absicht: Eine Anzeige nennt jeden Host, den ihr Text
+    erwaehnt (github.com, ein Modellanbieter, das Portal), und kein einziger davon muss der
+    Absender einer Antwort sein. Sales meldete sonst jede Mail dieser Absender, und die landete
+    mit vollem Text bei Hermes. Eine Domain gilt nur, wenn die Bewerbung selbst dorthin ging
+    oder ein Impressum sie der Firma zuordnet (`belegte_domains`)."""
+    gefunden: list[str] = []
+    if an is not None and "@" in an:
+        domain = _firmendomain(an.rpartition("@")[2])
+        if domain is not None:
+            gefunden.append(domain)
+    gefunden.extend(domain for domain in belegt if domain not in gefunden)
     return tuple(gefunden)
 
 
@@ -315,18 +366,17 @@ def warteliste(repository: ZentraleRepository, *, jetzt: datetime | None = None)
     from bewerbung.zentrale.pult_daten import _versand_an
 
     versaende = _wartende(repository, _zeitpunkt(jetzt))
-    impressen = _impressum_domains(repository, {v.application_id for v in versaende})
+    impressen = _impressen(repository, {v.application_id for v in versaende})
     liste: list[Wartend] = []
     for versand in versaende:
         an = _versand_an(repository, versand.application_id, versand.fassung)
+        belegt = _belegt(versand.firma, impressen.get(versand.application_id, []))
         liste.append(
             Wartend(
                 application_id=versand.application_id,
                 firma=versand.firma,
                 rolle=versand.rolle,
-                domains=_domains(
-                    an, impressen.get(versand.application_id, []), versand.url, versand.anzeige
-                ),
+                domains=_domains(an, belegt),
                 gesendet_am=versand.gesendet_am,
                 an=an,
             )

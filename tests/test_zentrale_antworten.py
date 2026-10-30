@@ -31,6 +31,7 @@ from bewerbung.zentrale.antworten import (
     EingangFehler,
     Wartend,
     antworten_pflegen,
+    belegte_domains,
     einordnen,
     keine_antwort_setzen,
     mail_melden,
@@ -74,14 +75,16 @@ def _versendet(
     status: str = "versendet",
     effekt_art: str = "send",
     effekt_zustand: str = "completed",
+    firma: str | None = None,
 ) -> str:
     """Eine Bewerbung, die vor `vor` versendet wurde: Status und Versand-Effekt, wie
-    `finish_send_effect` sie hinterlaesst. `an="auto"`: eine Adresse je Nummer."""
+    `finish_send_effect` sie hinterlaesst. `an="auto"`: eine Adresse je Nummer. `firma`:
+    sonst `Firma{nr} GmbH`."""
     jetzt = jetzt or datetime.now(timezone.utc)
     werte: dict[str, object] = {"url": url or f"https://jobs.example.test/stelle/{nr}"}
     if anzeige is not None:
         werte["anzeigentext"] = anzeige
-    application_id = neue_bewerbung(repo, firma=f"Firma{nr} GmbH", **werte)
+    application_id = neue_bewerbung(repo, firma=firma or f"Firma{nr} GmbH", **werte)
     adresse = f"bewerbung@firma{nr}.example.org" if an == "auto" else an
     if adresse is not None:
         versandziel_setzen(
@@ -297,38 +300,106 @@ def test_warteliste_ohne_entscheidung_bestaetigung_bleibt(repo: ZentraleReposito
     assert set(_ids(warteliste(repo))) == set(bleiben.values())
 
 
-def test_warteliste_domains_aus_an_impressum_anzeige(repo: ZentraleRepository) -> None:
-    anzeige = (
-        "Wir suchen Verstärkung. Mehr zu uns auf https://firma-eins.de/jobs und www.fuenf.de. "
-        "Bewerbung bitte an jobs@Firma-Eins.DE."
-    )
-    application_id = _versendet(
-        repo, 1, an="jobs@Firma-Eins.DE", url="https://www.karriere-vier.de/stellen/1", anzeige=anzeige
-    )
+def _impressum(
+    repo: ZentraleRepository, application_id: str, domain: str, text: str = "Impressum"
+) -> None:
+    """Das Ereignis eines erfolgreich geholten Impressums, wie `impressum_holen` es schreibt."""
     bewerbung = repo.get_application(application_id)
     assert bewerbung is not None
     repo.append_event(
         application_id, bewerbung.run_id, antworten._IMPRESSUM_EREIGNIS, "hermes",
-        {"domain": "Impressum-Zwei.de", "url": "https://impressum-zwei.de/impressum", "text": "Impressum"},
+        {"domain": domain, "url": f"https://{domain}/impressum", "text": text},
     )
+
+
+def _impressum_gescheitert(repo: ZentraleRepository, application_id: str, domain: str) -> None:
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
     repo.append_event(
         application_id, bewerbung.run_id, antworten._IMPRESSUM_EREIGNIS, "hermes",
-        {"domain": "kaputt-drei.de", "fehler": "kein_impressum"},
+        {"domain": domain, "fehler": "kein_impressum"},
+    )
+
+
+def test_warteliste_domains_nehmen_keine_hosts_aus_der_anzeige(repo: ZentraleRepository) -> None:
+    """Eine Anzeige nennt viele Hosts, die nicht der Absender sind (Code auf github.com, ein
+    Modellanbieter, das Portal): Sales meldete sonst jede Mail dieser Absender, und die landete
+    mit vollem Text bei Hermes."""
+    anzeige = (
+        "Unser Code liegt auf https://github.com/acme/jobs, die Modelle kommen von "
+        "https://openai.com/api und wir bewerben über https://www.teamtailor.com/acme/jobs. "
+        "Mehr zu uns auf www.firma-eins.de."
+    )
+    _versendet(
+        repo, 1, an="jobs@acme.de", url="https://www.karriere-vier.de/stellen/1", anzeige=anzeige
     )
 
     (eintrag,) = warteliste(repo)
 
-    # Die Domain der Adresse zuerst, dann die des Impressums, dann die der Anzeige;
-    # Doppelte (firma-eins.de steht in der Adresse und in der Anzeige) nur einmal.
-    assert eintrag.domains == ("firma-eins.de", "impressum-zwei.de", "karriere-vier.de", "fuenf.de")
-    assert eintrag.an == "jobs@firma-eins.de"
+    for fremd in ("github.com", "openai.com", "teamtailor.com", "karriere-vier.de", "firma-eins.de"):
+        assert fremd not in eintrag.domains
+    assert eintrag.domains == ("acme.de",)
+
+
+def test_warteliste_domains_ohne_adresse_und_ohne_impressum_sind_leer(repo: ZentraleRepository) -> None:
+    anzeige = "Mehr zu uns auf https://github.com/acme und www.firma-eins.de."
+    _versendet(repo, 1, an=None, url="https://www.karriere-vier.de/stellen/1", anzeige=anzeige)
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.an is None
+    assert eintrag.domains == ()
+
+
+def test_warteliste_domains_die_domain_der_adresse(repo: ZentraleRepository) -> None:
+    _versendet(repo, 1, an="Jobs@ACME.de")
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.an == "jobs@acme.de"
+    assert eintrag.domains == ("acme.de",)
+
+
+def test_warteliste_domains_impressum_mit_dem_firmennamen_ist_belegt(repo: ZentraleRepository) -> None:
+    application_id = _versendet(repo, 1, firma="ACME GmbH", an="jobs@acme.de")
+    _impressum(repo, application_id, "acme-gruppe.de", "Impressum\nACME GmbH\nMusterstraße 1\n80331 München")
+
+    (eintrag,) = warteliste(repo)
+
+    # Erst die Domain der Adresse, dann die belegten Impressum-Domains.
+    assert eintrag.domains == ("acme.de", "acme-gruppe.de")
+
+
+def test_warteliste_domains_impressum_ohne_den_firmennamen_zaehlt_nicht(repo: ZentraleRepository) -> None:
+    """Die Domain steht in der Anzeige, das Impressum gehoert aber einer anderen Firma
+    (Karriereportal, Personaldienstleister): Sie ist kein Beleg fuer den Absender."""
+    application_id = _versendet(repo, 1, firma="ACME GmbH", an="jobs@acme.de")
+    _impressum(repo, application_id, "karriere-vier.de", "Impressum\nBeispiel Personal AG\nMusterstraße 1")
+    _impressum_gescheitert(repo, application_id, "kaputt-drei.de")
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.domains == ("acme.de",)
+
+
+def test_warteliste_domains_portal_nur_mit_belegtem_impressum(repo: ZentraleRepository) -> None:
+    anzeige = "Mehr auf https://github.com/acme und www.firma-eins.de."
+    application_id = _versendet(repo, 1, firma="ACME GmbH", an=None, anzeige=anzeige)
+    _impressum(repo, application_id, "acme-gruppe.de", "ACME GmbH, Musterstraße 1")
+    _impressum(repo, application_id, "firma-eins.de", "Firma Eins AG")
+
+    (eintrag,) = warteliste(repo)
+
+    assert eintrag.an is None
+    assert eintrag.domains == ("acme-gruppe.de",)
 
 
 @pytest.mark.parametrize("freemail", sorted(FREEMAIL_DOMAINS))
 def test_warteliste_domains_ohne_freemail_aber_an_bleibt(repo: ZentraleRepository, freemail: str) -> None:
     """Sonst meldete Sales jeden Absender von gmail.com & Co. als Kandidaten."""
     adresse = f"firma.jobs@{freemail}"
-    _versendet(repo, 1, an=adresse, url="https://www.karriere-vier.de/stellen/1")
+    application_id = _versendet(repo, 1, an=adresse)
+    _impressum(repo, application_id, "karriere-vier.de", "Impressum Firma1 GmbH")
 
     (eintrag,) = warteliste(repo)
 
@@ -336,37 +407,73 @@ def test_warteliste_domains_ohne_freemail_aber_an_bleibt(repo: ZentraleRepositor
     assert eintrag.domains == ("karriere-vier.de",)
 
 
-def test_warteliste_domains_ohne_jobboersen_und_freemail_aus_jeder_quelle(repo: ZentraleRepository) -> None:
-    anzeige = (
-        "Mehr unter www.web.de und https://www.stepstone.de/job/1 und https://www.firma-eins.de/jobs."
-    )
-    application_id = _versendet(
-        repo, 1, an="bewerbung@jobs.personio.de", url="https://www.karriere-vier.de/stellen/1",
-        anzeige=anzeige,
-    )
-    bewerbung = repo.get_application(application_id)
-    assert bewerbung is not None
-    for domain in ("jobs.personio.de", "Gmail.com", "impressum-zwei.de"):
-        repo.append_event(
-            application_id, bewerbung.run_id, antworten._IMPRESSUM_EREIGNIS, "hermes",
-            {"domain": domain, "url": f"https://{domain}/impressum", "text": "Impressum"},
-        )
+@pytest.mark.parametrize("portal", PORTAL_ABSENDER)
+def test_warteliste_domains_ohne_portal_absender_auch_als_subdomain(
+    repo: ZentraleRepository, portal: str
+) -> None:
+    """Mails von dort tragen nicht die Domain der Firma; Sales kennt sie aus `portal_absender`."""
+    exakt = _versendet(repo, 1, an=f"noreply@{portal}")
+    sub = _versendet(repo, 2, an=f"noreply@mail.{portal}")
+
+    eintraege = {eintrag.application_id: eintrag for eintrag in warteliste(repo)}
+
+    assert eintraege[exakt].domains == ()
+    assert eintraege[sub].domains == ()
+    assert eintraege[exakt].an == f"noreply@{portal}"
+
+
+def test_warteliste_domains_ohne_jobboersen_und_freemail_auch_mit_belegtem_impressum(
+    repo: ZentraleRepository,
+) -> None:
+    application_id = _versendet(repo, 1, firma="ACME GmbH", an="bewerbung@jobs.personio.de")
+    for domain in ("jobs.personio.de", "Gmail.com", "teamtailor.com", "impressum-zwei.de"):
+        _impressum(repo, application_id, domain, "Impressum ACME GmbH")
 
     (eintrag,) = warteliste(repo)
 
-    # Weder die Jobboerse (auch als Subdomain) noch der Freemail-Anbieter, ob aus der
-    # Adresse, dem Impressum oder der Anzeige; die Adresse selbst bleibt unveraendert.
+    # Weder die Jobboerse (auch als Subdomain), noch der Freemail-Anbieter, noch das Portal,
+    # ob aus der Adresse oder dem Impressum; die Adresse selbst bleibt unveraendert.
     assert eintrag.an == "bewerbung@jobs.personio.de"
-    assert eintrag.domains == ("impressum-zwei.de", "karriere-vier.de", "firma-eins.de")
+    assert eintrag.domains == ("impressum-zwei.de",)
 
 
-def test_warteliste_domains_ohne_adresse_und_ohne_impressum(repo: ZentraleRepository) -> None:
-    _versendet(repo, 1, an=None, url="https://www.karriere-vier.de/stellen/1")
+# --- belegte_domains ------------------------------------------------------------------
 
-    (eintrag,) = warteliste(repo)
 
-    assert eintrag.an is None
-    assert eintrag.domains == ("karriere-vier.de",)
+def test_belegte_domains_nur_geholte_impressen_mit_dem_firmennamen(repo: ZentraleRepository) -> None:
+    erste = _versendet(repo, 1, firma="Müller & Söhne GmbH & Co. KG")
+    zweite = _versendet(repo, 2)
+    _impressum(repo, erste, "www.Treffer.DE", "Impressum: MÜLLER & Söhne GmbH, Hauptstr. 1")
+    _impressum_gescheitert(repo, erste, "kaputt.de")
+    _impressum(repo, erste, "andere.de", "Impressum der Firma Meier")
+    _impressum(repo, erste, "treffer.de", "Müller und Söhne")  # dieselbe Domain: einmal
+    _impressum(repo, erste, "zweit.de", "Kontakt\n  müller   &\nSöhne,\nHauptstraße")
+    # Das Impressum einer anderen Bewerbung gehoert nicht dazu, auch nicht mit diesem Namen.
+    _impressum(repo, zweite, "fremd.de", "Müller & Söhne GmbH")
+
+    assert belegte_domains(repo, erste) == ("treffer.de", "zweit.de")
+    assert belegte_domains(repo, zweite) == ()
+    assert belegte_domains(repo, "bw-gibt-es-nicht") == ()
+
+
+def test_belegte_domains_ohne_ausgeschlossene_domains(repo: ZentraleRepository) -> None:
+    application_id = _versendet(repo, 1, firma="ACME GmbH")
+    for domain in ("jobs.personio.de", "gmx.de", "mail.workday.com", "acme.de"):
+        _impressum(repo, application_id, domain, "ACME GmbH")
+
+    assert belegte_domains(repo, application_id) == ("acme.de",)
+
+
+def test_belegte_domains_ohne_firmenschluessel_belegt_nichts(repo: ZentraleRepository) -> None:
+    """Ein leerer Schluessel ist Teilzeichenkette jedes Texts: Er belegt nichts."""
+    application_id = _versendet(repo, 1)
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE applications SET company = '.' WHERE application_id = ?", (application_id,)
+        )
+    _impressum(repo, application_id, "irgendwer.de", "Irgendein Impressum")
+
+    assert belegte_domains(repo, application_id) == ()
 
 
 def test_warteliste_an_ist_die_bestaetigte_adresse(repo: ZentraleRepository) -> None:
