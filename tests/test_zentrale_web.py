@@ -634,6 +634,10 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         "/api/pult/laeufe/aktuell",
         "/api/pult/laeufe",
         "/api/pult/laeufe/{lauf_id}/abbrechen",
+        # Eingangs-API (A1): die Warteliste lesen, eine Mail melden. Eigener Schluessel,
+        # keine Entscheidung, keine Aktion nach aussen.
+        "/api/eingang/warteliste",
+        "/api/eingang/mails",
     }
     pult = "/api/pult/bewerbungen"
     assert set(schema["paths"][pult]) == {"get"}
@@ -643,6 +647,8 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
     assert set(schema["paths"]["/api/pult/laeufe/aktuell"]) == {"get"}
     assert set(schema["paths"]["/api/pult/laeufe"]) == {"post"}
     assert set(schema["paths"]["/api/pult/laeufe/{lauf_id}/abbrechen"]) == {"post"}
+    assert set(schema["paths"]["/api/eingang/warteliste"]) == {"get"}
+    assert set(schema["paths"]["/api/eingang/mails"]) == {"post"}
     assert set(schema["paths"]["/freigabe/{approval_id}"]) == {"get", "post"}
     assert set(schema["paths"]["/freigabe/{approval_id}/anschreiben.pdf"]) == {"get"}
     decision_path = schema["paths"][
@@ -672,7 +678,7 @@ def test_health_and_assets_are_local(tmp_path: Path) -> None:
     dashboard = client.get("/")
     stylesheet = client.get("/static/app.css")
 
-    assert health.json() == {"status": "ok", "schema_version": 7}
+    assert health.json() == {"status": "ok", "schema_version": 8}
     assert dashboard.status_code == 200
     assert stylesheet.status_code == 200
     # M1: root-relativ - hinter tailscale serve (https) waere eine absolute

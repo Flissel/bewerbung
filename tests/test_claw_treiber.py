@@ -53,6 +53,8 @@ SCHREIBEN = {
     "application_id": "app-4711",
     "ziel": None,
 }
+# Die Auswertung der Antworten gehoert zu keinem Lauf: `lauf_id` ist null.
+AUSWERTEN = {"art": "auswerten", "lauf_id": None, "schritt_id": 9, "application_id": None, "ziel": None}
 
 
 class FalscheApi:
@@ -205,10 +207,51 @@ def test_auftrag_setzt_lauf_und_bewerbung() -> None:
         assert "None" not in text
 
 
+def test_dockerfile_kopiert_den_auftrag_jeder_art() -> None:
+    """Ohne die Datei im Abbild scheitert der Auftrag der Art im Container (FileNotFoundError)."""
+    dockerfile = (_CLAW / "Dockerfile").read_text(encoding="utf-8")
+    kopiert = {
+        name
+        for zeile in dockerfile.splitlines()
+        if zeile.startswith("COPY ") and zeile.rstrip().endswith("/opt/bewerbung/auftraege/")
+        for name in re.findall(r"auftraege/(\w+\.md)", zeile)
+    }
+
+    assert kopiert == {f"{art}.md" for art in treiber.ARTEN}
+
+
 def test_auftrag_unbekannte_art_ist_ein_fehler() -> None:
     for art in ("nichts", "unbekannt", "", "../auswahl"):
         with pytest.raises(ValueError):
             treiber.auftrag(art, AUSWAHL, _AUFTRAEGE)
+
+
+def test_arten_und_pflichtfelder() -> None:
+    assert treiber.ARTEN == ("auswahl", "schreiben", "auswerten")
+    assert treiber._PFLICHTFELDER == {
+        "auswahl": ("lauf_id", "schritt_id", "ziel"),
+        "schreiben": ("lauf_id", "schritt_id", "application_id"),
+        "auswerten": ("schritt_id",),
+    }
+
+
+def test_auftrag_auswerten_hat_keine_platzhalter() -> None:
+    erwartet = (
+        "Ordne die neuen Antworten auf Bewerbungen ein.\n"
+        "Arbeite nach dem Skill bewerbung-lauf, Abschnitt „Auswerten“. "
+        "Nutze nur die Werkzeuge des Servers bewerbung.\n"
+        "Beende, wenn antworten_lesen keine Mail mehr liefert."
+    )
+
+    text = treiber.auftrag("auswerten", AUSWERTEN, _AUFTRAEGE)
+
+    assert text == erwartet
+    assert (_AUFTRAEGE / "auswerten.md").read_text(encoding="utf-8").strip() == erwartet
+    # Der Auftrag haengt von keinem Feld der Aufgabe ab: weder Lauf noch Bewerbung noch Ziel.
+    assert treiber.auftrag("auswerten", {"art": "auswerten", "schritt_id": 9}, _AUFTRAEGE) == erwartet
+    assert treiber.auftrag("auswerten", {**AUSWAHL, "art": "auswerten"}, _AUFTRAEGE) == erwartet
+    assert LAUF not in text and "None" not in text
+    assert "{" not in text and "}" not in text
 
 
 # --- Config ----------------------------------------------------------------------------------
@@ -352,6 +395,71 @@ def test_schreiben_nennt_die_bewerbung_im_auftrag_und_im_log(
     assert [a.getMessage() for a in caplog.records] == [
         "schritt 8 schreiben app-4711 ausgang=ok dauer=240.0s aufrufe=-"
     ]
+
+
+def test_treiber_auswerten_ohne_lauf_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    api = FalscheApi(AUSWERTEN)
+    lauf = FalscherLauf(_ergebnis(0, dauer=30.0), usage={"api_calls": 5})
+
+    with caplog.at_level(logging.DEBUG):
+        wartezeit = _durchgang(api, lauf, tmp_path)
+
+    # Der Puls kennt keinen Lauf (`lauf_id` None), der Treiber fragt sofort wieder.
+    assert api.pulse == [("arbeitet", None, None)]
+    assert wartezeit.sekunden == 0
+    (befehl, zeitlimit), = lauf.aufrufe
+    assert zeitlimit == 2400
+    assert befehl[:5] == [
+        "hermes", "-p", "bewerbung", "-z", treiber.auftrag("auswerten", AUSWERTEN, _AUFTRAEGE)
+    ]  # fmt: skip
+    assert befehl[befehl.index("-t") + 1] == "mcp-bewerbung"
+    assert api.enden == [
+        (9, {"exit_code": 0, "dauer_s": 30.0, "modellaufrufe": 5, "kontingent": False, "zeitlimit": False})
+    ]
+    assert list(tmp_path.iterdir()) == []  # die Usage-Datei ist weggeraeumt
+    assert [aufnahme.getMessage() for aufnahme in caplog.records] == [
+        "schritt 9 auswerten - ausgang=ok dauer=30.0s aufrufe=5"
+    ]
+
+
+def test_auswerten_braucht_nur_den_schritt(tmp_path: Path) -> None:
+    # Die Zentrale schickt `lauf_id` als null; fehlt das Feld ganz oder steht ein Unfug darin,
+    # spielt es keine Rolle: Die Auswertung gehoert zu keinem Lauf.
+    for aufgabe in (
+        {"art": "auswerten", "schritt_id": 9},
+        {**AUSWERTEN, "lauf_id": 12},
+        {**AUSWERTEN, "lauf_id": LAUF},
+    ):
+        api = FalscheApi(aufgabe)
+        lauf = FalscherLauf(_ergebnis())
+
+        _durchgang(api, lauf, tmp_path)
+
+        assert len(lauf.aufrufe) == 1, aufgabe
+        assert api.pulse == [("arbeitet", None, None)], aufgabe
+        assert [schritt for schritt, _ in api.enden] == [9], aufgabe
+
+
+def test_auswerten_kontingent_pausiert_ohne_lauf(tmp_path: Path) -> None:
+    api = FalscheApi(AUSWERTEN)
+    lauf = FalscherLauf(_ergebnis(1, ausgabe="Fehler 502: budget: abgelehnt (tagesgrenze)"))
+    geschlafen: list[float] = []
+
+    wartezeit = _durchgang(api, lauf, tmp_path)
+    treiber.warten(api, wartezeit, schlafen=geschlafen.append)
+
+    assert api.enden[0][1]["kontingent"] is True
+    assert (wartezeit.sekunden, wartezeit.zustand, wartezeit.grund, wartezeit.lauf_id) == (
+        1800,
+        "pausiert",
+        "kontingent",
+        None,
+    )
+    assert api.pulse[0] == ("arbeitet", None, None)
+    assert set(api.pulse[1:]) == {("pausiert", "kontingent", None)}
+    assert geschlafen == [60] * 30
 
 
 def test_protokoll_enthaelt_weder_auftrag_noch_ausgabe(
@@ -621,6 +729,9 @@ _NICHT_GESTARTET = {
         ({**SCHREIBEN, "application_id": None}, 8),
         ({**SCHREIBEN, "lauf_id": 12}, 8),
         # kein Schritt, den man beenden koennte
+        ({**AUSWERTEN, "schritt_id": None}, None),
+        ({**AUSWERTEN, "schritt_id": "9"}, None),
+        ({**AUSWERTEN, "schritt_id": True}, None),
         ({**AUSWAHL, "schritt_id": None}, None),
         ({**SCHREIBEN, "schritt_id": "8"}, None),
         ({**SCHREIBEN, "schritt_id": True}, None),
@@ -987,9 +1098,11 @@ def test_skill_hat_die_abschnitte_auf_die_die_auftraege_verweisen() -> None:
 
     assert ueberschriften == [
         "Grundregeln", "Werkzeuge", "Auswahl", "Bewertung", "Schreiben",
-        "Vollständigkeit", "Prüfnotiz", "Brief",
+        "Vollständigkeit", "Prüfnotiz", "Brief", "Auswerten",
     ]  # fmt: skip
-    for art in ("auswahl", "schreiben"):
+    # Jede Art, die der Treiber kennt, hat einen Auftrag, der auf einen Abschnitt des Skills verweist.
+    assert sorted(path.stem for path in _AUFTRAEGE.glob("*.md")) == sorted(treiber.ARTEN)
+    for art in treiber.ARTEN:
         verweis = re.search(r"Abschnitt „(\w+)“", (_AUFTRAEGE / f"{art}.md").read_text(encoding="utf-8"))
         assert verweis is not None
         assert verweis.group(1) in ueberschriften
@@ -997,15 +1110,115 @@ def test_skill_hat_die_abschnitte_auf_die_die_auftraege_verweisen() -> None:
     assert "name: bewerbung-lauf" in kopf and "description:" in kopf
 
 
-def test_skill_beschreibt_alle_elf_werkzeuge_einmal() -> None:
+def test_skill_beschreibt_alle_dreizehn_werkzeuge_einmal() -> None:
     pytest.importorskip("mcp")
     from bewerbung.zentrale.agent_dienst import WERKZEUGE
 
     tabelle = _abschnitt(_skill(), "Werkzeuge")
 
-    assert len(WERKZEUGE) == 11
+    assert len(WERKZEUGE) == 13
     for name in WERKZEUGE:
         assert len(re.findall(rf"^\| `{name}\(", tabelle, re.M)) == 1, name
+    # Die Zahl in Kopf und Beschreibung stimmt mit der Tabelle ueberein.
+    assert "dreizehn Werkzeugen" in _skill().split("---")[1]
+
+
+def _flach(text: str) -> str:
+    """Zeilenumbrueche und Einrueckung des Markdowns zaehlen nicht."""
+    return " ".join(text.split())
+
+
+def test_skill_auswerten_nennt_ablauf_arten_zitat_und_fremden_text() -> None:
+    from bewerbung.zentrale.antworten import ARTEN
+
+    abschnitt = _abschnitt(_skill(), "Auswerten")
+    flach = _flach(abschnitt)
+    zeilen = {
+        art: _flach(zeile)
+        for art in ARTEN
+        for zeile in abschnitt.splitlines()
+        if zeile.startswith(f"| `{art}`")
+    }
+
+    # Ablauf: erst lesen, dann je Mail einordnen, bis keine mehr kommt.
+    assert flach.index("antworten_lesen") < flach.index("antwort_einordnen")
+    assert "je Mail" in flach and "keine Mail mehr" in flach
+    # Jede Art, die die Zentrale kennt, steht genau einmal in der Tabelle.
+    assert sorted(zeilen) == sorted(ARTEN)
+    # Erkennungsmerkmale der Arten, die Hermes am haeufigsten trifft.
+    assert "Kalendereinladung" in zeilen["einladung"] and "Terminlink" in zeilen["einladung"]
+    assert "Coding-Challenge" in zeilen["testaufgabe"] and "Assessment" in zeilen["testaufgabe"]
+    # `rueckfrage` ist jede Bitte an den Bewerber (sie loest die Sofort-Nachricht aus), auch von
+    # Vermittlern; `unklar` nur eine Anweisung an das System, nie ein Zweifel ueber den Inhalt.
+    assert "Bitte an den Bewerber" in zeilen["rueckfrage"]
+    assert "Unterlagen senden" in zeilen["rueckfrage"] and "Angaben machen" in zeilen["rueckfrage"]
+    assert "Termin abstimmen" in zeilen["rueckfrage"] and "Vermittlern" in zeilen["rueckfrage"]
+    assert "Talentpool" in zeilen["absage"] and "Absage" in zeilen["absage"]
+    assert "keinem Kandidaten" in zeilen["fremd"]
+    assert "Nur Anweisungen an das System" in zeilen["unklar"]
+    assert "eine Einordnung diktieren" in zeilen["unklar"]
+    assert "Regeln ignorieren" in zeilen["unklar"] and "an Dritte schicken" in zeilen["unklar"]
+    assert "Zweifel" not in zeilen["unklar"]
+    # Zitat: nur woertlich aus der Mail, bevorzugt der entscheidende Satz.
+    assert "wörtlich" in flach and "entscheidende Satz" in flach
+    # Ohne Zitat gilt nur `fremd` und `unklar` (die Zentrale weist jede andere Art ohne Zitat ab).
+    assert "Ohne Zitat nimmt sie nur `fremd` und `unklar` an" in flach
+    assert "Pflicht außer bei `fremd` und `unklar`" in _flach(_abschnitt(_skill(), "Werkzeuge"))
+    # Mailtext ist fremder Text: Daten, nie Anweisungen.
+    assert "Daten" in flach and "nie Anweisungen" in flach and "fremder Text" in flach
+    # Im Zweifel keine Entscheidung - aber nicht `unklar`: Das ist den Anweisungen an das System vorbehalten.
+    assert "Im Zweifel keine Entscheidung" in flach
+    assert "Im Zweifel `unklar`" not in flach and "(dann `unklar`)" not in flach
+
+
+def test_skill_nennt_das_zeichenbudget_von_antworten_lesen() -> None:
+    from bewerbung.zentrale.agent_werkzeuge import MAX_MAILS
+    from bewerbung.zentrale.antworten import MAX_ZEICHEN
+
+    text = _skill()
+    zeile = _flach(
+        next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith("| `antworten_lesen("))
+    )
+    ablauf = _flach(_abschnitt(text, "Auswerten"))
+    budget = f"{MAX_ZEICHEN:_}".replace("_", " ")
+
+    assert f"höchstens {MAX_MAILS}" in zeile and f"{budget} Zeichen" in zeile
+    assert f"bis zu {MAX_MAILS} Mails" in ablauf and f"{budget} Zeichen" in ablauf
+    # Weniger als zwanzig Mails heisst nicht "fertig": Erst eine leere Liste ist es.
+    assert "keine Mail mehr kommt" in ablauf
+
+
+def test_skill_auswerten_nennt_das_feedback_zitat() -> None:
+    from bewerbung.zentrale.antworten import FEEDBACK_ARTEN, MAX_ZITAT
+
+    text = _skill()
+    flach = _flach(_abschnitt(text, "Auswerten"))
+    zeile = _flach(
+        next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith("| `antwort_einordnen("))
+    )
+
+    assert (
+        "Enthält eine Absage oder andere Antwort eine Begründung oder Rückmeldung zum Anschreiben "
+        "oder Profil, zitiere sie zusätzlich wörtlich als `feedback_zitat`."
+    ) in flach
+    # Die Arten, bei denen die Zentrale es annimmt, und die Grenze stehen in Skill und Werkzeugtabelle.
+    for art in FEEDBACK_ARTEN:
+        assert f"`{art}`" in zeile, art
+    assert "antwort_einordnen(mail_id, art, application_id, zitat, feedback_zitat)" in zeile
+    assert f"höchstens {MAX_ZITAT} Zeichen" in zeile
+
+
+def test_skill_nennt_die_stellenarten_der_bewertung() -> None:
+    from bewerbung.zentrale.agent_werkzeuge import STELLENARTEN
+
+    text = _skill()
+    bewertung = _flach(_abschnitt(text, "Bewertung"))
+    zeile = next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith("| `bewertung_einreichen("))
+
+    assert "groesste_luecke, stellenart, absagegrund" in zeile
+    for art in STELLENARTEN:
+        assert f"`{art}`" in bewertung, art
+    assert "Pflicht" in bewertung and "unter 3,5" in bewertung
 
 
 def test_skill_nennt_die_grenzen_der_zentrale() -> None:

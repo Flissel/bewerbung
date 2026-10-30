@@ -39,9 +39,17 @@ Tick nach den Durchsichten hoechstens alle 5 Minuten per IMAP die Antworten
 der Pruefadresse (eingang.py) und legt sie als Daten ab — nie als Befehl.
 Leer = aus.
 
+Antworten (A1, Task 5): Am Ende jedes Ticks setzt `antworten.antworten_pflegen`
+nach 30 Tagen ohne Antwort das Ereignis `antwort.keine` und schickt Felix zu
+jeder eingeordneten Einladung, Testaufgabe oder Rueckfrage hoechstens eine
+Nachricht (Benachrichtiger.senden, nur an seine eigene Adresse). Reserviert
+wird vor dem Senden; eine gescheiterte oder unterbrochene Nachricht wird nie
+wiederholt, sondern erscheint nach 10 Minuten als sofort_unklar.
+
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
-zugestellt/fehlgeschlagen, zurueckgehalten, Eingang neu/fremd und sein Code)
+zugestellt/fehlgeschlagen, zurueckgehalten, Eingang neu/fremd und sein Code,
+keine Antwort, Sofort-Nachrichten gesendet/Fehler/unklar)
 — nie Tokens, Links, Adressen oder Mailrumpf. Scheitert eine Durchsicht
 endgueltig, nennt die Zeile zusaetzlich Bewerbung, Fassung, festen Grund und
 einen festen Hinweis (durchsicht_endgueltig): ohne Durchsicht kein GO, die
@@ -75,6 +83,7 @@ from bewerbung.control.contracts import (
     SendExecutionPort,
 )
 from bewerbung.control.runtime import ControlRuntime, PortalBindingProvider
+from bewerbung.zentrale import antworten as _antworten
 from bewerbung.zentrale import durchsicht
 from bewerbung.zentrale import eingang as _eingang
 from bewerbung.zentrale import freigaben as _freigaben
@@ -351,6 +360,12 @@ class TickBericht:
     Versand-Freigaben dieses Ticks, die eine Freigabe im Pult deckte (selbst
     verbucht), die per Mail an Felix gingen, weil eine Bedingung fehlte, und die
     wegen einer Ausnahme beim Verbuchen per Mail gingen (H4 Task 5).
+    keine_antwort zaehlt die Bewerbungen, die in diesem Tick nach 30 Tagen ohne
+    Antwort das Ereignis antwort.keine bekamen. sofort_gesendet / sofort_fehler
+    zaehlen die Sofort-Nachrichten an Felix (Einladung, Testaufgabe, Rueckfrage)
+    dieses Ticks; sofort_unklar die Mails, deren Nachricht seit mehr als 10
+    Minuten reserviert ist, ohne dass sie als gesendet vermerkt waere (sie wird
+    nie wiederholt; A1 Task 5).
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -370,6 +385,10 @@ class TickBericht:
     versand_selbst: int = 0
     versand_rueckfall: int = 0
     versand_fehler: int = 0
+    keine_antwort: int = 0
+    sofort_gesendet: int = 0
+    sofort_fehler: int = 0
+    sofort_unklar: int = 0
 
     def als_json(self) -> str:
         daten: dict[str, object] = {
@@ -389,6 +408,10 @@ class TickBericht:
             "versand_selbst": self.versand_selbst,
             "versand_rueckfall": self.versand_rueckfall,
             "versand_fehler": self.versand_fehler,
+            "keine_antwort": self.keine_antwort,
+            "sofort_gesendet": self.sofort_gesendet,
+            "sofort_fehler": self.sofort_fehler,
+            "sofort_unklar": self.sofort_unklar,
         }
         if self.durchsicht_endgueltig:
             daten["durchsicht_endgueltig"] = [
@@ -547,7 +570,13 @@ async def tick_und_zustellen(
 
     Mit `eingang` liest der Tick nach den Durchsichten hoechstens alle
     eingang.EINGANG_ALLE die Antworten der Pruefenden (eingang.py) — nur als
-    Daten; ein IMAP-Fehler erscheint als eingang_code und haelt nichts auf."""
+    Daten; ein IMAP-Fehler erscheint als eingang_code und haelt nichts auf.
+
+    Zuletzt pflegt der Tick die Antworten auf versendete Bewerbungen
+    (antworten.antworten_pflegen): nach 30 Tagen ohne Antwort das Ereignis
+    antwort.keine und hoechstens eine Sofort-Nachricht je eingeordneter
+    Einladung, Testaufgabe oder Rueckfrage an Felix' eigene Adresse. Reserviert
+    wird vor dem Senden und nie wiederholt; die Zaehler stehen im Bericht."""
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
     ergebnis = await runtime.tick(worker_id)
     # Versand-Freigaben, die eine Freigabe im Pult deckt, sind verbucht: keine Mail.
@@ -576,6 +605,7 @@ async def tick_und_zustellen(
         repository, benachrichtiger, artifact_root=artifact_root, jetzt=zeitpunkt
     )
     gelesen = _eingang_lesen(repository, eingang, zeitpunkt)
+    antwortlage = _antworten.antworten_pflegen(repository, benachrichtiger, jetzt=zeitpunkt)
     return TickBericht(
         code=ergebnis.code,
         processed=ergebnis.processed,
@@ -594,6 +624,10 @@ async def tick_und_zustellen(
         versand_selbst=aus_dem_pult.selbst,
         versand_rueckfall=aus_dem_pult.rueckfall,
         versand_fehler=aus_dem_pult.fehler,
+        keine_antwort=antwortlage["keine_antwort"],
+        sofort_gesendet=antwortlage["sofort_gesendet"],
+        sofort_fehler=antwortlage["sofort_fehler"],
+        sofort_unklar=antwortlage["sofort_unklar"],
     )
 
 

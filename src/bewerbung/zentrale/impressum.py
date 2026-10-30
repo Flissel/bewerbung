@@ -207,7 +207,9 @@ def domain_normalisieren(roh: str) -> str | None:
     return host
 
 
-def _ist_jobboerse(domain: str) -> bool:
+def ist_jobboerse(domain: str) -> bool:
+    """Ob die (normalisierte) Domain eine Jobboerse ist: eine aus `JOBBOERSEN` oder deren
+    Subdomain."""
     return any(domain == boerse or domain.endswith("." + boerse) for boerse in JOBBOERSEN)
 
 
@@ -240,7 +242,7 @@ def domains_aus_anzeige(url: str, text: str) -> list[str]:
     rechner += list(_www_namen(text))
     for eintrag in rechner:
         domain = None if eintrag is None else domain_normalisieren(eintrag)
-        if domain is None or _ist_jobboerse(domain) or domain in gefunden:
+        if domain is None or ist_jobboerse(domain) or domain in gefunden:
             continue
         gefunden.append(domain)
         if len(gefunden) == MAX_DOMAINS:
@@ -671,7 +673,7 @@ def holen(
     `ImpressumFehler`: `nicht_oeffentlich` (keine gueltige Firmen-Domain, eine Jobboerse oder
     eine der Adressen eines Abrufs ist nicht oeffentlich), `kein_impressum` (nichts gefunden)."""
     ziel = domain_normalisieren(domain) if isinstance(domain, str) else None
-    if ziel is None or _ist_jobboerse(ziel):
+    if ziel is None or ist_jobboerse(ziel):
         raise ImpressumFehler("nicht_oeffentlich")
     ende = time.monotonic() + frist
     abrufe = _Abrufe()

@@ -7,16 +7,17 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from bot_hilfen import entwurf_ablegen, neue_bewerbung
-from bewerbung.zentrale import laeufe
+from bewerbung.zentrale import antworten, laeufe
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.laeufe import (
     AUFGEGEBEN,
+    AUSWERTUNG_AB,
     MAX_FEHLVERSUCHE,
     MAX_KONTINGENT_SCHRITTE,
     PULS_AGENT,
@@ -32,6 +33,7 @@ from bewerbung.zentrale.laeufe import (
     lauf_anfordern,
     lauf_uebersicht,
     letzter_lauf,
+    offener_auswertungsschritt,
     offener_lauf,
     offener_schritt,
     pruefrunde_zaehlen,
@@ -1394,3 +1396,356 @@ def test_hermes_arbeitet_auch_noch_im_abgebrochenen_lauf(repo: ZentraleRepositor
 def test_uebersicht_zeitpunkt_braucht_eine_zeitzone(repo: ZentraleRepository) -> None:
     with pytest.raises(ValueError):
         lauf_uebersicht(repo, jetzt=datetime(2026, 10, 27, 8, 0))
+
+
+# --- Auswertung der Antworten ab 20 Uhr (A1) ----------------------------------------------
+
+# 20:00 Uhr Berliner Zeit im Winter (MEZ); die Mails liegen davor.
+_ABEND = datetime(2026, 11, 10, 19, 0, tzinfo=timezone.utc)
+_MORGENS = _ABEND - timedelta(hours=10)
+
+
+def _mail_melden(repo: ZentraleRepository, nr: int, *, gemeldet: datetime) -> int:
+    """Eine gemeldete, noch nicht eingeordnete Mail. Direkt eingefuegt: `mail_melden` stempelt
+    mit der Uhr und prueft die Warteliste, beides ist hier nicht gefragt."""
+    with repo.connection:
+        cursor = repo.connection.execute(
+            "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
+            "kandidaten_json, gemeldet_am) VALUES (?, 'gmail', 'personal@firma.example', "
+            "'felix@example.org', 'Ihre Bewerbung', '2026-11-10T09:00:00+01:00', 'Mailtext', "
+            "'[]', ?)",
+            (f"<m{nr}@firma.example>", gemeldet.isoformat()),
+        )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
+
+
+def _mail_einordnen(repo: ZentraleRepository, mail_id: int) -> None:
+    antworten.einordnen(repo, mail_id, art="fremd", application_id=None, zitat="")
+
+
+def _schritte(repo: ZentraleRepository) -> int:
+    return int(repo.connection.execute("SELECT COUNT(*) FROM lauf_schritte").fetchone()[0])
+
+
+def test_auswertung_beginnt_um_20_uhr() -> None:
+    assert AUSWERTUNG_AB == time(20, 0)
+
+
+def test_vor_20_uhr_keine_auswertung(repo: ZentraleRepository) -> None:
+    _mail_melden(repo, 1, gemeldet=_MORGENS)
+    kurz_davor = _ABEND - timedelta(minutes=1)  # 19:59 Uhr in Berlin
+
+    assert aufgabe_holen(repo, jetzt=kurz_davor) == Aufgabe("nichts")
+    assert _schritte(repo) == 0
+
+    # Mit einem offenen Lauf kommt dessen Auswahl, keine Auswertung.
+    lauf = lauf_anfordern(repo, von="felix")
+    aufgabe = aufgabe_holen(repo, jetzt=kurz_davor)
+    assert (aufgabe.art, aufgabe.lauf_id) == ("auswahl", lauf.lauf_id)
+
+
+def test_ab_20_uhr_auswertung_auch_ohne_lauf(repo: ZentraleRepository) -> None:
+    _mail_melden(repo, 1, gemeldet=_MORGENS)
+    assert offener_lauf(repo) is None
+
+    aufgabe = aufgabe_holen(repo, jetzt=_ABEND)  # genau 20:00 Uhr in Berlin
+
+    assert aufgabe.art == "auswerten"
+    assert (aufgabe.lauf_id, aufgabe.application_id, aufgabe.ziel) == (None, None, None)
+    assert isinstance(aufgabe.schritt_id, int)
+    schritt = schritt_lesen(repo, aufgabe.schritt_id)
+    assert schritt is not None
+    assert (schritt.lauf_id, schritt.art, schritt.application_id) == (None, "auswerten", None)
+    assert (schritt.begonnen_am, schritt.beendet_am, schritt.ausgang) == (
+        _ABEND.isoformat(),
+        None,
+        None,
+    )
+    assert offener_lauf(repo) is None
+    assert offener_auswertungsschritt(repo) == (aufgabe.schritt_id, _ABEND.isoformat())
+    # Ein offener Schritt, gleich welcher Art, ergibt weiterhin nichts.
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=1)) == Aufgabe("nichts")
+    assert _schritte(repo) == 1
+    assert not repo.connection.in_transaction
+
+
+def test_ohne_mails_keine_auswertung(repo: ZentraleRepository) -> None:
+    assert aufgabe_holen(repo, jetzt=_ABEND) == Aufgabe("nichts")
+    assert _schritte(repo) == 0
+
+
+def test_auswertung_nur_fuer_bis_jetzt_gemeldete_uneingeordnete_mails(
+    repo: ZentraleRepository,
+) -> None:
+    _mail_melden(repo, 1, gemeldet=_ABEND + timedelta(minutes=1))
+    erledigt = _mail_melden(repo, 2, gemeldet=_MORGENS)
+    _mail_einordnen(repo, erledigt)
+
+    assert aufgabe_holen(repo, jetzt=_ABEND) == Aufgabe("nichts")
+    # Gemeldet genau zu jetzt zaehlt.
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=1)).art == "auswerten"
+
+
+@pytest.mark.parametrize(
+    ("jetzt", "faellig"),
+    [
+        (datetime(2026, 7, 14, 17, 59, 59, tzinfo=timezone.utc), False),  # 19:59:59 MESZ
+        (datetime(2026, 7, 14, 18, 0, tzinfo=timezone.utc), True),  # 20:00 MESZ
+        (datetime(2026, 11, 10, 18, 59, 59, tzinfo=timezone.utc), False),  # 19:59:59 MEZ
+        (datetime(2026, 11, 10, 19, 0, tzinfo=timezone.utc), True),  # 20:00 MEZ
+        # Die Tage der Umstellung (letzter Sonntag im Oktober und im Maerz).
+        (datetime(2026, 10, 25, 18, 59, 59, tzinfo=timezone.utc), False),
+        (datetime(2026, 10, 25, 19, 0, tzinfo=timezone.utc), True),
+        (datetime(2026, 3, 29, 17, 59, 59, tzinfo=timezone.utc), False),
+        (datetime(2026, 3, 29, 18, 0, tzinfo=timezone.utc), True),
+    ],
+)
+def test_sommerzeit_und_winterzeit_20_uhr(
+    repo: ZentraleRepository, jetzt: datetime, faellig: bool
+) -> None:
+    _mail_melden(repo, 1, gemeldet=jetzt - timedelta(hours=10))
+
+    aufgabe = aufgabe_holen(repo, jetzt=jetzt)
+
+    assert aufgabe.art == ("auswerten" if faellig else "nichts")
+
+
+def test_nach_mitternacht_erst_wieder_ab_20_uhr(repo: ZentraleRepository) -> None:
+    # Die Mail kommt um 00:30 Uhr in Berlin (11.11.).
+    _mail_melden(repo, 1, gemeldet=datetime(2026, 11, 10, 23, 30, tzinfo=timezone.utc))
+
+    for jetzt in (
+        datetime(2026, 11, 10, 23, 45, tzinfo=timezone.utc),  # 00:45
+        datetime(2026, 11, 11, 6, 0, tzinfo=timezone.utc),  # 07:00
+        datetime(2026, 11, 11, 18, 59, 59, tzinfo=timezone.utc),  # 19:59:59
+    ):
+        assert aufgabe_holen(repo, jetzt=jetzt) == Aufgabe("nichts"), jetzt
+    assert _schritte(repo) == 0
+
+    aufgabe = aufgabe_holen(repo, jetzt=datetime(2026, 11, 11, 19, 0, tzinfo=timezone.utc))
+    assert aufgabe.art == "auswerten"
+
+
+def test_laufender_schritt_bleibt_auswertung_danach_dann_lauf(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo, jetzt=_ABEND - timedelta(minutes=20))  # 19:40 Uhr
+    assert auswahl.art == "auswahl"
+    mail = _mail_melden(repo, 1, gemeldet=_ABEND - timedelta(minutes=10))
+
+    # Um 20 Uhr laeuft die Auswahl noch: sie bleibt, die Auswertung wartet.
+    assert aufgabe_holen(repo, jetzt=_ABEND) == Aufgabe("nichts")
+    assert _beenden(repo, auswahl.schritt_id, exit_code=1) == "fehler"
+
+    # Danach kommt die Auswertung, nicht die zweite Auswahl ...
+    auswerten = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=2))
+    assert auswerten.art == "auswerten"
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=3)) == Aufgabe("nichts")
+    _mail_einordnen(repo, mail)
+    assert _beenden(repo, auswerten.schritt_id) == "ok"
+
+    # ... und danach geht der Lauf weiter.
+    weiter = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=5))
+    assert (weiter.art, weiter.lauf_id, weiter.ziel) == ("auswahl", lauf.lauf_id, 5)
+    assert weiter.schritt_id not in (auswahl.schritt_id, auswerten.schritt_id)
+
+
+def test_faellige_auswertung_geht_dem_lauf_voraus(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+
+    auswerten = aufgabe_holen(repo, jetzt=_ABEND)
+
+    assert auswerten.art == "auswerten"
+    # Der Lauf ist unberuehrt: noch nicht gestartet, noch ohne Schritt.
+    offen = offener_lauf(repo)
+    assert offen is not None
+    assert (offen.lauf_id, offen.status, offen.gestartet_am) == (lauf.lauf_id, "angefordert", None)
+    # Eine offene Auswertung sperrt auch den Lauf.
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=1)) == Aufgabe("nichts")
+    _mail_einordnen(repo, mail)
+    assert _beenden(repo, auswerten.schritt_id) == "ok"
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=2)).art == "auswahl"
+
+
+def test_verfallene_auswertung_wird_zeitlimit(repo: ZentraleRepository) -> None:
+    _mail_melden(repo, 1, gemeldet=_MORGENS)
+    erste = aufgabe_holen(repo, jetzt=_ABEND)
+    assert erste.art == "auswerten"
+
+    # Genau an der Grenze ist der Schritt noch nicht verfallen.
+    assert aufgabe_holen(repo, jetzt=_ABEND + SCHRITT_VERFALL) == Aufgabe("nichts")
+    spaeter = _ABEND + timedelta(minutes=46)
+    zweite = aufgabe_holen(repo, jetzt=spaeter)
+
+    alt = schritt_lesen(repo, erste.schritt_id)
+    assert alt is not None
+    assert (alt.ausgang, alt.beendet_am) == ("zeitlimit", spaeter.isoformat())
+    # Ein Fehlversuch von zweien: die Auswertung wird neu angesetzt.
+    assert zweite.art == "auswerten"
+    assert zweite.schritt_id != erste.schritt_id
+    assert offener_auswertungsschritt(repo) == (zweite.schritt_id, spaeter.isoformat())
+
+
+def test_auswerten_ziel_erreicht_wenn_alles_eingeordnet(repo: ZentraleRepository) -> None:
+    erste_mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+    zweite_mail = _mail_melden(repo, 2, gemeldet=_ABEND - timedelta(minutes=5))
+    erster = aufgabe_holen(repo, jetzt=_ABEND)
+    assert erster.art == "auswerten"
+
+    # Eine Mail bleibt uneingeordnet: Ziel nicht erreicht, der Exit-Code allein entscheidet nichts.
+    _mail_einordnen(repo, erste_mail)
+    assert _beenden(repo, erster.schritt_id, exit_code=0) == "fehler"
+
+    zweiter = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=10))
+    assert zweiter.art == "auswerten"
+    # Eine Mail, die erst nach dem Beginn des Schritts gemeldet wird, zaehlt fuer ihn nicht.
+    dritte_mail = _mail_melden(repo, 3, gemeldet=_ABEND + timedelta(minutes=11))
+    _mail_einordnen(repo, zweite_mail)
+    assert _beenden(repo, zweiter.schritt_id, exit_code=1) == "ok"
+    schritt = schritt_lesen(repo, zweiter.schritt_id)
+    assert schritt is not None
+    assert (schritt.ausgang, schritt.exit_code, schritt.lauf_id) == ("ok", 1, None)
+
+    # Die spaete Mail loest eine eigene Auswertung aus.
+    dritter = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=20))
+    assert dritter.art == "auswerten"
+    assert dritter.schritt_id not in (erster.schritt_id, zweiter.schritt_id)
+    _mail_einordnen(repo, dritte_mail)
+    assert _beenden(repo, dritter.schritt_id) == "ok"
+
+    # Alles eingeordnet: nichts mehr zu tun.
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=30)) == Aufgabe("nichts")
+
+
+def test_auswerten_kontingent_und_zeitlimit_gehen_vor(repo: ZentraleRepository) -> None:
+    mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+    erste = aufgabe_holen(repo, jetzt=_ABEND)
+    _mail_einordnen(repo, mail)  # Das Ziel waere erreicht.
+
+    assert _beenden(repo, erste.schritt_id, kontingent=True, zeitlimit=True) == "kontingent"
+
+
+def test_zwei_fehlversuche_heute_dann_morgen_wieder(repo: ZentraleRepository) -> None:
+    _mail_melden(repo, 1, gemeldet=_MORGENS)
+    erste = aufgabe_holen(repo, jetzt=_ABEND)
+    assert _beenden(repo, erste.schritt_id, exit_code=1) == "fehler"
+    zweite = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=10))
+    assert zweite.art == "auswerten"
+
+    # Der zweite Versuch verfaellt: Mit dem Zeitlimit sind es zwei Fehlversuche heute.
+    verfall = _ABEND + timedelta(minutes=10) + timedelta(minutes=46)
+    assert aufgabe_holen(repo, jetzt=verfall) == Aufgabe("nichts")
+    zweiter = schritt_lesen(repo, zweite.schritt_id)
+    assert zweiter is not None and zweiter.ausgang == "zeitlimit"
+
+    # Bis Mitternacht und den ganzen naechsten Tag bis 20 Uhr: nichts mehr.
+    for jetzt in (
+        _ABEND + timedelta(hours=2),  # 22:00
+        _ABEND + timedelta(hours=3, minutes=59),  # 23:59
+        _ABEND + timedelta(hours=5),  # 01:00
+        _ABEND + timedelta(days=1) - timedelta(seconds=1),  # 19:59:59 am naechsten Tag
+    ):
+        assert aufgabe_holen(repo, jetzt=jetzt) == Aufgabe("nichts"), jetzt
+    assert _schritte(repo) == 2
+
+    # Morgen um 20 Uhr beginnt es von vorn.
+    morgen = aufgabe_holen(repo, jetzt=_ABEND + timedelta(days=1))
+    assert morgen.art == "auswerten"
+    assert _schritte(repo) == 3
+
+
+def test_fehlversuche_von_gestern_zaehlen_heute_nicht(repo: ZentraleRepository) -> None:
+    gestern = _ABEND - timedelta(days=1)
+    _mail_melden(repo, 1, gemeldet=gestern - timedelta(hours=10))
+    for minuten in (0, 10):
+        aufgabe = aufgabe_holen(repo, jetzt=gestern + timedelta(minutes=minuten))
+        assert aufgabe.art == "auswerten"
+        assert _beenden(repo, aufgabe.schritt_id, exit_code=1) == "fehler"
+    assert aufgabe_holen(repo, jetzt=gestern + timedelta(minutes=20)) == Aufgabe("nichts")
+
+    # Heute sind wieder zwei Versuche frei, und nicht mehr.
+    for minuten in (0, 10):
+        aufgabe = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=minuten))
+        assert aufgabe.art == "auswerten", minuten
+        assert _beenden(repo, aufgabe.schritt_id, exit_code=1) == "fehler"
+    assert aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=20)) == Aufgabe("nichts")
+
+
+def test_kontingent_zaehlt_bei_der_auswertung_nicht_als_fehlversuch(
+    repo: ZentraleRepository,
+) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+
+    for nr in range(MAX_KONTINGENT_SCHRITTE):
+        aufgabe = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=nr))
+        assert aufgabe.art == "auswerten", nr
+        assert _beenden(repo, aufgabe.schritt_id, exit_code=1, kontingent=True) == "kontingent"
+
+    # Weder ein Fehlversuch noch ein Kontingent-Schritt des Laufs: Er endet nicht.
+    _mail_einordnen(repo, mail)
+    weiter = aufgabe_holen(repo, jetzt=_ABEND + timedelta(hours=1))
+    assert (weiter.art, weiter.lauf_id) == ("auswahl", lauf.lauf_id)
+    offen = offener_lauf(repo)
+    assert offen is not None and offen.lauf_id == lauf.lauf_id
+
+
+def test_auswertung_zaehlt_nicht_in_den_summen_des_laufs(repo: ZentraleRepository) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo, jetzt=_ABEND - timedelta(hours=1))
+    _beenden(repo, auswahl.schritt_id, exit_code=1)  # 12,5 s, 3 Aufrufe
+    mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+    auswerten = aufgabe_holen(repo, jetzt=_ABEND)
+    _mail_einordnen(repo, mail)
+    _beenden(repo, auswerten.schritt_id)  # nochmal 12,5 s, 3 Aufrufe
+
+    zusammenfassung = lauf_uebersicht(repo, jetzt=_ABEND)["lauf"]
+
+    assert zusammenfassung["lauf_id"] == lauf.lauf_id
+    assert (zusammenfassung["dauer_s"], zusammenfassung["modellaufrufe"]) == (12.5, 3)
+
+
+def test_hermes_arbeitet_waehrend_einer_auswertung_ohne_lauf(repo: ZentraleRepository) -> None:
+    puls_setzen(repo, agent=PULS_AGENT, zustand="bereit", jetzt=_ABEND - timedelta(minutes=2))
+    _mail_melden(repo, 1, gemeldet=_MORGENS)
+    aufgabe = aufgabe_holen(repo, jetzt=_ABEND)
+    assert aufgabe.art == "auswerten"
+
+    # Der Treiber pulst waehrend des Hermes-Aufrufs nicht: Der Puls ist alt, Hermes rechnet.
+    mitten = lauf_uebersicht(repo, jetzt=_ABEND + timedelta(minutes=20))
+    kurz_vor_verfall = lauf_uebersicht(repo, jetzt=_ABEND + SCHRITT_VERFALL - timedelta(seconds=1))
+    abgelaufen = lauf_uebersicht(repo, jetzt=_ABEND + SCHRITT_VERFALL + timedelta(seconds=1))
+
+    assert mitten["lauf"] is None and mitten["neuer_lauf_moeglich"] is True
+    assert mitten["hermes"] == {
+        "zustand": "arbeitet",
+        "grund": None,
+        "gesehen_am": (_ABEND - timedelta(minutes=2)).isoformat(),
+    }
+    assert kurz_vor_verfall["hermes"]["zustand"] == "arbeitet"
+    assert abgelaufen["hermes"]["zustand"] == "nicht_erreichbar"
+
+    # Ein beendeter Schritt haelt nichts mehr auf.
+    _beenden(repo, aufgabe.schritt_id)
+    spaeter = lauf_uebersicht(repo, jetzt=_ABEND + timedelta(minutes=20))
+    assert spaeter["hermes"]["zustand"] == "nicht_erreichbar"
+
+
+def test_offener_auswertungsschritt_kennt_nur_offene_auswertungen(
+    repo: ZentraleRepository,
+) -> None:
+    assert offener_auswertungsschritt(repo) is None
+    lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo, jetzt=_ABEND - timedelta(minutes=20))
+    assert auswahl.art == "auswahl"
+    assert offener_auswertungsschritt(repo) is None  # ein offener Schritt, aber keine Auswertung
+
+    _beenden(repo, auswahl.schritt_id)
+    mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+    auswerten = aufgabe_holen(repo, jetzt=_ABEND)
+    assert offener_auswertungsschritt(repo) == (auswerten.schritt_id, _ABEND.isoformat())
+
+    _mail_einordnen(repo, mail)
+    _beenden(repo, auswerten.schritt_id)
+    assert offener_auswertungsschritt(repo) is None

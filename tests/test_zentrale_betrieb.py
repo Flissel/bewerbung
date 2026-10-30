@@ -29,7 +29,7 @@ from bot_hilfen import (
 )
 from bewerbung import cli, render
 from bewerbung.control.runtime import TickResult
-from bewerbung.zentrale import betrieb
+from bewerbung.zentrale import antworten, betrieb
 from bewerbung.zentrale import werkstatt as werkstatt_modul
 from bewerbung.zentrale.betrieb import baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -173,6 +173,11 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "versand_selbst": 0,
         "versand_rueckfall": 0,
         "versand_fehler": 0,
+        # A1 Task 5: keine Antwort nach 30 Tagen und Sofort-Nachrichten an Felix.
+        "keine_antwort": 0,
+        "sofort_gesendet": 0,
+        "sofort_fehler": 0,
+        "sofort_unklar": 0,
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -641,6 +646,11 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "versand_selbst": 0,
         "versand_rueckfall": 0,
         "versand_fehler": 0,
+        # A1 Task 5: keine Antwort nach 30 Tagen und Sofort-Nachrichten an Felix.
+        "keine_antwort": 0,
+        "sofort_gesendet": 0,
+        "sofort_fehler": 0,
+        "sofort_unklar": 0,
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -1038,6 +1048,11 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         "versand_selbst": 0,
         "versand_rueckfall": 0,
         "versand_fehler": 0,
+        # A1 Task 5: keine Antwort nach 30 Tagen und Sofort-Nachrichten an Felix.
+        "keine_antwort": 0,
+        "sofort_gesendet": 0,
+        "sofort_fehler": 0,
+        "sofort_unklar": 0,
     }
     # Neue Felder kommen hinten an und haben einen Default: positionell gebaute
     # Berichte (_ARBEIT, _LEERLAUF) bleiben gueltig.
@@ -1182,3 +1197,155 @@ def test_schleife_reicht_einen_eingang_aufruf_durch(tmp_path: Path, monkeypatch)
     for ohne in (replace(umgebung, durchsicht_an=None), replace(umgebung, eingang=None)):
         assert betrieb.schleife(ohne, einmal=True, ausgabe=io.StringIO()) == 0
     assert gesehen == [None, None]
+
+
+# --- A1 Task 5: keine Antwort nach 30 Tagen, Sofort-Nachricht an Felix -------------------
+
+
+def _versendet_vor(repository: ZentraleRepository, nr: int, vor: timedelta) -> str:
+    """Eine Bewerbung, die vor `vor` versendet wurde: Status und Versand-Effekt, wie
+    `finish_send_effect` sie hinterlaesst (kein Versandziel noetig)."""
+    application_id = neue_bewerbung(
+        repository, firma=f"Firma{nr} GmbH", url=f"https://jobs.example.test/stelle/{nr}"
+    )
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None
+    gesendet = (datetime.now(timezone.utc) - vor).isoformat()
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET status = ?, updated_at = ? WHERE application_id = ?",
+            (ApplicationStatus.VERSENDET.value, gesendet, application_id),
+        )
+        repository.connection.execute(
+            "INSERT INTO effects (effect_key, application_id, run_id, effect_type, binding_sha256, "
+            "state, receipt_ref, created_at, updated_at) VALUES (?, ?, ?, 'send', ?, 'completed', ?, ?, ?)",
+            (
+                f"sha256:{nr:064x}",
+                application_id,
+                bewerbung.run_id,
+                f"sha256:{nr + 1000:064x}",
+                f"receipt-{nr}",
+                gesendet,
+                gesendet,
+            ),
+        )
+    return application_id
+
+
+def _einladung_eingeordnet(repository: ZentraleRepository, application_id: str) -> None:
+    antworten.mail_melden(
+        repository,
+        postfach="gmail",
+        message_id="<einladung@firma.example>",
+        von="personal@firma.example",
+        an="felix@example.org",
+        betreff="Ihre Bewerbung",
+        # Jung genug fuer die Sofort-Nachricht (`antworten.SOFORT_HOECHSTENS_ALT`).
+        datum=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        text="Wir laden Sie zu einem Gespräch ein. Der vollständige Mailtext bleibt hier.",
+        kalender=None,
+        kandidaten=[application_id],
+    )
+    mail_id = repository.connection.execute("SELECT mail_id FROM antwort_mails").fetchone()[0]
+    antworten.einordnen(
+        repository,
+        mail_id,
+        art="einladung",
+        application_id=application_id,
+        zitat="Wir laden Sie zu einem Gespräch ein",
+    )
+
+
+def _ticken(umgebung, repository, runtime, benachrichtiger, jetzt: datetime | None = None):
+    return asyncio.run(
+        tick_und_zustellen(
+            runtime,
+            repository,
+            benachrichtiger,
+            basis_url=umgebung.basis_url,
+            artifact_root=umgebung.artefakte,
+            jetzt=jetzt,
+        )
+    )
+
+
+def test_tick_bericht_zaehlt(tmp_path: Path, monkeypatch) -> None:
+    """Der Tick setzt nach 30 Tagen `antwort.keine` und schickt Felix je Einladung genau eine
+    Nachricht; beide Zaehler stehen im Bericht und in der JSON-Zeile."""
+    smtp = smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _versendet_vor(repository, 1, timedelta(days=31))
+    einladung = _versendet_vor(repository, 2, timedelta(days=3))
+    _einladung_eingeordnet(repository, einladung)
+    runtime = baue_runtime(
+        umgebung,
+        repository,
+        verarbeitung=werkstatt_attrappe(repository, umgebung.artefakte, umgebung.profil),
+    )
+    benachrichtiger = umgebung.benachrichtiger()
+
+    erster = _ticken(umgebung, repository, runtime, benachrichtiger)
+
+    assert erster == betrieb.TickBericht(
+        code="idle",
+        processed=0,
+        zugestellt=0,
+        nachgestellt=0,
+        fehlgeschlagen=0,
+        unterlage_fehlt=0,
+        keine_antwort=1,
+        sofort_gesendet=1,
+    )
+    daten = json.loads(erster.als_json())
+    assert (
+        daten["keine_antwort"], daten["sofort_gesendet"], daten["sofort_fehler"], daten["sofort_unklar"]
+    ) == (1, 1, 0, 0)
+    ((nachricht, _von, an),) = gesendete_nachrichten(smtp)
+    assert an == ["erika@example.org"]
+    assert nachricht["Subject"] == "Bewerbung: Einladung von Firma2 GmbH – Automation Engineer (m/w/d)"
+    text = _text(nachricht)
+    assert "Wir laden Sie zu einem Gespräch ein" in text
+    assert "vollständige Mailtext" not in text
+    assert "rfc822msgid:%3Ceinladung%40firma.example%3E" in text
+
+    # Einmal: Der naechste Tick meldet und sendet nichts mehr.
+    zweiter = _ticken(umgebung, repository, runtime, benachrichtiger)
+
+    assert zweiter == betrieb.TickBericht("idle", 0, 0, 0, 0, 0)
+    assert len(gesendete_nachrichten(smtp)) == 1
+
+
+def test_tick_sendefehler_der_sofort_nachricht_wird_gezaehlt_und_nie_wiederholt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    smtp = smtp_attrappe(monkeypatch)
+    smtp.fehler_beim_login = OSError("Mailserver nicht erreichbar")
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _einladung_eingeordnet(repository, _versendet_vor(repository, 1, timedelta(days=3)))
+    runtime = baue_runtime(
+        umgebung,
+        repository,
+        verarbeitung=werkstatt_attrappe(repository, umgebung.artefakte, umgebung.profil),
+    )
+    benachrichtiger = umgebung.benachrichtiger()
+
+    erster = _ticken(umgebung, repository, runtime, benachrichtiger)
+
+    assert (erster.sofort_gesendet, erster.sofort_fehler, erster.sofort_unklar) == (0, 1, 0)
+    assert gesendete_nachrichten(smtp) == []
+    smtp.fehler_beim_login = None
+
+    # Auch mit heilem Mailserver geht die Nachricht nicht hinaus; nach 10 Minuten ist sie "unklar".
+    zweiter = _ticken(
+        umgebung, repository, runtime, benachrichtiger, datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
+    dritter = _ticken(
+        umgebung, repository, runtime, benachrichtiger, datetime.now(timezone.utc) + timedelta(minutes=11)
+    )
+
+    assert (zweiter.sofort_gesendet, zweiter.sofort_fehler, zweiter.sofort_unklar) == (0, 0, 0)
+    assert (dritter.sofort_gesendet, dritter.sofort_fehler, dritter.sofort_unklar) == (0, 0, 1)
+    assert json.loads(dritter.als_json())["sofort_unklar"] == 1
+    assert gesendete_nachrichten(smtp) == []

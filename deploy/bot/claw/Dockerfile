@@ -8,7 +8,7 @@ FROM ${HERMES_IMAGE}
 # hermes kann sie nicht aendern. Der Treiber kopiert config.yaml bei jedem Start nach
 # $HERMES_HOME/profiles/<profil>/ (Vorgabe /opt/data, ein Volume).
 COPY --chmod=0444 treiber.py config.yaml /opt/bewerbung/
-COPY --chmod=0444 auftraege/auswahl.md auftraege/schreiben.md /opt/bewerbung/auftraege/
+COPY --chmod=0444 auftraege/auswahl.md auftraege/schreiben.md auftraege/auswerten.md /opt/bewerbung/auftraege/
 
 # Der main-wrapper.sh des Hermes-Images fuehrt ein ausfuehrbares erstes Argument direkt als Nutzer
 # hermes aus; der Treiber braucht nur die Standardbibliothek.

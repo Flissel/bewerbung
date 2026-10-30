@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .abfragen import ApplicationDetail, get_detail, list_queue
 from .datenbank import ControlPreconditionError, ZentraleRepository
+from .eingang_api import eingang_router
 from .entwuerfe import neuer_entwurf_liegt_vor
 from .freigaben import (
     ApprovalBinding,
@@ -151,11 +152,14 @@ def create_app(
     artifact_root: Path | None = None,
     pult_schluessel: str = "",
     durchsicht_aktiv: bool = False,
+    eingang_schluessel: str = "",
 ) -> FastAPI:
     """`pult_schluessel` schaltet die Pult-API unter /api/pult frei (Kopf
     `X-Pult-Key`); leer heisst: jede Pult-Route antwortet 503. `durchsicht_aktiv`
     ist die Sperre der Durchsicht (BEWERBUNG_DURCHSICHT_AKTIV) fuer Karten und
-    Entscheidungen im Pult."""
+    Entscheidungen im Pult. `eingang_schluessel` schaltet die Eingangs-API unter
+    /api/eingang frei (Kopf `X-Eingang-Key`, ein eigener Schluessel, nie der des
+    Pults); leer heisst: jede Eingangsroute antwortet 503."""
     module_directory = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(module_directory / "templates"))
     app = FastAPI(title="Bewerbungszentrale")
@@ -497,6 +501,10 @@ def create_app(
             pdf_kopfzeilen={**_FREIGABE_KOPFZEILEN, "Content-Disposition": _PDF_ANZEIGE},
         ),
         prefix="/api/pult",
+    )
+    app.include_router(
+        eingang_router(open_repository, schluessel=eingang_schluessel),
+        prefix="/api/eingang",
     )
 
     return app

@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -238,6 +238,55 @@ CREATE TABLE agent_puls (
     ),
 )
 
+# Antworten auf versendete Bewerbungen (A1, Task 1): Sales meldet die Mail, Hermes
+# ordnet sie ein. Eine Mail kann zu mehreren Bewerbungen passen (`kandidaten_json`),
+# gehoert aber erst nach der Einordnung zu einer (`application_id`): darum eine eigene
+# Tabelle statt `events`, dessen `application_id` NOT NULL ist. Der Text steht nur bis
+# zur Einordnung hier (dann NULL). `sofort_*` merkt sich die Sofort-Nachricht an Felix:
+# erst reservieren, dann senden, nie wiederholen.
+_MIGRATION_8_ANTWORT_MAILS = """
+CREATE TABLE antwort_mails (
+  mail_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL UNIQUE,
+  postfach TEXT NOT NULL CHECK (postfach IN ('gmail','gmx','vibemind')),
+  von TEXT NOT NULL,
+  an TEXT NOT NULL,
+  betreff TEXT NOT NULL,
+  datum TEXT NOT NULL,
+  text TEXT,
+  kalender_json TEXT,
+  kandidaten_json TEXT NOT NULL,
+  gemeldet_am TEXT NOT NULL,
+  eingeordnet_am TEXT,
+  application_id TEXT REFERENCES applications(application_id),
+  art TEXT CHECK (art IN ('eingangsbestaetigung','absage','einladung','testaufgabe','rueckfrage','feedback','unklar','fremd')),
+  zitat TEXT,
+  sofort_reserviert_am TEXT,
+  sofort_gesendet_am TEXT
+)
+"""
+
+# `lauf_schritte` neu aufgebaut: Der Schritt `auswerten` (Hermes liest Antworten) gehoert
+# zu keinem Lauf. SQLite kann weder NOT NULL noch CHECK nachtraeglich aendern. Die Spalten
+# und ihre Reihenfolge bleiben wie in Schema 7, nur `lauf_id` darf NULL sein und `art`
+# kennt `auswerten`; die letzte CHECK-Zeile erlaubt beides nur zusammen.
+_MIGRATION_8_LAUF_SCHRITTE = """
+CREATE TABLE lauf_schritte_neu (
+  schritt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lauf_id TEXT REFERENCES laeufe(lauf_id),
+  art TEXT NOT NULL CHECK (art IN ('auswahl','schreiben','auswerten')),
+  application_id TEXT REFERENCES applications(application_id),
+  begonnen_am TEXT NOT NULL,
+  beendet_am TEXT,
+  ausgang TEXT CHECK (ausgang IN ('ok','fehler','kontingent','zeitlimit')),
+  exit_code INTEGER,
+  dauer_s REAL,
+  modellaufrufe INTEGER,
+  pruefrunden INTEGER NOT NULL DEFAULT 0,
+  CHECK ((art = 'auswerten') = (lauf_id IS NULL))
+)
+"""
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -299,6 +348,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v5(connection)
     _initialize_v6(connection)
     _initialize_v7(connection)
+    _initialize_v8(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -403,6 +453,73 @@ def _initialize_v7(connection: sqlite3.Connection) -> None:
     except BaseException:
         connection.rollback()
         raise
+
+
+def _initialize_v8(connection: sqlite3.Connection) -> None:
+    """Antwort-Mails und `lauf_schritte` ohne Pflicht-Lauf (A1), atomar.
+
+    Der Umbau braucht kein `PRAGMA foreign_keys = OFF` (das gilt innerhalb einer
+    Transaktion ohnehin nicht): Keine Tabelle verweist auf `lauf_schritte`, das Loeschen
+    und Umbenennen beruehrt also keinen Fremdschluessel. Ob umgebaut werden muss, zeigt
+    die Tabelle selbst (`lauf_id` noch NOT NULL), nicht der Versionsvermerk."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if not _table_exists(connection, "antwort_mails"):
+            connection.execute(_MIGRATION_8_ANTWORT_MAILS)
+        if _lauf_id_ist_pflicht(connection):
+            _lauf_schritte_umbauen(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (8,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _lauf_id_ist_pflicht(connection: sqlite3.Connection) -> bool:
+    return any(
+        row["name"] == "lauf_id" and row["notnull"] == 1
+        for row in connection.execute("PRAGMA table_info(lauf_schritte)")
+    )
+
+
+def _lauf_schritte_umbauen(connection: sqlite3.Connection) -> None:
+    """Neue Tabelle anlegen, alle Zeilen samt `schritt_id` kopieren, die alte loeschen,
+    die neue umbenennen - in der Transaktion des Aufrufers. Der Zaehler von
+    AUTOINCREMENT zieht mit um: Eine Nummer, die schon vergeben war (auch wenn ihre
+    Zeile fehlt), wird nicht neu vergeben."""
+
+    zaehler = connection.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'lauf_schritte'"
+    ).fetchone()
+    connection.execute(_MIGRATION_8_LAUF_SCHRITTE)
+    connection.execute(
+        """
+        INSERT INTO lauf_schritte_neu (
+          schritt_id, lauf_id, art, application_id, begonnen_am, beendet_am,
+          ausgang, exit_code, dauer_s, modellaufrufe, pruefrunden
+        )
+        SELECT schritt_id, lauf_id, art, application_id, begonnen_am, beendet_am,
+               ausgang, exit_code, dauer_s, modellaufrufe, pruefrunden
+        FROM lauf_schritte ORDER BY schritt_id
+        """
+    )
+    if zaehler is not None:
+        gesetzt = connection.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'lauf_schritte_neu'",
+            (zaehler["seq"],),
+        )
+        if gesetzt.rowcount == 0:  # leere Tabelle: noch kein Zaehler angelegt
+            connection.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('lauf_schritte_neu', ?)",
+                (zaehler["seq"],),
+            )
+    connection.execute("DROP TABLE lauf_schritte")
+    connection.execute("ALTER TABLE lauf_schritte_neu RENAME TO lauf_schritte")
 
 
 def _table_exists(connection: sqlite3.Connection, name: str) -> bool:

@@ -39,6 +39,7 @@ from bewerbung.zentrale.impressum import (
     domain_normalisieren,
     domains_aus_anzeige,
     holen,
+    ist_jobboerse,
 )
 from bewerbung.zentrale.modelle import EventRecord
 
@@ -191,6 +192,15 @@ def test_domains_verwerfen_jobboersen_samt_subdomains_aber_keine_aehnlichen_name
         "notindeed.com",
         "indeed.com.evil.de",
     ]
+
+
+def test_ist_jobboerse_mit_subdomains_aber_ohne_aehnliche_namen() -> None:
+    for boerse in sorted(JOBBOERSEN):
+        assert ist_jobboerse(boerse)
+        assert ist_jobboerse(f"jobs.{boerse}")
+    assert not ist_jobboerse("notindeed.com")
+    assert not ist_jobboerse("indeed.com.evil.de")
+    assert not ist_jobboerse("firma.de")
 
 
 def test_domains_www_namen_nur_aus_woertern_bis_1000_zeichen() -> None:
@@ -1410,6 +1420,7 @@ def _in_arbeit(
         bericht="Passt gut.",
         kanal="email",
         groesste_luecke="Wenig Cloud",
+        stellenart="andere",
     )
     application_id = ergebnis["application_id"]
     assert isinstance(application_id, str)

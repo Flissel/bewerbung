@@ -325,6 +325,18 @@ def cmd_zentrale_start(args) -> int:
     # App-Objekt, jeder spaetere Kindprozess erbte sonst os.environ. Leer = Pult
     # geschlossen (alle Pult-Routen 503).
     pult_schluessel = os.environ.pop("BEWERBUNG_PULT_KEY", "").strip()
+    # Ebenso der Schluessel der Eingangs-API (A1); ein eigener, nie der des Pults. Leer =
+    # Eingang geschlossen (alle Eingangsrouten 503).
+    eingang_schluessel = os.environ.pop("BEWERBUNG_EINGANG_KEY", "").strip()
+    if eingang_schluessel and eingang_schluessel == pult_schluessel:
+        # Mit dem Schluessel von Sales (Eingang) liesse sich sonst das Pult oeffnen. Die Meldung
+        # nennt nur die Namen der Variablen.
+        print(
+            "FEHLER  BEWERBUNG_PULT_KEY und BEWERBUNG_EINGANG_KEY sind gleich. Der Eingang "
+            "braucht einen eigenen Schluessel; der Dienst startet nicht.",
+            file=sys.stderr,
+        )
+        return 2
     # Compose setzt den Schalter aus ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}: "1",
     # wenn eine Pruefadresse eingerichtet ist, sonst leer. Die Adresse selbst
     # kommt nie in diesen Container.
@@ -336,6 +348,7 @@ def cmd_zentrale_start(args) -> int:
             artifact_root=Path(args.artifacts),
             pult_schluessel=pult_schluessel,
             durchsicht_aktiv=durchsicht_aktiv,
+            eingang_schluessel=eingang_schluessel,
         ),
         host=args.host,
         port=args.port,
@@ -773,6 +786,42 @@ def cmd_feedback_offen(args) -> int:
         return 0
     for eintrag in offen:
         print("\n".join(pult_daten.feedback_zeilen(eintrag)))
+    return 0
+
+
+def cmd_auswertung(args) -> int:
+    """Auswertung der versendeten Bewerbungen (A1, Task 6): Einladungsquote, Anteil "keine
+    Antwort", Mediane der Zeit bis zur Bestaetigung und bis zur Entscheidung, dazu die Quote je
+    Stellenart und je Stil-Stand - als JSON (eingerueckt, Umlaute unmaskiert).
+
+    Mit `--verlaeufe` kommen dazu `verlaeufe` (der `messung.Verlauf` jeder versendeten
+    Bewerbung, die zuletzt versendete zuerst) und `letzte_einordnungen` (die letzten 20
+    Einordnungen aus `antwort.eingeordnet`: `application_id`, `art`, `zitat`, `datum`, die
+    juengste zuerst) - der Nachweis, was Hermes eingeordnet hat.
+
+    Schreibt keine Daten und braucht keine Zugangsdaten, ist aber nicht rein lesend: Das Oeffnen
+    der Datenbank legt das Schema an oder hebt es auf den aktuellen Stand (Schema-Init, bei einer
+    aelteren Datenbank eine Migration). Eine fehlende Datenbank legt der Befehl nie an. Exit 2:
+    Datenbank fehlt."""
+    import json
+    from dataclasses import asdict
+
+    from .zentrale import messung
+    from .zentrale.datenbank import ZentraleRepository
+
+    datenbank = Path(args.database)
+    if not datenbank.is_file():
+        print(f"FEHLER  Datenbank nicht gefunden: {datenbank}", file=sys.stderr)
+        return 2
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        ausgabe = messung.zusammenfassung(repository)
+        if args.verlaeufe:
+            ausgabe["verlaeufe"] = [asdict(v) for v in reversed(messung.verlaeufe(repository))]
+            ausgabe["letzte_einordnungen"] = messung.letzte_einordnungen(repository)
+    finally:
+        repository.connection.close()
+    print(json.dumps(ausgabe, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1476,6 +1525,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     feedback_offen.add_argument("--database", default=_standard_datenbank())
 
+    auswertung = subparsers.add_parser(
+        "auswertung",
+        help=(
+            "Einladungsquote, Mediane und Anteil 'keine Antwort' der versendeten Bewerbungen "
+            "als JSON ausgeben (schreibt keine Daten; mit --verlaeufe auch je Bewerbung)"
+        ),
+    )
+    auswertung.add_argument(
+        "--verlaeufe",
+        action="store_true",
+        help=(
+            "zusaetzlich den Verlauf jeder versendeten Bewerbung (die zuletzt versendete zuerst) "
+            "und die letzten 20 Einordnungen ausgeben"
+        ),
+    )
+    auswertung.add_argument("--database", default=_standard_datenbank())
+
     durchsicht_eingang = subparsers.add_parser(
         "durchsicht-eingang",
         help=(
@@ -1550,6 +1616,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_durchsicht_offen(args)
     if args.command == "feedback-offen":
         return cmd_feedback_offen(args)
+    if args.command == "auswertung":
+        return cmd_auswertung(args)
     if args.command == "durchsicht-eingang":
         return cmd_durchsicht_eingang(args)
     return 2

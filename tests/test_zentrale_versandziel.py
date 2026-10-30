@@ -15,6 +15,7 @@ from bewerbung.zentrale.aufnahme import nimm_auf
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import NewApplication
 from bewerbung.zentrale.versandziel import (
+    FREEMAIL_DOMAINS,
     Versandziel,
     adresse_pruefen,
     freemail_warnung,
@@ -169,11 +170,29 @@ def test_freemail_warnung() -> None:
     assert freemail_warnung(None) is None
 
 
+def test_freemail_domains_sind_die_der_warnung() -> None:
+    """Die Warteliste (`antworten`) nutzt dieselbe Menge: Was die Warnung ausloest, ist
+    keine Firmen-Domain."""
+    assert FREEMAIL_DOMAINS == {
+        "gmail.com", "googlemail.com", "gmx.de", "gmx.net", "web.de",
+        "t-online.de", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com",
+        "gmx.at", "gmx.ch", "gmx.com", "outlook.de", "hotmail.de", "live.de",
+        "live.com", "yahoo.de", "aol.com", "aol.de", "freenet.de", "posteo.de",
+        "mail.de", "arcor.de", "online.de", "me.com", "proton.me",
+        "protonmail.com", "mailbox.org",
+    }  # fmt: skip
+    assert all(freemail_warnung(f"max@{domain}") for domain in FREEMAIL_DOMAINS)
+
+
 @pytest.mark.parametrize(
     "domain",
     [
         "gmail.com", "googlemail.com", "gmx.de", "gmx.net", "web.de",
         "t-online.de", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com",
+        "gmx.at", "gmx.ch", "gmx.com", "outlook.de", "hotmail.de", "live.de",
+        "live.com", "yahoo.de", "aol.com", "aol.de", "freenet.de", "posteo.de",
+        "mail.de", "arcor.de", "online.de", "me.com", "proton.me",
+        "protonmail.com", "mailbox.org",
     ],
 )  # fmt: skip
 def test_freemail_warnung_fuer_alle_domains(domain: str) -> None:

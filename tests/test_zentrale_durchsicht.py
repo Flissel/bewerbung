@@ -1058,6 +1058,11 @@ def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
         "versand_selbst": 0,
         "versand_rueckfall": 0,
         "versand_fehler": 0,
+        # A1 Task 5: keine Antwort nach 30 Tagen und Sofort-Nachrichten an Felix.
+        "keine_antwort": 0,
+        "sofort_gesendet": 0,
+        "sofort_fehler": 0,
+        "sofort_unklar": 0,
     }
     assert "@" not in erfasst.out + erfasst.err
     assert len(_mails_an(smtp, PRUEFER)) == 1

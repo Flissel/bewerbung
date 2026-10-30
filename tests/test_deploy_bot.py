@@ -144,6 +144,8 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         "BEWERBUNG_IM_CONTAINER": "1",
         # H1 (Pult-API): Schluessel aus bot.env, nur hier; leer = Pult geschlossen.
         "BEWERBUNG_PULT_KEY": "${BEWERBUNG_PULT_KEY:-}",
+        # A1 (Eingangs-API): eigener Schluessel aus bot.env, nur hier; leer = Eingang zu.
+        "BEWERBUNG_EINGANG_KEY": "${BEWERBUNG_EINGANG_KEY:-}",
         # Nur der Schalter "1" oder leer; die Pruefadresse selbst kommt nie in die UI.
         "BEWERBUNG_DURCHSICHT_AKTIV": "${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}",
     }
@@ -393,6 +395,7 @@ HERMES_DATEIEN = (
     "claw/config.yaml",
     "claw/auftraege/auswahl.md",
     "claw/auftraege/schreiben.md",
+    "claw/auftraege/auswerten.md",
     "shim/Dockerfile",
     "shim/start.sh",
     "shim/shim_huelle.py",
@@ -602,6 +605,42 @@ def test_pult_schluessel_nur_in_der_ui_und_leer_im_beispiel() -> None:
     assert "BEWERBUNG_PULT_KEY" not in "\n".join(kopf)
 
 
+def test_eingang_schluessel_nur_in_zentrale_ui_und_leer_im_beispiel() -> None:
+    """A1, Task 2: Die Eingangs-API (/api/eingang, Kopf X-Eingang-Key) laeuft in
+    zentrale-ui. Ihr Schluessel ist ein eigener, nie der Pult-Schluessel, und steht nur
+    in bot.env auf der VM; das Beispiel zeigt ihn leer (= Eingang zu) und erklaert ihn.
+    Kein anderer Dienst bekommt ihn: weder Tick, Versand und Scraper noch Hermes."""
+    dienste = _compose()["services"]
+
+    for name, definition in dienste.items():
+        erwartet = name == "zentrale-ui"
+        assert ("BEWERBUNG_EINGANG_KEY" in json.dumps(definition)) is erwartet, name
+    umgebung = dienste["zentrale-ui"]["environment"]
+    assert umgebung["BEWERBUNG_EINGANG_KEY"] == "${BEWERBUNG_EINGANG_KEY:-}"
+    assert umgebung["BEWERBUNG_EINGANG_KEY"] != umgebung["BEWERBUNG_PULT_KEY"]
+    # Der IMAP-Ordner des Ticks (BEWERBUNG_EINGANG) ist eine andere Variable und bleibt dort.
+    assert "BEWERBUNG_EINGANG" not in umgebung
+    assert dienste["zentrale-tick"]["environment"]["BEWERBUNG_EINGANG"] == "${BEWERBUNG_EINGANG:-}"
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_EINGANG_KEY")] == [
+        "BEWERBUNG_EINGANG_KEY="
+    ]
+    index = zeilen.index("BEWERBUNG_EINGANG_KEY=")
+    assert zeilen[index - 1].startswith("#")
+    kommentar = "\n".join(zeilen[max(0, index - 12) : index])
+    assert "Felix erzeugt den Wert selbst" in kommentar
+    assert "openssl rand -hex 32" in kommentar
+    assert "sales-claw" in kommentar and "BEWERBUNG_EINGANG_KEY" in kommentar
+    assert "X-Eingang-Key" in kommentar and "zentrale-ui" in kommentar
+    # Nicht der Pult-Schluessel, und leer heisst: jede Eingangsroute antwortet 503.
+    assert "Pult-Schl" in kommentar and "503" in kommentar
+    # Der Kopf der Datei zaehlt auf, was zentrale-tick liest; dieser Schluessel gehoert nicht dazu.
+    kopf = zeilen[: next(i for i, z in enumerate(zeilen) if z and not z.startswith("#"))]
+    assert "BEWERBUNG_EINGANG_KEY" not in "\n".join(kopf)
+    # Kein echter Wert im Beispiel: keine lange Hex-Folge.
+    assert re.search(r"[0-9a-f]{32}", "\n".join(zeilen)) is None
+
+
 def test_eingang_ist_optional_und_nur_im_tick() -> None:
     """M4 Teil 1, Task 6: Die Eingangswurzel fuer Antworten der Pruefenden.
     Leer = Eingang aus; nur zentrale-tick liest das Postfach. Der Wert gehoert
@@ -612,32 +651,34 @@ def test_eingang_ist_optional_und_nur_im_tick() -> None:
     )
     assert "BEWERBUNG_EINGANG" not in dienste["zentrale-ui"]["environment"]
     zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
-    assert [z for z in zeilen if z.startswith("BEWERBUNG_EINGANG")] == ["BEWERBUNG_EINGANG="]
+    # "BEWERBUNG_EINGANG=" mit dem Gleichheitszeichen: BEWERBUNG_EINGANG_KEY (A1) ist eine
+    # andere Variable.
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_EINGANG=")] == ["BEWERBUNG_EINGANG="]
     index = zeilen.index("BEWERBUNG_EINGANG=")
     kommentar = "\n".join(zeilen[max(0, index - 8) : index])
     assert zeilen[index - 1].startswith("#")
     assert "/daten/eingang" in kommentar and "IMAP" in kommentar
 
 
-def test_alle_zentrale_dienste_nutzen_das_image_von_h2() -> None:
-    """Final-Review I2 (M5), fortgeschrieben fuer H2: der Bau erzeugt
-    `bewerbung-bot/zentrale:m6` (Schema 7, Agent-Dienst, mcp). Stuende in Compose
-    noch `:m5`, startete `up -d` das alte Image (pull_policy: never) oder der Bau
+def test_alle_zentrale_dienste_nutzen_das_image_von_a1() -> None:
+    """Final-Review I2 (M5), fortgeschrieben fuer A1: der Bau erzeugt
+    `bewerbung-bot/zentrale:m7` (Schema 8, Eingangs-API, Agent-Dienst, mcp). Stuende in
+    Compose noch `:m6`, startete `up -d` das alte Image (pull_policy: never) oder der Bau
     ueberschriebe den Tag des Rueckfall-Images; `/healthz` meldete bei einem
-    Image-Mix 503. UI, Tick, Versanddienst und Agent-Dienst teilen sich dasselbe
-    Image."""
+    Image-Mix 503 (Schema 8 gegen 7). UI, Tick, Versanddienst und Agent-Dienst teilen sich
+    dasselbe Image und wechseln gleichzeitig."""
     dienste = _compose()["services"]
 
     assert ZENTRALE_IMAGE == ("zentrale-ui", "zentrale-tick", "versand", "agent")
     for name in ZENTRALE_IMAGE:
-        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m6", name
+        assert dienste[name]["image"] == "bewerbung-bot/zentrale:m7", name
     # Gebaut wird es genau einmal (zentrale-ui); die anderen drei nehmen es nur.
     assert "build" in dienste["zentrale-ui"]
     for name in ("zentrale-tick", "versand", "agent"):
         assert "build" not in dienste[name], name
         assert dienste[name]["pull_policy"] == "never", name
     text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
-    for alt in ("m3", "m4", "m5"):
+    for alt in ("m3", "m4", "m5", "m6"):
         assert f"zentrale:{alt}" not in text, alt
 
 
@@ -863,13 +904,24 @@ def test_claw_nur_am_internen_agentennetz_und_skills_nur_lesend() -> None:
         "context": "./claw",
         "args": {"HERMES_IMAGE": "bewerbung-bot/hermes-agent:fcbdeca1"},
     }
-    assert claw["image"] == "bewerbung-bot/claw:h2"
+    assert claw["image"] == "bewerbung-bot/claw:a1"
     assert claw["environment"] == {
         "AGENT_URL": "http://agent:8770",
         "BEWERBUNG_AGENT_KEY": "${BEWERBUNG_AGENT_KEY:-}",
         "HERMES_UID": "1000",
         "HERMES_GID": "1000",
     }
+
+
+def test_claw_image_traegt_den_tag_von_a1() -> None:
+    """A1 bringt einen neuen Skill-Stand und neue Werkzeuge (antworten_lesen, antwort_einordnen):
+    Der Bau der Pruefstufe `h2` ueberschriebe sonst das Image, auf das der Rueckweg zeigt. Der Tag
+    steht nur einmal in Compose, und `h2` kommt dort nirgends mehr vor."""
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert text.count("bewerbung-bot/claw:") == 1
+    assert "bewerbung-bot/claw:a1" in text
+    assert "claw:h2" not in text
 
 
 def test_ausgang_nur_fuer_shim_und_agent() -> None:
@@ -1044,5 +1096,12 @@ def test_compose_kopf_nennt_die_hermes_dienste_und_raeumt_nichts_ab() -> None:
     for dienst in HERMES:
         assert re.search(rf"\b{dienst}\b", kopf), dienst
     assert "NIEMALS --remove-orphans" in kopf
+    # A1: Das Profil gilt auch fuers Bauen. Ohne es baut `build` nur die Zentrale (ein Image fuer
+    # ui, tick, versand und agent); claw und shim bauen nur mit `--profile hermes build`.
+    assert re.search(r"#\s+Bauen:\s+\.\.\. build\b", kopf)
+    assert re.search(r"#\s+Bauen:\s+\.\.\. --profile hermes build\b.*\bclaw\b", kopf)
+    assert re.search(r"#\s+Start:\s+\.\.\. --profile hermes up -d\b", kopf)
+    assert re.search(r"Dasselbe gilt fuer `build`: Ohne das Profil baut es nur die Zentrale", kopf)
+    assert "claw:a1" in kopf
     befehle = "\n".join(_regeln(BOT / "docker-compose.yml"))
     assert "remove-orphans" not in befehle and "prune" not in befehle

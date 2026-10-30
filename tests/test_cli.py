@@ -718,6 +718,108 @@ def test_zentrale_start_pult_schluessel_wird_auch_bei_fehlstart_nicht_geloggt(
     assert "geheimer-testwert" not in ausgabe.out + ausgabe.err
 
 
+def test_zentrale_start_reicht_eingang_schluessel_weiter_und_entfernt_ihn_aus_der_umgebung(
+    monkeypatch, tmp_path
+):
+    """Wie der Pult-Schluessel (A1, Eingangs-API): Er lebt nach dem Start nur noch im
+    App-Objekt, kein spaeterer Kindprozess erbt ihn. Der Pult-Schluessel bleibt getrennt."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    beim_start: list[bool] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            run=lambda app, **options: beim_start.append("BEWERBUNG_EINGANG_KEY" in os.environ)
+        ),
+    )
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", "  eingang-testwert  ")
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", "pult-testwert")
+
+    exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
+
+    assert exit_code == 0
+    assert aufrufe[0]["eingang_schluessel"] == "eingang-testwert"
+    assert aufrufe[0]["pult_schluessel"] == "pult-testwert"
+    assert beim_start == [False]
+    assert "BEWERBUNG_EINGANG_KEY" not in os.environ
+
+
+def test_zentrale_start_ohne_eingang_schluessel_uebergibt_leer(monkeypatch, tmp_path):
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.delenv("BEWERBUNG_EINGANG_KEY", raising=False)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert aufrufe[0]["eingang_schluessel"] == ""
+
+
+def test_zentrale_start_eingang_schluessel_wird_auch_bei_fehlstart_nicht_geloggt(
+    monkeypatch, tmp_path, capsys
+):
+    _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.delenv("BEWERBUNG_IM_CONTAINER", raising=False)
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", "geheimer-eingang-testwert")
+
+    exit_code = cli.main(
+        ["zentrale-start", "--database", str(tmp_path / "z.sqlite3"), "--host", "0.0.0.0"]
+    )
+
+    assert exit_code == 1
+    ausgabe = capsys.readouterr()
+    assert "geheimer-eingang-testwert" not in ausgabe.out + ausgabe.err
+
+
+@pytest.mark.parametrize(
+    ("pult", "eingang"),
+    [
+        ("gleicher-testwert", "gleicher-testwert"),
+        ("  gleicher-testwert  ", "gleicher-testwert"),  # Leerraum am Rand zaehlt nicht
+        ("gleicher-testwert\n", "\tgleicher-testwert "),
+    ],
+)
+def test_zentrale_start_verweigert_gleiche_schluessel_fuer_pult_und_eingang(
+    monkeypatch, tmp_path, capsys, pult, eingang
+):
+    """Der Eingangs-Schluessel gehoert Sales und ist nie der des Pults (Vertrag v1): Wer beide
+    gleich setzt, oeffnete mit dem Schluessel von Sales das Pult. Der Dienst startet nicht,
+    und die Meldung nennt die Namen der Variablen, nie ihre Werte."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    gestartet: list[object] = []
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda app, **options: gestartet.append(app))
+    )
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", pult)
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", eingang)
+
+    exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
+
+    assert exit_code == 2
+    assert aufrufe == [] and gestartet == []
+    ausgabe = capsys.readouterr()
+    assert "gleicher-testwert" not in ausgabe.out + ausgabe.err
+    assert "BEWERBUNG_PULT_KEY" in ausgabe.err and "BEWERBUNG_EINGANG_KEY" in ausgabe.err
+    assert ausgabe.err.startswith("FEHLER")
+
+
+@pytest.mark.parametrize(
+    ("pult", "eingang"),
+    [("", ""), ("  ", "\t"), ("nur-pult", ""), ("", "nur-eingang"), ("pult-testwert", "eingang-testwert")],
+)
+def test_zentrale_start_erlaubt_verschiedene_oder_leere_schluessel(
+    monkeypatch, tmp_path, pult, eingang
+):
+    """Nur zwei gesetzte, gleiche Schluessel sind verboten; leer heisst "geschlossen", auch beide."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", pult)
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", eingang)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert (aufrufe[0]["pult_schluessel"], aufrufe[0]["eingang_schluessel"]) == (
+        pult.strip(), eingang.strip(),
+    )
+
+
 @pytest.mark.parametrize(
     ("wert", "erwartet"),
     [
@@ -1007,3 +1109,307 @@ def test_entwurf_eingaben_nimmt_die_fakten_dazu_und_legt_keine_datenbank_an(tmp_
     assert "2026" not in korpus_b and "72.000" in korpus_b
     assert ("72.000", "euro") in kontexte_a and ("72.000", "euro") in kontexte_b
     assert verboten_a == verboten_b == fakten.verbotene_formulierungen(profil_dir)
+
+
+# --- A1 Task 6: auswertung ---------------------------------------------------------------
+
+
+def _versendete_bewerbung_mit_einladung(tmp_path):
+    """Eine Datenbank mit einer versendeten Bewerbung (Versand-Effekt am 20.10. um 09:00 UTC),
+    deren Einladung die Firma am 22.10. um 21:00 UTC schrieb. Die Verbindung ist geschlossen."""
+    from bot_hilfen import neue_bewerbung
+
+    datenbank = tmp_path / "zentrale.sqlite3"
+    repository = ZentraleRepository.open(datenbank)
+    application_id = neue_bewerbung(
+        repository, firma="Messfirma GmbH", url="https://jobs.example.test/stelle/1"
+    )
+    bewerbung = repository.get_application(application_id)
+    gesendet = datetime(2026, 10, 20, 9, 0, tzinfo=timezone.utc).isoformat()
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET status = 'versendet' WHERE application_id = ?",
+            (application_id,),
+        )
+        repository.connection.execute(
+            "INSERT INTO effects (effect_key, application_id, run_id, effect_type, "
+            "binding_sha256, state, receipt_ref, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'send', ?, 'completed', 'receipt-1', ?, ?)",
+            (f"sha256:{1:064x}", application_id, bewerbung.run_id, f"sha256:{2:064x}", gesendet, gesendet),
+        )
+    repository.append_event(
+        application_id,
+        bewerbung.run_id,
+        "antwort.eingeordnet",
+        "hermes",
+        {
+            "mail_id": 1,
+            "art": "einladung",
+            "zitat": "wir laden Sie ein",
+            "datum": datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc).isoformat(),
+            "postfach": "gmail",
+        },
+    )
+    repository.connection.close()
+    return datenbank
+
+
+def test_cli_auswertung_json(tmp_path, capsys):
+    from bewerbung.zentrale import messung
+
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+
+    code = cli.main(["auswertung", "--database", str(datenbank)])
+
+    ausgabe = capsys.readouterr()
+    assert (code, ausgabe.err) == (0, "")
+    zusammenfassung = json.loads(ausgabe.out)
+    assert zusammenfassung == {
+        "gesamt": 1,
+        "einladungsquote": 1.0,
+        "keine_antwort_anteil": 0.0,
+        "median_bestaetigung_tage": None,
+        "median_entscheidung_tage": 2.5,
+        "je_stellenart": {"unbekannt": {"anzahl": 1, "quote": 1.0}},
+        "je_stil_stand": {"unbekannt": {"anzahl": 1, "quote": 1.0}},
+    }
+    # Format: eingerueckt mit 2 Leerzeichen, genau eine Zeile Umbruch am Ende.
+    assert ausgabe.out == json.dumps(zusammenfassung, ensure_ascii=False, indent=2) + "\n"
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        assert messung.zusammenfassung(repository) == zusammenfassung
+    finally:
+        repository.connection.close()
+
+
+def _weitere_bewerbungen_mit_einordnungen(datenbank, anzahl_einordnungen=0):
+    """Zwei weitere versendete Bewerbungen (am 18.10. und am 25.10., 09:00 UTC); zur juengsten
+    `anzahl_einordnungen` Einordnungen der Art `eingangsbestaetigung` mit Zitat `Zitat <n>`. Sonst
+    steht in der Datenbank, was `_versendete_bewerbung_mit_einladung` anlegt (versendet am 20.10.)."""
+    from bot_hilfen import neue_bewerbung
+
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        ids = []
+        for nr, tag in ((2, 18), (3, 25)):
+            application_id = neue_bewerbung(
+                repository, firma=f"Messfirma{nr} GmbH", url=f"https://jobs.example.test/stelle/{nr}"
+            )
+            bewerbung = repository.get_application(application_id)
+            gesendet = datetime(2026, 10, tag, 9, 0, tzinfo=timezone.utc).isoformat()
+            with repository.connection:
+                repository.connection.execute(
+                    "UPDATE applications SET status = 'versendet' WHERE application_id = ?",
+                    (application_id,),
+                )
+                repository.connection.execute(
+                    "INSERT INTO effects (effect_key, application_id, run_id, effect_type, "
+                    "binding_sha256, state, receipt_ref, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'send', ?, 'completed', ?, ?, ?)",
+                    (f"sha256:{nr:064x}", application_id, bewerbung.run_id, f"sha256:{nr + 10:064x}",
+                     f"receipt-{nr}", gesendet, gesendet),
+                )
+            ids.append((application_id, bewerbung.run_id))
+        application_id, run_id = ids[1]
+        for nr in range(1, anzahl_einordnungen + 1):
+            repository.append_event(
+                application_id,
+                run_id,
+                "antwort.eingeordnet",
+                "hermes",
+                {
+                    "mail_id": 100 + nr,
+                    "art": "eingangsbestaetigung",
+                    "zitat": f"Zitat {nr}",
+                    "datum": datetime(2026, 10, 26, nr % 24, 0, tzinfo=timezone.utc).isoformat(),
+                    "postfach": "gmail",
+                    "feedback_zitat": "Begründung der Firma",
+                },
+            )
+        return [application_id for application_id, _ in ids]
+    finally:
+        repository.connection.close()
+
+
+def test_cli_auswertung_ohne_schalter_gibt_nur_die_zusammenfassung(tmp_path, capsys):
+    """Ohne `--verlaeufe` bleibt die Ausgabe, wie sie war: nur die Zusammenfassung."""
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+    _weitere_bewerbungen_mit_einordnungen(datenbank, 3)
+
+    assert cli.main(["auswertung", "--database", str(datenbank)]) == 0
+
+    ausgabe = json.loads(capsys.readouterr().out)
+    assert set(ausgabe) == {
+        "gesamt", "einladungsquote", "keine_antwort_anteil", "median_bestaetigung_tage",
+        "median_entscheidung_tage", "je_stellenart", "je_stil_stand",
+    }  # fmt: skip
+    assert ausgabe["gesamt"] == 3
+
+
+def test_cli_auswertung_verlaeufe_gibt_verlaeufe_und_letzte_einordnungen_aus(tmp_path, capsys):
+    from dataclasses import asdict
+
+    from bewerbung.zentrale import messung
+
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+    zweite, dritte = _weitere_bewerbungen_mit_einordnungen(datenbank, 2)
+
+    code = cli.main(["auswertung", "--verlaeufe", "--database", str(datenbank)])
+
+    ausgabe = capsys.readouterr()
+    assert (code, ausgabe.err) == (0, "")
+    daten = json.loads(ausgabe.out)
+    # Die Zusammenfassung bleibt, dazu genau zwei Schluessel.
+    assert daten["gesamt"] == 3
+    assert set(daten) - {
+        "gesamt", "einladungsquote", "keine_antwort_anteil", "median_bestaetigung_tage",
+        "median_entscheidung_tage", "je_stellenart", "je_stil_stand",
+    } == {"verlaeufe", "letzte_einordnungen"}  # fmt: skip
+    # Die Verlaeufe: der zuletzt versendete zuerst, mit allen Feldern des Verlaufs.
+    assert [v["gesendet_am"][:10] for v in daten["verlaeufe"]] == ["2026-10-25", "2026-10-20", "2026-10-18"]
+    assert daten["verlaeufe"][0]["application_id"] == dritte
+    assert daten["verlaeufe"][2]["application_id"] == zweite
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        erwartet = [json.loads(json.dumps(asdict(v))) for v in reversed(messung.verlaeufe(repository))]
+    finally:
+        repository.connection.close()
+    assert daten["verlaeufe"] == erwartet
+    assert daten["verlaeufe"][1]["entscheidung"] == "einladung"
+    # Die Einordnungen: die juengste zuerst, je genau vier Felder.
+    assert [e["zitat"] for e in daten["letzte_einordnungen"]] == ["Zitat 2", "Zitat 1", "wir laden Sie ein"]
+    assert set(daten["letzte_einordnungen"][0]) == {"application_id", "art", "zitat", "datum"}
+    assert daten["letzte_einordnungen"][0] == {
+        "application_id": dritte,
+        "art": "eingangsbestaetigung",
+        "zitat": "Zitat 2",
+        "datum": datetime(2026, 10, 26, 2, 0, tzinfo=timezone.utc).isoformat(),
+    }
+    # Die Begruendung gehoert zum Verlauf (`feedback`), nicht zu den Einordnungen.
+    assert daten["verlaeufe"][0]["feedback"] == ["Begründung der Firma"] * 2
+    assert "Begründung" not in json.dumps(daten["letzte_einordnungen"], ensure_ascii=False)
+    # Format wie bisher: eingerueckt, Umlaute unmaskiert, ein Umbruch am Ende.
+    assert ausgabe.out == json.dumps(daten, ensure_ascii=False, indent=2) + "\n"
+
+
+def test_cli_auswertung_verlaeufe_hoechstens_zwanzig_letzte_einordnungen(tmp_path, capsys):
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+    _weitere_bewerbungen_mit_einordnungen(datenbank, 25)
+
+    assert cli.main(["auswertung", "--verlaeufe", "--database", str(datenbank)]) == 0
+
+    einordnungen = json.loads(capsys.readouterr().out)["letzte_einordnungen"]
+    assert len(einordnungen) == 20
+    # Die juengsten zwanzig: Zitat 25 bis 6 (die Einladung vom 22.10. und Zitat 1 bis 5 fallen weg).
+    assert [e["zitat"] for e in einordnungen] == [f"Zitat {nr}" for nr in range(25, 5, -1)]
+
+
+def test_cli_auswertung_verlaeufe_leere_datenbank(tmp_path, capsys):
+    datenbank = tmp_path / "zentrale.sqlite3"
+    ZentraleRepository.open(datenbank).connection.close()
+
+    assert cli.main(["auswertung", "--verlaeufe", "--database", str(datenbank)]) == 0
+
+    daten = json.loads(capsys.readouterr().out)
+    assert (daten["gesamt"], daten["verlaeufe"], daten["letzte_einordnungen"]) == (0, [], [])
+
+
+def test_cli_auswertung_verlaeufe_ohne_datenbank_fehler(tmp_path, capsys):
+    fehlt = tmp_path / "keine" / "zentrale.sqlite3"
+
+    assert cli.main(["auswertung", "--verlaeufe", "--database", str(fehlt)]) == 2
+
+    assert "FEHLER" in capsys.readouterr().err
+    assert not fehlt.exists()
+
+
+def test_cli_auswertung_verlaeufe_schliesst_die_verbindung(monkeypatch, tmp_path):
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+    geoeffnet = []
+    original = ZentraleRepository.open
+
+    def merken(pfad):
+        repository = original(pfad)
+        geoeffnet.append(repository)
+        return repository
+
+    monkeypatch.setattr(ZentraleRepository, "open", staticmethod(merken))
+
+    assert cli.main(["auswertung", "--verlaeufe", "--database", str(datenbank)]) == 0
+
+    assert len(geoeffnet) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        geoeffnet[0].connection.execute("SELECT 1")
+
+
+def test_cli_auswertung_beschreibt_sich_nicht_als_rein_lesend():
+    """Das Oeffnen legt das Schema an oder hebt es auf den aktuellen Stand (Migration), auch hier;
+    "nur lesend" waere falsch. Eine fehlende Datenbank legt `auswertung` nie an."""
+    doku = " ".join((cli.cmd_auswertung.__doc__ or "").split())
+
+    assert "nur lesend" not in doku.lower()
+    assert "Schema" in doku and "--verlaeufe" in doku
+
+
+def test_cli_auswertung_hilfe_nennt_den_schalter(capsys):
+    with pytest.raises(SystemExit) as ende:
+        cli.main(["auswertung", "--help"])
+
+    hilfe = capsys.readouterr().out
+    assert ende.value.code == 0
+    assert "--verlaeufe" in hilfe and "nur lesend" not in hilfe
+
+
+def test_cli_auswertung_gibt_umlaute_unmaskiert_aus(monkeypatch, tmp_path, capsys):
+    from bewerbung.zentrale import messung
+
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+    monkeypatch.setattr(
+        messung, "zusammenfassung", lambda repository: {"je_stil_stand": {"Größe": {"anzahl": 1}}}
+    )
+
+    assert cli.main(["auswertung", "--database", str(datenbank)]) == 0
+
+    assert '"Größe"' in capsys.readouterr().out
+
+
+def test_cli_auswertung_ohne_datenbank_fehler_und_legt_keine_an(tmp_path, capsys):
+    fehlt = tmp_path / "keine" / "zentrale.sqlite3"
+
+    code = cli.main(["auswertung", "--database", str(fehlt)])
+
+    ausgabe = capsys.readouterr()
+    assert code == 2
+    assert "FEHLER" in ausgabe.err and str(fehlt) in ausgabe.err
+    assert ausgabe.out == ""
+    assert not fehlt.exists() and not fehlt.parent.exists()
+
+
+def test_cli_auswertung_leere_datenbank(tmp_path, capsys):
+    datenbank = tmp_path / "zentrale.sqlite3"
+    ZentraleRepository.open(datenbank).connection.close()
+
+    assert cli.main(["auswertung", "--database", str(datenbank)]) == 0
+
+    zusammenfassung = json.loads(capsys.readouterr().out)
+    assert zusammenfassung["gesamt"] == 0
+    assert zusammenfassung["einladungsquote"] is None
+
+
+def test_cli_auswertung_schliesst_die_verbindung(monkeypatch, tmp_path):
+    datenbank = _versendete_bewerbung_mit_einladung(tmp_path)
+    geoeffnet = []
+    original = ZentraleRepository.open
+
+    def merken(pfad):
+        repository = original(pfad)
+        geoeffnet.append(repository)
+        return repository
+
+    monkeypatch.setattr(ZentraleRepository, "open", staticmethod(merken))
+
+    assert cli.main(["auswertung", "--database", str(datenbank)]) == 0
+
+    assert len(geoeffnet) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        geoeffnet[0].connection.execute("SELECT 1")

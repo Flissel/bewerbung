@@ -3,7 +3,7 @@
 Alles laeuft im Starlette-`TestClient` mit Lifespan (sonst startet der Session-Manager
 des MCP-Servers nicht). Die Werkzeuge selbst sind in `test_agent_auswahl.py` und
 `test_agent_schreiben.py` geprueft; hier geht es um das, was der Dienst darum legt:
-genau die elf Werkzeuge, Fehler als Ergebnis, Schluessel vor dem Rumpf, Grenze fuer den
+genau die dreizehn Werkzeuge, Fehler als Ergebnis, Schluessel vor dem Rumpf, Grenze fuer den
 Rumpf, Werkzeuge ausserhalb der Ereignisschleife und hintereinander, die Treiber-Routen
 und der Befehl `bewerbung agent-dienst`. Kein LibreOffice, kein Netz: `seiten` und
 `impressum` der Umgebung sind Faelschungen.
@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,9 +32,9 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from bot_hilfen import profil_anlegen
+from bot_hilfen import neue_bewerbung, profil_anlegen
 from bewerbung import cli
-from bewerbung.zentrale import agent_dienst, agent_werkzeuge, laeufe
+from bewerbung.zentrale import agent_dienst, agent_werkzeuge, antworten, laeufe
 from bewerbung.zentrale.agent_dienst import MAX_RUMPF, PULS_AGENT, WERKZEUGE, baue_app
 from bewerbung.zentrale.agent_werkzeuge import AgentUmgebung
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -117,14 +117,27 @@ def _werkzeuge(client: TestClient) -> dict[str, dict[str, Any]]:
     return {eintrag["name"]: eintrag for eintrag in liste}
 
 
-# --- Die elf Werkzeuge --------------------------------------------------------------------
+# --- Die dreizehn Werkzeuge ---------------------------------------------------------------
 
 
-def test_tools_list_genau_die_elf_werkzeuge(client: TestClient) -> None:
+def _auswahl_schritt(datenbank: Path, ziel: int = 2) -> laeufe.Lauf:
+    """Ein offener Lauf mit dem Auswahl-Schritt, den der Treiber vergibt: Erst damit gelten die
+    Werkzeuge der Auswahl."""
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        lauf = laeufe.lauf_anfordern(repository, von="test", ziel=ziel)
+        assert laeufe.aufgabe_holen(repository).art == "auswahl"
+    finally:
+        repository.connection.close()
+    return lauf
+
+
+def test_tools_list_genau_die_dreizehn_werkzeuge(client: TestClient) -> None:
     werkzeuge = _werkzeuge(client)
     namen = set(werkzeuge)
     assert namen == set(WERKZEUGE)
-    assert len(WERKZEUGE) == 11 and len(namen) == 11
+    assert len(WERKZEUGE) == 13 and len(namen) == 13
+    assert {"antworten_lesen", "antwort_einordnen"} <= namen
     # Nichts, was freigibt, versendet oder benachrichtigt.
     assert not any(re.search(r"freigeb|versend|approve|send|token", name) for name in namen)
 
@@ -135,6 +148,14 @@ def test_jedes_werkzeug_hat_beschreibung_und_parameterbeschreibungen(client: Tes
         eigenschaften = eintrag["inputSchema"].get("properties", {})
         for parameter, schema in eigenschaften.items():
             assert schema.get("description", "").strip(), f"{name}.{parameter}"
+
+
+def test_antworten_lesen_beschreibung_nennt_mailzahl_und_zeichenbudget(client: TestClient) -> None:
+    beschreibung = " ".join(_werkzeuge(client)["antworten_lesen"]["description"].split())
+
+    assert f"höchstens {agent_werkzeuge.MAX_MAILS}" in beschreibung
+    assert f"{antworten.MAX_ZEICHEN:_}".replace("_", " ") + " Zeichen" in beschreibung
+    assert "bis keine" in beschreibung  # wieder aufrufen, bis die Liste leer ist
 
 
 def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
@@ -155,8 +176,24 @@ def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
         "bericht",
         "kanal",
         "groesste_luecke",
+        "stellenart",
     }
     assert "absagegrund" not in bewertung["required"]
+    # Die erlaubten Werte stehen im Schema; das Werkzeug prueft sie trotzdem selbst.
+    stellenart = bewertung["properties"]["stellenart"]
+    assert stellenart["enum"] == list(agent_werkzeuge.STELLENARTEN)
+    assert stellenart["description"].strip()
+
+    einordnen = schema("antwort_einordnen")
+    assert set(einordnen["required"]) == {"mail_id", "art"}
+    assert einordnen["properties"]["mail_id"]["type"] == "integer"
+    assert einordnen["properties"]["art"]["enum"] == list(antworten.ARTEN)
+    assert set(einordnen["properties"]) == {
+        "mail_id", "art", "application_id", "zitat", "feedback_zitat",
+    }
+    assert "feedback_zitat" not in einordnen["required"]
+    assert str(antworten.MAX_ZITAT) in einordnen["properties"]["feedback_zitat"]["description"]
+    assert schema("antworten_lesen").get("properties", {}) == {}
 
     holen = schema("kandidaten_holen")
     assert holen["properties"]["max_anzahl"]["type"] == "integer"
@@ -183,16 +220,24 @@ def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
 # --- Aufrufe ----------------------------------------------------------------------------------
 
 
-def test_tool_call_ueber_http(client: TestClient) -> None:
+def test_tool_call_ueber_http(client: TestClient, datenbank: Path) -> None:
     _initialisieren(client)
+    # Ohne den Schritt der Auswahl gelten ihre Werkzeuge nicht.
+    ohne = _aufruf(client, "lauf_lesen")
+    assert ohne["isError"] is False and _daten(ohne)["fehler"] == "kein_schritt"
+
+    lauf = _auswahl_schritt(datenbank)
     ergebnis = _aufruf(client, "lauf_lesen")
     assert ergebnis["isError"] is False
-    assert _daten(ergebnis) == {"lauf": None, "angelegt": [], "ziel": None, "heute": "2026-10-27"}
+    daten = _daten(ergebnis)
+    assert (daten["angelegt"], daten["ziel"], daten["heute"]) == ([], 2, "2026-10-27")
+    assert daten["lauf"]["lauf_id"] == lauf.lauf_id and daten["lauf"]["status"] == "laeuft"
     # Strukturiert und als Text derselbe Inhalt.
-    assert ergebnis["structuredContent"] == _daten(ergebnis)
+    assert ergebnis["structuredContent"] == daten
 
 
-def test_tool_call_mit_argumenten(client: TestClient) -> None:
+def test_tool_call_mit_argumenten(client: TestClient, datenbank: Path) -> None:
+    _auswahl_schritt(datenbank)
     daten = _daten(_aufruf(client, "kandidaten_holen", max_anzahl=3))
     assert daten["kandidaten"] == []
     profil = _daten(_aufruf(client, "profil_lesen"))
@@ -200,7 +245,87 @@ def test_tool_call_mit_argumenten(client: TestClient) -> None:
     assert profil["datum_vorschlag"] == "München, 27.10.2026"
 
 
-def test_agentfehler_als_ergebnis(client: TestClient) -> None:
+def test_antworten_ueber_http_lesen_und_einordnen(client: TestClient, datenbank: Path) -> None:
+    """Die beiden Werkzeuge der Auswertung ueber den Dienst: Sie gelten im Schritt `auswerten`
+    (den die Zentrale ab 20 Uhr vergibt), nicht in der Auswahl. Eine Entscheidung braucht das
+    woertliche Zitat; ohne bleibt die Mail unveraendert."""
+    abend = datetime.now(timezone.utc).replace(microsecond=0)
+    satz = "Wir laden Sie zum Gespräch ein."
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        bewerbung = neue_bewerbung(repository, firma="Firma GmbH")
+        with repository.connection:
+            for nr in (1, 2):
+                repository.connection.execute(
+                    "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
+                    "kandidaten_json, gemeldet_am) VALUES (?, 'gmail', "
+                    "'personal@firma.example', 'felix@example.org', 'Ihre Bewerbung', "
+                    "'2026-11-10T09:00:00+01:00', ?, ?, ?)",
+                    (
+                        f"<m{nr}@firma.example>",
+                        satz,
+                        json.dumps([bewerbung]),
+                        (abend - timedelta(hours=3 - nr)).isoformat(),
+                    ),
+                )
+            repository.connection.execute(
+                "INSERT INTO lauf_schritte (lauf_id, art, application_id, begonnen_am) "
+                "VALUES (NULL, 'auswerten', NULL, ?)",
+                (abend.isoformat(),),
+            )
+    finally:
+        repository.connection.close()
+    _initialisieren(client)
+
+    gelesen = _daten(_aufruf(client, "antworten_lesen"))
+    assert gelesen["hinweis"] == agent_werkzeuge.FREMDER_TEXT
+    einladung, unklar = gelesen["mails"]
+    assert einladung["text"] == satz
+    assert [k["application_id"] for k in einladung["kandidaten"]] == [bewerbung]
+    gesperrt = _daten(_aufruf(client, "kandidaten_holen"))  # Auswahl-Werkzeug im Schritt `auswerten`
+    assert gesperrt["fehler"] == "kein_schritt"
+
+    def einordnen(mail: dict[str, Any], **argumente: Any) -> dict[str, Any]:
+        return _daten(_aufruf(client, "antwort_einordnen", mail_id=mail["mail_id"], **argumente))
+
+    # Eine Entscheidung ohne Bewerbung, mit erfundenem Zitat oder ohne jedes Zitat gilt nicht.
+    assert einordnen(einladung, art="einladung", zitat=satz)["fehler"] == "kein_kandidat"
+    erfunden = einordnen(einladung, art="einladung", application_id=bewerbung, zitat="Kommen Sie vorbei.")
+    assert erfunden["fehler"] == "zitat_nicht_in_mail"
+    for zitat in ({}, {"zitat": ""}, {"zitat": "   "}):
+        for art in ("einladung", "absage", "rueckfrage"):
+            ohne = einordnen(einladung, art=art, application_id=bewerbung, **zitat)
+            assert ohne["fehler"] == "zitat_nicht_in_mail", (art, zitat)
+    # Nichts davon hat die Mail verbraucht: Sie ist da, mit ihrem Text.
+    nochmal = _daten(_aufruf(client, "antworten_lesen"))["mails"]
+    assert [(m["mail_id"], m["text"]) for m in nochmal] == [(einladung["mail_id"], satz), (unklar["mail_id"], satz)]
+
+    # Das `feedback_zitat` prueft die Zentrale wie das Zitat und nur fuer Arten mit Rueckmeldung.
+    assert einordnen(
+        einladung, art="einladung", application_id=bewerbung, zitat=satz, feedback_zitat="Kommen Sie vorbei."
+    )["fehler"] == "zitat_nicht_in_mail"
+    assert einordnen(
+        unklar, art="unklar", application_id=bewerbung, zitat=satz, feedback_zitat=satz
+    )["fehler"] == "eingabe_ungueltig"
+
+    # Mit wortgetreuem Zitat geht die Einordnung durch; `unklar` braucht keines.
+    assert einordnen(
+        einladung, art="einladung", application_id=bewerbung, zitat=satz, feedback_zitat=satz
+    ) == {"eingeordnet": True}
+    event = ZentraleRepository.open(datenbank)
+    try:
+        (eingeordnet,) = [e for e in event.list_events(bewerbung) if e.event_type == antworten.EINGEORDNET]
+    finally:
+        event.connection.close()
+    assert eingeordnet.payload["feedback_zitat"] == satz
+    assert einordnen(unklar, art="unklar", application_id=bewerbung) == {"eingeordnet": True}
+    assert _daten(_aufruf(client, "antworten_lesen"))["mails"] == []
+    # Ein Wert ausserhalb der Liste ist schon im Schema abgelehnt (MCP-Fehler, nicht das Werkzeug).
+    assert _aufruf(client, "antwort_einordnen", mail_id=1, art="termin")["isError"] is True
+
+
+def test_agentfehler_als_ergebnis(client: TestClient, datenbank: Path) -> None:
+    _auswahl_schritt(datenbank)
     ergebnis = _aufruf(client, "anzeige_lesen", kandidat_id="unbekannt")
     # Ein normales Werkzeugergebnis, kein MCP-Fehler.
     assert ergebnis["isError"] is False
@@ -246,7 +371,7 @@ def test_unerwartete_ausnahme_wird_intern_und_steht_im_protokoll(
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": {"name": "lauf_lesen", "arguments": {}},
+                    "params": {"name": "profil_lesen", "arguments": {}},
                 },
                 headers=MCP_KOPF,
             )
@@ -261,7 +386,7 @@ def test_unerwartete_ausnahme_wird_intern_und_steht_im_protokoll(
     assert "Traceback" in caplog.text
     assert "aussen-geheim" in caplog.text
     assert "platte-voll-geheim" in caplog.text
-    assert "lauf_lesen" in caplog.text
+    assert "profil_lesen" in caplog.text
 
 
 def test_ursache_eines_agentfehlers_steht_im_protokoll(
@@ -297,7 +422,7 @@ def test_jeder_aufruf_oeffnet_und_schliesst_das_repository(
         return repository
 
     monkeypatch.setattr(ZentraleRepository, "open", staticmethod(merkend))
-    _aufruf(client, "lauf_lesen")
+    _aufruf(client, "profil_lesen")
     _aufruf(client, "anzeige_lesen", kandidat_id="unbekannt")  # AgentFehler
     assert len(geoeffnet) == 2
     for repository in geoeffnet:
@@ -326,7 +451,7 @@ def test_repository_wird_auch_nach_einer_ausnahme_geschlossen(
         schluessel=SCHLUESSEL,
     )
     for client in _client(app):
-        assert _daten(_aufruf(client, "lauf_lesen")) == {"fehler": "intern"}
+        assert _daten(_aufruf(client, "profil_lesen")) == {"fehler": "intern"}
     (repository,) = geoeffnet
     with pytest.raises(sqlite3.ProgrammingError):
         repository.connection.execute("SELECT 1")
@@ -355,7 +480,7 @@ def test_werkzeug_blockiert_die_ereignisschleife_nicht(
     )
     for client in _client(app):
         with ThreadPoolExecutor(max_workers=1) as pool:
-            laufend = pool.submit(_aufruf, client, "lauf_lesen")
+            laufend = pool.submit(_aufruf, client, "profil_lesen")
             try:
                 assert angekommen.wait(timeout=20)
                 assert client.get("/healthz").status_code == 200
@@ -366,7 +491,7 @@ def test_werkzeug_blockiert_die_ereignisschleife_nicht(
                 assert not laufend.done()
             finally:
                 weiter.set()
-            assert _daten(laufend.result(timeout=20))["heute"] == "2026-10-27"
+            assert _daten(laufend.result(timeout=20))["datum_vorschlag"] == "München, 27.10.2026"
 
 
 def test_werkzeugaufrufe_laufen_hintereinander(datenbank: Path, umgebung: AgentUmgebung) -> None:
@@ -392,8 +517,8 @@ def test_werkzeugaufrufe_laufen_hintereinander(datenbank: Path, umgebung: AgentU
     )
     for client in _client(app):
         with ThreadPoolExecutor(max_workers=4) as pool:
-            ergebnisse = list(pool.map(lambda _: _aufruf(client, "lauf_lesen"), range(4)))
-    assert [_daten(e)["heute"] for e in ergebnisse] == ["2026-10-27"] * 4
+            ergebnisse = list(pool.map(lambda _: _aufruf(client, "profil_lesen"), range(4)))
+    assert [_daten(e)["datum_vorschlag"] for e in ergebnisse] == ["München, 27.10.2026"] * 4
     assert stand["aufrufe"] == 4
     assert stand["hoechstens"] == 1
 
@@ -574,7 +699,7 @@ def test_healthz_meldet_schema_version(client: TestClient) -> None:
         200,
         {"status": "ok", "schema_version": SCHEMA_VERSION},
     )
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
 
 
 def test_healthz_ohne_schluessel_ist_offen(datenbank: Path, umgebung: AgentUmgebung) -> None:
@@ -709,6 +834,55 @@ def test_treiber_aufgabe_ende_puls(client: TestClient, datenbank: Path) -> None:
         repository.connection.close()
     assert spaeter is not None
     assert (spaeter.zustand, spaeter.grund, spaeter.lauf_id) == ("pausiert", "kontingent", None)
+
+
+def test_treiber_route_liefert_lauf_id_null(
+    client: TestClient, datenbank: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Die Auswertung der Antworten gehoert zu keinem Lauf: `lauf_id` kommt als JSON `null`,
+    und das Ende des Schritts wird ohne Lauf angenommen."""
+    abend = datetime(2026, 11, 10, 19, 0, tzinfo=timezone.utc)  # 20:00 Uhr in Berlin
+    repository = _repository(datenbank)
+    try:
+        with repository.connection:
+            repository.connection.execute(
+                "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
+                "kandidaten_json, gemeldet_am) VALUES ('<m1@firma.example>', 'gmail', "
+                "'personal@firma.example', 'felix@example.org', 'Ihre Bewerbung', "
+                "'2026-11-10T09:00:00+01:00', 'Mailtext', '[]', ?)",
+                ((abend - timedelta(hours=10)).isoformat(),),
+            )
+    finally:
+        repository.connection.close()
+    echte = laeufe.aufgabe_holen
+    monkeypatch.setattr(laeufe, "aufgabe_holen", lambda repository: echte(repository, jetzt=abend))
+
+    antwort = client.post("/treiber/aufgabe")
+
+    assert antwort.status_code == 200
+    assert antwort.json() == {
+        "art": "auswerten",
+        "lauf_id": None,
+        "schritt_id": 1,
+        "application_id": None,
+        "ziel": None,
+    }
+    assert '"lauf_id":null' in antwort.text.replace(" ", "")
+
+    # Eine offene Auswertung sperrt die naechste Aufgabe; ohne Einordnung endet sie als `fehler`.
+    assert client.post("/treiber/aufgabe").json()["art"] == "nichts"
+    ende = client.post(
+        "/treiber/schritt/1/ende",
+        json={"exit_code": 0, "dauer_s": 3.5, "modellaufrufe": 2, "kontingent": False, "zeitlimit": False},
+    )
+    assert (ende.status_code, ende.json()) == (200, {"ausgang": "fehler"})
+    repository = _repository(datenbank)
+    try:
+        schritt = laeufe.schritt_lesen(repository, 1)
+    finally:
+        repository.connection.close()
+    assert schritt is not None
+    assert (schritt.art, schritt.lauf_id, schritt.ausgang) == ("auswerten", None, "fehler")
 
 
 def test_ende_ohne_ziel_ist_fehler_und_kontingent_zaehlt_vor_zeitlimit(
