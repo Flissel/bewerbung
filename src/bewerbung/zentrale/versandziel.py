@@ -259,6 +259,26 @@ def steht_in_anzeige(adresse: str, anzeige: str) -> bool:
     return re.search(muster, anzeige, re.IGNORECASE | re.ASCII) is not None
 
 
+def _anzeige_oder_none(repository: ZentraleRepository, application_id: str) -> str | None:
+    """Der Anzeigentext der Bewerbung (`jobs.description`), leer ohne Text; None, wenn es die
+    Bewerbung nicht gibt. Die eine Abfrage, aus der `anzeigentext_lesen` und
+    `vorschlag_aus_anzeige` lesen."""
+    zeile = repository.connection.execute(
+        "SELECT j.description FROM applications AS a "
+        "LEFT JOIN jobs AS j ON j.job_id = a.job_id WHERE a.application_id = ?",
+        (application_id,),
+    ).fetchone()
+    return None if zeile is None else (zeile[0] or "")
+
+
+def anzeigentext_lesen(repository: ZentraleRepository, application_id: str) -> str:
+    """Der Anzeigentext der Bewerbung (`jobs.description`); leer, wenn es keinen gibt oder die
+    Bewerbung unbekannt ist. Nur lesend. Die eine Stelle, an der die Werkzeuge (Pruefung des
+    Entwurfs, Bewerbungsadresse) und die Empfaenger-Regel (`empfaenger.empfaenger_pruefen`)
+    den Anzeigentext lesen: Sie muessen denselben Text sehen."""
+    return _anzeige_oder_none(repository, application_id) or ""
+
+
 def vorschlag_aus_anzeige(
     repository: ZentraleRepository, application_id: str, eigene_adresse: str
 ) -> str | None:
@@ -266,14 +286,10 @@ def vorschlag_aus_anzeige(
     `eigene_adresse`, in Kleinschreibung. None, wenn die Anzeige keine nennt
     oder die gefundene sich nicht als Versandziel setzen liesse. Schreibt nichts.
     Unbekannte Bewerbung: KeyError."""
-    zeile = repository.connection.execute(
-        "SELECT j.description FROM applications AS a "
-        "LEFT JOIN jobs AS j ON j.job_id = a.job_id WHERE a.application_id = ?",
-        (application_id,),
-    ).fetchone()
-    if zeile is None:
+    anzeige = _anzeige_oder_none(repository, application_id)
+    if anzeige is None:
         raise KeyError(application_id)
-    gefunden = finde_bewerbungsadresse(zeile[0] or "", eigene_adresse)
+    gefunden = finde_bewerbungsadresse(anzeige, eigene_adresse)
     if gefunden is None:
         return None
     try:

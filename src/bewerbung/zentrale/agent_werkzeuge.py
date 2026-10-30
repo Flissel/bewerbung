@@ -107,6 +107,7 @@ from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, Cha
 from bewerbung.zentrale.pruefnotiz import antworten, pruefnotiz_aus_eingabe, pruefnotiz_setzen
 from bewerbung.zentrale.versandziel import (
     adresse_pruefen,
+    anzeigentext_lesen,
     steht_in_anzeige,
     versandziel_lesen,
     versandziel_setzen,
@@ -726,16 +727,6 @@ def _in_arbeit(repository: ZentraleRepository, application_id: object) -> Applic
     return bewerbung
 
 
-def _anzeige(repository: ZentraleRepository, application_id: str) -> str:
-    """Der Anzeigentext der Bewerbung (`jobs.description`); leer, wenn es keinen gibt."""
-    zeile = repository.connection.execute(
-        "SELECT j.description FROM applications AS a LEFT JOIN jobs AS j ON j.job_id = a.job_id "
-        "WHERE a.application_id = ?",
-        (application_id,),
-    ).fetchone()
-    return (zeile[0] or "") if zeile is not None else ""
-
-
 def _erwartetes_datum(umgebung: AgentUmgebung) -> str:
     """Was in `brief.datum` stehen muss: `datum_vorschlag`, sonst (das Profil nennt keinen
     Ort) nur das heutige Datum."""
@@ -808,7 +799,7 @@ def _pruefen(
     pflicht = pflichtpruefung(
         text,
         geprueft,
-        _anzeige(repository, application_id),
+        anzeigentext_lesen(repository, application_id),
         korpus=fakten.korpus,
         zahl_kontexte=fakten.zahl_kontexte,
         verboten=fakten.verboten,
@@ -949,7 +940,7 @@ def _bewerbungsadresse(repository: ZentraleRepository, application_id: str, wert
         adresse = adresse_pruefen(cast(str, wert))
     except ValueError as fehler:
         raise _ungueltig(str(fehler)) from None
-    if not steht_in_anzeige(adresse, _anzeige(repository, application_id)):
+    if not steht_in_anzeige(adresse, anzeigentext_lesen(repository, application_id)):
         raise AgentFehler(
             "adresse_nicht_in_anzeige",
             "Die Adresse steht nicht als ganze Adresse in der Anzeige und wird nicht gesetzt",

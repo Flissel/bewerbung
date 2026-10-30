@@ -19,9 +19,10 @@ Versandziel (`versandziel.versandziel_lesen`), genau in dieser Reihenfolge:
 Die Regel liest nur und darf in einer laufenden Transaktion aufgerufen werden. Eine
 unbekannte Bewerbung ist ein `KeyError`.
 
-Importe: Den Anzeigentext liest das Modul selbst (dieselbe Quelle wie
-`agent_werkzeuge._anzeige`, `jobs.description`), statt `agent_werkzeuge` zu laden: Das zoege
-das Profil, die Werkstatt und den PDF-Bau in jeden Aufrufer der Regel.
+Den Anzeigentext liest die Regel mit `versandziel.anzeigentext_lesen`, derselben Funktion, mit der
+die Werkzeuge die Bewerbungsadresse gegen die Anzeige pruefen (`agent_werkzeuge`): Beide
+muessen denselben Text sehen. `agent_werkzeuge` selbst wird hier nicht geladen; das zoege das
+Profil, die Werkstatt und den PDF-Bau in jeden Aufrufer der Regel.
 """
 
 from __future__ import annotations
@@ -31,7 +32,12 @@ from typing import Literal
 
 from bewerbung.zentrale.antworten import belegte_domains
 from bewerbung.zentrale.datenbank import ZentraleRepository
-from bewerbung.zentrale.versandziel import FREEMAIL_DOMAINS, steht_in_anzeige, versandziel_lesen
+from bewerbung.zentrale.versandziel import (
+    FREEMAIL_DOMAINS,
+    anzeigentext_lesen,
+    steht_in_anzeige,
+    versandziel_lesen,
+)
 
 EmpfaengerGrund = Literal[
     "ok", "kein_email_weg", "keine_adresse", "nicht_in_anzeige", "freemail", "domain_unbelegt"
@@ -51,16 +57,6 @@ class Empfaengerurteil:
         return self.grund == "ok"
 
 
-def _anzeige(repository: ZentraleRepository, application_id: str) -> str:
-    """Der Anzeigentext der Bewerbung (`jobs.description`); leer, wenn es keinen gibt."""
-    zeile = repository.connection.execute(
-        "SELECT j.description FROM applications AS a LEFT JOIN jobs AS j ON j.job_id = a.job_id "
-        "WHERE a.application_id = ?",
-        (application_id,),
-    ).fetchone()
-    return (zeile[0] or "") if zeile is not None else ""
-
-
 def empfaenger_pruefen(repository: ZentraleRepository, application_id: str) -> Empfaengerurteil:
     """Das Urteil zum aktuellen Versandziel der Bewerbung (siehe Modulkopf). Nur lesend.
     Unbekannte Bewerbung: KeyError."""
@@ -70,7 +66,7 @@ def empfaenger_pruefen(repository: ZentraleRepository, application_id: str) -> E
         return Empfaengerurteil("kein_email_weg", an)
     if an is None:
         return Empfaengerurteil("keine_adresse", None)
-    if not steht_in_anzeige(an, _anzeige(repository, application_id)):
+    if not steht_in_anzeige(an, anzeigentext_lesen(repository, application_id)):
         return Empfaengerurteil("nicht_in_anzeige", an)
     domain = an.rpartition("@")[2]
     if domain in FREEMAIL_DOMAINS:
