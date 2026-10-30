@@ -14,7 +14,7 @@ Routen:
   Die Aufgabe ist `asdict(Aufgabe)`: `art`, `lauf_id`, `schritt_id`, `application_id`, `ziel`;
   nicht belegte Felder sind JSON `null`, bei der Art `auswerten` (Antworten einordnen, zu
   keinem Lauf gehoerig) auch `lauf_id`.
-- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 8}`, 503
+- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 9}`, 503
   bei unbrauchbarer Datenbank oder abweichender Schema-Version (Image-Mix).
 
 Schluessel: Alles ausser `/healthz` verlangt den Kopf `X-Agent-Key` (verglichen mit

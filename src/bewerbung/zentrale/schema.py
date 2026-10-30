@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -287,6 +287,38 @@ CREATE TABLE lauf_schritte_neu (
 )
 """
 
+# Not-Aus und Tagesuebersichten (A2, Task 2). `not_aus` ist ein Protokoll: Jede Aenderung
+# im Pult ist eine neue Zeile, der juengste Eintrag (hoechste `eintrag_id`) gilt, die
+# alten bleiben als Spur stehen. `von` ist der Akteur samt Praefix (`sales-ui:felix`).
+# `tagesuebersichten` hat je Berliner Tag (`tag`, YYYY-MM-DD) hoechstens eine Zeile:
+# wann zuletzt versucht wurde, die Uebersicht zu senden, wie oft das scheiterte und wann
+# sie raus ging.
+_MIGRATION_9: tuple[tuple[str, str], ...] = (
+    (
+        "not_aus",
+        """
+CREATE TABLE not_aus (
+  eintrag_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  an INTEGER NOT NULL CHECK (an IN (0, 1)),
+  von TEXT NOT NULL,
+  grund TEXT,
+  gesetzt_am TEXT NOT NULL
+)
+""",
+    ),
+    (
+        "tagesuebersichten",
+        """
+CREATE TABLE tagesuebersichten (
+  tag TEXT PRIMARY KEY,
+  letzter_versuch_am TEXT NOT NULL,
+  fehlversuche INTEGER NOT NULL DEFAULT 0,
+  gesendet_am TEXT
+)
+""",
+    ),
+)
+
 
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,6 +381,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v6(connection)
     _initialize_v7(connection)
     _initialize_v8(connection)
+    _initialize_v9(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -473,6 +506,25 @@ def _initialize_v8(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (8,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _initialize_v9(connection: sqlite3.Connection) -> None:
+    """Not-Aus und Tagesuebersichten (A2), atomar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for name, anweisung in _MIGRATION_9:
+            if not _table_exists(connection, name):
+                connection.execute(anweisung)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (9,),
         )
         connection.commit()
     except BaseException:

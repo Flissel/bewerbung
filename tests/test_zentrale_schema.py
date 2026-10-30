@@ -21,7 +21,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 9
     assert {
         "schema_migrations",
         "jobs",
@@ -41,6 +41,8 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         "lauf_schritte",
         "agent_puls",
         "antwort_mails",
+        "not_aus",
+        "tagesuebersichten",
     } <= names
 
 
@@ -90,8 +92,8 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 8
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert SCHEMA_VERSION == 9
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempotently(
@@ -182,7 +184,7 @@ def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempoten
         "legacy",
         0,
     )
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
@@ -249,7 +251,7 @@ def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
         "result_code", "last_error_code",
     } <= columns
     assert tuple(row) == ("command-1", 0, None, None)
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
@@ -366,7 +368,7 @@ def test_v5_migration_preserves_v4_approval_and_is_idempotent(tmp_path: Path) ->
     assert 'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL' in normalized_index_sql
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 
 def test_v5_migration_rolls_back_columns_index_and_marker_on_late_failure(
@@ -653,7 +655,7 @@ def test_concurrent_repository_open_upgrades_v3_without_locking(
                     executor.map(lambda _unused: open_from_separate_connection(), range(2))
                 )
 
-        assert versions == [8, 8]
+        assert versions == [9, 9]
 
 
 @pytest.mark.parametrize(
@@ -779,9 +781,12 @@ def _eingang_einfuegen(connection: sqlite3.Connection, **werte: object) -> None:
 
 def _v6_herstellen(connection: sqlite3.Connection) -> None:
     """Eine aktuelle Datenbank auf den Stand von Schema 6 zuruecksetzen."""
-    for tabelle in ('antwort_mails', 'lauf_schritte', 'lauf_bewertungen', 'agent_puls', 'laeufe'):
+    for tabelle in (
+        'not_aus', 'tagesuebersichten', 'antwort_mails',
+        'lauf_schritte', 'lauf_bewertungen', 'agent_puls', 'laeufe',
+    ):
         connection.execute(f'DROP TABLE {tabelle}')
-    connection.execute('DELETE FROM schema_migrations WHERE version IN (7, 8)')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (7, 8, 9)')
     connection.commit()
 
 
@@ -874,7 +879,7 @@ def test_v5_datenbank_wird_verlustfrei_auf_6_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert [
         tuple(row)
         for row in connection.execute(
@@ -1110,7 +1115,7 @@ def test_v6_datenbank_wird_verlustfrei_auf_7_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert [
         tuple(row) for row in connection.execute('SELECT lauf_id, status, ziel FROM laeufe')
     ] == [('hl-20261027-a1b2c3', 'angefordert', 5)]
@@ -1196,11 +1201,13 @@ def _v7_herstellen(connection: sqlite3.Connection) -> None:
     zeilen = [tuple(row) for row in connection.execute('SELECT * FROM lauf_schritte ORDER BY schritt_id')]
     connection.execute('DROP TABLE lauf_schritte')
     connection.execute('DROP TABLE antwort_mails')
+    connection.execute('DROP TABLE not_aus')
+    connection.execute('DROP TABLE tagesuebersichten')
     connection.execute(dict(schema._MIGRATION_7_LAEUFE)['lauf_schritte'])
     if zeilen:
         platzhalter = ', '.join('?' for _ in zeilen[0])
         connection.executemany(f'INSERT INTO lauf_schritte VALUES ({platzhalter})', zeilen)
-    connection.execute('DELETE FROM schema_migrations WHERE version = 8')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (8, 9)')
     connection.commit()
 
 
@@ -1335,7 +1342,7 @@ def test_migration_7_nach_8_verlustfrei(tmp_path: Path) -> None:
     } == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert [
         (row['name'], row['type'], row['notnull'], row['pk'])
         for row in connection.execute('PRAGMA table_info(lauf_schritte)')
@@ -1389,3 +1396,153 @@ def test_v8_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> No
     ).fetchone() is None
     assert [tuple(row) for row in connection.execute('SELECT * FROM lauf_schritte')] == vorher
     assert [row['notnull'] for row in connection.execute('PRAGMA table_info(lauf_schritte)')][1] == 1
+
+
+_NOT_AUS_SPALTEN = [
+    # (Name, Typ, NOT NULL, Primaerschluessel)
+    ("eintrag_id", "INTEGER", 0, 1),
+    ("an", "INTEGER", 1, 0),
+    ("von", "TEXT", 1, 0),
+    ("grund", "TEXT", 0, 0),
+    ("gesetzt_am", "TEXT", 1, 0),
+]
+
+_TAGESUEBERSICHTEN_SPALTEN = [
+    ("tag", "TEXT", 0, 1),
+    ("letzter_versuch_am", "TEXT", 1, 0),
+    ("fehlversuche", "INTEGER", 1, 0),
+    ("gesendet_am", "TEXT", 0, 0),
+]
+
+
+def _v8_herstellen(connection: sqlite3.Connection) -> None:
+    """Eine aktuelle Datenbank auf den Stand von Schema 8 zuruecksetzen: ohne
+    `not_aus` und `tagesuebersichten`."""
+    connection.execute('DROP TABLE not_aus')
+    connection.execute('DROP TABLE tagesuebersichten')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 9')
+    connection.commit()
+
+
+def test_v9_legt_not_aus_und_tagesuebersichten_an(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+
+    for tabelle, erwartet in (
+        ('not_aus', _NOT_AUS_SPALTEN),
+        ('tagesuebersichten', _TAGESUEBERSICHTEN_SPALTEN),
+    ):
+        spalten = [
+            (row['name'], row['type'], row['notnull'], row['pk'])
+            for row in connection.execute(f'PRAGMA table_info({tabelle})')
+        ]
+        assert spalten == erwartet
+    assert 'AUTOINCREMENT' in connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'not_aus'"
+    ).fetchone()['sql'].upper()
+    assert [
+        row['dflt_value']
+        for row in connection.execute('PRAGMA table_info(tagesuebersichten)')
+        if row['name'] == 'fehlversuche'
+    ] == ['0']
+
+
+def test_v9_prueft_not_aus_und_tagesuebersichten(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    eintrag = {'an': 1, 'von': 'sales-ui:felix', 'gesetzt_am': '2026-10-30T08:00:00+00:00'}
+
+    ungueltig = (
+        lambda: _einfuegen(connection, 'not_aus', {**eintrag, 'an': 2}),
+        lambda: _einfuegen(connection, 'not_aus', {**eintrag, 'an': None}),
+        lambda: _einfuegen(connection, 'not_aus', {**eintrag, 'von': None}),
+        lambda: _einfuegen(connection, 'not_aus', {**eintrag, 'gesetzt_am': None}),
+        lambda: _einfuegen(connection, 'tagesuebersichten', {'tag': '2026-10-30'}),
+    )
+    for einfuegen in ungueltig:
+        with pytest.raises(sqlite3.IntegrityError):
+            einfuegen()
+    _einfuegen(connection, 'not_aus', eintrag)  # `grund` darf fehlen
+    _einfuegen(connection, 'not_aus', {**eintrag, 'an': 0, 'grund': 'Test'})
+    _einfuegen(
+        connection, 'tagesuebersichten',
+        {'tag': '2026-10-30', 'letzter_versuch_am': '2026-10-30T18:30:00+00:00'},
+    )
+    with pytest.raises(sqlite3.IntegrityError):  # ein Tag, eine Zeile
+        _einfuegen(
+            connection, 'tagesuebersichten',
+            {'tag': '2026-10-30', 'letzter_versuch_am': '2026-10-30T19:00:00+00:00'},
+        )
+    assert [
+        tuple(row) for row in connection.execute('SELECT eintrag_id, an FROM not_aus')
+    ] == [(1, 1), (2, 0)]
+    assert [
+        tuple(row) for row in connection.execute('SELECT fehlversuche, gesendet_am FROM tagesuebersichten')
+    ] == [(0, None)]
+
+
+def test_schema_9_aus_8(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _bewerbung_anlegen(connection)
+    connection.execute(
+        "INSERT INTO events (application_id, run_id, event_type, actor, payload_json, created_at) "
+        "VALUES ('app-1', 'run-1', 'durchsicht.go', 'operator', '{}', '2026-08-17T00:00:00+00:00')"
+    )
+    _lauf_einfuegen(connection)
+    _schritt_einfuegen(connection, application_id='app-1')
+    _schritt_einfuegen(connection, art='auswerten', lauf_id=None)
+    _mail_einfuegen(connection, application_id='app-1', art='einladung', zitat='Einladung')
+    connection.commit()
+    _v8_herstellen(connection)
+    tabellen = ('applications', 'events', 'laeufe', 'lauf_schritte', 'antwort_mails')
+    vorher = {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in tabellen
+    }
+    assert all(vorher.values())  # die Daten aus Schema 8 gibt es wirklich
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 8
+    assert connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name IN ('not_aus', 'tagesuebersichten')"
+    ).fetchall() == []
+
+    initialize_schema(connection)
+
+    assert {
+        row['name'] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    } >= {'not_aus', 'tagesuebersichten'}
+    assert [row['version'] for row in connection.execute(
+        'SELECT version FROM schema_migrations ORDER BY version'
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert {
+        tabelle: [tuple(row) for row in connection.execute(f'SELECT * FROM {tabelle}')]
+        for tabelle in tabellen
+    } == vorher
+    assert connection.execute('PRAGMA foreign_key_check').fetchall() == []
+
+    # Ein zweiter Lauf aendert nichts: weder den Versionsvermerk noch die neuen Zeilen.
+    connection.execute("INSERT INTO not_aus (an, von, gesetzt_am) VALUES (1, 'sales-ui:felix', 'jetzt')")
+    connection.commit()
+    initialize_schema(connection)
+    assert connection.execute('SELECT COUNT(*) FROM not_aus').fetchone()[0] == 1
+    assert connection.execute(
+        'SELECT COUNT(*) FROM schema_migrations WHERE version = 9'
+    ).fetchone()[0] == 1
+
+
+def test_v9_migration_rollt_bei_einem_fehler_alles_zurueck(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / "zentrale.sqlite3")
+    initialize_schema(connection)
+    _v8_herstellen(connection)
+    # `not_aus` ist angelegt, wenn die zweite Tabelle scheitert: Beides muss zurueck.
+    connection.execute('CREATE VIEW tagesuebersichten AS SELECT 1 AS blockiert')
+    connection.commit()
+
+    with pytest.raises(sqlite3.OperationalError):
+        initialize_schema(connection)
+
+    assert not connection.in_transaction
+    assert connection.execute('SELECT 1 FROM schema_migrations WHERE version = 9').fetchone() is None
+    assert connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'not_aus'"
+    ).fetchone() is None
