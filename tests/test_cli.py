@@ -770,6 +770,57 @@ def test_zentrale_start_eingang_schluessel_wird_auch_bei_fehlstart_nicht_geloggt
 
 
 @pytest.mark.parametrize(
+    ("pult", "eingang"),
+    [
+        ("gleicher-testwert", "gleicher-testwert"),
+        ("  gleicher-testwert  ", "gleicher-testwert"),  # Leerraum am Rand zaehlt nicht
+        ("gleicher-testwert\n", "\tgleicher-testwert "),
+    ],
+)
+def test_zentrale_start_verweigert_gleiche_schluessel_fuer_pult_und_eingang(
+    monkeypatch, tmp_path, capsys, pult, eingang
+):
+    """Der Eingangs-Schluessel gehoert Sales und ist nie der des Pults (Vertrag v1): Wer beide
+    gleich setzt, oeffnete mit dem Schluessel von Sales das Pult. Der Dienst startet nicht,
+    und die Meldung nennt die Namen der Variablen, nie ihre Werte."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    gestartet: list[object] = []
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda app, **options: gestartet.append(app))
+    )
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", pult)
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", eingang)
+
+    exit_code = cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")])
+
+    assert exit_code == 2
+    assert aufrufe == [] and gestartet == []
+    ausgabe = capsys.readouterr()
+    assert "gleicher-testwert" not in ausgabe.out + ausgabe.err
+    assert "BEWERBUNG_PULT_KEY" in ausgabe.err and "BEWERBUNG_EINGANG_KEY" in ausgabe.err
+    assert ausgabe.err.startswith("FEHLER")
+
+
+@pytest.mark.parametrize(
+    ("pult", "eingang"),
+    [("", ""), ("  ", "\t"), ("nur-pult", ""), ("", "nur-eingang"), ("pult-testwert", "eingang-testwert")],
+)
+def test_zentrale_start_erlaubt_verschiedene_oder_leere_schluessel(
+    monkeypatch, tmp_path, pult, eingang
+):
+    """Nur zwei gesetzte, gleiche Schluessel sind verboten; leer heisst "geschlossen", auch beide."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.setenv("BEWERBUNG_PULT_KEY", pult)
+    monkeypatch.setenv("BEWERBUNG_EINGANG_KEY", eingang)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert (aufrufe[0]["pult_schluessel"], aufrufe[0]["eingang_schluessel"]) == (
+        pult.strip(), eingang.strip(),
+    )
+
+
+@pytest.mark.parametrize(
     ("wert", "erwartet"),
     [
         (None, False),

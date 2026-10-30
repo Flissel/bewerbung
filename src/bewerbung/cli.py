@@ -328,6 +328,15 @@ def cmd_zentrale_start(args) -> int:
     # Ebenso der Schluessel der Eingangs-API (A1); ein eigener, nie der des Pults. Leer =
     # Eingang geschlossen (alle Eingangsrouten 503).
     eingang_schluessel = os.environ.pop("BEWERBUNG_EINGANG_KEY", "").strip()
+    if eingang_schluessel and eingang_schluessel == pult_schluessel:
+        # Mit dem Schluessel von Sales (Eingang) liesse sich sonst das Pult oeffnen. Die Meldung
+        # nennt nur die Namen der Variablen.
+        print(
+            "FEHLER  BEWERBUNG_PULT_KEY und BEWERBUNG_EINGANG_KEY sind gleich. Der Eingang "
+            "braucht einen eigenen Schluessel; der Dienst startet nicht.",
+            file=sys.stderr,
+        )
+        return 2
     # Compose setzt den Schalter aus ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}: "1",
     # wenn eine Pruefadresse eingerichtet ist, sonst leer. Die Adresse selbst
     # kommt nie in diesen Container.
