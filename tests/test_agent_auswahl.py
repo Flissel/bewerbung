@@ -15,6 +15,7 @@ import pytest
 from bot_hilfen import PROFIL_YAML, kandidat, profil_anlegen
 from bewerbung.zentrale import agent_werkzeuge, laeufe
 from bewerbung.zentrale.agent_werkzeuge import (
+    FOKUS_ABSAGEGRUND,
     FREMDER_TEXT,
     PROFIL_DATEIEN,
     AgentFehler,
@@ -422,9 +423,13 @@ def test_stellenart_pflicht_und_im_bericht(repo: ZentraleRepository, umgebung: A
         assert fehler.value.code == "ungueltig" and "stellenart" in fehler.value.meldung, wert
     assert _anzahl(repo, "lauf_bewertungen") == 0 and _anzahl(repo, "jobs") == 0
 
-    # Jede der vier Arten wird angenommen und steht im Bericht der Bewerbung.
+    # Jede der vier Arten wird angenommen. Drei legen eine Bewerbung an, und die Art steht in
+    # deren Bericht; `andere` liegt außerhalb des Fokus und legt keine an (siehe unten).
     for nr, art in enumerate(arten, start=1):
         antwort = _einreichen(repo, umgebung, lauf_id, nr, stellenart=art)
+        if art == "andere":
+            assert antwort["application_id"] is None and antwort["ergebnis"] == "unter_schwelle"
+            continue
         (bericht,) = [
             e
             for e in repo.list_events(str(antwort["application_id"]))
@@ -433,6 +438,103 @@ def test_stellenart_pflicht_und_im_bericht(repo: ZentraleRepository, umgebung: A
         assert bericht.payload["stellenart"] == art
     # Auch eine Stelle unter der Schwelle braucht die Angabe (es gibt dann nur kein Ereignis dazu).
     assert _einreichen(repo, umgebung, lauf_id, letzte, 2.0, stellenart="andere")["ergebnis"] == "unter_schwelle"
+
+
+# --- Fokus: KI-Automatisierung ---------------------------------------------------------------
+
+
+def test_fokus_absagegrund_wortlaut() -> None:
+    assert FOKUS_ABSAGEGRUND == "Außerhalb des Fokus (Stellenart andere)"
+
+
+def test_andere_stellenart_wird_nicht_angelegt(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    antwort = _einreichen(repo, umgebung, lauf_id, 1, 4.5, stellenart="andere")
+
+    assert antwort == {"ergebnis": "unter_schwelle", "application_id": None, "angelegt": 0, "ziel": 5}
+    assert _zeilen(
+        repo, "SELECT score, ergebnis, absagegrund FROM lauf_bewertungen WHERE lauf_id = ?", lauf_id
+    ) == [(3.0, "unter_schwelle", FOKUS_ABSAGEGRUND)]
+    assert _anzahl(repo, "applications") == 0
+    # Die Stelle gilt als bewertet: Sie taucht nicht wieder als Kandidat auf.
+    assert kandidaten_holen(repo, umgebung)["kandidaten"] == []
+
+
+def test_andere_stellenart_mit_leerem_absagegrund_bekommt_den_fokusgrund(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    _einreichen(repo, umgebung, lauf_id, 1, 4.5, stellenart="andere", absagegrund="  ")
+
+    assert _zeilen(repo, "SELECT score, absagegrund FROM lauf_bewertungen") == [(3.0, FOKUS_ABSAGEGRUND)]
+
+
+def test_andere_mit_eigenem_absagegrund_behaelt_ihn(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    antwort = _einreichen(
+        repo, umgebung, lauf_id, 1, 4.5, stellenart="andere", absagegrund="Vermittler ohne Firmennamen"
+    )
+
+    assert antwort["ergebnis"] == "unter_schwelle" and antwort["application_id"] is None
+    assert _zeilen(repo, "SELECT score, absagegrund FROM lauf_bewertungen") == [
+        (3.0, "Vermittler ohne Firmennamen")
+    ]
+    assert _anzahl(repo, "applications") == 0
+
+
+def test_andere_hebt_einen_niedrigen_score_nicht_an(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    _einreichen(repo, umgebung, lauf_id, 1, 2.0, stellenart="andere")
+
+    assert _zeilen(repo, "SELECT score, absagegrund FROM lauf_bewertungen") == [(2.0, FOKUS_ABSAGEGRUND)]
+
+
+def test_andere_im_vollen_lauf_bleibt_unter_schwelle(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    _stellen(umgebung, _zeile(1), _zeile(2))
+    lauf_id = _lauf(repo, ziel=1)
+    assert _einreichen(repo, umgebung, lauf_id, 1)["ergebnis"] == "angelegt"
+
+    antwort = _einreichen(repo, umgebung, lauf_id, 2, 4.5, stellenart="andere")
+
+    assert antwort["ergebnis"] == "unter_schwelle" and antwort["application_id"] is None
+    assert _anzahl(repo, "applications") == 1
+
+
+@pytest.mark.parametrize("art", ["ki_automatisierung", "ai_consulting"])
+def test_weitere_fokusarten_werden_angelegt(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, art: str
+) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    antwort = _einreichen(repo, umgebung, lauf_id, 1, 4.0, stellenart=art)
+
+    assert antwort["ergebnis"] == "angelegt" and antwort["application_id"] == "bw-" + _id(1)
+    assert _zeilen(repo, "SELECT score, absagegrund FROM lauf_bewertungen") == [(4.0, None)]
+
+
+def test_ai_developer_wird_angelegt(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    _stellen(umgebung, _zeile(1))
+    lauf_id = _lauf(repo)
+
+    antwort = _einreichen(repo, umgebung, lauf_id, 1, 4.0, stellenart="ai_developer")
+
+    assert antwort["ergebnis"] == "angelegt"
+    assert _anzahl(repo, "applications") == 1
 
 
 # --- Eingaben pruefen ----------------------------------------------------------------------

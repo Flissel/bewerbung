@@ -123,6 +123,8 @@ IMPRESSUM_EREIGNIS = "impressum.geholt"
 MERKMALE = "merkmale.erfasst"
 # Die Stellenart, die Hermes zu jeder Bewertung angibt (Pflicht, auch unter der Schwelle).
 STELLENARTEN: tuple[str, ...] = ("ki_automatisierung", "ai_developer", "ai_consulting", "andere")
+# Eine Stelle der Art `andere` liegt ausserhalb des Fokus: Sie wird bewertet, aber nicht angelegt.
+FOKUS_ABSAGEGRUND = "Außerhalb des Fokus (Stellenart andere)"
 # So viele Mails liefert `antworten_lesen` je Aufruf; Hermes ruft wieder auf, bis keine kommt.
 MAX_MAILS = 20
 
@@ -553,6 +555,9 @@ def bewertung_einreichen(
     (`lauf_voll`) oder die Stelle ist gesperrt oder vergeben. Mit `absagegrund`
     zaehlt der Score hoechstens 3,0. `stellenart` ist Pflicht (eine aus `STELLENARTEN`,
     sonst `ungueltig`) und steht im Ereignis `bewertung.bericht` der angelegten Bewerbung.
+    Die Art `andere` liegt ausserhalb des Fokus: Sie wird bewertet und gilt als bewertet, legt
+    aber nie eine Bewerbung an. Dafuer wird ein fehlender `absagegrund` zu `FOKUS_ABSAGEGRUND`
+    (es gilt der Deckel von 3,0); ein eigener Absagegrund bleibt.
 
     Nur im offenen Schritt `auswahl` (`kein_schritt`). Dann wird erst alles geprueft, was die
     Bewertung unmoeglich macht (Eingaben, Lauf, doppelte Bewertung, unbekannte Stelle); danach
@@ -570,6 +575,10 @@ def bewertung_einreichen(
     if absagegrund is not None:
         text = _text(absagegrund, "absagegrund", hoechstens=MAX_ABSAGEGRUND, nicht_leer=False)
         grund = text if text.strip() else None
+    if art == "andere" and grund is None:
+        # Ausserhalb des Fokus: Ein fehlender Grund wird der Fokus-Grund, und damit gilt derselbe
+        # Deckel wie mit Absagegrund. Ein eigener Absagegrund bleibt, wie er ist.
+        grund = FOKUS_ABSAGEGRUND
     wirksam = min(punkte, 3.0) if grund is not None else punkte
 
     lauf = _laufender_lauf(repository, kennung_lauf)

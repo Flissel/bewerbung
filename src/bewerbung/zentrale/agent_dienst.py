@@ -339,7 +339,8 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
         name="bewertung_einreichen",
         description=(
             f"Hält deine Bewertung einer Stelle fest. Ab Score {_SCHWELLE} entsteht eine "
-            "Bewerbung; mit absagegrund zählt der Score höchstens 3,0. Eine Stelle wird je Lauf "
+            "Bewerbung; mit absagegrund zählt der Score höchstens 3,0. Die Stellenart andere "
+            "wird bewertet, aber nie angelegt (Score höchstens 3,0). Eine Stelle wird je Lauf "
             "nur einmal bewertet. Die Stellenart gibst du immer an."
         ),
     )

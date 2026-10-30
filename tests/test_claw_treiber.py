@@ -207,6 +207,20 @@ def test_auftrag_setzt_lauf_und_bewerbung() -> None:
         assert "None" not in text
 
 
+def test_auftrag_auswahl_nennt_fokus() -> None:
+    """Zuerst KI-Automatisierung, mit KI-Entwicklung und -Beratung nur auffüllen, `andere` nicht
+    anlegen, Steuerungstechnik bleibt draußen. Allgemein gehalten (öffentliches Repo)."""
+    text = _flach(treiber.auftrag("auswahl", AUSWAHL, _AUFTRAEGE))
+
+    assert text.index("`ki_automatisierung`") < text.index("`ai_developer`")
+    assert text.index("`ki_automatisierung`") < text.index("`ai_consulting`")
+    assert "Bleiben weniger als 5 Stellen, fülle mit `ai_developer` und `ai_consulting` auf" in text
+    assert "`andere`: bewerten und melden, aber nicht anlegen" in text
+    assert "Steuerungstechnik bleibt ausgeschlossen" in text
+    for wort in ("Felix", "Baumann", "München", "@"):
+        assert wort not in text, wort
+
+
 def test_dockerfile_kopiert_den_auftrag_jeder_art() -> None:
     """Ohne die Datei im Abbild scheitert der Auftrag der Art im Container (FileNotFoundError)."""
     dockerfile = (_CLAW / "Dockerfile").read_text(encoding="utf-8")
@@ -1219,6 +1233,27 @@ def test_skill_nennt_die_stellenarten_der_bewertung() -> None:
     for art in STELLENARTEN:
         assert f"`{art}`" in bewertung, art
     assert "Pflicht" in bewertung and "unter 3,5" in bewertung
+
+
+def test_skill_nennt_den_fokus_der_auswahl() -> None:
+    """Der Fokus steht im Skill so wie im Auftrag und wie die Zentrale ihn umsetzt."""
+    from bewerbung.zentrale.agent_werkzeuge import FOKUS_ABSAGEGRUND
+
+    text = _skill()
+    bewertung = _flach(_abschnitt(text, "Bewertung"))
+    fokus = bewertung[bewertung.index("**Fokus**") :]
+    zeile = _flach(
+        next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith("| `bewertung_einreichen("))
+    )
+
+    assert fokus.index("`ki_automatisierung`") < fokus.index("`ai_developer`")
+    assert fokus.index("`ki_automatisierung`") < fokus.index("`ai_consulting`")
+    assert "weniger als `ziel` Stellen" in fokus and "`ai_developer` und `ai_consulting`" in fokus
+    assert "`andere`: bewerten und melden, aber nicht anlegen" in fokus
+    assert FOKUS_ABSAGEGRUND in fokus
+    assert "Steuerungstechnik bleibt ausgeschlossen" in fokus
+    # Das Werkzeug nennt die Deckelung auch für `andere`.
+    assert "`andere`" in zeile and "höchstens 3,0" in zeile
 
 
 def test_skill_nennt_die_grenzen_der_zentrale() -> None:
