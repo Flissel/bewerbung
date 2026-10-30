@@ -69,11 +69,17 @@ auch fuer das, was Felix selbst freigab. Verarbeitung und Archivieren laufen
 weiter, solange kein Versand vorn steht; Zustellung, Durchsicht und Eingang bleiben
 unberuehrt, die Autonomie vermerkt weiter, gibt aber nichts frei.
 
+Tagesuebersicht (A2): Mit `autonom` schickt der Tick nach `autonom_schritt` und dem taeglichen
+Lauf einmal je Berliner Tag ab 20:30 die Uebersicht an Felix (`tagesuebersicht.uebersicht_senden`,
+nur an seine eigene Adresse): was rausging und noch rausgeht, was auf ihn wartet, was gestoppt
+wurde, die Antworten des Tages und der Not-Aus. Nach einem Fehler folgt der naechste Versuch nach
+15 Minuten, hoechstens fuenfmal. Der Bericht traegt nur den Code (`uebersicht`).
+
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
 zugestellt/fehlgeschlagen, zurueckgehalten, Eingang neu/fremd und sein Code,
-keine Antwort, Sofort-Nachrichten gesendet/Fehler/unklar, Not-Aus und die Zaehler
-der Autonomie)
+keine Antwort, Sofort-Nachrichten gesendet/Fehler/unklar, Not-Aus, die Zaehler
+der Autonomie und der Code der Tagesuebersicht)
 — nie Tokens, Links, Adressen oder Mailrumpf. Scheitert eine Durchsicht
 endgueltig, nennt die Zeile zusaetzlich Bewerbung, Fassung, festen Grund und
 einen festen Hinweis (durchsicht_endgueltig): ohne Durchsicht kein GO, die
@@ -116,6 +122,7 @@ from bewerbung.zentrale import freigaben as _freigaben
 from bewerbung.zentrale import herzschlag as _herzschlag
 from bewerbung.zentrale import laeufe as _laeufe
 from bewerbung.zentrale import not_aus as _not_aus
+from bewerbung.zentrale import tagesuebersicht as _tagesuebersicht
 from bewerbung.zentrale import versand as _versand
 from bewerbung.zentrale import zustellung
 from bewerbung.zentrale.benachrichtigung import (
@@ -466,6 +473,9 @@ class TickBericht:
     Pakete, die sich nicht aussondern liessen (die Mail wartet dann), und einen
     gescheiterten taeglichen Lauf. lauf_angefordert: der Tick hat den Lauf des
     Tages angefordert.
+    uebersicht: der Code der Tagesuebersicht an Felix (A2 Task 7; nur mit Autonomie):
+    None, wenn sie in diesem Tick nicht faellig war, "gesendet" oder "fehler:<Typname>".
+    Die JSON-Zeile traegt den Schluessel immer.
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -498,6 +508,7 @@ class TickBericht:
     autonom_verfallen: int = 0
     autonom_fehler: int = 0
     lauf_angefordert: bool = False
+    uebersicht: str | None = None
 
     def als_json(self) -> str:
         daten: dict[str, object] = {
@@ -530,6 +541,7 @@ class TickBericht:
             "autonom_verfallen": self.autonom_verfallen,
             "autonom_fehler": self.autonom_fehler,
             "lauf_angefordert": self.lauf_angefordert,
+            "uebersicht": self.uebersicht,
         }
         if self.durchsicht_endgueltig:
             daten["durchsicht_endgueltig"] = [
@@ -776,7 +788,9 @@ async def tick_und_zustellen(
     entscheidet (Unterlagen einer Hermes-Fassung, Versand nach autonomer
     Unterlagenfreigabe), und vermerkt sie; das gilt ebenso fuer das, was die
     Nachzustellung neu ausstellt (Absturz zwischen Tick und Vermerk). Am Ende folgen
-    `autonomie.autonom_schritt` (mit dem Not-Aus dieses Ticks) und `taeglicher_lauf`.
+    `autonomie.autonom_schritt` (mit dem Not-Aus dieses Ticks), `taeglicher_lauf` und die
+    Tagesuebersicht an Felix (`tagesuebersicht.uebersicht_senden`: ab 20:30 Berliner Zeit einmal
+    je Tag; ihr Code steht im Bericht, ein Fehler dort haelt den Tick nie auf).
     Ohne `autonom` aendert sich am Ablauf nichts.
 
     artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
@@ -797,7 +811,8 @@ async def tick_und_zustellen(
     antwort.keine und hoechstens eine Sofort-Nachricht je eingeordneter
     Einladung, Testaufgabe oder Rueckfrage an Felix' eigene Adresse. Reserviert
     wird vor dem Senden und nie wiederholt; die Zaehler stehen im Bericht."""
-    not_aus = _not_aus.not_aus_lesen(repository, umgebung=not_aus_umgebung).an
+    not_aus_stand = _not_aus.not_aus_lesen(repository, umgebung=not_aus_umgebung)
+    not_aus = not_aus_stand.an
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
     if (
         not_aus
@@ -851,6 +866,7 @@ async def tick_und_zustellen(
     antwortlage = _antworten.antworten_pflegen(repository, benachrichtiger, jetzt=zeitpunkt)
     bilanz = _autonomie.AutonomBilanz()
     lauf_angefordert = False
+    uebersicht: str | None = None
     if autonom:
         bilanz = _autonomie.autonom_schritt(repository, jetzt=zeitpunkt, not_aus=not_aus)
         try:
@@ -860,6 +876,10 @@ async def tick_und_zustellen(
             _LOG.warning(
                 "Autonomie: taeglicher Lauf nicht angefordert (%s)", type(ausnahme).__name__
             )
+        # Zuletzt: Sie nennt, was `autonom_schritt` in diesem Tick vermerkt hat.
+        uebersicht = _tagesuebersicht.uebersicht_senden(
+            repository, benachrichtiger, jetzt=zeitpunkt, not_aus=not_aus_stand
+        )
     return TickBericht(
         code=ergebnis.code,
         processed=ergebnis.processed,
@@ -891,6 +911,7 @@ async def tick_und_zustellen(
         autonom_verfallen=bilanz.verfallen,
         autonom_fehler=autonom_fehler + bilanz.fehler,
         lauf_angefordert=lauf_angefordert,
+        uebersicht=uebersicht,
     )
 
 

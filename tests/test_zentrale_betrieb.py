@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -38,8 +38,18 @@ from bot_hilfen import (
 from bewerbung import cli, render
 from bewerbung.control.runtime import ControlRuntime, TickResult
 from bewerbung.control.store import claim_next_command
-from bewerbung.zentrale import antworten, betrieb, freigaben, hinweis, laeufe, not_aus, zustellung
+from bewerbung.zentrale import (
+    antworten,
+    betrieb,
+    freigaben,
+    hinweis,
+    laeufe,
+    not_aus,
+    tagesuebersicht,
+    zustellung,
+)
 from bewerbung.zentrale import werkstatt as werkstatt_modul
+from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.betrieb import (
     Betriebsumgebung,
     TickBericht,
@@ -203,6 +213,8 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "autonom_verfallen": 0,
         "autonom_fehler": 0,
         "lauf_angefordert": False,
+        # A2 Task 7: der Code der Tagesuebersicht (ohne Autonomie nie faellig).
+        "uebersicht": None,
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -686,6 +698,7 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "autonom_verfallen": 0,
         "autonom_fehler": 0,
         "lauf_angefordert": False,
+        "uebersicht": None,
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -1098,6 +1111,7 @@ def test_tick_bericht_zaehlt_durchsichten_nur_als_zahlen() -> None:
         "autonom_verfallen": 0,
         "autonom_fehler": 0,
         "lauf_angefordert": False,
+        "uebersicht": None,
     }
     # Neue Felder kommen hinten an und haben einen Default: positionell gebaute
     # Berichte (_ARBEIT, _LEERLAUF) bleiben gueltig.
@@ -1649,7 +1663,19 @@ def test_tick_bericht_autonom_felder_stehen_hinten_mit_default_und_im_json() -> 
     }
     # Hinten angehaengt: die Felder davor behalten ihre Stelle.
     namen = [feld for feld in TickBericht.__dataclass_fields__]
-    assert namen[-len(neue):] == list(neue)
+    anfang = namen.index("not_aus")
+    assert namen[anfang : anfang + len(neue)] == list(neue)
+
+
+def test_tick_bericht_uebersicht_steht_ganz_hinten_mit_default_und_immer_im_json() -> None:
+    leer = TickBericht("idle", 0, 0, 0, 0, 0)
+
+    assert leer.uebersicht is None
+    assert json.loads(leer.als_json())["uebersicht"] is None
+    assert json.loads(replace(leer, uebersicht="gesendet").als_json())["uebersicht"] == "gesendet"
+    fehler = replace(leer, uebersicht="fehler:OSError")
+    assert json.loads(fehler.als_json())["uebersicht"] == "fehler:OSError"
+    assert list(TickBericht.__dataclass_fields__)[-1] == "uebersicht"
 
 
 # --- A2 Task 6: der Tick mit Autonomie und Not-Aus ---------------------------------------------
@@ -1712,6 +1738,11 @@ class _Lage:
 
 @pytest.fixture
 def lage(tmp_path: Path, monkeypatch):
+    # Die Tagesuebersicht (A2 Task 7) ist nicht Gegenstand dieser Tests, aber sie schickte ab 20:30
+    # Berliner Zeit eine Mail an Felix, und viele Tests rechnen mit der Wanduhr (`datetime.now()`
+    # plus Stunden): Je nach Tageszeit liefe sie mit und verfaelschte die Mail-Zaehlung. Darum ist sie
+    # hier ausgeschaltet; `abends` und die Tests der Uebersicht schalten sie wieder ein.
+    monkeypatch.setattr(tagesuebersicht, "UEBERSICHT_AB", time.max)
     smtp = smtp_attrappe(monkeypatch)
     umgebung = betriebsumgebung(tmp_path)
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -2515,3 +2546,147 @@ def test_autonomie_bilanz_steht_im_bericht(lage: _Lage, monkeypatch: pytest.Monk
         bericht.autonom_verfallen,
         bericht.autonom_fehler,
     ) == (1, 2, 3, 4, 5, 6)
+
+
+# --- A2 Task 7: die Tagesuebersicht im Tick -------------------------------------------------------
+
+UM_HALB_NEUN = datetime(2026, 11, 3, 19, 30, tzinfo=timezone.utc)  # 20:30 Berliner Zeit (MEZ)
+
+
+@pytest.fixture
+def abends(lage: _Lage, monkeypatch: pytest.MonkeyPatch) -> _Lage:
+    """Die Lage mit eingeschalteter Tagesuebersicht (ab 20:30 Berliner Zeit)."""
+    monkeypatch.setattr(tagesuebersicht, "UEBERSICHT_AB", time(20, 30))
+    return lage
+
+
+def test_tick_sendet_die_uebersicht_um_halb_neun(abends: _Lage) -> None:
+    davor = abends.tick(UM_HALB_NEUN - timedelta(minutes=1), autonom=True)
+    assert davor.uebersicht is None and gesendete_nachrichten(abends.smtp) == []
+
+    bericht = abends.tick(UM_HALB_NEUN, autonom=True)
+
+    assert bericht.uebersicht == "gesendet"
+    assert json.loads(bericht.als_json())["uebersicht"] == "gesendet"
+    ((nachricht, _von, an),) = gesendete_nachrichten(abends.smtp)
+    assert an == ["erika@example.org"]  # nur an Felix' eigene Adresse
+    assert nachricht["Subject"] == "Bewerbungen am 03.11.2026: 0 versendet, 0 Antworten"
+    assert _text(nachricht).strip() == "Heute nichts Neues."
+    # Einmal je Berliner Tag, am naechsten Abend wieder.
+    assert abends.tick(UM_HALB_NEUN + timedelta(minutes=1), autonom=True).uebersicht is None
+    assert len(gesendete_nachrichten(abends.smtp)) == 1
+    assert abends.tick(UM_HALB_NEUN + timedelta(days=1), autonom=True).uebersicht == "gesendet"
+    assert len(gesendete_nachrichten(abends.smtp)) == 2
+
+
+def test_ohne_autonom_keine_uebersicht(abends: _Lage) -> None:
+    bericht = abends.tick(UM_HALB_NEUN)
+
+    assert bericht.uebersicht is None
+    assert gesendete_nachrichten(abends.smtp) == []
+    zeilen = abends.repository.connection.execute("SELECT COUNT(*) FROM tagesuebersichten")
+    assert zeilen.fetchone()[0] == 0
+
+
+def test_uebersicht_laeuft_zuletzt_nach_dem_autonomen_schritt_und_dem_lauf(
+    abends: _Lage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reihenfolge: list[str] = []
+    for modul, name in (
+        (betrieb._autonomie, "autonom_schritt"),
+        (betrieb._laeufe, "taeglicher_lauf"),
+        (betrieb._tagesuebersicht, "uebersicht_senden"),
+    ):
+        echt = getattr(modul, name)
+
+        def spion(*werte: object, _echt=echt, _name=name, **optionen: object):
+            reihenfolge.append(_name)
+            return _echt(*werte, **optionen)
+
+        monkeypatch.setattr(modul, name, spion)
+
+    abends.tick(UM_HALB_NEUN, autonom=True)
+
+    assert reihenfolge == ["autonom_schritt", "taeglicher_lauf", "uebersicht_senden"]
+
+
+def test_uebersicht_nennt_was_derselbe_tick_vermerkt_hat(
+    abends: _Lage, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Die Hermes-Fassung wird in diesem Tick verarbeitet und vermerkt; die Uebersicht kommt danach
+    und nennt sie schon. Felix bekommt keine Freigabe-Mail, nur die Uebersicht."""
+    hermes_fassung_anlegen(abends.repository, tmp_path, verarbeiten=False)
+    caplog.set_level("DEBUG")
+
+    bericht = abends.tick(UM_HALB_NEUN, autonom=True)
+
+    assert (bericht.autonom_vermerkt, bericht.uebersicht) == (1, "gesendet")
+    ((nachricht, _von, _an),) = gesendete_nachrichten(abends.smtp)
+    assert nachricht["Subject"].startswith("Bewerbungen am 03.11.2026")
+    assert _text(nachricht).strip() == (
+        "Geht noch raus\n"
+        "- Acme GmbH – Automation Engineer (m/w/d) → jobs@acme.de, ab 00:30 Uhr am 04.11."
+    )
+    # Bericht und Log tragen nur Codes, nie die Firma oder die Adresse aus der Mail.
+    for ausgabe in (bericht.als_json().lower(), caplog.text.lower()):
+        assert "acme" not in ausgabe and "jobs@" not in ausgabe
+
+
+def test_uebersicht_bekommt_den_not_aus(abends: _Lage) -> None:
+    not_aus.not_aus_setzen(abends.repository, an=True, von="felix", grund="Probelauf")
+
+    abends.tick(UM_HALB_NEUN, autonom=True)
+    abends.tick(UM_HALB_NEUN + timedelta(days=1), autonom=True, not_aus_umgebung=True)
+
+    (pult, _v1, _a1), (umgebung, _v2, _a2) = gesendete_nachrichten(abends.smtp)
+    assert _text(pult).splitlines()[0] == "Not-Aus"
+    assert "Grund: Probelauf" in _text(pult)
+    assert "bot.env" in _text(umgebung)
+
+
+def test_fehler_beim_bauen_haelt_den_tick_nicht_auf_und_wird_nach_15_minuten_wiederholt(
+    abends: _Lage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    echt = tagesuebersicht.uebersicht_bauen
+    aufrufe: list[int] = []
+
+    def einmal_kaputt(*werte: object, **optionen: object) -> tuple[str, str]:
+        aufrufe.append(1)
+        if len(aufrufe) == 1:
+            raise RuntimeError("geheim@example.org")
+        return echt(*werte, **optionen)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tagesuebersicht, "uebersicht_bauen", einmal_kaputt)
+
+    kaputt = abends.tick(UM_HALB_NEUN, autonom=True)
+    assert (kaputt.code, kaputt.uebersicht) == ("idle", "fehler:RuntimeError")
+    assert json.loads(kaputt.als_json())["uebersicht"] == "fehler:RuntimeError"
+    assert "geheim" not in kaputt.als_json()
+    assert gesendete_nachrichten(abends.smtp) == []
+
+    zu_frueh = abends.tick(UM_HALB_NEUN + timedelta(minutes=14), autonom=True)
+    assert zu_frueh.uebersicht is None and gesendete_nachrichten(abends.smtp) == []
+    wieder = abends.tick(UM_HALB_NEUN + timedelta(minutes=15), autonom=True)
+    assert wieder.uebersicht == "gesendet" and len(gesendete_nachrichten(abends.smtp)) == 1
+
+
+def test_fehler_beim_senden_nach_fuenf_versuchen_nicht_mehr(
+    abends: _Lage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def kaputt(
+        self: Benachrichtiger, betreff: str, text: str, anhaenge: tuple[object, ...] = ()
+    ) -> None:
+        raise OSError("smtp.example.org nicht erreichbar")
+
+    monkeypatch.setattr(Benachrichtiger, "senden", kaputt)
+
+    codes = [
+        abends.tick(UM_HALB_NEUN + timedelta(minutes=15 * n), autonom=True).uebersicht
+        for n in range(7)
+    ]
+
+    assert codes == ["fehler:OSError"] * 5 + [None, None]
+    zeile = abends.repository.connection.execute(
+        "SELECT fehlversuche, gesendet_am FROM tagesuebersichten"
+    ).fetchone()
+    assert tuple(zeile) == (5, None)

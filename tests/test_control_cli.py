@@ -71,6 +71,7 @@ LEERLAUF = {
     "autonom_verfallen": 0,
     "autonom_fehler": 0,
     "lauf_angefordert": False,
+    "uebersicht": None,
 }
 _FREIGABE_LINK = re.compile(r"/freigabe/([A-Za-z0-9_-]+)\?t=([A-Za-z0-9_-]+)")
 
