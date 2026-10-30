@@ -898,6 +898,60 @@ def test_einordnen_fremd_und_unklar_mit_und_ohne_bewerbung(repo: ZentraleReposit
     assert (ereignis.actor, ereignis.payload["art"]) == ("operator", "unklar")
 
 
+@pytest.mark.parametrize("mit_bewerbung", [False, True])
+def test_einordnen_fremd_behaelt_nur_die_einordnung(
+    repo: ZentraleRepository, mit_bewerbung: bool
+) -> None:
+    """Eine fremde Mail (Spec 5.3) betrifft keine Bewerbung: Von, An, Betreff, Kalender und
+    Kandidaten gehen mit dem Text. Bleiben muessen `message_id` (die Wiederholung einer Meldung
+    antwortet `bekannt`), `datum`, `postfach` und `gemeldet_am`."""
+    wartend = _versendet(repo, 1)
+    kalender = {
+        "start": "2026-11-03T10:00:00+01:00",
+        "ende": "2026-11-03T10:30:00+01:00",
+        "organisator": "hr@firma1.example.org",
+    }
+    _melden(repo, [wartend], "<fremd@firma.example>", postfach="gmx", kalender=kalender)
+    vorher = _mail(repo, "<fremd@firma.example>")
+    assert (vorher["von"], vorher["an"], vorher["betreff"]) != ("", "", "")
+
+    einordnen(
+        repo, vorher["mail_id"], art="fremd", application_id=wartend if mit_bewerbung else None,
+        zitat="",
+    )
+
+    zeile = _mail(repo, "<fremd@firma.example>")
+    assert (zeile["von"], zeile["an"], zeile["betreff"]) == ("", "", "")
+    assert (zeile["text"], zeile["kalender_json"]) == (None, None)
+    assert zeile["kandidaten_json"] == "[]"
+    assert (zeile["message_id"], zeile["datum"], zeile["postfach"], zeile["gemeldet_am"]) == (
+        vorher["message_id"], vorher["datum"], "gmx", vorher["gemeldet_am"],
+    )
+    assert (zeile["art"], zeile["application_id"]) == ("fremd", wartend if mit_bewerbung else None)
+    assert zeile["eingeordnet_am"] is not None
+    # Dieselbe Meldung ein zweites Mal ist weiter "bekannt" und aendert nichts.
+    assert _melden(repo, [wartend], "<fremd@firma.example>") == "bekannt"
+    assert tuple(_mail(repo, "<fremd@firma.example>")) == tuple(zeile)
+
+
+@pytest.mark.parametrize("art", [art for art in ARTEN if art != "fremd"])
+def test_einordnen_andere_arten_behalten_absender_und_betreff(
+    repo: ZentraleRepository, art: str
+) -> None:
+    """Nur `fremd` wird geleert: Eine `unklar`e Mail oder eine Absage zeigt weiter, von wem sie kam."""
+    wartend = _versendet(repo, 1)
+    _melden(repo, [wartend], "<a@firma.example>")
+    mail_id = _mail(repo, "<a@firma.example>")["mail_id"]
+
+    einordnen(repo, mail_id, art=art, application_id=wartend, zitat="Gespräch")
+
+    zeile = _mail(repo, "<a@firma.example>")
+    assert (zeile["von"], zeile["an"], zeile["betreff"]) == (
+        "personal@firma.example", "felix@example.org", "Ihre Bewerbung",
+    )
+    assert json.loads(zeile["kandidaten_json"]) == [wartend]
+
+
 def test_einordnen_zweimal_schon_eingeordnet(repo: ZentraleRepository) -> None:
     wartend = _versendet(repo, 1)
     _melden(repo, [wartend], "<a@firma.example>")

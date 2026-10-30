@@ -137,7 +137,8 @@ PORTAL_ABSENDER = (
 )
 
 _KALENDER_FELDER = frozenset({"start", "ende", "organisator"})
-_FREMD_ODER_UNKLAR = ("fremd", "unklar")
+FREMD = "fremd"
+_FREMD_ODER_UNKLAR = (FREMD, "unklar")
 
 
 class EingangFehler(ValueError):
@@ -533,7 +534,9 @@ def einordnen(
     von: str = AKTEUR_HERMES,
 ) -> None:
     """Eine Mail einordnen: `eingeordnet_am`, `art`, `application_id` und `zitat` setzen und
-    den Mailtext loeschen. Mit `application_id` folgt das Ereignis `EINGEORDNET`
+    den Mailtext loeschen. Bei `fremd` bleibt nur die Einordnung (Spec 5.3): Auch `von`, `an`,
+    `betreff` (leer), `kalender_json` (NULL) und `kandidaten_json` (`[]`) werden geleert;
+    `message_id` und `datum` bleiben. Mit `application_id` folgt das Ereignis `EINGEORDNET`
     (`{mail_id, art, zitat, datum, postfach}`, Akteur `von`) an der Bewerbung.
 
     Alles unter einer Schreibsperre; bei einem Fehler bleibt die Mail unveraendert:
@@ -577,6 +580,15 @@ def einordnen(
             "zitat = ?, text = NULL WHERE mail_id = ?",
             (stempel, art, application_id, zitat, mail_id),
         )
+        if art == FREMD:
+            # Eine fremde Mail betrifft keine Bewerbung (Spec 5.3): Nur die Einordnung bleibt.
+            # `message_id` und `datum` bleiben, damit eine wiederholte Meldung `bekannt` ist; die
+            # Spalten sind NOT NULL (`von`, `an`, `betreff`, `kandidaten_json`), darum leer statt NULL.
+            verbindung.execute(
+                "UPDATE antwort_mails SET von = '', an = '', betreff = '', "
+                "kalender_json = NULL, kandidaten_json = '[]' WHERE mail_id = ?",
+                (mail_id,),
+            )
         if application_id is not None:
             bewerbung = verbindung.execute(
                 "SELECT run_id FROM applications WHERE application_id = ?", (application_id,)
