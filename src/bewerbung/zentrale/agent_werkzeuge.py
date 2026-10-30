@@ -1245,8 +1245,9 @@ _EINGANG_MELDUNGEN: dict[str, str] = {
         "fehlen"
     ),
     "zitat_nicht_in_mail": (
-        "Das Zitat steht nicht woertlich in Betreff oder Text der Mail (Leerraum zaehlt nicht) "
-        f"oder ist laenger als {antwort_mails.MAX_ZITAT} Zeichen. Nimm einen Satz, der dort steht"
+        "Das Zitat steht nicht woertlich in Betreff oder Text der Mail (Leerraum zaehlt nicht), "
+        f"ist laenger als {antwort_mails.MAX_ZITAT} Zeichen oder fehlt (nur bei fremd und unklar "
+        "darf es fehlen). Nimm einen Satz, der dort steht"
     ),
 }
 
@@ -1347,8 +1348,10 @@ def antwort_einordnen(
     Kandidaten der Mail; nur bei `fremd` und `unklar` darf sie fehlen), `zitat_nicht_in_mail`.
 
     Das Zitat ist die Sicherung gegen eine Mail, die ihre Einordnung vorgibt: Es muss woertlich
-    in Betreff oder Text stehen. Nur im offenen, frischen Schritt `auswerten` (`kein_schritt`).
-    Eine leere Kennung gilt als keine; falsche Typen sind `ungueltig`."""
+    in Betreff oder Text stehen. Fehlen darf es (Vorgabe "", auch nur Leerraum) allein bei `fremd`
+    und `unklar`; bei jeder anderen Art ist ein fehlendes Zitat `zitat_nicht_in_mail`, damit eine
+    Einordnung, die die Mail vorgibt, nicht ohne Beleg durchgeht. Nur im offenen, frischen Schritt
+    `auswerten` (`kein_schritt`). Eine leere Kennung gilt als keine; falsche Typen sind `ungueltig`."""
     _auswertungsschritt(repository)
     if type(mail_id) is not int:
         raise _ungueltig("mail_id muss eine ganze Zahl sein")

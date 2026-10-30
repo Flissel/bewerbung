@@ -536,7 +536,8 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
             str,
             _beschreibung(
                 "Ein Satz oder Ausschnitt, der wörtlich in Betreff oder Text der Mail steht, "
-                f"bevorzugt der entscheidende Satz, höchstens {antwort_mails.MAX_ZITAT} Zeichen."
+                f"bevorzugt der entscheidende Satz, höchstens {antwort_mails.MAX_ZITAT} Zeichen. "
+                "Pflicht, außer bei fremd und unklar."
             ),
         ] = "",
     ) -> _Ergebnis:

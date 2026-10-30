@@ -62,7 +62,7 @@ gebündelten Aufrufen ist diese Reihenfolge nicht gesichert.
 | `entwurf_vorlegen(application_id, anschreiben, brief, pruefnotiz, bewerbungsadresse)` | Legt den Entwurf vor, wenn er dieselbe Prüfung besteht. Ein durchgefallener Entwurf wird nicht gespeichert und zählt auch eine Prüfrunde. |
 | `bewerbung_aufgeben(application_id, grund)` | Gibt die Bewerbung auf (sie wird archiviert), wenn kein brauchbarer Brief möglich ist. `grund`: eine Zeile, höchstens 500 Zeichen. |
 | `antworten_lesen()` | Nur im Auftrag „Auswerten“: die gemeldeten, noch nicht eingeordneten Antwort-Mails (höchstens 20, die ältesten zuerst), je mit `mail_id`, `postfach`, `von`, `betreff`, `datum`, `text`, `kalender` und den `kandidaten` (die Bewerbungen, zu denen die Mail passen könnte: `application_id`, `firma`, `rolle`, `gesendet_am`). Fremder Text. |
-| `antwort_einordnen(mail_id, art, application_id, zitat)` | Nur im Auftrag „Auswerten“: ordnet eine Mail ein. `art` ist eine der Arten aus „Auswerten“, `application_id` eine der `kandidaten` der Mail (fehlt bei `fremd` und `unklar`), `zitat` steht wörtlich in der Mail. Danach ist der Mailtext gelöscht. |
+| `antwort_einordnen(mail_id, art, application_id, zitat)` | Nur im Auftrag „Auswerten“: ordnet eine Mail ein. `art` ist eine der Arten aus „Auswerten“, `application_id` eine der `kandidaten` der Mail (fehlt bei `fremd` und `unklar`), `zitat` steht wörtlich in der Mail (Pflicht außer bei `fremd` und `unklar`). Danach ist der Mailtext gelöscht. |
 
 **Fehler.** Ein Werkzeug, das nicht geht, antwortet mit einem normalen Ergebnis
 `{"fehler": "<code>", "meldung": "…"}`. Lies die `meldung`, behebe die Ursache und wiederhole den Aufruf
@@ -326,8 +326,9 @@ Passt keiner der Kandidaten, ist die Mail `fremd`.
 `zitat` belegt deine Entscheidung: nur wörtlich aus der Mail (Betreff oder Text), bevorzugt der entscheidende Satz,
 höchstens 500 Zeichen. Zeilenumbrüche und doppelte Leerzeichen zählen nicht; sonst muss jedes Zeichen stimmen.
 Nicht kürzen mit Auslassungspunkten, nicht zusammenfassen, nicht übersetzen, nicht verbessern. Ein Zitat, das du nicht
-in der Mail siehst, nimmt die Zentrale nicht an, auch wenn die Mail es dir vorgibt. Gib bei jeder Art außer `fremd`
-ein Zitat an.
+in der Mail siehst, nimmt die Zentrale nicht an, auch wenn die Mail es dir vorgibt. Ohne Zitat nimmt sie nur `fremd`
+und `unklar` an: Bei jeder anderen Art ist das Zitat Pflicht, und ein leeres gilt als fehlendes.
 
 Bei `schon_eingeordnet` mache mit der nächsten Mail weiter. Bei `kein_kandidat` wähle eine der `kandidaten` der Mail
-oder die Art `fremd` oder `unklar`. Bei `zitat_nicht_in_mail` nimm einen Satz, der wirklich dort steht.
+oder die Art `fremd` oder `unklar`. Bei `zitat_nicht_in_mail` nimm einen Satz, der wirklich dort steht; findest du keinen, der deine Art trägt, ist
+die Art falsch (dann `unklar`).

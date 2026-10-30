@@ -17,7 +17,10 @@ einer Bewerbung passen koennten (`mail_melden`); Hermes ordnet sie spaeter ein
   nichts: Sales darf eine Meldung wiederholen, wenn die Antwort ausblieb.
 - `einordnen`: haelt Hermes' Urteil fest. Der Mailtext ist fremder Text und bleibt nur bis
   dahin gespeichert; danach bleiben Art und ein woertliches Zitat (hoechstens
-  `MAX_ZITAT` Zeichen, aus Betreff oder Text).
+  `MAX_ZITAT` Zeichen, aus Betreff oder Text). Das Zitat ist die Sicherung gegen eine Mail,
+  die ihre Einordnung vorgibt: Ohne Zitat (leer, auch nach dem Normalisieren des Leerraums)
+  gilt nur `fremd` oder `unklar`; jede andere Art, die etwas entscheidet oder meldet, braucht
+  eines, das dort steht.
 - `keine_antwort_setzen`: nach `KEINE_ANTWORT_NACH` ohne Entscheidung einmal je Bewerbung
   das Ereignis `antwort.keine`. Die Bewerbung bleibt auf der Warteliste.
 
@@ -476,7 +479,8 @@ def einordnen(
     nicht in `ARTEN`), `kein_kandidat` (`application_id` ist keiner der Kandidaten der Mail;
     nur bei `fremd` und `unklar` darf sie None sein), `zitat_nicht_in_mail` (laenger als
     `MAX_ZITAT` oder, Leerraum nicht gerechnet, nicht woertlich in Betreff oder Text; ein
-    leeres Zitat ist erlaubt)."""
+    Zitat, das nach dem Normalisieren des Leerraums leer ist, gilt nur bei `fremd` und
+    `unklar`, bei jeder anderen Art ist es ebenfalls `zitat_nicht_in_mail`)."""
     if not isinstance(von, str) or not von.strip() or not isinstance(zitat, str):
         raise EingangFehler("eingabe_ungueltig")
     with schreibtransaktion(repository) as verbindung:
@@ -495,11 +499,15 @@ def einordnen(
         elif application_id not in json.loads(mail["kandidaten_json"]):
             raise EingangFehler("kein_kandidat")
         gesucht = _leerraum(zitat)
-        if len(zitat) > MAX_ZITAT or (
-            gesucht
-            and gesucht not in _leerraum(mail["betreff"])
-            and gesucht not in _leerraum(mail["text"] or "")
-        ):
+        if not gesucht:
+            # Ohne Zitat nur dort, wo nichts entschieden und nichts gemeldet wird: Sonst nimmt
+            # eine Einordnung an, was die Mail vorgibt, ohne dass etwas Wortgetreues dasteht.
+            ohne_beleg = art not in _FREMD_ODER_UNKLAR
+        else:
+            ohne_beleg = gesucht not in _leerraum(mail["betreff"]) and gesucht not in _leerraum(
+                mail["text"] or ""
+            )
+        if len(zitat) > MAX_ZITAT or ohne_beleg:
             raise EingangFehler("zitat_nicht_in_mail")
         stempel = _utc_now()
         verbindung.execute(

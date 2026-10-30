@@ -32,7 +32,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from bot_hilfen import profil_anlegen
+from bot_hilfen import neue_bewerbung, profil_anlegen
 from bewerbung import cli
 from bewerbung.zentrale import agent_dienst, agent_werkzeuge, antworten, laeufe
 from bewerbung.zentrale.agent_dienst import MAX_RUMPF, PULS_AGENT, WERKZEUGE, baue_app
@@ -235,18 +235,27 @@ def test_tool_call_mit_argumenten(client: TestClient, datenbank: Path) -> None:
 
 def test_antworten_ueber_http_lesen_und_einordnen(client: TestClient, datenbank: Path) -> None:
     """Die beiden Werkzeuge der Auswertung ueber den Dienst: Sie gelten im Schritt `auswerten`
-    (den die Zentrale ab 20 Uhr vergibt), nicht in der Auswahl."""
+    (den die Zentrale ab 20 Uhr vergibt), nicht in der Auswahl. Eine Entscheidung braucht das
+    woertliche Zitat; ohne bleibt die Mail unveraendert."""
     abend = datetime.now(timezone.utc).replace(microsecond=0)
+    satz = "Wir laden Sie zum Gespräch ein."
     repository = ZentraleRepository.open(datenbank)
     try:
+        bewerbung = neue_bewerbung(repository, firma="Firma GmbH")
         with repository.connection:
-            repository.connection.execute(
-                "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
-                "kandidaten_json, gemeldet_am) VALUES ('<m1@firma.example>', 'gmail', "
-                "'personal@firma.example', 'felix@example.org', 'Ihre Bewerbung', "
-                "'2026-11-10T09:00:00+01:00', 'Wir laden Sie zum Gespräch ein.', '[]', ?)",
-                ((abend - timedelta(hours=1)).isoformat(),),
-            )
+            for nr in (1, 2):
+                repository.connection.execute(
+                    "INSERT INTO antwort_mails (message_id, postfach, von, an, betreff, datum, text, "
+                    "kandidaten_json, gemeldet_am) VALUES (?, 'gmail', "
+                    "'personal@firma.example', 'felix@example.org', 'Ihre Bewerbung', "
+                    "'2026-11-10T09:00:00+01:00', ?, ?, ?)",
+                    (
+                        f"<m{nr}@firma.example>",
+                        satz,
+                        json.dumps([bewerbung]),
+                        (abend - timedelta(hours=3 - nr)).isoformat(),
+                    ),
+                )
             repository.connection.execute(
                 "INSERT INTO lauf_schritte (lauf_id, art, application_id, begonnen_am) "
                 "VALUES (NULL, 'auswerten', NULL, ?)",
@@ -258,23 +267,30 @@ def test_antworten_ueber_http_lesen_und_einordnen(client: TestClient, datenbank:
 
     gelesen = _daten(_aufruf(client, "antworten_lesen"))
     assert gelesen["hinweis"] == agent_werkzeuge.FREMDER_TEXT
-    (mail,) = gelesen["mails"]
-    assert mail["text"] == "Wir laden Sie zum Gespräch ein." and mail["kandidaten"] == []
+    einladung, unklar = gelesen["mails"]
+    assert einladung["text"] == satz
+    assert [k["application_id"] for k in einladung["kandidaten"]] == [bewerbung]
     gesperrt = _daten(_aufruf(client, "kandidaten_holen"))  # Auswahl-Werkzeug im Schritt `auswerten`
-    falsche_art = _daten(_aufruf(client, "antwort_einordnen", mail_id=mail["mail_id"], art="einladung"))
-    ok = _daten(
-        _aufruf(
-            client,
-            "antwort_einordnen",
-            mail_id=mail["mail_id"],
-            art="unklar",
-            zitat="Wir laden Sie zum Gespräch ein.",
-        )
-    )
-
     assert gesperrt["fehler"] == "kein_schritt"
-    assert falsche_art["fehler"] == "kein_kandidat"  # eine Einladung braucht eine Bewerbung
-    assert ok == {"eingeordnet": True}
+
+    def einordnen(mail: dict[str, Any], **argumente: Any) -> dict[str, Any]:
+        return _daten(_aufruf(client, "antwort_einordnen", mail_id=mail["mail_id"], **argumente))
+
+    # Eine Entscheidung ohne Bewerbung, mit erfundenem Zitat oder ohne jedes Zitat gilt nicht.
+    assert einordnen(einladung, art="einladung", zitat=satz)["fehler"] == "kein_kandidat"
+    erfunden = einordnen(einladung, art="einladung", application_id=bewerbung, zitat="Kommen Sie vorbei.")
+    assert erfunden["fehler"] == "zitat_nicht_in_mail"
+    for zitat in ({}, {"zitat": ""}, {"zitat": "   "}):
+        for art in ("einladung", "absage", "rueckfrage"):
+            ohne = einordnen(einladung, art=art, application_id=bewerbung, **zitat)
+            assert ohne["fehler"] == "zitat_nicht_in_mail", (art, zitat)
+    # Nichts davon hat die Mail verbraucht: Sie ist da, mit ihrem Text.
+    nochmal = _daten(_aufruf(client, "antworten_lesen"))["mails"]
+    assert [(m["mail_id"], m["text"]) for m in nochmal] == [(einladung["mail_id"], satz), (unklar["mail_id"], satz)]
+
+    # Mit wortgetreuem Zitat geht die Einordnung durch; `unklar` braucht keines.
+    assert einordnen(einladung, art="einladung", application_id=bewerbung, zitat=satz) == {"eingeordnet": True}
+    assert einordnen(unklar, art="unklar", application_id=bewerbung) == {"eingeordnet": True}
     assert _daten(_aufruf(client, "antworten_lesen"))["mails"] == []
     # Ein Wert ausserhalb der Liste ist schon im Schema abgelehnt (MCP-Fehler, nicht das Werkzeug).
     assert _aufruf(client, "antwort_einordnen", mail_id=1, art="termin")["isError"] is True
