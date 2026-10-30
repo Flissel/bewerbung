@@ -354,6 +354,18 @@ def test_feedback_zitat_gleich_dem_zitat_der_feedback_mail_nur_einmal(repo: Zent
     assert _verlauf(repo, application_id).feedback == ("Wirkte zu förmlich.",)
 
 
+def test_gleiches_feedback_zitat_zweier_mails_steht_zweimal_da(repo: ZentraleRepository) -> None:
+    """Nur innerhalb einer Mail wird zusammengelegt; zwei Mails mit derselben Rueckmeldung sind zwei."""
+    application_id = _versendet(repo, 1)
+    for tag in (4, 5):
+        _antwort(
+            repo, application_id, "rueckfrage", T + timedelta(days=tag), "Bitte Zeugnisse.",
+            feedback_zitat="Der Lebenslauf war zu lang.",
+        )
+
+    assert _verlauf(repo, application_id).feedback == ("Der Lebenslauf war zu lang.",) * 2
+
+
 @pytest.mark.parametrize("wert", [5, ["x"], {"a": 1}, "", "  "])
 def test_feedback_zitat_das_kein_text_ist_wird_uebergangen(repo: ZentraleRepository, wert: object) -> None:
     application_id = _versendet(repo, 1)

@@ -792,9 +792,19 @@ def cmd_feedback_offen(args) -> int:
 def cmd_auswertung(args) -> int:
     """Auswertung der versendeten Bewerbungen (A1, Task 6): Einladungsquote, Anteil "keine
     Antwort", Mediane der Zeit bis zur Bestaetigung und bis zur Entscheidung, dazu die Quote je
-    Stellenart und je Stil-Stand - als JSON (eingerueckt, Umlaute unmaskiert). Nur lesend,
-    braucht keine Zugangsdaten. Exit 2: Datenbank fehlt."""
+    Stellenart und je Stil-Stand - als JSON (eingerueckt, Umlaute unmaskiert).
+
+    Mit `--verlaeufe` kommen dazu `verlaeufe` (der `messung.Verlauf` jeder versendeten
+    Bewerbung, die zuletzt versendete zuerst) und `letzte_einordnungen` (die letzten 20
+    Einordnungen aus `antwort.eingeordnet`: `application_id`, `art`, `zitat`, `datum`, die
+    juengste zuerst) - der Nachweis, was Hermes eingeordnet hat.
+
+    Schreibt keine Daten und braucht keine Zugangsdaten, ist aber nicht rein lesend: Das Oeffnen
+    der Datenbank legt das Schema an oder hebt es auf den aktuellen Stand (Schema-Init, bei einer
+    aelteren Datenbank eine Migration). Eine fehlende Datenbank legt der Befehl nie an. Exit 2:
+    Datenbank fehlt."""
     import json
+    from dataclasses import asdict
 
     from .zentrale import messung
     from .zentrale.datenbank import ZentraleRepository
@@ -805,10 +815,13 @@ def cmd_auswertung(args) -> int:
         return 2
     repository = ZentraleRepository.open(datenbank)
     try:
-        zusammenfassung = messung.zusammenfassung(repository)
+        ausgabe = messung.zusammenfassung(repository)
+        if args.verlaeufe:
+            ausgabe["verlaeufe"] = [asdict(v) for v in reversed(messung.verlaeufe(repository))]
+            ausgabe["letzte_einordnungen"] = messung.letzte_einordnungen(repository)
     finally:
         repository.connection.close()
-    print(json.dumps(zusammenfassung, ensure_ascii=False, indent=2))
+    print(json.dumps(ausgabe, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1516,7 +1529,15 @@ def main(argv: list[str] | None = None) -> int:
         "auswertung",
         help=(
             "Einladungsquote, Mediane und Anteil 'keine Antwort' der versendeten Bewerbungen "
-            "als JSON ausgeben (nur lesend)"
+            "als JSON ausgeben (schreibt keine Daten; mit --verlaeufe auch je Bewerbung)"
+        ),
+    )
+    auswertung.add_argument(
+        "--verlaeufe",
+        action="store_true",
+        help=(
+            "zusaetzlich den Verlauf jeder versendeten Bewerbung (die zuletzt versendete zuerst) "
+            "und die letzten 20 Einordnungen ausgeben"
         ),
     )
     auswertung.add_argument("--database", default=_standard_datenbank())

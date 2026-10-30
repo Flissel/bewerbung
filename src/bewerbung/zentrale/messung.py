@@ -58,6 +58,8 @@ UNBEKANNT = "unbekannt"
 Entscheidung = Literal["absage", "einladung", "testaufgabe", "keine", "offen"]
 
 _SEKUNDEN_JE_TAG = 86_400
+# So viele Einordnungen zeigt `letzte_einordnungen` (die Ausgabe von `bewerbung auswertung --verlaeufe`).
+LETZTE_EINORDNUNGEN = 20
 
 
 @dataclass(frozen=True)
@@ -215,10 +217,10 @@ def _feedback(antworten: Iterable[_Antwort]) -> tuple[str, ...]:
     `feedback`-Mail beides gleichlautend, steht es einmal da."""
     zitate: list[str] = []
     for antwort in antworten:
-        if antwort.art == "feedback":
-            zitate.append(antwort.zitat)
-        if antwort.feedback_zitat.strip() and antwort.feedback_zitat not in zitate[-1:]:
-            zitate.append(antwort.feedback_zitat)
+        einer_mail: list[str] = [antwort.zitat] if antwort.art == "feedback" else []
+        if antwort.feedback_zitat.strip() and antwort.feedback_zitat not in einer_mail:
+            einer_mail.append(antwort.feedback_zitat)
+        zitate.extend(einer_mail)
     return tuple(zitate)
 
 
@@ -293,6 +295,43 @@ def verlaeufe(repository: ZentraleRepository) -> list[Verlauf]:
     versaende = _versaende(repository)
     ereignisse = _ereignisse(repository, {v.application_id for v in versaende})
     return [_verlauf(v, ereignisse.get(v.application_id, {})) for v in versaende]
+
+
+def letzte_einordnungen(
+    repository: ZentraleRepository, *, anzahl: int = LETZTE_EINORDNUNGEN
+) -> list[dict[str, str]]:
+    """Die zuletzt eingeordneten Mails (die juengste Einordnung zuerst, hoechstens `anzahl`):
+    je `{application_id, art, zitat, datum}` aus dem Ereignis `antwort.eingeordnet`. `datum` ist
+    das der Mail, nicht der Einordnung. Das ist der Nachweis, was Hermes eingeordnet hat; ein
+    Ereignis mit unlesbarer Nutzlast (keine Art, kein Datum mit Zone) fehlt, im Log steht nur
+    die Kennung der Bewerbung. Alle Bewerbungen zaehlen, auch ohne Versand-Effekt."""
+    zeilen = repository.connection.execute(
+        "SELECT event_id, application_id, payload_json FROM events WHERE event_type = ? "
+        "ORDER BY event_id DESC",
+        (EINGEORDNET,),
+    )
+    liste: list[dict[str, str]] = []
+    for zeile in zeilen:
+        if len(liste) >= anzahl:
+            break
+        try:
+            nutzlast = _decode_payload(zeile["payload_json"])
+        except ValueError:
+            _LOG.warning("Einordnung %s von %s nicht lesbar", zeile["event_id"], zeile["application_id"])
+            continue
+        art, zitat, datum = nutzlast.get("art"), nutzlast.get("zitat"), nutzlast.get("datum")
+        if not isinstance(art, str) or not isinstance(datum, str) or _zeit(datum) is None:
+            _LOG.warning("Einordnung %s von %s nicht lesbar", zeile["event_id"], zeile["application_id"])
+            continue
+        liste.append(
+            {
+                "application_id": zeile["application_id"],
+                "art": art,
+                "zitat": zitat if isinstance(zitat, str) else "",
+                "datum": datum,
+            }
+        )
+    return liste
 
 
 # --- Zusammenfassung ---------------------------------------------------------------------------
