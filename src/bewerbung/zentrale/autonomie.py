@@ -31,6 +31,25 @@ jede autonome Unterlagenfreigabe (`documents.approve` des Akteurs `AKTEUR_AUTONO
 Versandfreigabe der Autonomie folgt ihr). Die Tagesgrenze bremst nur den autonomen Weg
 (`TAGESGRENZE`); zaehlen tut sie alles.
 
+`autonom_schritt` ist ein Durchgang der Autonomie (der Tick ruft ihn). Er laeuft in dieser Reihenfolge:
+
+    1. Verfall: Bewerbungen, deren offene Fragen seit `FRAGEN_VERFALL` unbeantwortet sind, werden
+       abgelehnt (`freigaben.autonom_ablehnen`, Ereignis `VERFALLEN`).
+    2. Vermerke (`bereit_vermerken`).
+    3. Nur ohne Not-Aus: die Versand-Freigabe jeder Bewerbung, deren Unterlagen die Autonomie
+       freigab (`freigaben.autonom_versand_freigeben`).
+    4. Nur ohne Not-Aus: die Unterlagen-Freigabe jeder bereiten Bewerbung, deren Vermerk
+       `SENDEVERZOEGERUNG` alt ist, die aeltesten zuerst (`freigaben.autonom_unterlagen_freigeben`).
+
+Die Versand-Freigaben gehen den neuen Unterlagen-Freigaben voran: Was schon freigegeben ist und
+wartet, bekommt den Platz der Tagesgrenze vor einer neuen Bewerbung. Die Tagesgrenze bremst beide
+Freigaben; vor jeder zaehlt der Schritt neu (auch das, was er selbst eben vergeben hat). Jede
+Bewerbung steht fuer sich: Eine Ausnahme bei ihr zaehlt als Fehler und haelt die anderen nicht auf;
+eine PultAblehnung (Felix war schneller, das Ziel wurde umgestellt) ist kein Fehler, die Bewerbung
+bleibt fuer den naechsten Durchgang liegen. Was das Log nennt, sind feste Codes, die
+`application_id`, die Gruende der Ablehnung und der Typname einer Ausnahme, nie ein Text aus den
+Daten.
+
 Import-Kreis: `bereitschaft` holt `pult_daten` erst beim Aufruf (dort steht die Regel fuer offenes
 Feedback, und `pult_daten` wird die Bereitschaft auf der Karte zeigen). Hier wird `agent_werkzeuge`
 nicht geladen (Profil, Werkstatt, PDF-Bau); der Akteur steht in `antworten.AKTEUR_HERMES`, ein
@@ -39,19 +58,40 @@ Test haelt ihn gleich `agent_werkzeuge.AKTEUR`.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from bewerbung.zentrale import pruefnotiz
+from bewerbung.zentrale import freigaben, pruefnotiz
 from bewerbung.zentrale.antworten import AKTEUR_HERMES
 from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, schreibtransaktion
 from bewerbung.zentrale.durchsicht import berliner_zeit
 from bewerbung.zentrale.empfaenger import empfaenger_pruefen
 from bewerbung.zentrale.entwuerfe import EINGEREICHT, entwurf_fuer_version
-from bewerbung.zentrale.freigaben import _COMMAND_TYPES, AKTEUR_AUTONOM
+from bewerbung.zentrale.freigaben import _COMMAND_TYPES, AKTEUR_AUTONOM, VERFALLEN
 from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.versandziel import versandziel_lesen
+
+__all__ = [
+    "AKTEUR_AUTONOM",
+    "BEREIT",
+    "FRAGEN_VERFALL",
+    "SENDEVERZOEGERUNG",
+    "TAGESGRENZE",
+    "VERFALLEN",
+    "AutonomBilanz",
+    "Bereitschaft",
+    "Stand",
+    "autonom_schritt",
+    "bereit_vermerken",
+    "bereitschaft",
+    "heute_vergeben",
+    "hermes_fassung",
+]
+
+_LOG = logging.getLogger(__name__)
 
 SENDEVERZOEGERUNG = timedelta(hours=4)
 TAGESGRENZE = 5
@@ -61,6 +101,7 @@ BEREIT = "autonom.bereit"  # Nutzlast {fassung, an, faellig_am}
 Stand = Literal["bereit", "offene_fragen", "empfaenger_pruefen", "feedback_offen", "nicht_autonom"]
 
 _WARTET = ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+_WARTET_AUF_VERSAND = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
 _VERBRAUCHT = "approval.consumed"
 _SEND_FREIGABE = _COMMAND_TYPES["send"]["approve"]
 _UNTERLAGEN_FREIGABE = _COMMAND_TYPES["documents"]["approve"]
@@ -253,28 +294,44 @@ def _vermerken(repository: ZentraleRepository, application_id: str, *, stempel: 
         return True
 
 
+def _kennungen(repository: ZentraleRepository, status: ApplicationStatus) -> list[str]:
+    """Die Bewerbungen in diesem Zustand, die aeltesten zuerst."""
+    return [
+        zeile["application_id"]
+        for zeile in repository.connection.execute(
+            "SELECT application_id FROM applications WHERE status = ? ORDER BY created_at, application_id",
+            (status,),
+        ).fetchall()
+    ]
+
+
+def _vermerke(repository: ZentraleRepository, stempel: datetime) -> tuple[int, set[str]]:
+    """(Zahl der Vermerke, Bewerbungen mit einer unerwarteten Ausnahme). Je Bewerbung eine
+    eigene Schreibtransaktion; eine kaputte Bewerbung haelt die anderen nicht auf."""
+    vermerkt = 0
+    fehlerhaft: set[str] = set()
+    for kennung in _kennungen(repository, _WARTET):
+        try:
+            vorab = bereitschaft(repository, kennung)
+            if vorab.stand != "bereit" or vorab.seit is not None:
+                continue
+            if _vermerken(repository, kennung, stempel=stempel):
+                vermerkt += 1
+        except Exception as fehler:  # noqa: BLE001 - nur der Typname ins Log, die anderen laufen weiter
+            fehlerhaft.add(kennung)
+            _fehlgeschlagen("vermerk", kennung, fehler)
+    return vermerkt, fehlerhaft
+
+
 def bereit_vermerken(repository: ZentraleRepository, *, jetzt: datetime) -> int:
     """Schreibt `BEREIT` (Akteur `AKTEUR_AUTONOM`, Zeit `jetzt`, `faellig_am` = `jetzt` +
     `SENDEVERZOEGERUNG`) fuer jede wartende Bewerbung, die bereit ist und keinen passenden
     Vermerk hat: noch keinen zur aktuellen Fassung und Adresse, siehe Modulkopf. Je Bewerbung
     eine eigene Schreibtransaktion (`BEGIN IMMEDIATE`); nur wer einen Vermerk braucht, nimmt die
-    Schreibsperre. Liefert die Zahl der Vermerke. `jetzt` ohne Zeitzone: ValueError."""
-    stempel = _zeitpunkt(jetzt)
-    kennungen = [
-        zeile["application_id"]
-        for zeile in repository.connection.execute(
-            "SELECT application_id FROM applications WHERE status = ? ORDER BY created_at, application_id",
-            (_WARTET,),
-        ).fetchall()
-    ]
-    vermerkt = 0
-    for kennung in kennungen:
-        vorab = bereitschaft(repository, kennung)
-        if vorab.stand != "bereit" or vorab.seit is not None:
-            continue
-        if _vermerken(repository, kennung, stempel=stempel):
-            vermerkt += 1
-    return vermerkt
+    Schreibsperre. Geht bei einer Bewerbung etwas Unerwartetes schief, wird sie uebersprungen
+    (Log: `application_id` und Typname der Ausnahme), die anderen laufen weiter. Liefert die
+    Zahl der Vermerke. `jetzt` ohne Zeitzone: ValueError."""
+    return _vermerke(repository, _zeitpunkt(jetzt))[0]
 
 
 # --- Tagesgrenze --------------------------------------------------------------------------------
@@ -288,7 +345,11 @@ def heute_vergeben(
     `command_type == "send.approve"` (jeder Akteur) oder mit `command_type == "documents.approve"`
     des Akteurs `AKTEUR_AUTONOM`. `ausser` nimmt eine Bewerbung aus der Zaehlung. Nur lesend.
     `jetzt` ohne Zeitzone: ValueError."""
-    stempel = _zeitpunkt(jetzt)
+    return len(_vergeben(repository, _zeitpunkt(jetzt), ausser))
+
+
+def _vergeben(repository: ZentraleRepository, stempel: datetime, ausser: str | None) -> set[str]:
+    """Die Bewerbungen, die `heute_vergeben` zaehlt."""
     tag = berliner_zeit(stempel).date()
     # Berlin liegt hoechstens zwei Stunden neben UTC: Der Berliner Tag beruehrt nur den UTC-Tag von
     # `jetzt` und die beiden Nachbartage. Alles Weitere entscheidet `berliner_zeit` in Python.
@@ -317,4 +378,230 @@ def heute_vergeben(
             kommando == _UNTERLAGEN_FREIGABE and zeile["actor"] == AKTEUR_AUTONOM
         ):
             vergeben.add(zeile["application_id"])
-    return len(vergeben)
+    return vergeben
+
+
+# --- Der autonome Schritt -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AutonomBilanz:
+    """Was ein `autonom_schritt` getan hat.
+
+    `vermerkt`: neue Vermerke `BEREIT`. `freigegeben`: Unterlagen, die er freigab
+    (`documents.approve`). `versendet`: Versand-Freigaben, die er verbuchte (`send.approve`; gesendet
+    wird im naechsten Tick). `tagesgrenze`: Bewerbungen, die an der Tagesgrenze liegenbleiben.
+    `verfallen`: Bewerbungen, die er wegen unbeantworteter Fragen ablehnte. `fehler`: Bewerbungen,
+    bei denen etwas Unerwartetes schiefging (je Schritt einmal gezaehlt), dazu ein Teil des Schritts,
+    der als Ganzes scheiterte. `not_aus`: Ob der Not-Aus den Schritt gebremst hat."""
+
+    vermerkt: int = 0
+    freigegeben: int = 0
+    versendet: int = 0
+    tagesgrenze: int = 0
+    verfallen: int = 0
+    fehler: int = 0
+    not_aus: bool = False
+
+
+def _fehlgeschlagen(teil: str, application_id: str, fehler: BaseException) -> None:
+    """Der Logeintrag einer Ausnahme: fester Code des Teils, Bewerbung und Typname; nie ihr Text."""
+    _LOG.warning(
+        "Autonomie (%s) fuer %s fehlgeschlagen (%s)", teil, application_id, type(fehler).__name__
+    )
+
+
+class _Schritt:
+    """Der Zustand eines `autonom_schritt`: die Zaehler und die Bewerbungen, die er vergeben hat."""
+
+    def __init__(self, repository: ZentraleRepository, stempel: datetime) -> None:
+        self.repository = repository
+        self.stempel = stempel
+        self.vermerkt = 0
+        self.freigegeben = 0
+        self.versendet = 0
+        self.tagesgrenze = 0
+        self.verfallen = 0
+        self.fehlerhaft: set[str] = set()
+        self.teilfehler = 0
+        # Was dieser Schritt selbst vergeben hat: Es zaehlt fuer die Tagesgrenze auch dann, wenn die
+        # Zeit seiner Freigaben (die Uhr beim Verbrauch) auf der anderen Seite der Mitternacht liegt.
+        self.selbst: set[str] = set()
+
+    def teil(self, name: str, lauf: Callable[[], None]) -> None:
+        """Ein Teil des Schritts; scheitert er als Ganzes (etwa die Liste laesst sich nicht lesen),
+        laufen die anderen Teile weiter."""
+        try:
+            lauf()
+        except Exception as fehler:  # noqa: BLE001 - nur der Typname ins Log
+            self.teilfehler += 1
+            _LOG.warning("Autonomie (%s) fehlgeschlagen (%s)", name, type(fehler).__name__)
+
+    def je_bewerbung(
+        self, teil: str, kennungen: Iterable[str], aktion: Callable[[str], None]
+    ) -> None:
+        """`aktion` fuer jede Bewerbung. Eine PultAblehnung heisst: nicht jetzt (Felix war
+        schneller, das Ziel wurde umgestellt, ...), kein Fehler. Jede andere Ausnahme zaehlt
+        als Fehler dieser Bewerbung; die anderen laufen weiter."""
+        for kennung in kennungen:
+            try:
+                aktion(kennung)
+            except freigaben.PultAblehnung as ablehnung:
+                _LOG.info(
+                    "Autonomie (%s) fuer %s uebersprungen (%s)", teil, kennung, ablehnung.grund
+                )
+            except Exception as fehler:  # noqa: BLE001 - nur der Typname ins Log
+                self.fehlerhaft.add(kennung)
+                _fehlgeschlagen(teil, kennung, fehler)
+
+    def grenze_erreicht(self, ausser: str | None = None) -> bool:
+        """Ob heute schon `TAGESGRENZE` Bewerbungen vergeben sind (ohne `ausser`)."""
+        vergeben = _vergeben(self.repository, self.stempel, ausser) | self.selbst
+        if ausser is not None:
+            vergeben.discard(ausser)
+        return len(vergeben) >= TAGESGRENZE
+
+    # 1. Verfall
+
+    def verfall(self) -> None:
+        self.je_bewerbung("verfall", _kennungen(self.repository, _WARTET), self._verfall_pruefen)
+
+    def _verfall_pruefen(self, kennung: str) -> None:
+        stand = bereitschaft(self.repository, kennung)
+        if stand.stand != "offene_fragen" or stand.fragen_seit is None:
+            return
+        if _gespeicherte_zeit(stand.fragen_seit) + FRAGEN_VERFALL > self.stempel:
+            return
+        offen = freigaben.offene_freigabe(
+            self.repository, kennung, stage="documents", entscheidung="reject"
+        )
+        # Die Fragen gehoerten zu `stand.fassung`: Eine neuere Fassung verfaellt nicht mit ihnen.
+        if offen is None or offen.artifact_version != stand.fassung:
+            return
+        freigaben.autonom_ablehnen(
+            self.repository,
+            kennung,
+            artifact_version=offen.artifact_version,
+            binding_sha256=offen.binding_sha256,
+            grund="offene_fragen_verfallen",
+        )
+        self.verfallen += 1
+
+    # 2. Vermerke
+
+    def vermerke(self) -> None:
+        self.vermerkt, fehlerhaft = _vermerke(self.repository, self.stempel)
+        self.fehlerhaft |= fehlerhaft
+
+    # 3. Versand-Freigaben
+
+    def versand(self) -> None:
+        self.je_bewerbung(
+            "versand",
+            _kennungen(self.repository, _WARTET_AUF_VERSAND),
+            self._versand_freigeben,
+        )
+
+    def _versand_freigeben(self, kennung: str) -> None:
+        bewerbung = self.repository.get_application(kennung)
+        if bewerbung is None:
+            return
+        offen = freigaben.offene_freigabe(
+            self.repository, kennung, stage="send", entscheidung="approve"
+        )
+        if offen is None:
+            return
+        akteur = freigaben.unterlagen_freigabe_akteur(
+            self.repository, kennung, bewerbung.run_id, offen.artifact_version
+        )
+        if akteur != AKTEUR_AUTONOM:
+            return  # Felix hat die Unterlagen freigegeben: Der Versand ist sein Weg.
+        # Die Bewerbung zaehlt seit ihrer Unterlagenfreigabe schon; ausgenommen, sonst bremste sie
+        # sich selbst. Gibt es heute schon `TAGESGRENZE` andere, wartet sie auf den naechsten Tag.
+        if self.grenze_erreicht(ausser=kennung):
+            self.tagesgrenze += 1
+            return
+        freigaben.autonom_versand_freigeben(
+            self.repository,
+            kennung,
+            artifact_version=offen.artifact_version,
+            binding_sha256=offen.binding_sha256,
+            approval_id=offen.approval_id,
+        )
+        self.versendet += 1
+        self.selbst.add(kennung)
+
+    # 4. Unterlagen-Freigaben
+
+    def unterlagen(self) -> None:
+        # kennung -> (faellig ab, Adresse des Vermerks, die Freigabe, die verbraucht wird)
+        faellig: dict[str, tuple[datetime, str, freigaben.OffeneFreigabe]] = {}
+
+        def sammeln(kennung: str) -> None:
+            stand = bereitschaft(self.repository, kennung)
+            if stand.stand != "bereit" or stand.faellig_am is None or stand.an is None:
+                return
+            ab = _gespeicherte_zeit(stand.faellig_am)
+            if ab > self.stempel:
+                return
+            offen = freigaben.offene_freigabe(
+                self.repository, kennung, stage="documents", entscheidung="approve"
+            )
+            # Der Vermerk gehoert zu `stand.fassung`: Eine neuere Fassung hat ihre vier Stunden
+            # noch vor sich.
+            if offen is not None and offen.artifact_version == stand.fassung:
+                faellig[kennung] = (ab, stand.an, offen)
+
+        def freigeben(kennung: str) -> None:
+            _ab, an, offen = faellig[kennung]
+            self._unterlagen_freigeben(kennung, an, offen)
+
+        self.je_bewerbung("unterlagen", _kennungen(self.repository, _WARTET), sammeln)
+        # Die aeltesten zuerst: nach dem Moment, ab dem sie faellig sind (bei gleichem Moment in
+        # der Reihenfolge, in der die Bewerbungen angelegt wurden: das Sortieren ist stabil).
+        self.je_bewerbung(
+            "unterlagen", sorted(faellig, key=lambda kennung: faellig[kennung][0]), freigeben
+        )
+
+    def _unterlagen_freigeben(
+        self, kennung: str, an: str, offen: freigaben.OffeneFreigabe
+    ) -> None:
+        if self.grenze_erreicht():
+            self.tagesgrenze += 1
+            return
+        freigaben.autonom_unterlagen_freigeben(
+            self.repository,
+            kennung,
+            artifact_version=offen.artifact_version,
+            binding_sha256=offen.binding_sha256,
+            an=an,
+        )
+        self.freigegeben += 1
+        self.selbst.add(kennung)
+
+
+def autonom_schritt(
+    repository: ZentraleRepository, *, jetzt: datetime, not_aus: bool
+) -> AutonomBilanz:
+    """Ein Durchgang der Autonomie (Reihenfolge und Regeln im Modulkopf): Verfall offener
+    Fragen, Vermerke, die Versand-Freigaben und die Unterlagen-Freigaben. Mit `not_aus` laufen nur
+    Verfall und Vermerke; es wird nichts freigegeben, und `AutonomBilanz.not_aus` ist gesetzt.
+
+    Der Schritt wirft nicht: Bei einer Bewerbung scheitert nur diese (`fehler`), bei einem Teil, der
+    als Ganzes scheitert, nur dieser Teil. Zweimal hintereinander aufgerufen, vergibt er nichts
+    doppelt: Wer schon entschieden ist, kommt nicht mehr vor. `jetzt` ohne Zeitzone: ValueError."""
+    schritt = _Schritt(repository, _zeitpunkt(jetzt))
+    schritt.teil("verfall", schritt.verfall)
+    schritt.teil("vermerk", schritt.vermerke)
+    if not not_aus:
+        schritt.teil("versand", schritt.versand)
+        schritt.teil("unterlagen", schritt.unterlagen)
+    return AutonomBilanz(
+        vermerkt=schritt.vermerkt,
+        freigegeben=schritt.freigegeben,
+        versendet=schritt.versendet,
+        tagesgrenze=schritt.tagesgrenze,
+        verfallen=schritt.verfallen,
+        fehler=len(schritt.fehlerhaft) + schritt.teilfehler,
+        not_aus=not_aus,
+    )

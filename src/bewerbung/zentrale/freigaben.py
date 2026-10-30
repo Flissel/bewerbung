@@ -23,6 +23,11 @@ AKTEUR_PRAEFIX = "sales-ui:"
 # Akteur der autonomen Freigaben und Vermerke (A2, `autonomie`): keine Person im Pult, darum
 # ohne den Pult-Praefix.
 AKTEUR_AUTONOM = "zentrale:autonom"
+# Das Ereignis, mit dem die Autonomie eine wartende Bewerbung ablehnt (`autonom_ablehnen`):
+# {fassung, grund}. `autonomie` uebernimmt den Namen von hier, wie `AKTEUR_AUTONOM`.
+VERFALLEN = "autonom.verfallen"
+# Grund des Widerrufs der Geschwister einer autonomen Entscheidung (statt `entschieden_im_pult`).
+_WIDERRUF_AUTONOM = "entschieden_autonom"
 
 ApprovalStage = Literal["documents", "send"]
 ApprovalDecision = Literal["approve", "revise", "reject"]
@@ -72,6 +77,8 @@ PultGrund = Literal[
     "versandziel_geaendert",
 ]
 _PULT_ENTSCHEIDUNGEN: tuple[PultEntscheidung, ...] = ("approve", "reject")
+# Der einzige Grund, aus dem die Autonomie eine Bewerbung ablehnt.
+AutonomGrund = Literal["offene_fragen_verfallen"]
 # Was eine Stufen-Pruefung der tokenlosen Wege nach Verbrauch und Widerruf noch tut.
 _Danach = Callable[[], None]
 
@@ -343,22 +350,9 @@ def entscheiden_ohne_token(
         # Auf derselben Verbindung unter derselben Schreibsperre: Zwischen Vergleich
         # und Verbrauch kann sich das Ziel nicht aendern.
         gesehen = _gesehenes_ziel(repository, application_id, versand_an)
-
-        def bestaetigen() -> None:
-            repository._insert_event(
-                application_id,
-                bewerbung.run_id,
-                EREIGNIS_BESTAETIGT,
-                actor,
-                {
-                    "fassung": artifact_version,
-                    "kanal": gesehen.kanal,
-                    "an": gesehen.an if gesehen.kanal == "email" else None,
-                },
-                _utc_now(),
-            )
-
-        return bestaetigen
+        return _ziel_bestaetigen(
+            repository, application_id, bewerbung.run_id, artifact_version, actor, gesehen
+        )
 
     return _ohne_token_verbrauchen(
         repository,
@@ -393,9 +387,11 @@ def _ohne_token_verbrauchen(
     approval_id: str | None = None,
     vorab: Callable[[ApplicationRecord], None] | None = None,
     zuletzt: Callable[[ApplicationRecord], _Danach | None] | None = None,
+    widerruf_grund: str = "entschieden_im_pult",
 ) -> CommandRecord:
     """Der eine Waechter der tokenlosen Wege (`entscheiden_ohne_token`,
-    `versand_freigeben_ohne_token`): alles in einer Transaktion unter
+    `versand_freigeben_ohne_token` und die autonomen Wege `autonom_unterlagen_freigeben`,
+    `autonom_versand_freigeben`, `autonom_ablehnen`): alles in einer Transaktion unter
     `BEGIN IMMEDIATE`, jede Ausnahme rollt alles zurueck.
 
     Reihenfolge: unbekannte Bewerbung KeyError; PultAblehnung `nicht_offen`
@@ -406,7 +402,8 @@ def _ohne_token_verbrauchen(
     `zuletzt` (Pruefung der Stufe, die eine Aktion fuer nach dem Verbrauch liefern
     kann). Danach Verbrauch (`_verbrauchen`, Kommando und `approval.consumed` mit
     `actor`), Widerruf der lebendigen Geschwister derselben Fassung (Grund
-    `entschieden_im_pult`) und die Aktion — und erst dann `commit`."""
+    `widerruf_grund`, sonst `entschieden_im_pult`) und die Aktion — und erst dann
+    `commit`."""
     verbindung = repository.connection
     if verbindung.in_transaction:
         raise RuntimeError("Entscheiden im Pult braucht eine freie Verbindung")
@@ -438,7 +435,7 @@ def _ohne_token_verbrauchen(
             repository,
             row,
             entscheidungen=tuple(_COMMAND_TYPES[stage]),
-            grund="entschieden_im_pult",
+            grund=widerruf_grund,
         )
         if danach is not None:
             danach()
@@ -447,6 +444,35 @@ def _ohne_token_verbrauchen(
     except BaseException:
         verbindung.rollback()
         raise
+
+
+def _ziel_bestaetigen(
+    repository: ZentraleRepository,
+    application_id: str,
+    run_id: str,
+    artifact_version: int,
+    actor: str,
+    gesehen: Versandziel,
+) -> _Danach:
+    """Die Aktion nach dem Verbrauch der Unterlagen-Freigabe, die das gesehene Versandziel
+    bestaetigt: das Ereignis `versand.ziel_bestaetigt` {fassung, kanal, an} mit Akteur `actor`
+    (`an` ist beim Portal None). Gemeinsam fuer das Pult und die Autonomie."""
+
+    def bestaetigen() -> None:
+        repository._insert_event(
+            application_id,
+            run_id,
+            EREIGNIS_BESTAETIGT,
+            actor,
+            {
+                "fassung": artifact_version,
+                "kanal": gesehen.kanal,
+                "an": gesehen.an if gesehen.kanal == "email" else None,
+            },
+            _utc_now(),
+        )
+
+    return bestaetigen
 
 
 def _gesehenes_ziel(
@@ -536,13 +562,214 @@ def versand_freigeben_ohne_token(
     )
 
 
+def autonom_unterlagen_freigeben(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_version: int,
+    binding_sha256: str,
+    an: str,
+) -> CommandRecord:
+    """Die Unterlagen einer Fassung gibt die Zentrale selbst frei (A2,
+    `autonomie.autonom_schritt`), ohne Einmal-Token und ohne Pult: Akteur
+    `AKTEUR_AUTONOM`. Verbraucht die lebendige documents/approve-Freigabe wie der
+    Pult-Weg (`_ohne_token_verbrauchen`: Kommando `documents.approve` und
+    `approval.consumed`; die Geschwister sind widerrufen, Grund `entschieden_autonom`) —
+    in einer Transaktion unter `BEGIN IMMEDIATE`.
+
+    Pruefreihenfolge wie `entscheiden_ohne_token`: unbekannte Bewerbung KeyError; dann
+    PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden`; zuletzt
+    `versandziel_geaendert`. Das Versandziel ist `an`, die Adresse, die die Autonomie
+    geprueft hat (Empfaenger-Regel): Sie muss unter der Schreibsperre das aktuelle Ziel
+    sein (`_gesehenes_ziel`, ohne Beachtung der Schreibweise), und das Ziel muss E-Mail
+    sein — an ein Portal versendet die Autonomie nie. Erst dann schreibt die Freigabe
+    nach dem Verbrauch `versand.ziel_bestaetigt` {fassung, kanal, an} mit Akteur
+    `AKTEUR_AUTONOM`; auf dieser Bestaetigung beruht `autonom_versand_freigeben`. Eine
+    Fassung, die keine ganze Zahl ist, eine Bindung oder ein `an`, die kein Text sind, sind
+    ein ApprovalError vor jedem Zugriff."""
+    _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
+    if not isinstance(an, str):
+        raise ApprovalError("Versandziel muss ein Text sein")
+
+    def ziel_bestaetigen(bewerbung: ApplicationRecord) -> _Danach:
+        gesehen = _gesehenes_ziel(repository, application_id, an)
+        if gesehen.kanal != "email":
+            # `_gesehenes_ziel` nimmt beim Portal ein leeres `an` an (das Pult bestaetigt so);
+            # die Autonomie versendet nur per E-Mail.
+            raise PultAblehnung("versandziel_geaendert")
+        return _ziel_bestaetigen(
+            repository, application_id, bewerbung.run_id, artifact_version, AKTEUR_AUTONOM, gesehen
+        )
+
+    return _ohne_token_verbrauchen(
+        repository,
+        application_id,
+        stage="documents",
+        entscheidung="approve",
+        artifact_version=artifact_version,
+        binding_sha256=binding_sha256,
+        actor=AKTEUR_AUTONOM,
+        zuletzt=ziel_bestaetigen,
+        widerruf_grund=_WIDERRUF_AUTONOM,
+    )
+
+
+def autonom_versand_freigeben(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_version: int,
+    binding_sha256: str,
+    approval_id: str,
+) -> CommandRecord:
+    """Die Versand-Freigabe einer Fassung, deren Unterlagen die Autonomie freigegeben hat
+    (`autonom_unterlagen_freigeben`): das Gegenstueck zu `versand_freigeben_ohne_token`
+    fuer den Akteur `AKTEUR_AUTONOM`. Verbraucht die lebendige send/approve-Freigabe
+    `approval_id` (Kommando `send.approve` und `approval.consumed`; die send/reject-Freigabe
+    ist widerrufen, Grund `entschieden_autonom`) — in einer Transaktion unter
+    `BEGIN IMMEDIATE`.
+
+    Pruefreihenfolge wie bei `versand_freigeben_ohne_token`: unbekannte Bewerbung KeyError;
+    PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden`,
+    `nicht_offen` (`approval_id` ist keine lebendige send/approve-Freigabe der Fassung);
+    ApprovalError, wenn nicht `AKTEUR_AUTONOM` die Unterlagen dieser Fassung freigegeben hat
+    (`unterlagen_freigabe_akteur`: Hat Felix sie freigegeben, im Pult oder per Mail-Link,
+    ist der Versand sein Weg); zuletzt `versandziel_geaendert` (`_bestaetigtes_ziel`): Das
+    juengste `versand.ziel_bestaetigt` der Fassung muss von `AKTEUR_AUTONOM` stammen und die
+    Adresse des aktuellen Ziels nennen, und seitdem darf kein `versand.ziel_gesetzt` kommen,
+    auch keins mit derselben Adresse. So geht nur an die Adresse raus, die die Autonomie
+    geprueft hat. Eine Fassung, die keine ganze Zahl ist, eine Bindung oder `approval_id`,
+    die kein Text sind, sind ein ApprovalError vor jedem Zugriff."""
+    _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
+    if not isinstance(approval_id, str):
+        raise ApprovalError("Freigabe muss ein Text sein")
+
+    def autonom_freigegeben(bewerbung: ApplicationRecord) -> None:
+        akteur = unterlagen_freigabe_akteur(
+            repository, application_id, bewerbung.run_id, artifact_version
+        )
+        if akteur != AKTEUR_AUTONOM:
+            raise ApprovalError("Die Unterlagen dieser Fassung gab nicht die Autonomie frei")
+        _bestaetigtes_ziel(
+            repository, application_id, bewerbung.run_id, artifact_version, AKTEUR_AUTONOM
+        )
+
+    return _ohne_token_verbrauchen(
+        repository,
+        application_id,
+        stage="send",
+        entscheidung="approve",
+        artifact_version=artifact_version,
+        binding_sha256=binding_sha256,
+        actor=AKTEUR_AUTONOM,
+        approval_id=approval_id,
+        zuletzt=autonom_freigegeben,
+        widerruf_grund=_WIDERRUF_AUTONOM,
+    )
+
+
+def autonom_ablehnen(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_version: int,
+    binding_sha256: str,
+    grund: AutonomGrund,
+) -> CommandRecord:
+    """Die Autonomie lehnt die Unterlagen einer Fassung ab (A2: offene Fragen blieben sieben
+    Tage unbeantwortet): Akteur `AKTEUR_AUTONOM`. Verbraucht die lebendige
+    documents/reject-Freigabe (Kommando `application.archive` und `approval.consumed`; die
+    Geschwister sind widerrufen, Grund `entschieden_autonom`) und schreibt danach das
+    Ereignis `VERFALLEN` {fassung, grund} — in einer Transaktion unter `BEGIN IMMEDIATE`;
+    scheitert eines davon, bleibt alles beim alten.
+
+    Pruefreihenfolge wie `entscheiden_ohne_token`: unbekannte Bewerbung KeyError; dann
+    PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden` (hat Felix
+    schon entschieden, ist die Frist keine Sache der Autonomie mehr). Ob die Fragen wirklich
+    so lange offen waren, prueft der Aufrufer (`autonomie.autonom_schritt`). Ein anderer
+    `grund` als `offene_fragen_verfallen`, eine Fassung, die keine ganze Zahl ist, oder
+    eine Bindung, die kein Text ist, sind ein ApprovalError vor jedem Zugriff."""
+    _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
+    if grund != "offene_fragen_verfallen":
+        raise ApprovalError("Unbekannter Grund fuer das autonome Ablehnen")
+
+    def verfall_vermerken(bewerbung: ApplicationRecord) -> _Danach:
+        def vermerken() -> None:
+            repository._insert_event(
+                application_id,
+                bewerbung.run_id,
+                VERFALLEN,
+                AKTEUR_AUTONOM,
+                {"fassung": artifact_version, "grund": grund},
+                _utc_now(),
+            )
+
+        return vermerken
+
+    return _ohne_token_verbrauchen(
+        repository,
+        application_id,
+        stage="documents",
+        entscheidung="reject",
+        artifact_version=artifact_version,
+        binding_sha256=binding_sha256,
+        actor=AKTEUR_AUTONOM,
+        zuletzt=verfall_vermerken,
+        widerruf_grund=_WIDERRUF_AUTONOM,
+    )
+
+
+@dataclass(frozen=True)
+class OffeneFreigabe:
+    """Eine lebendige Freigabe der aktuellen Fassung, wie die autonomen Wege sie
+    einreichen: ihre Kennung, die Fassung und die aktuelle Bindung."""
+
+    approval_id: str
+    artifact_version: int
+    binding_sha256: str
+
+
+def offene_freigabe(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    stage: ApprovalStage,
+    entscheidung: ApprovalDecision,
+) -> OffeneFreigabe | None:
+    """Die lebendige Freigabe dieser Stufe und Entscheidung fuer die aktuelle Fassung
+    (`_lebendige_freigabe`), wenn ueber die Fassung dieser Stufe noch nicht entschieden ist
+    (`_schon_entschieden`: nichts verbraucht, kein Kommando offen); sonst None. Das, was
+    `autonom_unterlagen_freigeben`, `autonom_versand_freigeben` und `autonom_ablehnen`
+    verbrauchen koennen. Nur lesend; massgeblich bleibt die Pruefung in der Transaktion
+    des Verbrauchs."""
+    if _schon_entschieden(repository, application_id, stage=stage) is not None:
+        return None
+    zeile = _lebendige_freigabe(repository, application_id, entscheidung, stage=stage)
+    if zeile is None:
+        return None
+    return OffeneFreigabe(zeile["approval_id"], zeile["artifact_version"], zeile["binding_sha256"])
+
+
 def pult_freigabe_akteur(
     repository: ZentraleRepository, application_id: str, run_id: str, artifact_version: int
 ) -> str | None:
     """Der Akteur `sales-ui:<von>`, der die Unterlagen dieser Fassung im Pult
     freigegeben hat: der des `approval.consumed` der verbrauchten
-    documents/approve-Freigabe von Lauf und Fassung. None, wenn sie nicht oder auf
-    einem anderen Weg (Mail-Link, Betreiber) freigegeben wurde. Nur lesend."""
+    documents/approve-Freigabe von Lauf und Fassung (`unterlagen_freigabe_akteur`).
+    None, wenn sie nicht oder auf einem anderen Weg (Mail-Link, Betreiber, die
+    Autonomie `AKTEUR_AUTONOM`) freigegeben wurde. Nur lesend."""
+    akteur = unterlagen_freigabe_akteur(repository, application_id, run_id, artifact_version)
+    return akteur if akteur is not None and akteur.startswith(AKTEUR_PRAEFIX) else None
+
+
+def unterlagen_freigabe_akteur(
+    repository: ZentraleRepository, application_id: str, run_id: str, artifact_version: int
+) -> str | None:
+    """Der Akteur, der die Unterlagen dieser Fassung freigegeben hat, gleich auf welchem
+    Weg: der des `approval.consumed` der verbrauchten documents/approve-Freigabe von Lauf
+    und Fassung — `sales-ui:<von>` (Pult), `user` (Mail-Link), `operator` oder
+    `AKTEUR_AUTONOM`. None, wenn die Unterlagen nicht freigegeben sind oder die Ereignisse
+    nicht genau einen Akteur nennen (fail closed). Nur lesend."""
     verbindung = repository.connection
     verbraucht = {
         zeile["approval_id"]
@@ -577,7 +804,7 @@ def pult_freigabe_akteur(
     if len(akteure) != 1:
         return None
     (akteur,) = akteure
-    return akteur if isinstance(akteur, str) and akteur.startswith(AKTEUR_PRAEFIX) else None
+    return akteur if isinstance(akteur, str) else None
 
 
 def _bestaetigtes_ziel(

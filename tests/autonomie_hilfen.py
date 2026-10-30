@@ -20,14 +20,20 @@ Alle Bewerbungen eines Tests teilen den einen offenen Hermes-Lauf (der erste Auf
 er bleibt offen) und dieselben Verzeichnisse unter `tmp_path` (`artefakte_wurzel`, `profil_pfad`):
 Wer spaeter eine eigene `ControlRuntime` baut (`bot_hilfen.werkstatt_runtime`), nimmt diese
 beiden Pfade.
+
+`autonom_runtime` baut die Runtime des Ticks mit dem Mail-Weg (Schalter `email`) und einer
+`DienstAttrappe` statt des Versanddienstes: `documents.approve` fuehrt sie bis zur Absende-
+freigabe, `send.approve` bis zum Versand.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from bot_hilfen import (
     ANZEIGE,
     BRIEF,
@@ -35,17 +41,23 @@ from bot_hilfen import (
     TEXT_GUT,
     VERBOTEN,
     ZAHL_KONTEXTE,
+    betriebsumgebung,
     neue_bewerbung,
     profil_anlegen,
     tick,
+    werkstatt_attrappe,
     werkstatt_runtime,
 )
 
+from bewerbung import render
+from bewerbung.control.runtime import ControlRuntime
 from bewerbung.zentrale import laeufe
 from bewerbung.zentrale.antworten import AKTEUR_HERMES
+from bewerbung.zentrale.betrieb import baue_runtime
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.pruefnotiz import pruefnotiz_aus_eingabe, pruefnotiz_setzen
+from bewerbung.zentrale.versand import DienstAntwort, Versandauftrag
 from bewerbung.zentrale.versandziel import versandziel_setzen
 
 # Der Name des Ereignisses, das `agent_werkzeuge.impressum_holen` schreibt (`antworten` haelt
@@ -162,3 +174,56 @@ def hermes_fassung_anlegen(
     )
     assert ergebnis.code == "awaiting_documents_approval", ergebnis
     return application_id
+
+
+# --- Runtime mit dem Mail-Weg (A2, Task 4) --------------------------------------------------
+
+BEISPIEL_MAILTEXT = Path(__file__).resolve().parents[1] / "deploy" / "bot" / "versand_mail.beispiel.txt"
+BELEG = "mail-" + "0123456789abcdef" * 2
+
+
+class DienstAttrappe:
+    """Versanddienst ohne Netz (Protokoll `VersandDienst`): merkt sich jeden Aufruf und meldet
+    `gesendet`."""
+
+    def __init__(self) -> None:
+        self.aufrufe: list[tuple[Versandauftrag, str, bool]] = []
+
+    def senden(self, auftrag: Versandauftrag, effect_key: str, *, probe: bool) -> DienstAntwort:
+        self.aufrufe.append((auftrag, effect_key, probe))
+        return DienstAntwort("gesendet", BELEG, None)
+
+
+def _pdf_rendern(_docx: Path, pdf: Path) -> Path:
+    Path(pdf).write_bytes(b"%PDF-1.4 Lebenslauf")
+    return Path(pdf)
+
+
+def autonom_runtime(
+    repository: ZentraleRepository,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    dienst: DienstAttrappe | None = None,
+) -> ControlRuntime:
+    """Die Runtime des Ticks mit dem Mail-Weg (`BEWERBUNG_VERSAND=email`): Sie verarbeitet
+    `documents.approve` bis zur Absendefreigabe und `send.approve` ueber `MailVersand` und die
+    Dienst-Attrappe `dienst`. Statt LibreOffice rendert eine Attrappe den Lebenslauf. Dieselben
+    Verzeichnisse wie `hermes_fassung_anlegen` (`artefakte_wurzel`, `profil_pfad`)."""
+    vorlagen = tmp_path / "vorlagen"
+    vorlagen.mkdir(exist_ok=True)
+    mailtext = vorlagen / "versand_mail.txt"
+    mailtext.write_bytes(BEISPIEL_MAILTEXT.read_bytes())
+    lebenslauf = vorlagen / "lebenslauf_de.docx"
+    lebenslauf.write_bytes(b"docx-attrappe des Lebenslaufs")
+    monkeypatch.setenv("BEWERBUNG_LEBENSLAUF_VORLAGE", str(lebenslauf))
+    monkeypatch.setattr(render, "docx_to_pdf", _pdf_rendern)
+    umgebung = replace(betriebsumgebung(tmp_path), versand="email", versand_vorlage=mailtext)
+    return baue_runtime(
+        umgebung,
+        repository,
+        verarbeitung=werkstatt_attrappe(
+            repository, artefakte_wurzel(tmp_path), profil_pfad(tmp_path)
+        ),
+        dienst=dienst or DienstAttrappe(),
+    )
