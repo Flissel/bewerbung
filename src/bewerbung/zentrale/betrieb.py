@@ -60,7 +60,11 @@ nach `runtime.tick` und nach der Nachzustellung aus und vermerkt sie
 (`zustellung.autonom_vermerken`), noch vor `pult_versand_freigeben` und der
 Zustellung. Im Zweifel (Herkunft oder Vermerk nicht pruefbar) geht keine Mail raus;
 die Nachzustellung holt es nach. Fassungen, die nicht von Hermes stammen, und
-Freigaben, die Felix per Mail-Link oder im Pult erteilte, laufen wie bisher.
+Freigaben, die Felix per Mail-Link oder im Pult erteilte, laufen wie bisher. Der
+Versand nach autonomer Unterlagenfreigabe gehoert der Autonomie auch dann, wenn ein
+Tick ohne sie ihn ausstellt (`bewerbung-control tick`, ein Neustart mit anderem
+Schalter): Der Tick sondert und vermerkt ihn ebenso, Felix bekommt dazu nie eine Mail,
+und die Fassung wartet, bis die Autonomie wieder an ist.
 
 Not-Aus (A2): Ist er an (im Pult gesetzt oder BEWERBUNG_NOT_AUS=1 in bot.env), holt
 der Tick kein `send.approve`: Steht ein Versand vorn in der Schlange, laeuft
@@ -670,13 +674,24 @@ def _naechstes_kommando(repository: ZentraleRepository, jetzt: datetime) -> str 
     return None
 
 
-def _autonomes_paket(repository: ZentraleRepository, paket: zustellung.Freigabepaket) -> bool:
+def _autonomes_paket(
+    repository: ZentraleRepository, paket: zustellung.Freigabepaket, *, autonom: bool
+) -> bool:
     """Ob die Autonomie die Freigaben dieses Pakets entscheidet und Felix dazu keine Mail
-    bekommt: die Unterlagen einer Hermes-Fassung (`autonomie.hermes_fassung`), und der Versand
-    einer Fassung, deren Unterlagen `zentrale:autonom` freigab. Hat Felix die Unterlagen im Pult
-    oder per Mail-Link freigegeben, ist der Versand sein Weg (wie bisher)."""
+    bekommt.
+
+    Der Versand einer Fassung, deren Unterlagen `zentrale:autonom` freigab, gehoert der Autonomie
+    immer, auch in einem Tick ohne sie (`autonom=False`: `bewerbung-control tick`, ein Neustart mit
+    falschem Schalter): Gaebe Felix sie dann frei, ginge die Bewerbung "ohne menschliches Zutun"
+    raus, obwohl er sie freigab. Die Fassung wartet, bis die Autonomie wieder an ist. Hat Felix
+    die Unterlagen im Pult oder per Mail-Link freigegeben, ist der Versand sein Weg (wie bisher).
+
+    Die Unterlagen einer Hermes-Fassung (`autonomie.hermes_fassung`) gehoeren der Autonomie nur
+    mit `autonom`; ohne sie braucht Felix diese Mails."""
     if paket.stage == "documents":
-        return _autonomie.hermes_fassung(repository, paket.application_id, paket.artifact_version)
+        return autonom and _autonomie.hermes_fassung(
+            repository, paket.application_id, paket.artifact_version
+        )
     if paket.stage == "send":
         akteur = _freigaben.unterlagen_freigabe_akteur(
             repository, paket.application_id, paket.run_id, paket.artifact_version
@@ -697,10 +712,11 @@ class _Ausgesondert:
 
 
 def _autonome_aussondern(
-    repository: ZentraleRepository, approvals: Iterable[ApprovalEnvelope]
+    repository: ZentraleRepository, approvals: Iterable[ApprovalEnvelope], *, autonom: bool
 ) -> _Ausgesondert:
-    """Sondert die Pakete der Autonomie (`_autonomes_paket`) aus den neu ausgestellten Freigaben
-    aus und vermerkt sie (`zustellung.autonom_vermerken`); die uebrigen bleiben im `rest`.
+    """Sondert die Pakete der Autonomie (`_autonomes_paket`, mit dem `autonom` des Ticks) aus den
+    neu ausgestellten Freigaben aus und vermerkt sie (`zustellung.autonom_vermerken`); die
+    uebrigen bleiben im `rest`.
 
     Fail closed: Laesst sich die Herkunft eines Pakets nicht klaeren oder der Vermerk nicht
     schreiben, geht dieses Paket nicht an Pult und Zustellung — im Zweifel keine Mail, die Felix
@@ -712,7 +728,7 @@ def _autonome_aussondern(
     vermerkt = fehler = 0
     for paket in zustellung.pakete(neue):
         try:
-            if not _autonomes_paket(repository, paket):
+            if not _autonomes_paket(repository, paket, autonom=autonom):
                 continue
             zustellung.autonom_vermerken(repository, paket)
             vermerkt += 1
@@ -783,15 +799,16 @@ async def tick_und_zustellen(
     laeuft `runtime.tick` nicht: Der Bericht ist `idle` und traegt `not_aus`. Das
     Kommando bleibt unberuehrt in der Schlange und geht nach dem Loesen hinaus.
 
-    Mit `autonom` (BEWERBUNG_AUTONOM=an): Vor `pult_versand_freigeben` und der
-    Zustellung sondert `_autonome_aussondern` die Pakete aus, die die Autonomie
-    entscheidet (Unterlagen einer Hermes-Fassung, Versand nach autonomer
-    Unterlagenfreigabe), und vermerkt sie; das gilt ebenso fuer das, was die
-    Nachzustellung neu ausstellt (Absturz zwischen Tick und Vermerk). Am Ende folgen
-    `autonomie.autonom_schritt` (mit dem Not-Aus dieses Ticks), `taeglicher_lauf` und die
+    Vor `pult_versand_freigeben` und der Zustellung sondert `_autonome_aussondern` die
+    Pakete aus, die die Autonomie entscheidet, und vermerkt sie; das gilt ebenso fuer das, was
+    die Nachzustellung neu ausstellt (Absturz zwischen Tick und Vermerk). Der Versand nach
+    autonomer Unterlagenfreigabe gehoert ihr immer, auch ohne `autonom`: Felix bekommt dazu nie
+    eine Mail, und die Fassung wartet, bis die Autonomie wieder an ist. Die Unterlagen einer
+    Hermes-Fassung sondert nur ein Tick mit `autonom` (BEWERBUNG_AUTONOM=an) aus; dann folgen am
+    Ende `autonomie.autonom_schritt` (mit dem Not-Aus dieses Ticks), `taeglicher_lauf` und die
     Tagesuebersicht an Felix (`tagesuebersicht.uebersicht_senden`: ab 20:30 Berliner Zeit einmal
     je Tag; ihr Code steht im Bericht, ein Fehler dort haelt den Tick nie auf).
-    Ohne `autonom` aendert sich am Ablauf nichts.
+    Ohne `autonom` und ohne eine autonom freigegebene Fassung aendert sich am Ablauf nichts.
 
     artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
     Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen.
@@ -822,14 +839,13 @@ async def tick_und_zustellen(
     else:
         ergebnis = await runtime.tick(worker_id)
     freigaben = ergebnis.approvals
-    autonom_zurueckgehalten = autonom_fehler = 0
-    if autonom:
-        # Vor pult_versand_freigeben: Es zaehlte autonome Pakete als Rueckfall. Die Mail geht
-        # nur fuer den Rest.
-        ausgesondert = _autonome_aussondern(repository, freigaben)
-        freigaben = ausgesondert.rest
-        autonom_zurueckgehalten += ausgesondert.vermerkt
-        autonom_fehler += ausgesondert.fehler
+    # Vor pult_versand_freigeben: Es zaehlte autonome Pakete als Rueckfall. Die Mail geht nur
+    # fuer den Rest. Auch ohne `autonom`: Der Versand einer autonom freigegebenen Fassung geht
+    # nie an Felix (siehe `_autonomes_paket`).
+    ausgesondert = _autonome_aussondern(repository, freigaben, autonom=autonom)
+    freigaben = ausgesondert.rest
+    autonom_zurueckgehalten = ausgesondert.vermerkt
+    autonom_fehler = ausgesondert.fehler
     # Versand-Freigaben, die eine Freigabe im Pult deckt, sind verbucht: keine Mail.
     aus_dem_pult = pult_versand_freigeben(repository, freigaben)
     neu = zustellung.zustellen_mit_bilanz(
@@ -844,13 +860,12 @@ async def tick_und_zustellen(
     # Eine zurueckgehaltene Fassung stellt die Nachzustellung nur nach ihrem GO
     # neu aus, auch wenn die Durchsicht inzwischen aus ist.
     nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
-    if autonom:
-        # Starb ein frueherer Tick vor dem Vermerk, stellt die Nachzustellung die Freigaben
-        # einer Hermes-Fassung neu aus: Auch sie gehen nicht an Felix.
-        ausgesondert = _autonome_aussondern(repository, nachzustellen)
-        nachzustellen = ausgesondert.rest
-        autonom_zurueckgehalten += ausgesondert.vermerkt
-        autonom_fehler += ausgesondert.fehler
+    # Starb ein frueherer Tick vor dem Vermerk, stellt die Nachzustellung die Freigaben einer
+    # autonomen Fassung neu aus: Auch sie gehen nicht an Felix.
+    ausgesondert = _autonome_aussondern(repository, nachzustellen, autonom=autonom)
+    nachzustellen = ausgesondert.rest
+    autonom_zurueckgehalten += ausgesondert.vermerkt
+    autonom_fehler += ausgesondert.fehler
     nachgeholt = zustellung.zustellen_mit_bilanz(
         repository,
         nachzustellen,

@@ -67,8 +67,10 @@ Felix. `betrieb.tick_und_zustellen` sondert ihre Pakete aus und haelt sie mit
 `autonom_vermerken` fest: `benachrichtigung.autonom` {stage, artifact_version, approval_ids}.
 Nach diesem Vermerk stellt die Nachzustellung fuer genau diese Stufe und Fassung nie neu aus
 (`_neu_ausstellen_in_transaktion`); ein Vermerk, den man nicht lesen kann, gilt als Vermerk. Er
-bleibt auch stehen, wenn die Autonomie spaeter ausgeschaltet wird: Solche Fassungen entscheidet
-Felix dann im Pult.
+bleibt auch stehen, wenn die Autonomie spaeter ausgeschaltet wird: Die Unterlagen solcher
+Fassungen entscheidet Felix dann im Pult. Der Versand einer Fassung, deren Unterlagen die
+Autonomie freigab, wird auch von einem Tick ohne Autonomie vermerkt (nie eine Mail an Felix); die
+Fassung wartet dann, bis die Autonomie wieder an ist.
 """
 
 from __future__ import annotations

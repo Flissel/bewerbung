@@ -342,6 +342,10 @@ def test_tick_ohne_benachrichtiger_claimt_nichts(
         # Die Pruefadresse wird gelesen (M4 Teil 1, Task 5) und wie bei
         # zentrale-tick geprueft: zwei Adressen sind ungueltig.
         ("BENACHRICHTIGUNG_DURCHSICHT_AN", "pruefer@example.org, fremd@example.org"),
+        # A2 (Final-Review F1): Der Tick liest BEWERBUNG_AUTONOM und BEWERBUNG_NOT_AUS mit den
+        # Parsern von zentrale-tick; ein unbekannter Wert ist derselbe Fehlerweg wie oben.
+        ("BEWERBUNG_AUTONOM", "geheim-ja"),
+        ("BEWERBUNG_NOT_AUS", "geheim-vielleicht"),
     ],
 )
 def test_tick_mit_unvollstaendiger_umgebung_nennt_nur_den_variablennamen(
@@ -382,6 +386,104 @@ def test_tick_mit_unvollstaendiger_umgebung_nennt_nur_den_variablennamen(
     assert calls == []
     assert smtp.instanzen == []
     assert "BENACHRICHTIGUNG_SMTP_PASSWORT" not in os.environ
+
+
+def test_tick_verweigert_autonom_an_und_nennt_nur_den_variablennamen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Final-Review F1, fail closed: Der Tick von bewerbung-control kennt weder den Mail-Weg noch
+    die Pruefungen, die `zentrale-tick` mit BEWERBUNG_AUTONOM=an verlangt (Versand email, keine
+    Pruefadresse, {hinweis} in der Vorlage). Er laeuft nie mit Autonomie: Exit 2 vor dem Claim,
+    stdout bleibt der geschlossene Code."""
+    smtp = smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    calls: list[str] = []
+
+    async def forbidden_tick(_runtime: ControlRuntime, worker_id: str) -> TickResult:
+        calls.append(worker_id)
+        return TickResult(code="idle", processed=0)
+
+    monkeypatch.setattr(ControlRuntime, "tick", forbidden_tick)
+
+    exit_code = main(
+        _tick_args(database, artifacts, profile),
+        environ={**BOT_UMGEBUNG, "BEWERBUNG_AUTONOM": "an"},
+    )
+
+    erfasst = capsys.readouterr()
+    assert exit_code == 2
+    assert json.loads(erfasst.out) == {"code": "invalid_config"}
+    assert "BEWERBUNG_AUTONOM" in erfasst.err
+    assert "app-passwort-geheim" not in erfasst.err
+    assert calls == []
+    assert smtp.instanzen == []
+
+
+def test_tick_mit_autonom_aus_laeuft_wie_bisher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Gegenprobe: `aus`, leer und fehlend sind alle derselbe Leerlauf."""
+    smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    for wert in ("aus", "", None):
+        umgebung = dict(BOT_UMGEBUNG)
+        if wert is not None:
+            umgebung["BEWERBUNG_AUTONOM"] = wert
+        exit_code = main(_tick_args(database, artifacts, profile), environ=umgebung)
+        assert exit_code == 0
+        assert json.loads(capsys.readouterr().out) == LEERLAUF
+
+
+@pytest.mark.parametrize("wert", ["1", "an"])
+def test_not_aus_aus_der_umgebung_haelt_ein_send_approve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wert: str,
+) -> None:
+    """Final-Review F1: `bewerbung-control tick` liest BEWERBUNG_NOT_AUS wie zentrale-tick. Steht
+    ein `send.approve` vorn in der Schlange, holt der Tick es nicht (Bericht `idle`, `not_aus`);
+    das Kommando bleibt unberuehrt. Ohne die Variable holt derselbe Tick es."""
+    smtp_attrappe(monkeypatch)
+    database, artifacts, profile = _local_control_paths(tmp_path)
+    repository = ZentraleRepository.open(database)
+    application_id = neue_bewerbung(repository)
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None
+    command_id = repository.enqueue_command(
+        application_id, bewerbung.run_id, "send.approve", {}, "test"
+    ).command_id
+    repository.connection.close()
+    calls: list[str] = []
+
+    async def zaehlender_tick(_runtime: ControlRuntime, worker_id: str) -> TickResult:
+        calls.append(worker_id)
+        return TickResult(code="idle", processed=0)
+
+    monkeypatch.setattr(ControlRuntime, "tick", zaehlender_tick)
+
+    exit_code = main(
+        _tick_args(database, artifacts, profile),
+        environ={**BOT_UMGEBUNG, "BEWERBUNG_NOT_AUS": wert},
+    )
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out) == {**LEERLAUF, "not_aus": True}
+    assert calls == []
+    repository = ZentraleRepository.open(database)
+    try:
+        assert [k.command_id for k in repository.list_pending_commands()] == [command_id]
+    finally:
+        repository.connection.close()
+
+    # Gegenprobe: ohne BEWERBUNG_NOT_AUS laeuft der Tick (hier die Attrappe) und meldet keinen Not-Aus.
+    exit_code = main(_tick_args(database, artifacts, profile), environ=BOT_UMGEBUNG)
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out) == LEERLAUF
+    assert calls == ["openfang-dispatcher"]
 
 
 def test_tick_stellt_freigaben_zu_statt_tokens_zu_verwerfen(

@@ -2309,6 +2309,204 @@ def test_hermes_fassung_mit_mail_link_freigabe_bekommt_die_versandmail(
     assert [e.payload["stage"] for e in lage.ereignisse(application_id, zustellung.AUTONOM)] == []
 
 
+def _autonom_freigegeben_bis_zum_dokumentenkommando(
+    lage: _Lage, tmp_path: Path
+) -> tuple[str, datetime]:
+    """Eine Hermes-Fassung, deren Unterlagen die Autonomie nach den vier Stunden freigab: Das
+    `documents.approve` steht in der Schlange, der naechste Tick verarbeitet es und stellt die
+    Versand-Freigaben aus. Liefert die Bewerbung und den Start."""
+    application_id = hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+    start = datetime.now(timezone.utc)
+    lage.tick(start, autonom=True)
+    freigabe = lage.tick(start + timedelta(hours=4), autonom=True)
+    assert freigabe.autonom_freigegeben == 1, freigabe
+    assert lage.wartende() == ["documents.approve"]
+    return application_id, start
+
+
+def test_tick_ohne_autonomie_mailt_die_versand_freigabe_einer_autonomen_fassung_nicht(
+    lage: _Lage, tmp_path: Path
+) -> None:
+    """Final-Review F1: Die Autonomie gab die Unterlagen frei, und den Tick, der `documents.approve`
+    verarbeitet, fuehrt eine Umgebung ohne Autonomie (`bewerbung-control tick`, ein falsch
+    gesetzter Schalter). Die Versand-Freigabe gehoert trotzdem der Autonomie: Felix bekommt keine
+    Versand-Freigabe-Mail (klickte er, ginge die Bewerbung "ohne menschliches Zutun" raus, obwohl er
+    sie freigab), sie wird vermerkt, und die Nachzustellung stellt sie nicht neu aus."""
+    application_id, start = _autonom_freigegeben_bis_zum_dokumentenkommando(lage, tmp_path)
+
+    bericht = lage.tick(start + timedelta(hours=4, seconds=30))  # ohne Autonomie
+
+    assert (bericht.code, bericht.processed, bericht.zugestellt) == ("awaiting_send_approval", 1, 0)
+    assert (bericht.autonom_zurueckgehalten, bericht.autonom_fehler) == (1, 0)
+    assert (bericht.versand_selbst, bericht.versand_rueckfall, bericht.versand_fehler) == (0, 0, 0)
+    assert bericht.autonom_versendet == 0  # ohne Autonomie kein autonomer Schritt
+    assert lage.mails() == []
+    assert [e.payload["stage"] for e in lage.ereignisse(application_id, zustellung.AUTONOM)] == [
+        "documents",
+        "send",
+    ]
+    assert lage.ereignisse(application_id, zustellung.ZUGESTELLT) == []
+    assert lage.status(application_id) is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+    assert lage.wartende() == []
+    assert lage.dienst.aufrufe == []
+    # Die Nachzustellung stellt sie nie neu aus, auch nicht nach Stunden, Tagen und Monaten.
+    for abstand in (timedelta(hours=1), timedelta(days=1), timedelta(days=30)):
+        assert zustellung.nachzustellende_freigaben(
+            lage.repository, jetzt=start + timedelta(hours=4) + abstand
+        ) == ()
+    spaeter = lage.tick(start + timedelta(days=2))  # immer noch ohne Autonomie
+    assert (spaeter.zugestellt, spaeter.nachgestellt, spaeter.autonom_zurueckgehalten) == (0, 0, 0)
+    assert lage.mails() == []
+    assert lage.dienst.aufrufe == []
+
+
+def test_autonom_freigegebene_fassung_wartet_bis_die_autonomie_wieder_an_ist(
+    lage: _Lage, tmp_path: Path
+) -> None:
+    """Final-Review F1, fail closed: Ohne Autonomie geht die Fassung nicht raus; sobald sie wieder
+    an ist, verbucht sie die Versand-Freigabe und versendet, mit dem vollen Hinweis und ohne eine
+    Mail an Felix."""
+    application_id, start = _autonom_freigegeben_bis_zum_dokumentenkommando(lage, tmp_path)
+    lage.tick(start + timedelta(hours=4, seconds=30))  # ohne Autonomie: vermerkt, nicht gemailt
+
+    wieder = lage.tick(start + timedelta(hours=5), autonom=True)
+    versendet = lage.tick(start + timedelta(hours=5, minutes=1), autonom=True)
+
+    assert (wieder.autonom_versendet, wieder.zugestellt) == (1, 0)
+    assert (versendet.code, versendet.processed) == ("completed", 1)
+    assert lage.status(application_id) is ApplicationStatus.VERSENDET
+    ((auftrag, _schluessel, probe),) = lage.dienst.aufrufe
+    assert (auftrag.an, probe) == ("jobs@acme.de", False)
+    assert hinweis.VOLL in auftrag.text
+    assert lage.mails() == []
+
+
+def test_nachzustellung_ohne_autonomie_vermerkt_die_versand_freigabe_statt_zu_mailen(
+    lage: _Lage, tmp_path: Path
+) -> None:
+    """Final-Review F1, Absturz: Der Tick starb nach `documents.approve` vor dem Vermerk (die
+    Tokens der Versand-Freigabe sind weg). Die Nachzustellung stellt sie nach der Schonfrist neu
+    aus; ein Tick ohne Autonomie vermerkt auch diese neuen Freigaben, statt sie Felix zu mailen."""
+    application_id, start = _autonom_freigegeben_bis_zum_dokumentenkommando(lage, tmp_path)
+    ergebnis = asyncio.run(lage.runtime.tick("gestorbener-tick"))
+    assert ergebnis.code == "awaiting_send_approval" and ergebnis.approvals
+    assert [e.payload["stage"] for e in lage.ereignisse(application_id, zustellung.AUTONOM)] == [
+        "documents"
+    ]
+
+    bericht = lage.tick(start + timedelta(hours=6))  # ohne Autonomie
+
+    assert (bericht.zugestellt, bericht.nachgestellt, bericht.autonom_zurueckgehalten) == (0, 0, 1)
+    assert lage.mails() == []
+    assert [e.payload["stage"] for e in lage.ereignisse(application_id, zustellung.AUTONOM)] == [
+        "documents",
+        "send",
+    ]
+    assert zustellung.nachzustellende_freigaben(
+        lage.repository, jetzt=start + timedelta(days=3)
+    ) == ()
+
+
+def test_unklarer_akteur_ohne_autonomie_haelt_die_versand_mail_zurueck(
+    lage: _Lage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final-Review F1, fail closed: Laesst sich nicht klaeren, wer die Unterlagen freigab, geht
+    auch ohne Autonomie keine Versand-Freigabe-Mail raus und es entsteht kein Vermerk. Die
+    Nachzustellung holt es nach, sobald es sich klaeren laesst."""
+    application_id, start = _autonom_freigegeben_bis_zum_dokumentenkommando(lage, tmp_path)
+
+    def kaputt(*_werte: object) -> str:
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as kaputtes_lesen:
+        kaputtes_lesen.setattr(betrieb._freigaben, "unterlagen_freigabe_akteur", kaputt)
+
+        bericht = lage.tick(start + timedelta(hours=4, seconds=30))  # ohne Autonomie
+
+    assert (bericht.code, bericht.zugestellt, bericht.autonom_zurueckgehalten) == (
+        "awaiting_send_approval",
+        0,
+        0,
+    )
+    assert bericht.autonom_fehler >= 1
+    assert lage.mails() == []
+    assert [e.payload["stage"] for e in lage.ereignisse(application_id, zustellung.AUTONOM)] == [
+        "documents"
+    ]
+
+    spaeter = lage.tick(start + timedelta(hours=6))
+
+    assert (spaeter.zugestellt, spaeter.nachgestellt, spaeter.autonom_zurueckgehalten) == (0, 0, 1)
+    assert lage.mails() == []
+
+
+def _unterlagen_per_mail_link_freigeben(lage: _Lage) -> None:
+    """Felix klickt in der Freigabe-Mail der Unterlagen auf `Freigeben` (Akteur `user`)."""
+    (nachricht,) = lage.mails()
+    approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()  # type: ignore[union-attr]
+    zeile = lage.repository.connection.execute(
+        "SELECT application_id, run_id, stage, artifact_version, binding_sha256, approved_decision "
+        "FROM approvals WHERE approval_id = ?",
+        (approval_id,),
+    ).fetchone()
+    consume_approval(lage.repository, approval_id, token, ApprovalBinding(*tuple(zeile)), "approve")
+
+
+@pytest.mark.parametrize(
+    ("entwurf_von", "autonom"),
+    [("hermes", False), ("betreiber", False), ("betreiber", True)],
+    ids=["hermes-ohne-autonomie", "betreiber-ohne-autonomie", "betreiber-mit-autonomie"],
+)
+def test_felix_wege_behalten_ihre_versand_mail(
+    lage: _Lage, tmp_path: Path, entwurf_von: str, autonom: bool
+) -> None:
+    """Final-Review F1, Gegenprobe: Hat Felix die Unterlagen selbst freigegeben (Mail-Link), bekommt
+    er die Versand-Freigabe-Mail wie bisher; die Aussonderung fasst nur Fassungen an, deren
+    Unterlagen die Autonomie freigab."""
+    application_id = hermes_fassung_anlegen(
+        lage.repository, tmp_path, entwurf_von=entwurf_von, verarbeiten=False
+    )
+    lage.tick()  # ohne Autonomie: die Freigabe-Mail der Unterlagen geht an Felix
+    _unterlagen_per_mail_link_freigeben(lage)
+
+    bericht = lage.tick(autonom=autonom)
+
+    assert (bericht.code, bericht.zugestellt, bericht.versand_rueckfall) == (
+        "awaiting_send_approval",
+        1,
+        1,
+    )
+    assert bericht.autonom_zurueckgehalten == 0
+    assert [str(m["Subject"]).split(":")[0] for m in lage.mails()] == [  # type: ignore[index]
+        "Freigabe Unterlagen",
+        "Freigabe Versand",
+    ]
+    assert lage.ereignisse(application_id, zustellung.AUTONOM) == []
+
+
+def test_pult_freigabe_ohne_autonomie_bleibt_felix_weg(lage: _Lage, tmp_path: Path) -> None:
+    """Final-Review F1, Gegenprobe: Gibt Felix die Unterlagen im Pult frei, verbucht auch ein Tick
+    ohne Autonomie die Versand-Freigabe wie bisher; nichts wird vermerkt oder ausgesondert."""
+    application_id = hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+    lage.tick()
+    _felix_gibt_im_pult_frei(lage.repository, application_id)
+
+    vorbereitet = lage.tick()
+    versendet = lage.tick()
+
+    assert (vorbereitet.code, vorbereitet.versand_selbst, vorbereitet.versand_rueckfall) == (
+        "awaiting_send_approval",
+        1,
+        0,
+    )
+    assert vorbereitet.autonom_zurueckgehalten == 0
+    assert versendet.code == "completed"
+    assert lage.status(application_id) is ApplicationStatus.VERSENDET
+    ((auftrag, _schluessel, _probe),) = lage.dienst.aufrufe
+    assert hinweis.VOLL not in auftrag.text
+    assert lage.ereignisse(application_id, zustellung.AUTONOM) == []
+
+
 # Ende zu Ende ---------------------------------------------------------------------------------
 
 
