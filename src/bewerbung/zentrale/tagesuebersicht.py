@@ -18,6 +18,10 @@ Die Abschnitte (`uebersicht_bauen`), jeweils fuer den Berliner Tag `tag`:
                                               werden
     Empfaenger pruefen                        Stand `empfaenger_pruefen`, mit lesbarem Grund
     Offene Fragen                             Stand `offene_fragen`, mit dem Verfallstag
+    Braucht dich                              Hermes-Fassungen, die die Autonomie nicht entscheiden
+                                              kann (Stand `nicht_autonom`: Portal-Ziel, keine
+                                              Pruefnotiz, Ziel nicht lesbar), mit lesbarem Grund;
+                                              Felix bekommt zu ihnen keine Freigabe-Mail
     Gestoppt oder verfallen                   Ablehnungen des Tages (`approval.consumed` mit
                                               `application.archive`, Grund aus dem Pult) und
                                               `autonom.verfallen`
@@ -69,9 +73,11 @@ from bewerbung.zentrale.pult_daten import _versand_an
 
 __all__ = [
     "ART_TEXT",
+    "BRAUCHT_DICH",
     "GRUND_TEXT",
     "LEER",
     "MAX_FEHLVERSUCHE",
+    "NICHT_AUTONOM_TEXT",
     "UEBERSICHT_AB",
     "WIEDERHOLEN_NACH",
     "uebersicht_bauen",
@@ -91,13 +97,23 @@ LEER = "Heute nichts Neues."
 MAX_NAME = 80
 MAX_ZEILE = 120
 
-# Lesbare Gruende der Empfaenger-Regel (`empfaenger.EmpfaengerGrund` ohne `ok`).
+# Lesbare Gruende der Empfaenger-Regel (`empfaenger.EmpfaengerGrund` ohne `ok`). Ohne
+# `kein_email_weg`: Ein Portal-Ziel macht `bereitschaft` zu `nicht_autonom` (Grund `portal`, siehe
+# `NICHT_AUTONOM_TEXT`); als Grund von `empfaenger_pruefen` kommt er nie an.
 GRUND_TEXT = {
-    "kein_email_weg": "kein E-Mail-Weg",
     "keine_adresse": "keine Adresse",
     "nicht_in_anzeige": "Adresse steht nicht in der Anzeige",
     "freemail": "Freemail-Adresse",
     "domain_unbelegt": "Domain nicht durch ein Impressum belegt",
+}
+# Lesbare Gruende, aus denen die Autonomie eine Hermes-Fassung nicht entscheiden kann
+# (`Bereitschaft.grund` bei `nicht_autonom`). Nicht dabei: `nicht_wartend` (steht hier nie, die
+# Abfrage nimmt nur wartende Bewerbungen) und `kein_hermes_entwurf` (keine Hermes-Fassung: Felix
+# bekommt seine Freigabe-Mail wie bisher).
+NICHT_AUTONOM_TEXT = {
+    "portal": "Portal-Bewerbung, bitte selbst abgeben",
+    "keine_pruefnotiz": "keine Prüfnotiz von Hermes",
+    "ziel_unlesbar": "Versandziel nicht lesbar",
 }
 # Die Arten einer Antwort-Mail (`antworten.ARTEN`) ausser `fremd`, das nie erscheint.
 ART_TEXT = {
@@ -122,6 +138,7 @@ GEHT_RAUS = "Geht noch raus"
 WARTET = "Wartet auf morgen (Tagesgrenze)"
 EMPFAENGER = "Empfänger prüfen"
 FRAGEN = "Offene Fragen"
+BRAUCHT_DICH = "Braucht dich"
 GESTOPPT = "Gestoppt oder verfallen"
 ANTWORTEN = "Antworten heute"
 SOFORT_UNKLAR = "Sofort-Nachricht nicht sicher zugestellt"
@@ -256,19 +273,21 @@ def _uhrzeit(faellig: datetime, tag: date) -> str:
 
 
 class _Wartende:
-    """Die vier Abschnitte, die aus `autonomie.bereitschaft` der wartenden Bewerbungen kommen."""
+    """Die fuenf Abschnitte, die aus `autonomie.bereitschaft` der wartenden Bewerbungen kommen."""
 
     def __init__(self) -> None:
         self.geht_raus: list[str] = []
         self.wartet: list[str] = []
         self.empfaenger: list[str] = []
         self.fragen: list[str] = []
+        self.braucht_dich: list[str] = []
 
 
 def _wartende(repository: ZentraleRepository, tag: date, stand: datetime) -> _Wartende:
     """Je wartender Bewerbung (`wartet_auf_unterlagenfreigabe`, die aeltesten zuerst) ihr
-    Abschnitt nach dem Stand der Bereitschaft. Eine Bewerbung, deren Stand sich nicht lesen laesst,
-    fehlt (Log: `application_id`, Typname), die anderen bleiben."""
+    Abschnitt nach dem Stand der Bereitschaft (Hermes-Fassungen, die die Autonomie nicht
+    entscheiden kann, stehen unter "Braucht dich"). Eine Bewerbung, deren Stand sich nicht
+    lesen laesst, fehlt (Log: `application_id`, Typname), die anderen bleiben."""
     ergebnis = _Wartende()
     kennungen = repository.connection.execute(
         "SELECT application_id, company, role FROM applications WHERE status = ? "
@@ -307,6 +326,10 @@ def _wartende(repository: ZentraleRepository, tag: date, stand: datetime) -> _Wa
                 if seit is not None:
                     verfall = f" (verfällt am {berliner_zeit(seit + FRAGEN_VERFALL):%d.%m.})"
                 ergebnis.fragen.append(f"- {stelle}{verfall}")
+            elif lage.stand == "nicht_autonom" and lage.grund in NICHT_AUTONOM_TEXT:
+                # Nur Hermes-Fassungen kommen so weit (`bereitschaft` prueft `kein_hermes_entwurf`
+                # davor): Felix bekommt zu ihnen keine Freigabe-Mail, die Autonomie nimmt sie nicht.
+                ergebnis.braucht_dich.append(f"- {stelle}: {NICHT_AUTONOM_TEXT[lage.grund]}")
         except Exception as fehler:  # noqa: BLE001 - eine Bewerbung haelt die Uebersicht nicht auf
             _LOG.warning(
                 "Tagesuebersicht: Bereitschaft von %s nicht gelesen (%s)",
@@ -462,6 +485,7 @@ def uebersicht_bauen(
         (WARTET, wartende.wartet),
         (EMPFAENGER, wartende.empfaenger),
         (FRAGEN, wartende.fragen),
+        (BRAUCHT_DICH, wartende.braucht_dich),
         (GESTOPPT, _gestoppt(repository, tag)),
         (ANTWORTEN, antworten_heute),
         (SOFORT_UNKLAR, _sofort_unklar(repository, stand)),

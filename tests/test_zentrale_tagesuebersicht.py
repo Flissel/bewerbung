@@ -26,6 +26,7 @@ from bewerbung.zentrale.tagesuebersicht import (
     uebersicht_faellig,
     uebersicht_senden,
 )
+from bewerbung.zentrale.versandziel import EREIGNIS as ZIEL_GESETZT
 from bewerbung.zentrale.versandziel import versandziel_setzen
 
 # Der 30.10.2026 liegt nach dem Ende der Sommerzeit (25.10.): Berlin ist UTC+1.
@@ -292,7 +293,6 @@ def test_werte_aus_dem_brief() -> None:
 
 def test_grund_text_wortlaut() -> None:
     assert tagesuebersicht.GRUND_TEXT == {
-        "kein_email_weg": "kein E-Mail-Weg",
         "keine_adresse": "keine Adresse",
         "nicht_in_anzeige": "Adresse steht nicht in der Anzeige",
         "freemail": "Freemail-Adresse",
@@ -301,8 +301,33 @@ def test_grund_text_wortlaut() -> None:
 
 
 def test_grund_text_deckt_jeden_grund_der_empfaenger_regel() -> None:
-    gruende = set(get_args(empfaenger.EmpfaengerGrund)) - {"ok"}
+    # `kein_email_weg` erreicht den Stand `empfaenger_pruefen` nie: `bereitschaft` macht daraus
+    # `nicht_autonom` mit dem Grund `portal` (Abschnitt "Braucht dich", `NICHT_AUTONOM_TEXT`).
+    gruende = set(get_args(empfaenger.EmpfaengerGrund)) - {"ok", "kein_email_weg"}
     assert set(tagesuebersicht.GRUND_TEXT) == gruende
+
+
+def test_kein_email_weg_ist_kein_empfaenger_pruefen_grund(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    """Warum `GRUND_TEXT` keinen Eintrag `kein_email_weg` hat: Die Empfaenger-Regel nennt ihn
+    (Ziel ist ein Portal), die Bereitschaft stuft die Bewerbung aber vorher als `nicht_autonom`
+    ein."""
+    kennung = _hermes(repo, tmp_path, 1)
+    versandziel_setzen(repo, kennung, kanal="portal", an=None, quelle="pult", von="felix")
+
+    assert empfaenger.empfaenger_pruefen(repo, kennung).grund == "kein_email_weg"
+    stand = autonomie.bereitschaft(repo, kennung)
+    assert (stand.stand, stand.grund) == ("nicht_autonom", "portal")
+
+
+def test_braucht_dich_wortlaut() -> None:
+    assert tagesuebersicht.BRAUCHT_DICH == "Braucht dich"
+    assert tagesuebersicht.NICHT_AUTONOM_TEXT == {
+        "portal": "Portal-Bewerbung, bitte selbst abgeben",
+        "keine_pruefnotiz": "keine Prüfnotiz von Hermes",
+        "ziel_unlesbar": "Versandziel nicht lesbar",
+    }
 
 
 def test_art_text_deckt_jede_art_ausser_fremd() -> None:
@@ -1038,6 +1063,111 @@ def test_fassungen_ohne_hermes_stehen_nicht_in_der_uebersicht(
     )
 
 
+def _portal(repo: ZentraleRepository, kennung: str) -> None:
+    versandziel_setzen(repo, kennung, kanal="portal", an=None, quelle="pult", von="felix")
+
+
+def _ziel_unlesbar(repo: ZentraleRepository, kennung: str) -> None:
+    bewerbung = repo.get_application(kennung)
+    assert bewerbung is not None
+    repo.append_event(kennung, bewerbung.run_id, ZIEL_GESETZT, "felix", {"kanal": "brieftaube"})
+
+
+@pytest.mark.parametrize(
+    ("grund", "text", "aufbau"),
+    [
+        ("portal", "Portal-Bewerbung, bitte selbst abgeben", {"nachher": _portal}),
+        ("keine_pruefnotiz", "keine Prüfnotiz von Hermes", {"mit_pruefnotiz": False}),
+        ("ziel_unlesbar", "Versandziel nicht lesbar", {"nachher": _ziel_unlesbar}),
+    ],
+)
+def test_braucht_dich_nennt_hermes_fassungen_die_die_autonomie_nicht_entscheidet(
+    repo: ZentraleRepository,
+    tmp_path: Path,
+    grund: str,
+    text: str,
+    aufbau: dict[str, object],
+) -> None:
+    """Final-Review F2: Mit Autonomie bekommt Felix fuer Hermes-Fassungen keine Freigabe-Mail. Eine
+    Fassung, die die Autonomie nicht entscheiden kann (Portal, keine Pruefnotiz, Ziel unlesbar),
+    soll nicht unsichtbar bleiben: Sie steht in "Braucht dich", mit lesbarem Grund."""
+    werte = dict(aufbau)
+    nachher = werte.pop("nachher", None)
+    kennung = _hermes(repo, tmp_path, 1, **werte)
+    if callable(nachher):
+        nachher(repo, kennung)
+    stand = autonomie.bereitschaft(repo, kennung)
+    assert (stand.stand, stand.grund) == ("nicht_autonom", grund)
+
+    antwort = _bauen(repo)
+    zeilen = _abschnitt(antwort[1], "Braucht dich")
+
+    assert _ueberschriften(antwort[1]) == ["Braucht dich"]
+    assert zeilen == [f"- Firma1 GmbH – Automation Engineer (m/w/d): {text}"]
+
+
+def test_braucht_dich_nennt_jede_fassung_einzeln_die_aeltesten_zuerst(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    portal = _hermes(repo, tmp_path, 1)
+    _portal(repo, portal)
+    _hermes(repo, tmp_path, 2, mit_pruefnotiz=False)
+    _hermes(repo, tmp_path, 3)  # bereit: gehoert nicht hierher
+
+    zeilen = _abschnitt(_bauen(repo)[1], "Braucht dich")
+
+    assert zeilen == [
+        "- Firma1 GmbH – Automation Engineer (m/w/d): Portal-Bewerbung, bitte selbst abgeben",
+        "- Firma2 GmbH – Automation Engineer (m/w/d): keine Prüfnotiz von Hermes",
+    ]
+
+
+def test_braucht_dich_nennt_keine_fassung_ohne_hermes(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    """Felix' eigene Fassungen (und die ohne Hermes-Lauf) bekommen ihre Mail; sie stehen nicht in
+    der Uebersicht, auch nicht mit Portal-Ziel."""
+    eigene = _hermes(repo, tmp_path, 1, entwurf_von="operator")
+    _portal(repo, eigene)
+    ohne_lauf = _hermes(repo, tmp_path, 2, im_lauf=False, mit_pruefnotiz=False)
+    _portal(repo, ohne_lauf)
+
+    assert _bauen(repo) == (
+        "Bewerbungen am 30.10.2026: 0 versendet, 0 Antworten",
+        "Heute nichts Neues.",
+    )
+
+
+def test_braucht_dich_fehlt_ohne_eintraege(repo: ZentraleRepository, tmp_path: Path) -> None:
+    """Ein leerer Abschnitt entfaellt wie die anderen: Eine bereite Fassung und eine mit offener
+    Frage gehoeren in ihre eigenen Abschnitte, nicht hierher."""
+    _hermes(repo, tmp_path, 1)
+    _hermes(repo, tmp_path, 2, fragen=("Frage?",))
+
+    text = _bauen(repo)[1]
+
+    assert "Braucht dich" not in text
+    assert _ueberschriften(text) == ["Geht noch raus", "Offene Fragen"]
+
+
+def test_braucht_dich_fremdtext_einzeilig_und_gekuerzt(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    kennung = _hermes(repo, tmp_path, 1)
+    _portal(repo, kennung)
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE applications SET company = ?, role = ? WHERE application_id = ?",
+            ("Firma\nEins\u202e GmbH", "R" * 300, kennung),
+        )
+
+    (zeile,) = _abschnitt(_bauen(repo)[1], "Braucht dich")
+
+    assert "\n" not in zeile and "\u202e" not in zeile
+    assert zeile.startswith("- Firma Eins GmbH – RRRR")
+    assert "…" in zeile and zeile.endswith(": Portal-Bewerbung, bitte selbst abgeben")
+
+
 def test_not_aus_aus_dem_pult(repo: ZentraleRepository) -> None:
     stand = not_aus_modul.not_aus_setzen(repo, an=True, von="felix", grund="Probelauf")
 
@@ -1085,6 +1215,7 @@ def test_inhalt_abschnitte(
     _hermes(repo, tmp_path, 1)
     _hermes(repo, tmp_path, 2, an="zwei@gmail.com")
     _hermes(repo, tmp_path, 3, fragen=("Frage?",))
+    _hermes(repo, tmp_path, 4, mit_pruefnotiz=False)
     _vermerken(repo, _utc(2026, 10, 30, 18, 15))
     versendet = _versendet(repo, 10, _utc(2026, 10, 30, 8, 0))
     _gestoppt(repo, _bewerbung(repo, 11), _utc(2026, 10, 30, 9, 0))
@@ -1099,6 +1230,7 @@ def test_inhalt_abschnitte(
         "Geht noch raus",
         "Empfänger prüfen",
         "Offene Fragen",
+        "Braucht dich",
         "Gestoppt oder verfallen",
         "Antworten heute",
         "Sofort-Nachricht nicht sicher zugestellt",
