@@ -749,9 +749,17 @@
    - `BENACHRICHTIGUNG_DURCHSICHT_AN=` (leer, Durchsicht endgültig aus)
    - `BEWERBUNG_NOT_AUS=1` für den ersten Start
 3. **Vorher:** Datenbank sichern (`sichere_db.sh`), Probe-Migration 8→9 auf einer Kopie. Dann Build und `up` wie in A1 Task 7.
-4. **Erster Lauf (07:00):** Felix prüft die Karten im Pult und die Tagesübersicht. Dann entfernt er `BEWERBUNG_NOT_AUS` aus `bot.env` und startet `zentrale-tick` neu, oder er löst im Pult, wenn nur dort gesetzt.
-5. **Nachweis (Fahrplan A2):**
+4. **Erster Lauf (07:00):** Felix prüft die Karten im Pult und die Tagesübersicht. Dann entfernt er `BEWERBUNG_NOT_AUS` aus `bot.env` und erzeugt beide Dienste neu: `docker compose up -d zentrale-tick zentrale-ui`. Das gilt nach jeder Änderung an `bot.env`. Kein `docker compose restart`: Es liest neue Werte aus `bot.env` nicht ein. Auch `zentrale-ui` liest `BEWERBUNG_NOT_AUS` (seit Task 9); erzeugt Felix nur `zentrale-tick` neu, zeigt das Pult weiter „Not-Aus: an – gesetzt in bot.env“. Oder er löst im Pult, wenn der Not-Aus nur dort gesetzt ist.
+5. **Beachten:**
+   - `{hinweis}` in der VM-Vorlage ändert `mailtext_vorlage_sha256`: Gebundene Fassungen in `wartet_auf_absendefreigabe` werden `bindung_veraltet`. Vorher prüfen, ob welche in der Schwebe sind. Dann lässt Felix sie erst versenden oder bindet sie bewusst neu.
+   - Autonomie wieder aus: Fassungen, deren Mail schon vermerkt (zurückgehalten) ist, bekommen keine Mail mehr, und Felix entscheidet ihre Unterlagen im Pult. Fassungen, deren Unterlagen die Autonomie freigab, warten, bis die Autonomie wieder an ist; auch ein Tick ohne Autonomie schickt Felix dazu keine Versand-Freigabe-Mail.
+   - Der Not-Aus pausiert, er storniert nicht: Ein schon eingereihtes `send.approve` geht nach dem Lösen raus, und alles dahinter (auch das Archivieren) wartet so lange.
+   - Ein unbekannter Wert in `BEWERBUNG_AUTONOM` oder `BEWERBUNG_NOT_AUS` stoppt `zentrale-tick` und `zentrale-ui` (Exit 2). `bewerbung-control tick` verweigert außerdem `BEWERBUNG_AUTONOM=an` (Exit 2); `BEWERBUNG_NOT_AUS` gilt dort wie bei `zentrale-tick`.
+6. **Nachweis (Fahrplan A2):**
    - Eine Bewerbung geht ohne Freigabe raus, mit dem vollen Hinweis.
    - Eine gestoppte geht nicht raus.
    - Der Not-Aus hält einen fälligen Versand an.
    - Eine Bewerbung mit Beitrag trägt die passende Fassung des Hinweises.
+   - Autonomie mit einer Fassung in der Schwebe ausschalten: Sie bekommt keine Mail und geht nicht raus, bis die Autonomie wieder an ist.
+   - Eine Hermes-Portal-Fassung erscheint in der Tagesübersicht unter „Braucht dich“.
+   - Nach einer Änderung an `bot.env` beide Dienste neu erzeugen, dann zeigt das Pult den geltenden Not-Aus.

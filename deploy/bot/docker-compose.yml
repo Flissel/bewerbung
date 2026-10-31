@@ -137,6 +137,8 @@ services:
       BEWERBUNG_DURCHSICHT_AKTIV: ${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}
       # Autonomer Versand (A2): dieselben Schalter wie bei zentrale-tick, damit das Pult den
       # Autonomie-Stand zeigt und den Not-Aus aus bot.env kennt (er ist im Pult nicht loesbar).
+      # Nach einer Aenderung in bot.env beide Dienste neu erzeugen (siehe zentrale-tick); sonst
+      # zeigt das Pult einen veralteten Not-Aus. Ein unbekannter Wert beendet auch diesen Dienst.
       BEWERBUNG_AUTONOM: ${BEWERBUNG_AUTONOM:-aus}
       BEWERBUNG_NOT_AUS: ${BEWERBUNG_NOT_AUS:-}
     ports:
@@ -195,8 +197,12 @@ services:
       # (sonst Exit 2).
       BEWERBUNG_AUTONOM: ${BEWERBUNG_AUTONOM:-aus}
       # Not-Aus aus bot.env: "1" haelt jeden Versand an (auch den, den Felix selbst
-      # freigab), bis der Wert entfernt und der Dienst neu gestartet ist; das Pult kann
-      # ihn nicht loesen. Leer = aus.
+      # freigab), bis der Wert entfernt ist und beide Dienste neu erzeugt sind; das Pult
+      # kann ihn nicht loesen. Leer = aus. Auch zentrale-ui liest die Variable (das Pult zeigt
+      # den Not-Aus): Nach einer Aenderung in bot.env
+      #   docker compose up -d zentrale-tick zentrale-ui
+      # ausfuehren. Kein `restart`: Es liest neue Werte aus bot.env nicht ein, und ein Neustart
+      # nur von zentrale-tick liesse das Pult einen veralteten Not-Aus zeigen.
       BEWERBUNG_NOT_AUS: ${BEWERBUNG_NOT_AUS:-}
     volumes:
       - zentrale-daten:/daten
