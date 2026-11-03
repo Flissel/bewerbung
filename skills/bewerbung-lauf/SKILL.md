@@ -257,15 +257,16 @@ Beispiel:
 
 Die Pflichtprüfung blockiert gewöhnliche Hauptwörter ohne Beleg im Profil („Leidenschaft“, „Prozesse“) nicht,
 denn sonst scheiterte fast jeder deutsche Brief. Sie nennt sie in `sichten` (Antwort von `entwurf_pruefen`),
-und `entwurf_vorlegen` nimmt den Entwurf erst an, wenn jedes dieser Wörter in einem Eintrag von `geprueft`
-steht (Groß- und Kleinschreibung egal). Sonst antwortet es mit `sichten_ungeprueft` und nennt die fehlenden
-Wörter; dabei wird nichts gespeichert und es zählt keine Prüfrunde.
+und `entwurf_vorlegen` nimmt den Entwurf erst an, wenn jedes dieser Wörter als ganzes Wort in einem Eintrag
+von `geprueft` steht (Groß- und Kleinschreibung egal). „Ziel“ steht nicht in „Zielgruppe“, und „Prozessen“
+hakt „Prozesse“ nicht ab. Sonst antwortet es mit `sichten_ungeprueft` und nennt die fehlenden Wörter; dabei
+wird nichts gespeichert und es zählt keine Prüfrunde.
 
 - Jedes Wort aus `sichten` prüfst du. Behauptet es eine Tatsache über den Nutzer (Rolle, Abschluss,
   Leistung, Verantwortung, Werkzeug), muss es im Profil belegt sein, sonst formulierst du um.
 - Gewöhnliche Wörter ohne Behauptung bleiben.
 - Alle geprüften Wörter stehen in `geprueft`, etwa „Sichten: Leidenschaft, Prozesse – keine Behauptung über
-  den Nutzer“. Schreibe die Wörter so, wie sie im Brief stehen.
+  den Nutzer“. Schreibe die Wörter genau so, wie sie im Brief stehen, also in derselben Beugung.
 - Sind es zu viele für die Einträge, schreibe den Brief schlichter.
 - Nach `sichten_ungeprueft` ergänze `geprueft` und lege denselben Entwurf erneut vor. Hast du umformuliert,
   prüfe den neuen Text vorher mit `entwurf_pruefen`: Die Wörter können sich geändert haben.

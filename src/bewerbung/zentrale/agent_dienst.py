@@ -463,9 +463,10 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
         description=(
             "Legt den Entwurf der Zentrale vor, wenn er dieselbe Prüfung besteht, samt Prüfnotiz. "
             "Ein durchgefallener Entwurf wird nicht gespeichert und zählt als Prüfrunde. "
-            "Steht ein Wort aus `sichten` (siehe entwurf_pruefen) in keinem Eintrag von `geprueft`, "
-            "antwortet das Werkzeug mit sichten_ungeprueft: Nichts wird gespeichert und es zählt "
-            "keine Prüfrunde; ergänze `geprueft` und lege denselben Entwurf erneut vor. "
+            "Jedes Wort aus `sichten` (siehe entwurf_pruefen) muss als ganzes Wort in einem Eintrag "
+            "von `geprueft` stehen, so geschrieben wie im Brief. Sonst antwortet das Werkzeug mit "
+            "sichten_ungeprueft: Nichts wird gespeichert und es zählt keine Prüfrunde; ergänze "
+            "`geprueft` und lege denselben Entwurf erneut vor. "
             "Prüfen und freigeben kann nur der Bewerber."
         ),
     )
@@ -479,7 +480,7 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
                 "Deine Prüfnotiz als Objekt: zusammenfassung (Pflicht), geprueft, geaendert und "
                 "quellen (je eine Liste kurzer Texte) und fragen (Liste offener Fragen an den "
                 "Bewerber, die das Profil nicht beantwortet). In geprueft steht jedes Wort aus "
-                "`sichten`."
+                "`sichten` als ganzes Wort, so geschrieben wie im Brief."
             ),
         ],
         bewerbungsadresse: Annotated[

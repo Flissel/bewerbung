@@ -65,6 +65,7 @@ import logging
 import re
 import sqlite3
 import tempfile
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
@@ -855,14 +856,26 @@ def _sichten_woerter(pflicht: Pflichtbefund) -> tuple[str, ...]:
     return tuple(woerter)
 
 
+def _gefaltet(text: str) -> str:
+    """Zum Vergleichen: zusammengesetzte Zeichen (NFC, damit ein Umlaut aus Buchstabe und Trema
+    nicht mitten im Wort die Wortgrenze setzt) und `casefold` (Gross-/Kleinschreibung, ss/ß)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 def _nicht_abgehakt(sichten: tuple[str, ...], pruefnotiz: Pruefnotiz) -> tuple[str, ...]:
-    """Die Sichten-Woerter, die in keinem Eintrag von `pruefnotiz.geprueft` stehen: Das Wort
-    muss als Teilzeichenkette (`casefold`) in einem Eintrag vorkommen. Die Eintraege zusammen
-    zaehlen, ein Eintrag darf mehrere Woerter nennen."""
-    eintraege = [eintrag.casefold() for eintrag in pruefnotiz.geprueft]
-    return tuple(
-        wort for wort in sichten if not any(wort.casefold() in eintrag for eintrag in eintraege)
-    )
+    """Die Sichten-Woerter, die in keinem Eintrag von `pruefnotiz.geprueft` stehen. Das Wort muss
+    als ganzes Wort in einem Eintrag vorkommen (ohne Beachtung der Gross-/Kleinschreibung): Davor
+    und dahinter darf kein Buchstabe, keine Ziffer und kein Unterstrich stehen. "Ziel" steht also
+    nicht in "Zielgruppe" und "Prozesse" nicht in "Prozessen"; Satzzeichen, Klammern und der
+    Bindestrich grenzen das Wort ab. Die Eintraege zusammen zaehlen, ein Eintrag darf mehrere
+    Woerter nennen."""
+    eintraege = [_gefaltet(eintrag) for eintrag in pruefnotiz.geprueft]
+
+    def abgehakt(wort: str) -> bool:
+        muster = re.compile(rf"(?<!\w){re.escape(_gefaltet(wort))}(?!\w)")
+        return any(muster.search(eintrag) for eintrag in eintraege)
+
+    return tuple(wort for wort in sichten if not abgehakt(wort))
 
 
 def _anschreiben(wert: object) -> str:
@@ -1027,8 +1040,9 @@ def entwurf_vorlegen(
 
     Danach, in dieser Reihenfolge: die Pruefnotiz zum Hash des Entwurfs
     (`pruefnotiz_ungueltig`), die Sichten-Woerter (`sichten_ungeprueft`: Jedes Wort aus
-    `sichten` von `entwurf_pruefen` muss in einem Eintrag von `pruefnotiz.geprueft` stehen,
-    als Teilzeichenkette ohne Beachtung der Gross- und Kleinschreibung; wie bei
+    `sichten` von `entwurf_pruefen` muss als ganzes Wort in einem Eintrag von
+    `pruefnotiz.geprueft` stehen, ohne Beachtung der Gross- und Kleinschreibung, aber so
+    geschrieben wie im Brief: "Prozessen" hakt "Prozesse" nicht ab; wie bei
     `pruefnotiz_ungueltig` wird nichts gespeichert und keine Runde gezaehlt, Hermes legt
     denselben Entwurf mit ergaenzter Notiz erneut vor), das Versandziel aus
     `bewerbungsadresse` (nur eine Adresse, die in der Anzeige steht, sonst

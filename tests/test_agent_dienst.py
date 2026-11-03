@@ -170,6 +170,8 @@ def test_werkzeugbeschreibung_nennt_sichten(client: TestClient) -> None:
     assert "sichten_ungeprueft" in vorlegen
     assert "`sichten`" in vorlegen and "`geprueft`" in vorlegen
     assert "keine Prüfrunde" in vorlegen
+    # Der Abgleich: das ganze Wort, so geschrieben wie im Brief (keine andere Beugung).
+    assert "als ganzes Wort" in vorlegen and "so geschrieben wie im Brief" in vorlegen
     assert "`sichten`" in pruefen and "blockieren nicht" in pruefen
     assert "`sichten`" in notiz and "geprueft" in notiz
 

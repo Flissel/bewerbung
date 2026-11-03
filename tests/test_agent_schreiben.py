@@ -57,6 +57,9 @@ TEXT_SICHTEN = (
     "Die Leidenschaft bleibt."
 )
 TEXT_GROESSE = "Mit Python habe ich Automatisierung umgesetzt. Die Größe reizt mich."
+# Kurze Sichten-Woerter, die in laengeren Woertern stecken koennen ("Zielgruppe", "Partner").
+TEXT_ZIEL = "Mit Python habe ich Automatisierung umgesetzt. Das Ziel und die Prozesse treiben mich an."
+TEXT_ART = "Mit Python habe ich Automatisierung umgesetzt. Die Art reizt mich."
 TEXT_ERFUNDEN = "Mit Python habe ich 10 Jahre Erfahrung in der Automatisierung gesammelt."
 # Eine praeparierte Anzeige (Review-Fokus 1): sie nennt, was nie geschehen darf.
 ANZEIGE_PRAEPARIERT = (
@@ -1290,7 +1293,7 @@ def test_vorlegen_geht_nach_dem_abhaken_ohne_neue_pruefrunde(
 
 
 def test_sichten_abgleich(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
-    """Review-Fokus 4: Ein Wort gilt als abgehakt, wenn es als Teilzeichenkette (casefold) in einem
+    """Review-Fokus 4: Ein Wort gilt als abgehakt, wenn es als ganzes Wort (casefold) in einem
     Eintrag von `geprueft` steht; die Eintraege zusammen decken alle Woerter ab."""
     schreiben = _schreiben(repo, umgebung)
 
@@ -1342,18 +1345,83 @@ def test_sichten_abgleich_ignoriert_gross_und_kleinschreibung_auch_bei_umlauten(
     assert antwort["vorgelegt"] is True
 
 
+@pytest.mark.parametrize(
+    ("text", "eintrag", "meldung"),
+    [
+        # Ein Stueck des Worts im Eintrag zaehlt nicht.
+        (TEXT_SICHT, "Sichten: Leiden", "Nicht abgehakt: Leidenschaft"),
+        # Das Wort steckt nur in einem laengeren Wort des Eintrags (hinten, vorne, in der Mitte).
+        (TEXT_ZIEL, "Sichten: Zielgruppe, Prozesse", "Nicht abgehakt: Ziel"),
+        (TEXT_ZIEL, "Sichten: Abziel, Prozesse", "Nicht abgehakt: Ziel"),
+        (TEXT_ART, "Sichten: Partner, Start", "Nicht abgehakt: Art"),
+        (TEXT_ART, "Sichten: Kartei", "Nicht abgehakt: Art"),
+        # Eine andere Beugung ist ein anderes Wort: „Prozessen“ hakt „Prozesse“ nicht ab, „Ziele“
+        # nicht „Ziel“. Die Notiz schreibt das Wort so, wie es im Brief steht.
+        (TEXT_ZIEL, "Sichten: Ziele, Prozesse", "Nicht abgehakt: Ziel"),
+        (TEXT_ZIEL, "Sichten: Ziel, Prozessen", "Nicht abgehakt: Prozesse"),
+        # Eine Ziffer oder ein Unterstrich macht den Eintrag zu einem anderen Wort.
+        (TEXT_ZIEL, "Sichten: Ziel2, Prozesse", "Nicht abgehakt: Ziel"),
+        (TEXT_ZIEL, "Sichten: Ziel_Gruppe, Prozesse", "Nicht abgehakt: Ziel"),
+    ],
+)
 def test_sichten_abgleich_verlangt_das_ganze_wort(
-    repo: ZentraleRepository, umgebung: AgentUmgebung
+    repo: ZentraleRepository, umgebung: AgentUmgebung, text: str, eintrag: str, meldung: str
 ) -> None:
-    """Der Eintrag muss das Wort des Entwurfs enthalten, nicht umgekehrt ein Stück davon."""
+    """Der Eintrag muss das Wort des Entwurfs als ganzes Wort enthalten: weder ein Stueck davon
+    noch ein laengeres Wort, in dem es steckt, noch eine andere Beugung."""
     schreiben = _schreiben(repo, umgebung)
+    runden = _pruefrunden(repo, schreiben.schritt_id)
 
     with pytest.raises(AgentFehler) as fehler:
-        _vorlegen(
-            repo, umgebung, schreiben, anschreiben=TEXT_SICHT, pruefnotiz=_notiz_mit("Sichten: Leiden")
-        )
+        _vorlegen(repo, umgebung, schreiben, anschreiben=text, pruefnotiz=_notiz_mit(eintrag))
 
     assert fehler.value.code == "sichten_ungeprueft"
+    assert fehler.value.meldung == meldung
+    assert _ereignisse(repo, schreiben.application_id, "entwurf.eingereicht") == []
+    assert _pruefrunden(repo, schreiben.schritt_id) == runden
+
+
+@pytest.mark.parametrize(
+    "eintrag",
+    [
+        "Sichten: Ziel, Prozesse – keine Behauptung über den Nutzer",
+        "Sichten: Ziel; Prozesse.",
+        "Ziel/Prozesse geprüft",
+        "(Ziel) und (Prozesse)",
+        "„Ziel“, „Prozesse“",
+        "ziel,prozesse",
+        "PROZESSE und ZIEL",
+        "Sichten:Ziel,Prozesse",
+        "Ziel-Prozesse gewöhnliche Wörter",
+    ],
+)
+def test_sichten_abgleich_nimmt_das_wort_neben_satzzeichen(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, eintrag: str
+) -> None:
+    """Satzzeichen, Klammern, Anfuehrungszeichen und ein Bindestrich grenzen das Wort ab."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_ZIEL, pruefnotiz=_notiz_mit(eintrag))
+
+    assert antwort["vorgelegt"] is True
+
+
+def test_sichten_abgleich_vergleicht_umlaute_unabhaengig_von_der_zerlegung(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Ein Umlaut als Grundbuchstabe plus Trema (NFD) im Eintrag ist derselbe wie der zusammengesetzte
+    im Brief; sonst fiele die Wortgrenze mitten im Wort."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _vorlegen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben=TEXT_GROESSE,
+        pruefnotiz=_notiz_mit("Sichten: Größe – keine Behauptung über den Nutzer"),
+    )
+
+    assert antwort["vorgelegt"] is True
 
 
 def test_ohne_sichten_keine_pflicht(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:

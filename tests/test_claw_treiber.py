@@ -1308,6 +1308,10 @@ def test_skill_nennt_sichten() -> None:
         "„Sichten: Leidenschaft, Prozesse – keine Behauptung über den Nutzer“."
     ) in sichten
     assert "Sind es zu viele für die Einträge, schreibe den Brief schlichter." in sichten
+    # Der Abgleich: das ganze Wort, genau so geschrieben wie im Brief; eine andere Beugung zaehlt nicht.
+    assert "als ganzes Wort" in sichten
+    assert "genau so, wie sie im Brief stehen" in sichten
+    assert "„Prozessen“ hakt „Prozesse“ nicht ab" in sichten
     # Der Fehler der Zentrale und was danach gilt: Notiz ergaenzen, nichts gespeichert, keine Runde.
     assert "`sichten_ungeprueft`" in sichten and "keine Prüfrunde" in sichten
     # Die Stellen, an denen Hermes es braucht.
