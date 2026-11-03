@@ -1112,7 +1112,7 @@ def test_skill_hat_die_abschnitte_auf_die_die_auftraege_verweisen() -> None:
 
     assert ueberschriften == [
         "Grundregeln", "Werkzeuge", "Auswahl", "Bewertung", "Schreiben",
-        "Vollständigkeit", "Prüfnotiz", "Brief", "Auswerten",
+        "Vollständigkeit", "Prüfnotiz", "Sichten", "Brief", "Auswerten",
     ]  # fmt: skip
     # Jede Art, die der Treiber kennt, hat einen Auftrag, der auf einen Abschnitt des Skills verweist.
     assert sorted(path.stem for path in _AUFTRAEGE.glob("*.md")) == sorted(treiber.ARTEN)
@@ -1280,6 +1280,52 @@ def test_skill_schreiben_nennt_die_zahlenregel() -> None:
     # Zahlwoerter in Zusammensetzungen zaehlen auch ("zwölfjährig", "dreimal").
     assert "„zwölfjährig“" in schreiben and "„dreimal“" in schreiben
     assert "Eine ausgeschriebene oder frei stehende Zahl prüft die Zentrale wie eine Anzahl" in schreiben
+
+
+def test_skill_nennt_sichten() -> None:
+    """A2.1: Die Zentrale blockiert gewoehnliche unbelegte Hauptwoerter nicht, Hermes hakt jedes ab.
+    Der Abschnitt „Sichten“ sagt, was er mit den Woertern tut; Werkzeugtabelle, Schreiben und
+    Pruefnotiz verweisen darauf."""
+    text = _skill()
+    sichten = _flach(_abschnitt(text, "Sichten"))
+    werkzeuge = _flach(_abschnitt(text, "Werkzeuge"))
+    schreiben = _flach(_abschnitt(text, "Schreiben"))
+    notiz = _flach(_abschnitt(text, "Prüfnotiz"))
+
+    def zeile(name: str) -> str:
+        return _flach(
+            next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith(f"| `{name}("))
+        )
+
+    assert "Jedes Wort aus `sichten` prüfst du." in sichten
+    assert (
+        "Behauptet es eine Tatsache über den Nutzer (Rolle, Abschluss, Leistung, Verantwortung, "
+        "Werkzeug), muss es im Profil belegt sein, sonst formulierst du um."
+    ) in sichten
+    assert "Gewöhnliche Wörter ohne Behauptung bleiben." in sichten
+    assert (
+        "Alle geprüften Wörter stehen in `geprueft`, etwa "
+        "„Sichten: Leidenschaft, Prozesse – keine Behauptung über den Nutzer“."
+    ) in sichten
+    assert "Sind es zu viele für die Einträge, schreibe den Brief schlichter." in sichten
+    # Der Fehler der Zentrale und was danach gilt: Notiz ergaenzen, nichts gespeichert, keine Runde.
+    assert "`sichten_ungeprueft`" in sichten and "keine Prüfrunde" in sichten
+    # Die Stellen, an denen Hermes es braucht.
+    assert "`sichten`" in zeile("entwurf_pruefen")
+    assert "`sichten_ungeprueft`" in zeile("entwurf_vorlegen")
+    assert "„Sichten“" in schreiben and "`sichten`" in schreiben
+    assert "„Sichten“" in notiz
+    assert "`sichten_ungeprueft`" in werkzeuge and "„Sichten“" in werkzeuge  # die Fehlerliste
+
+
+def test_beispiel_der_pruefnotiz_hakt_sichten_ab() -> None:
+    """Das Beispiel zeigt die Form: ein Eintrag „Sichten: …“ mit den geprueften Woertern."""
+    beispiel = _json_beispiel(_abschnitt(_skill(), "Prüfnotiz"))
+
+    zeilen = [eintrag for eintrag in beispiel["geprueft"] if eintrag.startswith("Sichten:")]
+
+    assert len(zeilen) == 1
+    assert "leidenschaft" in zeilen[0].casefold() and "prozesse" in zeilen[0].casefold()
 
 
 def test_skill_nennt_die_grenzen_der_zentrale() -> None:

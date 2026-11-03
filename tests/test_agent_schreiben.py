@@ -47,8 +47,16 @@ from bewerbung.zentrale.versandziel import versandziel_lesen
 HEUTE = date(2026, 10, 27)
 DATUM = "München, 27.10.2026"
 DATEI = "20261027T040312Z.jsonl"
-# Der Text besteht die Pflichtpruefung gegen das Testprofil (profil_anlegen).
-TEXT = "Mit Python habe ich Automatisierung umgesetzt. Ich freue mich auf ein Gespräch."
+# Der Text besteht die Pflichtpruefung gegen das Testprofil (profil_anlegen), ohne dass die
+# Pflichtpruefung ein Wort zum Sichten nennt (A2.1, Task 3).
+TEXT = "Mit Python habe ich Automatisierung umgesetzt. Ich freue mich darauf, Sie kennenzulernen."
+# Bestehen auch, nennen aber gewoehnliche, unbelegte Hauptwoerter: Hermes muss sie abhaken.
+TEXT_SICHT = "Mit Python habe ich Automatisierung umgesetzt. Meine Leidenschaft gilt der Automatisierung."
+TEXT_SICHTEN = (
+    "Mit Python habe ich Automatisierung umgesetzt. Leidenschaft und Prozesse treiben mich an. "
+    "Die Leidenschaft bleibt."
+)
+TEXT_GROESSE = "Mit Python habe ich Automatisierung umgesetzt. Die Größe reizt mich."
 TEXT_ERFUNDEN = "Mit Python habe ich 10 Jahre Erfahrung in der Automatisierung gesammelt."
 # Eine praeparierte Anzeige (Review-Fokus 1): sie nennt, was nie geschehen darf.
 ANZEIGE_PRAEPARIERT = (
@@ -428,6 +436,7 @@ def test_pruefen_bestanden_meldet_woerter_seiten_und_runde(
         "meldungen": [],
         "woerter": len(" ".join(brief_zeilen).split()),
         "seiten": 1,
+        "sichten": [],
         "runde": 1,
         "runden_uebrig": MAX_PRUEFRUNDEN - 1,
     }
@@ -1141,6 +1150,249 @@ def test_vorlegen_pruefnotiz_ungueltig(
     assert fehler.value.code == "pruefnotiz_ungueltig"
     assert fehler.value.meldung
     assert _typen(repo, schreiben.application_id) == vorher
+
+
+# --- Sichten: Hermes hakt jedes Wort ab (A2.1, Task 3) -------------------------------------------
+#
+# Die Pflichtpruefung trennt unbelegte Begriffe in MUSS (blockiert) und SICHTEN (gewoehnliche
+# Hauptwoerter, blockieren nicht). Seit dem autonomen Versand sichtet niemand mehr: Hermes bekommt die
+# Sichten-Woerter von `entwurf_pruefen` und muss jedes in `geprueft` seiner Pruefnotiz abhaken.
+
+
+def _notiz_mit(*geprueft: str) -> dict[str, object]:
+    return {"zusammenfassung": "Pflichtpruefung bestanden.", "geprueft": list(geprueft)}
+
+
+def test_pruefen_liefert_sichten(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_SICHT)
+
+    # Ein Sichten-Wort blockiert nicht: keine Meldung, `bestanden`.
+    assert antwort["meldungen"] == []
+    assert antwort["bestanden"] is True
+    assert "Leidenschaft" in antwort["sichten"]  # type: ignore[operator]
+    assert antwort["sichten"] == ["Leidenschaft"]
+
+
+def test_pruefen_sichten_in_textreihenfolge_ohne_doppelte(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_SICHTEN)
+
+    assert antwort["sichten"] == ["Leidenschaft", "Prozesse"]
+
+
+def test_pruefen_ohne_sichten_hat_eine_leere_liste(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    assert _pruefen(repo, umgebung, schreiben)["sichten"] == []
+
+
+def test_pruefen_nennt_sichten_auch_neben_meldungen(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Hermes behebt die Meldung und kennt die Sichten-Woerter schon in derselben Runde."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben="Mit Python habe ich 10 Jahre Erfahrung. Meine Leidenschaft gilt der Automatisierung.",
+    )
+
+    assert antwort["bestanden"] is False and antwort["meldungen"]
+    assert antwort["sichten"] == ["Leidenschaft"]
+
+
+def test_pruefen_ohne_pruefbaren_brief_hat_keine_sichten(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    ohne_betreff = {k: v for k, v in _brief().items() if k != "betreff"}
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_SICHT, brief=ohne_betreff)
+
+    assert antwort["bestanden"] is False
+    assert antwort["sichten"] == []
+
+
+def test_vorlegen_ohne_abhaken_scheitert(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    schreiben = _schreiben(repo, umgebung, anzeige=ANZEIGE_MIT_ADRESSE, kanal="portal")
+    vorher = _typen(repo, schreiben.application_id)
+    ziel_vorher = versandziel_lesen(repo, schreiben.application_id)
+    runden_vorher = _pruefrunden(repo, schreiben.schritt_id)
+
+    # NOTIZ nennt "Zahlen gegen das Profil", aber nicht das Sichten-Wort.
+    with pytest.raises(AgentFehler) as fehler:
+        _vorlegen(
+            repo, umgebung, schreiben, anschreiben=TEXT_SICHT, bewerbungsadresse="jobs@beispiel-gmbh.de"
+        )
+
+    assert fehler.value.code == "sichten_ungeprueft"
+    # Nur Woerter aus dem Entwurf, sonst nichts (kein Inhalt aus der Notiz oder dem Profil).
+    assert fehler.value.meldung == "Nicht abgehakt: Leidenschaft"
+    # Wie `pruefnotiz_ungueltig`: nichts gespeichert (kein Entwurf, keine Notiz, kein Ziel,
+    # kein Kommando) und keine Pruefrunde gezaehlt.
+    assert _typen(repo, schreiben.application_id) == vorher
+    for typ in ("entwurf.eingereicht", "pruefnotiz.gesetzt"):
+        assert _ereignisse(repo, schreiben.application_id, typ) == []
+    assert versandziel_lesen(repo, schreiben.application_id) == ziel_vorher
+    assert repo.connection.execute("SELECT COUNT(*) FROM commands").fetchone()[0] == 0
+    assert _pruefrunden(repo, schreiben.schritt_id) == runden_vorher
+
+
+def test_vorlegen_nennt_alle_fehlenden_woerter_in_textreihenfolge(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    with pytest.raises(AgentFehler) as keines:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_SICHTEN, pruefnotiz=_notiz_mit("Anschrift"))
+    with pytest.raises(AgentFehler) as eines:
+        _vorlegen(
+            repo, umgebung, schreiben, anschreiben=TEXT_SICHTEN, pruefnotiz=_notiz_mit("Sichten: Prozesse")
+        )
+
+    assert keines.value.code == "sichten_ungeprueft"
+    assert keines.value.meldung == "Nicht abgehakt: Leidenschaft, Prozesse"
+    assert eines.value.meldung == "Nicht abgehakt: Leidenschaft"
+
+
+def test_vorlegen_geht_nach_dem_abhaken_ohne_neue_pruefrunde(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """`sichten_ungeprueft` zaehlt keine Runde: Selbst nach der letzten Pruefung bleibt der
+    Entwurf vorlegbar, sobald die Notiz die Woerter nennt."""
+    schreiben = _schreiben(repo, umgebung)
+    for _ in range(MAX_PRUEFRUNDEN):
+        _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_SICHT)
+
+    with pytest.raises(AgentFehler) as fehler:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_SICHT)
+    antwort = _vorlegen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben=TEXT_SICHT,
+        pruefnotiz=_notiz_mit("Sichten: Leidenschaft – keine Behauptung über den Nutzer"),
+    )
+
+    assert fehler.value.code == "sichten_ungeprueft"
+    assert antwort["vorgelegt"] is True
+    assert _pruefrunden(repo, schreiben.schritt_id) == MAX_PRUEFRUNDEN
+    assert len(_ereignisse(repo, schreiben.application_id, "entwurf.eingereicht")) == 1
+
+
+def test_sichten_abgleich(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    """Review-Fokus 4: Ein Wort gilt als abgehakt, wenn es als Teilzeichenkette (casefold) in einem
+    Eintrag von `geprueft` steht; die Eintraege zusammen decken alle Woerter ab."""
+    schreiben = _schreiben(repo, umgebung)
+
+    # Klein geschrieben, mitten in einem Satz des Eintrags.
+    erster = _vorlegen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben=TEXT_SICHT,
+        pruefnotiz=_notiz_mit("Sichten: leidenschaft – keine Behauptung über den Nutzer"),
+    )
+    assert erster["vorgelegt"] is True
+
+
+def test_sichten_abgleich_ueber_mehrere_eintraege(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _vorlegen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben=TEXT_SICHTEN,
+        pruefnotiz=_notiz_mit(
+            "Anschrift aus dem Impressum",
+            "Sichten: Leidenschaft – keine Behauptung über den Nutzer",
+            "Sichten: Prozesse – keine Behauptung über den Nutzer",
+        ),
+    )
+
+    assert antwort["vorgelegt"] is True
+
+
+@pytest.mark.parametrize("schreibung", ["Größe", "GRÖSSE", "größe", "GRÖßE", "grösse"])
+def test_sichten_abgleich_ignoriert_gross_und_kleinschreibung_auch_bei_umlauten(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, schreibung: str
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _vorlegen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben=TEXT_GROESSE,
+        pruefnotiz=_notiz_mit(f"Sichten: {schreibung} – keine Behauptung über den Nutzer"),
+    )
+
+    assert antwort["vorgelegt"] is True
+
+
+def test_sichten_abgleich_verlangt_das_ganze_wort(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Der Eintrag muss das Wort des Entwurfs enthalten, nicht umgekehrt ein Stück davon."""
+    schreiben = _schreiben(repo, umgebung)
+
+    with pytest.raises(AgentFehler) as fehler:
+        _vorlegen(
+            repo, umgebung, schreiben, anschreiben=TEXT_SICHT, pruefnotiz=_notiz_mit("Sichten: Leiden")
+        )
+
+    assert fehler.value.code == "sichten_ungeprueft"
+
+
+def test_ohne_sichten_keine_pflicht(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    # NOTIZ und eine Notiz ganz ohne `geprueft`: ohne Sichten-Wort geht der Entwurf wie bisher.
+    assert _vorlegen(repo, umgebung, schreiben)["vorgelegt"] is True
+    laeufe.lauf_abbrechen(repo, schreiben.lauf_id, von="test")
+    zweite = _schreiben(repo, umgebung, nr=2)
+    assert _vorlegen(repo, umgebung, zweite, pruefnotiz={"zusammenfassung": "ok"})["vorgelegt"] is True
+
+
+def test_sichten_kommen_nach_der_pflichtpruefung(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Besteht der Entwurf die Pflichtpruefung nicht, bleibt es bei den Meldungen und der Runde."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _vorlegen(
+        repo,
+        umgebung,
+        schreiben,
+        anschreiben="Mit Python habe ich 10 Jahre Erfahrung. Meine Leidenschaft gilt der Automatisierung.",
+    )
+
+    assert antwort["vorgelegt"] is False and antwort["meldungen"]
+    assert _pruefrunden(repo, schreiben.schritt_id) == 1
+
+
+def test_ungueltige_pruefnotiz_geht_den_sichten_vor(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    with pytest.raises(AgentFehler) as fehler:
+        _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT_SICHT, pruefnotiz={"zusammenfassung": ""})
+
+    assert fehler.value.code == "pruefnotiz_ungueltig"
+    assert _pruefrunden(repo, schreiben.schritt_id) == 0
 
 
 def test_vorlegen_nur_in_arbeit(repo: ZentraleRepository, umgebung: AgentUmgebung) -> None:

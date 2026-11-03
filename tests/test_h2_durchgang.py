@@ -42,7 +42,9 @@ from bewerbung.zentrale.pult_daten import offene_bewerbungen
 HEUTE = date(2026, 10, 27)
 DATUM = "München, 27.10.2026"  # Ort aus der Adresse des Testprofils, Tag aus HEUTE
 URL = "https://jobs.example.test/stelle/1"
-TEXT = "Mit Python habe ich Automatisierung umgesetzt. Ich freue mich auf ein Gespräch."
+# Ohne unbelegtes Hauptwort: Die Pflichtpruefung nennt kein Wort zum Sichten (A2.1, Task 3), die
+# Pruefnotiz muss also nichts abhaken.
+TEXT = "Mit Python habe ich Automatisierung umgesetzt. Ich freue mich darauf, Sie kennenzulernen."
 # Dieselbe Behauptung mit einer Zahl, die das Profil nicht kennt: erst die Antwort belegt sie.
 TEXT_MIT_ZAHL = "Mit Python habe ich 8 Jahre Erfahrung in der Automatisierung gesammelt."
 FRAGE = "Wie viele Jahre Python-Erfahrung darf der Brief nennen?"

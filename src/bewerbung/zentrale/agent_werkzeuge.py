@@ -94,6 +94,7 @@ from bewerbung.zentrale.datenbank import (
 )
 from bewerbung.zentrale.entwuerfe import (
     MAX_ZEICHEN,
+    Pflichtbefund,
     entwurf_einreichen,
     entwurf_sha256,
     pflichtpruefung,
@@ -104,7 +105,12 @@ from bewerbung.zentrale.impressum import holen as impressum_abrufen
 from bewerbung.zentrale.kandidaten import KandidatenZeile
 from bewerbung.zentrale.kandidaten import lesen as kandidaten_lesen
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, Channel
-from bewerbung.zentrale.pruefnotiz import antworten, pruefnotiz_aus_eingabe, pruefnotiz_setzen
+from bewerbung.zentrale.pruefnotiz import (
+    Pruefnotiz,
+    antworten,
+    pruefnotiz_aus_eingabe,
+    pruefnotiz_setzen,
+)
 from bewerbung.zentrale.versandziel import (
     adresse_pruefen,
     anzeigentext_lesen,
@@ -170,7 +176,7 @@ class AgentFehler(Exception):
     `lauf_nicht_offen`, `schon_bewertet`, `schon_abgeschlossen`,
     `kandidat_unbekannt`, `kandidat_ungueltig`, `profil_unlesbar`, `nicht_in_arbeit`,
     `kein_schritt`, `runden_erschoepft`, `seite_nicht_pruefbar`,
-    `pruefnotiz_ungueltig`, `adresse_nicht_in_anzeige`, `keine_domain`,
+    `pruefnotiz_ungueltig`, `sichten_ungeprueft`, `adresse_nicht_in_anzeige`, `keine_domain`,
     `domain_nicht_erlaubt`, `nicht_oeffentlich`, `kein_impressum`; bei der Einordnung einer
     Mail die Codes von `antworten.EingangFehler`: `eingabe_ungueltig`, `schon_eingeordnet`,
     `kein_kandidat`, `zitat_nicht_in_mail`), `meldung` ist der Satz fuer Hermes."""
@@ -763,7 +769,11 @@ def _seiten(umgebung: AgentUmgebung, anschreiben: str, brief: Brief) -> int:
 @dataclass(frozen=True)
 class _Pruefung:
     """Ergebnis der Pflichtpruefung eines Entwurfs. `brief` und `fakten` sind None, wenn
-    der Brief nicht taugt; `woerter` und `seiten` nur, wenn sie gemessen wurden."""
+    der Brief nicht taugt; `woerter` und `seiten` nur, wenn sie gemessen wurden.
+
+    `sichten` sind die Woerter des Entwurfs, die die Pflichtpruefung nicht belegen kann, die sie
+    aber nicht blockiert (`Befund.sichten`: gewoehnliche Hauptwoerter): in Textreihenfolge, ohne
+    Doppelte. Leer, wenn es keine gibt oder der Brief nicht pruefbar war."""
 
     meldungen: tuple[str, ...]
     woerter: int | None
@@ -771,6 +781,7 @@ class _Pruefung:
     text: str
     brief: Brief | None
     fakten: PruefFakten | None
+    sichten: tuple[str, ...] = ()
 
 
 def _pruefen(
@@ -819,7 +830,39 @@ def _pruefen(
         seiten = _seiten(umgebung, text, geprueft)
         if seiten != 1:
             meldungen.append(f"eine_seite: {seiten} Seiten")
-    return _Pruefung(tuple(meldungen), pflicht.woerter, seiten, text, geprueft, fakten)
+    return _Pruefung(
+        tuple(meldungen),
+        pflicht.woerter,
+        seiten,
+        text,
+        geprueft,
+        fakten,
+        _sichten_woerter(pflicht),
+    )
+
+
+def _sichten_woerter(pflicht: Pflichtbefund) -> tuple[str, ...]:
+    """Die Texte von `befund.sichten` in Textreihenfolge, ohne Doppelte (Schreibung egal).
+    `extract_claims` fuehrt jeden Begriff nur einmal; die Pruefung hier haelt es fest, weil
+    `entwurf_vorlegen` sich darauf stuetzt."""
+    gesehen: set[str] = set()
+    woerter: list[str] = []
+    for claim in pflicht.befund.sichten:
+        schluessel = claim.text.casefold()
+        if schluessel not in gesehen:
+            gesehen.add(schluessel)
+            woerter.append(claim.text)
+    return tuple(woerter)
+
+
+def _nicht_abgehakt(sichten: tuple[str, ...], pruefnotiz: Pruefnotiz) -> tuple[str, ...]:
+    """Die Sichten-Woerter, die in keinem Eintrag von `pruefnotiz.geprueft` stehen: Das Wort
+    muss als Teilzeichenkette (`casefold`) in einem Eintrag vorkommen. Die Eintraege zusammen
+    zaehlen, ein Eintrag darf mehrere Woerter nennen."""
+    eintraege = [eintrag.casefold() for eintrag in pruefnotiz.geprueft]
+    return tuple(
+        wort for wort in sichten if not any(wort.casefold() in eintrag for eintrag in eintraege)
+    )
 
 
 def _anschreiben(wert: object) -> str:
@@ -919,7 +962,12 @@ def entwurf_pruefen(
     Seite. Speichert nichts und lehnt nichts ab; zaehlt nur die Runde des offenen
     Schreib-Schritts hoch. Hoechstens `MAX_PRUEFRUNDEN` je Schritt, danach
     `runden_erschoepft` (ohne weiterzuzaehlen: der Stand bleibt `MAX_PRUEFRUNDEN`, ein
-    bestandener Entwurf bleibt so vorlegbar). `bestanden` heisst: keine Meldung."""
+    bestandener Entwurf bleibt so vorlegbar). `bestanden` heisst: keine Meldung.
+
+    `sichten` nennt die Woerter, die die Pflichtpruefung nicht belegen kann, aber nicht
+    blockiert (gewoehnliche Hauptwoerter): in Textreihenfolge, ohne Doppelte; leer, wenn es
+    keine gibt oder der Brief nicht pruefbar war. Sie aendern `bestanden` nicht, aber
+    `entwurf_vorlegen` verlangt, dass die Pruefnotiz jedes davon abhakt."""
     text = _anschreiben(anschreiben)
     bewerbung = _in_arbeit(repository, application_id)
     schritt_id = _offener_schritt(repository, bewerbung.application_id)
@@ -937,6 +985,7 @@ def entwurf_pruefen(
         "meldungen": list(pruefung.meldungen),
         "woerter": pruefung.woerter,
         "seiten": pruefung.seiten,
+        "sichten": list(pruefung.sichten),
         "runde": runde,
         "runden_uebrig": MAX_PRUEFRUNDEN - runde,
     }
@@ -977,10 +1026,15 @@ def entwurf_vorlegen(
     schon ueber `MAX_PRUEFRUNDEN`, wird gar nicht mehr geprueft.
 
     Danach, in dieser Reihenfolge: die Pruefnotiz zum Hash des Entwurfs
-    (`pruefnotiz_ungueltig`), das Versandziel aus `bewerbungsadresse` (nur eine Adresse, die
-    in der Anzeige steht, sonst `adresse_nicht_in_anzeige`; leer gilt als keine), der Entwurf
-    selbst. Notiz und Ziel kommen vor dem Entwurf, damit die Karte beides schon traegt, wenn
-    die Verarbeitung (die der Entwurf einreiht) sie erreicht. Freigeben kann nur Felix."""
+    (`pruefnotiz_ungueltig`), die Sichten-Woerter (`sichten_ungeprueft`: Jedes Wort aus
+    `sichten` von `entwurf_pruefen` muss in einem Eintrag von `pruefnotiz.geprueft` stehen,
+    als Teilzeichenkette ohne Beachtung der Gross- und Kleinschreibung; wie bei
+    `pruefnotiz_ungueltig` wird nichts gespeichert und keine Runde gezaehlt, Hermes legt
+    denselben Entwurf mit ergaenzter Notiz erneut vor), das Versandziel aus
+    `bewerbungsadresse` (nur eine Adresse, die in der Anzeige steht, sonst
+    `adresse_nicht_in_anzeige`; leer gilt als keine), der Entwurf selbst. Notiz und Ziel
+    kommen vor dem Entwurf, damit die Karte beides schon traegt, wenn die Verarbeitung (die
+    der Entwurf einreiht) sie erreicht. Freigeben kann nur Felix."""
     text = _anschreiben(anschreiben)
     bewerbung = _in_arbeit(repository, application_id)
     kennung = bewerbung.application_id
@@ -1003,6 +1057,10 @@ def entwurf_vorlegen(
         notiz = pruefnotiz_aus_eingabe(pruefnotiz)
     except ValueError as fehler:
         raise AgentFehler("pruefnotiz_ungueltig", str(fehler)) from fehler
+    offen = _nicht_abgehakt(pruefung.sichten, notiz)
+    if offen:
+        # Nur Woerter des Entwurfs, nichts aus Notiz oder Profil.
+        raise AgentFehler("sichten_ungeprueft", f"Nicht abgehakt: {', '.join(offen)}")
     adresse: str | None = None
     if bewerbungsadresse is not None and not (
         isinstance(bewerbungsadresse, str) and not bewerbungsadresse.strip()
