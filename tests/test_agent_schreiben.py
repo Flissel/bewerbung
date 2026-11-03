@@ -553,6 +553,118 @@ def test_pruefen_meldet_unbelegte_zahl(repo: ZentraleRepository, umgebung: Agent
     assert antwort["seiten"] is None
 
 
+JAHRES_HINWEIS = "Jahreszahl? Schreibe 'seit …', 'im Jahr …' oder 'von … bis …'"
+
+
+def test_pruefen_nennt_bei_einer_jahreszahl_als_anzahl_das_jahreswort(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """A2.1 Final-Review F4: "2020 begann ich" ist eine Anzahl (2020 steht im Profil nur als Jahr);
+    die Meldung "im Profil nur mit anderem Wort" fuehrt in die Irre, Hermes braucht das Jahreswort."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(
+        repo, umgebung, schreiben, anschreiben=TEXT + " 2020 begann ich dort.", brief=_brief()
+    )
+
+    assert antwort["bestanden"] is False
+    meldungen = antwort["meldungen"]
+    assert meldungen == [
+        f"unbelegt (zahl): 2020 begann – im Profil nur mit anderem Wort – {JAHRES_HINWEIS}"
+    ]
+
+
+def test_pruefen_nennt_den_jahreshinweis_auch_ohne_beleg_im_profil(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT + " 2031 begann ich dort.")
+
+    assert antwort["meldungen"] == [f"unbelegt (zahl): 2031 – {JAHRES_HINWEIS}"]
+
+
+def test_pruefen_hinweist_nur_bei_einer_jahreszahl_als_anzahl(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    erfunden = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT_ERFUNDEN)
+    fuenftausend = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT + " 5000 Tests laufen.")
+    jahr = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT + " Seit 2031 arbeite ich dort.")
+
+    for antwort in (erfunden, fuenftausend, jahr):
+        assert antwort["bestanden"] is False
+        assert all("Jahreszahl" not in meldung for meldung in antwort["meldungen"]), antwort  # type: ignore[attr-defined]
+    assert jahr["meldungen"] == ["unbelegt (jahr): 2031"]
+
+
+def test_vorlegen_nennt_den_jahreshinweis_wie_pruefen(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    vorher = _typen(repo, schreiben.application_id)
+
+    antwort = _vorlegen(repo, umgebung, schreiben, anschreiben=TEXT + " 2031 begann ich dort.")
+
+    assert antwort["vorgelegt"] is False
+    assert antwort["meldungen"] == [f"unbelegt (zahl): 2031 – {JAHRES_HINWEIS}"]
+    assert _typen(repo, schreiben.application_id) == vorher
+
+
+def test_pruefen_nennt_das_zahlwort_aus_dem_entwurf(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """A2.1 Final-Review F5: Hermes schreibt "zwölf", die Pruefung liest 12; die Meldung nennt beides."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT + " Ich betreute zwölf Kunden.")
+
+    assert antwort["meldungen"] == ["unbelegt (zahl): 12 (zwölf)"]
+
+
+def test_pruefen_nennt_mehrere_zahlwoerter_und_endungen_wie_geschrieben(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+    text = (
+        TEXT + " Zwölf Kunden betreute ich, dazu ein Dutzend Projekte, ein dreimonatiges Praktikum"
+        " und über eine Million Datensätze, dazu 7 Agenten."
+    )
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=text)
+
+    assert antwort["meldungen"] == [
+        "unbelegt (zahl): 12 (Zwölf, Dutzend)",
+        "unbelegt (zahl): 3 (dreimonatiges)",
+        "unbelegt (zahl): 1000000 (eine Million)",
+        "unbelegt (zahl): 7",
+    ]
+
+
+def test_pruefen_nennt_ein_zahlwort_aus_betreff_und_gruss(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    """Die Pruefung liest Betreff, Anrede, Text und Gruss; die Woerter dazu auch."""
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(
+        repo, umgebung, schreiben, brief=_brief(betreff="Bewerbung als Entwickler, zwölf Jahre")
+    )
+
+    assert any(m.startswith("unbelegt (zahl): 12 (zwölf)") for m in antwort["meldungen"])  # type: ignore[attr-defined]
+
+
+def test_pruefen_laesst_ziffern_ohne_wort_unveraendert(
+    repo: ZentraleRepository, umgebung: AgentUmgebung
+) -> None:
+    schreiben = _schreiben(repo, umgebung)
+
+    antwort = _pruefen(repo, umgebung, schreiben, anschreiben=TEXT + " Ich betreute 12 Kunden.")
+
+    assert antwort["meldungen"] == ["unbelegt (zahl): 12"]
+
+
 def test_pruefen_meldet_verbotene_formulierung(
     repo: ZentraleRepository, umgebung: AgentUmgebung
 ) -> None:

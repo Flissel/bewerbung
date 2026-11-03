@@ -73,7 +73,14 @@ from pathlib import Path
 from typing import cast
 
 from bewerbung import profil
-from bewerbung.anschreiben import AnschreibenFehler, Brief, absender_aus_profil, pruefe_zeichen
+from bewerbung.anschreiben import (
+    AnschreibenFehler,
+    Brief,
+    absender_aus_profil,
+    klartext,
+    pruefe_zeichen,
+)
+from bewerbung.verify import sieht_aus_wie_jahr, zahlwoerter_wie_geschrieben
 from bewerbung.zentrale import laeufe
 
 # `antworten` heisst hier schon die Funktion aus `pruefnotiz`: das Modul der Antwort-Mails
@@ -99,6 +106,7 @@ from bewerbung.zentrale.entwuerfe import (
     entwurf_einreichen,
     entwurf_sha256,
     pflichtpruefung,
+    pruefgegenstand,
 )
 from bewerbung.zentrale.durchsicht import berliner_zeit
 from bewerbung.zentrale.impressum import ImpressumFehler, domain_normalisieren, domains_aus_anzeige
@@ -825,7 +833,7 @@ def _pruefen(
         zahl_kontexte=fakten.zahl_kontexte,
         verboten=fakten.verboten,
     )
-    meldungen.extend(pflicht.zeilen)
+    meldungen.extend(_zeilen_fuer_hermes(pflicht, pruefgegenstand(text, geprueft)))
     seiten: int | None = None
     if not meldungen:
         seiten = _seiten(umgebung, text, geprueft)
@@ -840,6 +848,35 @@ def _pruefen(
         fakten,
         _sichten_woerter(pflicht),
     )
+
+
+# Der feste Zusatz hinter einer unbelegten Anzahl, die wie eine Jahreszahl aussieht ("2021 begann
+# ich"): Die Pruefung liest sie als Anzahl, weil kein Jahreswort davorsteht; Hermes braucht das Wort.
+JAHRES_HINWEIS = "Jahreszahl? Schreibe 'seit …', 'im Jahr …' oder 'von … bis …'"
+
+
+def _zeilen_fuer_hermes(pflicht: Pflichtbefund, gegenstand: str) -> tuple[str, ...]:
+    """Die Zeilen der Pflichtpruefung (`pflicht.zeilen`), fuer Hermes etwas deutlicher als fuer
+    Werkstatt und Pult (deren Format bleibt, wie es ist):
+
+    - Stammt eine Zahl aus einem Zahlwort, steht das Wort, wie der Entwurf es schreibt, dahinter:
+      "unbelegt (zahl): 12 (zwölf)". Hermes liest sonst eine Ziffer, die nirgends im Brief steht.
+    - Eine unbelegte Anzahl, die wie eine Jahreszahl aussieht, bekommt `JAHRES_HINWEIS`: Das Wort
+      "im Profil nur mit anderem Wort" fuehrt dort in die Irre.
+
+    `gegenstand` ist der gepruefte Text (`pruefgegenstand`). Die Zeilen werden ueber ihren Wortlaut
+    zugeordnet; alle anderen (verbotene Formulierung, zu lang) bleiben unveraendert."""
+    befund = pflicht.befund
+    geschrieben = zahlwoerter_wie_geschrieben(klartext(gegenstand))
+    deutlicher: dict[str, str] = {}
+    for claim in befund.muss:
+        if claim.kind not in ("zahl", "jahr"):
+            continue
+        zeile = befund.zeile(claim, geschrieben=geschrieben.get(claim.text, ()))
+        if claim.kind == "zahl" and sieht_aus_wie_jahr(claim.text):
+            zeile = f"{zeile} – {JAHRES_HINWEIS}"
+        deutlicher[befund.zeile(claim)] = zeile
+    return tuple(deutlicher.get(zeile, zeile) for zeile in pflicht.zeilen)
 
 
 def _sichten_woerter(pflicht: Pflichtbefund) -> tuple[str, ...]:
