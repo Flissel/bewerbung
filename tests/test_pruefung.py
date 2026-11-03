@@ -14,6 +14,7 @@ from bewerbung.pruefung import (
     pruefe_entwurf,
     verbotene_treffer,
 )
+from bewerbung.verify import Claim
 
 KORPUS = {"python", "automatisierung", "agenten", "12", "ki", "vector", "datenbanken"}
 # Fix-Runde 1 (I2): zahl_kontexte ist Pflicht. "12 Agenten" ist hier belegt.
@@ -545,3 +546,158 @@ def test_brief_json_mit_bom_meldet_befunde_aus_dem_inhalt(
 
     assert main([str(ordner)]) == 1
     assert "zahl '365'" in capsys.readouterr().out
+
+
+# --- A2.1 Task 2: Zahlwoerter und Jahreszahlen ohne Jahreskontext -------------------
+
+
+def _belegt_aus(*werte: str) -> tuple[set[str], set[tuple[str, str]]]:
+    """Korpus und Zahl-Kontexte aus Profilwerten, so wie fakten sie bildet."""
+    return profil.korpus_aus_werten(werte), fakten.zahl_kontexte_aus_werten(werte)
+
+
+def _muss_gegen(text: str, *profilwerte: str, anzeige: str = "") -> list[Claim]:
+    korpus, kontexte = _belegt_aus(*profilwerte)
+    return list(pruefe_entwurf(text, anzeige, korpus, (), zahl_kontexte=kontexte).muss)
+
+
+def test_zahlwort_wird_geprueft() -> None:
+    """Review Focus 1/3: "zwölf Jahre" ist eine Zahl-Behauptung 12, auch am Satzanfang."""
+    for text in ("Ich bringe zwölf Jahre Erfahrung mit.", "Zwölf Jahre Erfahrung bringe ich mit."):
+        befund = pruefe_entwurf(text, "", {"python"}, (), zahl_kontexte=set())
+
+        assert Claim("12", "zahl") in befund.muss, text
+        assert not befund.ok, text
+
+
+def test_zahlwort_ohne_beleg_steht_als_ziffer_in_der_meldung() -> None:
+    befund = pruefe_entwurf(
+        "Ich habe hundert Kunden betreut.", "", {"python"}, (), zahl_kontexte=set()
+    )
+
+    assert befund.zeilen() == ("unbelegt (zahl): 100",)
+
+
+def test_zahlwort_beidseitig() -> None:
+    """Review Focus 3: ob Ziffer oder Wort, im Profil wie im Entwurf: dieselbe Behauptung."""
+    mit_ziffer = "12 Jahre Praxis"
+    mit_wort = "zwölf Jahre Praxis"
+
+    assert fakten.zahl_kontexte_aus_werten([mit_ziffer]) == {("12", "jahre")}
+    assert fakten.zahl_kontexte_aus_werten([mit_wort]) == {("12", "jahre")}
+    assert "12" in profil.korpus_aus_werten([mit_wort])
+
+    assert _muss_gegen("Ich bringe zwölf Jahre mit.", mit_ziffer) == []
+    assert _muss_gegen("Ich bringe Zwölf Jahre mit.", mit_ziffer) == []
+    assert _muss_gegen("Ich bringe 12 Jahre mit.", mit_wort) == []
+    assert _muss_gegen("Ich bringe zwölf Jahre mit.", mit_wort) == []
+
+
+def test_zahlwort_im_profil_belegt_nur_das_eigene_folgewort() -> None:
+    assert _muss_gegen("Ich bringe zwölf Kunden mit.", "zwölf Jahre Praxis") == [Claim("12", "zahl")]
+    assert _muss_gegen("Ich bringe 12 Kunden mit.", "zwölf Jahre Praxis") == [Claim("12", "zahl")]
+    assert _muss_gegen("Ich bringe zwölf Jahre mit.", "5 Jahre Praxis") == [Claim("12", "zahl")]
+
+
+def test_zahlwort_aus_dem_profil_belegt_die_ziffer_ueber_die_ganze_kette(tmp_path: Path) -> None:
+    """Profil-Datei -> fakten.korpus/zahl_kontexte -> pruefe_entwurf, wie die Zentrale."""
+    verzeichnis = tmp_path
+    text = PROFIL_YAML.replace(
+        "  - name: Agentenplattform\n",
+        "  - name: Agentenplattform\n    ergebnis:\n      - zwölf Agenten im Betrieb\n",
+    )
+    assert text != PROFIL_YAML
+    (verzeichnis / "master.yaml").write_text(text, encoding="utf-8")
+
+    assert _pruefe_gegen_profil("Ich betreibe 12 Agenten.", verzeichnis) == []
+    assert _pruefe_gegen_profil("Ich betreibe zwölf Agenten.", verzeichnis) == []
+    assert _pruefe_gegen_profil("Ich betreibe zwölf Jahre.", verzeichnis) == ["12"]
+    assert _pruefe_gegen_profil("Ich betreibe elf Agenten.", verzeichnis) == ["11"]
+
+
+def test_artikel_sind_keine_zahl() -> None:
+    for text in (
+        "Ich leite ein Projekt.",
+        "Ich bewerbe mich auf eine Stelle.",
+        "Ich bleibe einen Monat.",
+        "Ich bin im zweiten Jahr.",
+    ):
+        befund = pruefe_entwurf(text, "", {"python"}, (), zahl_kontexte=set())
+
+        assert [c for c in befund.muss if c.kind in ("zahl", "jahr")] == [], text
+
+
+def test_dutzend() -> None:
+    assert _muss_gegen("Ich habe ein Dutzend Projekte gebaut.", "12 Projekte") == []
+    assert _muss_gegen("Ich habe ein Dutzend Projekte gebaut.") == [Claim("12", "zahl")]
+    assert _muss_gegen("Ich habe ein Dutzend Kunden betreut.", "12 Projekte") == [Claim("12", "zahl")]
+
+
+def test_jahreszahl_im_kontext() -> None:
+    """Review Focus 2: gewoehnliche Lebenslauf-Saetze bleiben Jahresangaben."""
+    korpus, kontexte = _belegt_aus("2019", "2020", "2021", "2023", "2024", "BMW")
+    for text in (
+        "Ich arbeite seit 2021 dort.",
+        "Ich war im Jahr 2024 dort.",
+        "Von 2019 bis 2023 war ich dort.",
+        "Ich war 2021–2023 dort.",
+        "Ich war 2021-2023 dort.",
+        "Ich war 2019 bei BMW.",
+        "Abschluss 2020.",
+    ):
+        befund = pruefe_entwurf(text, "", korpus, (), zahl_kontexte=kontexte)
+
+        assert befund.ok, text
+        assert befund.muss == (), text
+        assert befund.folgewoerter == (), text
+
+
+def test_jahreszahl_im_kontext_ist_weiter_eine_jahr_behauptung() -> None:
+    befund = pruefe_entwurf(
+        "Ich arbeite seit 2031 dort.", "", {"python"}, (), zahl_kontexte=set()
+    )
+
+    assert befund.muss == (Claim("2031", "jahr"),)
+    assert befund.zeilen() == ("unbelegt (jahr): 2031",)
+
+
+def test_jahreszahl_als_anzahl() -> None:
+    """Review Focus 2: "2025 Tests" faellt durch, auch wenn 2025 als Jahr im Profil steht."""
+    korpus, kontexte = _belegt_aus("Seit 2025 im Betrieb")
+    assert "2025" in korpus and kontexte == set()  # nur als Jahr belegt
+
+    for text in ("Ich habe 2025 Tests geschrieben.", "Ich habe über 2025 Zeilen geschrieben."):
+        befund = pruefe_entwurf(text, "", korpus, (), zahl_kontexte=kontexte)
+
+        assert befund.muss == (Claim("2025", "zahl"),), text
+        assert not befund.ok, text
+
+    befund = pruefe_entwurf(
+        "Ich habe 2025 Tests geschrieben.", "", korpus, (), zahl_kontexte=kontexte
+    )
+    assert befund.zeilen() == ("unbelegt (zahl): 2025 Tests – im Profil nur mit anderem Wort",)
+
+
+def test_jahreszahl_als_anzahl_ist_belegt_wenn_das_profil_sie_so_fuehrt() -> None:
+    assert _muss_gegen("Ich habe 2025 Tests geschrieben.", "2025 Tests im Betrieb") == []
+    assert _muss_gegen("Ich habe 2025 Zeilen geschrieben.", "2025 Tests im Betrieb") == [
+        Claim("2025", "zahl")
+    ]
+
+
+def test_jahreszahl_als_anzahl_ohne_jeden_beleg_ist_eine_zahl() -> None:
+    assert _muss_gegen("Ich habe 2031 Tests geschrieben.", "Python") == [Claim("2031", "zahl")]
+
+
+def test_jahreszahl_am_satzanfang_mit_verb() -> None:
+    """Die Regel rät nicht: "2019 begann ich" zaehlt als Anzahl, "Im Jahr 2019 ..." als Jahr."""
+    jahr_im_profil = ("Seit 2019 bei BMW",)
+
+    assert _muss_gegen("2019 begann ich bei BMW.", *jahr_im_profil) == [Claim("2019", "zahl")]
+    assert _muss_gegen("Im Jahr 2019 begann ich bei BMW.", *jahr_im_profil) == []
+
+
+def test_jahr_und_anzahl_derselben_zahl_im_selben_brief() -> None:
+    muss = _muss_gegen("Seit 2025 schreibe ich 2025 Tests.", "Seit 2025 im Betrieb")
+
+    assert muss == [Claim("2025", "zahl")]

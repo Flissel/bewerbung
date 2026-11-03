@@ -7,8 +7,9 @@ from dataclasses import dataclass
 # "40h", "100GB", "42Agenten" und Zahlen mit mehr als sechs Stellen sind
 # Behauptungen (M3 Task 4, Fix-Runde 1). Mit "\b" am Ende blieben sie
 # unsichtbar - auf beiden Seiten, weil Korpus und Pruefung dieselbe Funktion
-# nutzen. Dasselbe fuer Jahreszahlen ("2048GB" ist eine Jahr-Behauptung,
-# keine stille Luecke zwischen _YEAR und _NUMBER).
+# nutzen. Dasselbe fuer Jahreszahlen ("2048GB" ist eine Behauptung, keine
+# stille Luecke zwischen _YEAR und _NUMBER; ob "jahr" oder "zahl", siehe
+# _jahr_ist_anzahl).
 _YEAR = re.compile(r"\b(?:19|20)\d{2}(?!\d)")
 _NUMBER = re.compile(r"\b\d+(?:[.,]\d+)?(?!\d)")
 _TERM = re.compile(r"\b[A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9_.+#-]{2,}\b")
@@ -102,6 +103,88 @@ def ist_stoppwort(wort: str) -> bool:
     return wort.casefold() in _STOPWORDS
 
 
+# Ausgeschriebene Zahlen sind Behauptungen wie Ziffern: "zwoelf Jahre" belegt
+# "12 Jahre" und umgekehrt (A2.1 Task 2). Genau diese Woerter, als ganzes Wort
+# und ohne Gross-/Kleinschreibung. Nicht dazu gehoeren "ein", "eine", "eins"
+# (Artikel, kein Zahlenanspruch: "ein Projekt") und Ordnungszahlen ("im
+# zweiten Jahr" - "zweiten" ist kein ganzes Wort "zwei"). Die Umschrift
+# "dreissig" steht neben "dreißig", weil casefold das ß zu "ss" faltet.
+ZAHLWOERTER: dict[str, str] = {
+    "zwei": "2", "drei": "3", "vier": "4", "fünf": "5", "fuenf": "5", "sechs": "6", "sieben": "7",
+    "acht": "8", "neun": "9", "zehn": "10", "elf": "11", "zwölf": "12", "zwoelf": "12",
+    "zwanzig": "20", "dreißig": "30", "dreissig": "30", "vierzig": "40", "fünfzig": "50",
+    "fuenfzig": "50", "sechzig": "60", "siebzig": "70", "achtzig": "80", "neunzig": "90",
+    "hundert": "100", "tausend": "1000", "dutzend": "12",
+}  # fmt: skip
+# Nach casefold gefaltet (ß -> ss); das Muster hat an beiden Enden "\b", die
+# Reihenfolge (laengste zuerst) ist nur Ordnung.
+_ZAHLWOERTER_GEFALTET = {wort.casefold(): ziffern for wort, ziffern in ZAHLWOERTER.items()}
+_ZAHLWORT = re.compile(
+    r"\b(?:" + "|".join(re.escape(wort) for wort in sorted(ZAHLWOERTER, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def zahlwoerter_als_ziffern(text: str) -> str:
+    """Ersetzt jedes ganze Zahlwort aus ZAHLWOERTER durch seine Ziffern ("Zwölf
+    Jahre" -> "12 Jahre", "ein Dutzend Projekte" -> "ein 12 Projekte"), den
+    übrigen Text unverändert. Ein Bindestrich ist eine Wortgrenze, wie bei
+    Ziffern ("Drei-Tage-Woche" -> "3-Tage-Woche").
+
+    extract_claims und zahlen_mit_folgewort rufen das zuerst auf — fuer den
+    Entwurf wie fuer das Profil (profil.korpus_aus_werten und
+    fakten.zahl_kontexte_aus_werten lesen ueber dieselben Funktionen)."""
+    return _ZAHLWORT.sub(lambda treffer: _ZAHLWOERTER_GEFALTET[treffer.group(0).casefold()], text)
+
+
+# Jahreszahl oder Anzahl? "2025 Tests" ist eine Anzahl, die zufaellig wie ein
+# Jahr aussieht; liess man sie als Jahr durch, belegte jede Jahreszahl im
+# Profil sie. Eine Jahreszahl bleibt "jahr" (A2.1 Task 2), wenn mindestens
+# eins gilt:
+#   1. das Wort direkt davor (gleiche Zeile) ist ein Jahreswort oder Monatsname,
+#   2. sie steht in einem Zeitraum mit einer zweiten Jahreszahl ("2021–2023",
+#      "2021-2023", "2021 bis 2023"),
+#   3. ihr folgt kein Wort,
+#   4. ihr Folgewort ist ein Stoppwort ("2019 bei BMW").
+# Sonst ist sie eine Anzahl ("zahl", mit Folgewort). Die Regel raet nicht:
+# "2019 begann ich" gilt als Anzahl, geschrieben wird "Im Jahr 2019 ...".
+_JAHRES_VORWOERTER = frozenset(
+    {
+        "seit", "im", "in", "ab", "bis", "von", "vom", "jahr", "jahres", "anfang", "ende", "mitte",
+        "frühjahr", "fruehjahr", "sommer", "herbst", "winter",
+        "januar", "februar", "märz", "maerz", "april", "mai", "juni", "juli", "august",
+        "september", "oktober", "november", "dezember",
+    }
+)  # fmt: skip
+_VORWORT_FENSTER = 64
+# Das letzte Wort einer Zeile vor der Jahreszahl; dazwischen nur Leerraum ohne
+# Zeilenumbruch und Zeichen, die weder Wortzeichen noch Satzzeichen sind
+# ("seit (2021)", wie bei _FOLGEWORT).
+_VORWORT = re.compile(r"(?<![^\W\d_])([^\W\d_]+)(?:[^\S\r\n]|[^\w\s.,;:!?])*\Z")
+_ZEITRAUM_TRENNER = r"(?:[^\S\r\n]*[–-][^\S\r\n]*|[^\S\r\n]+bis[^\S\r\n]+)"
+_ZEITRAUM_DAVOR = re.compile(r"\b(?:19|20)\d{2}" + _ZEITRAUM_TRENNER + r"\Z", re.IGNORECASE)
+_ZEITRAUM_DANACH = re.compile(_ZEITRAUM_TRENNER + r"(?:19|20)\d{2}(?!\d)", re.IGNORECASE)
+
+
+def _jahr_ist_anzahl(text: str, start: int, ende: int) -> bool:
+    """True, wenn die Jahreszahl text[start:ende] keinen Jahreskontext hat und
+    deshalb als Anzahl der Art "zahl" gilt (Regeln 1 bis 4 oben)."""
+    # Nur ein Fenster vor der Jahreszahl und nur ihre Zeile: das Wort davor ist
+    # kurz, und ein Fenster haelt die Pruefung linear, auch bei einer langen
+    # Zeile mit vielen Jahreszahlen. Pos/endpos schneiden den Text nicht ab,
+    # "\b" und "(?<!...)" sehen also das Zeichen vor dem Fenster.
+    fenster = max(0, start - _VORWORT_FENSTER)
+    zeilenende = max(text.rfind("\n", fenster, start), text.rfind("\r", fenster, start))
+    fenster = zeilenende + 1 if zeilenende >= 0 else fenster
+    vorwort = _VORWORT.search(text, fenster, start)
+    if vorwort is not None and vorwort.group(1).casefold() in _JAHRES_VORWOERTER:
+        return False
+    if _ZEITRAUM_DAVOR.search(text, fenster, start) or _ZEITRAUM_DANACH.match(text, ende):
+        return False
+    folgewort = _FOLGEWORT.match(text, ende)
+    return folgewort is not None and not ist_stoppwort(folgewort.group(1))
+
+
 @dataclass(frozen=True)
 class Claim:
     text: str
@@ -109,6 +192,7 @@ class Claim:
 
 
 def extract_claims(text: str) -> list[Claim]:
+    text = zahlwoerter_als_ziffern(text)
     claims: list[Claim] = []
     seen: set[tuple[str, str]] = set()
 
@@ -118,7 +202,7 @@ def extract_claims(text: str) -> list[Claim]:
             seen.add(key)
             claims.append(Claim(value, kind))
 
-    for match in _YEAR.finditer(text):
+    for match in _jahr_treffer(text):
         add(match.group(0), "jahr")
     for match in _zahl_treffer(text):
         add(match.group(0), "zahl")
@@ -129,24 +213,52 @@ def extract_claims(text: str) -> list[Claim]:
     return claims
 
 
-def _zahl_treffer(text: str) -> list[re.Match[str]]:
-    """Jede Fundstelle einer Zahl der Art "zahl" — ohne Jahreszahlen und ohne
-    Ziffern innerhalb eines deutschen Datums, eines ISO-Datums, einer
-    Monat/Jahr-Angabe oder einer Uhrzeit. extract_claims und
-    zahlen_mit_folgewort lesen beide hieraus, damit sie dieselben Zahlen sehen."""
-    date_spans = [
+def _datum_spannen(text: str) -> list[tuple[int, int]]:
+    """Die Stellen eines deutschen Datums, ISO-Datums, einer Monat/Jahr-Angabe
+    oder Uhrzeit: Tag, Monat, Stunde und Minute darin sind keine Zahl-
+    Behauptungen, die Jahreszahl darin bleibt eine Jahr-Behauptung."""
+    return [
         match.span()
         for pattern in (_DATE, _ISO_DATE, _MONAT_JAHR, _TIME)
         for match in pattern.finditer(text)
     ]
 
-    def _inside_a_date(start: int, end: int) -> bool:
-        return any(date_start <= start and end <= date_end for date_start, date_end in date_spans)
 
+def _in_spanne(spannen: list[tuple[int, int]], start: int, end: int) -> bool:
+    return any(von <= start and end <= bis for von, bis in spannen)
+
+
+def _jahr_treffer(text: str) -> list[re.Match[str]]:
+    """Jede Fundstelle einer Jahreszahl der Art "jahr": mit Jahreskontext (siehe
+    _jahr_ist_anzahl) oder innerhalb eines Datums. Die übrigen Jahreszahlen
+    sind Anzahlen und stehen in _zahl_treffer. `text` hat seine Zahlwörter
+    schon als Ziffern (zahlwoerter_als_ziffern)."""
+    spannen = _datum_spannen(text)
+    return [
+        match
+        for match in _YEAR.finditer(text)
+        if _in_spanne(spannen, match.start(), match.end())
+        or not _jahr_ist_anzahl(text, match.start(), match.end())
+    ]
+
+
+def _zahl_treffer(text: str) -> list[re.Match[str]]:
+    """Jede Fundstelle einer Zahl der Art "zahl" — ohne Jahreszahlen mit
+    Jahreskontext (die sind "jahr", siehe _jahr_treffer), aber mit
+    Jahreszahlen ohne ("2025 Tests"), und ohne Ziffern innerhalb eines
+    deutschen Datums, eines ISO-Datums, einer Monat/Jahr-Angabe oder einer
+    Uhrzeit. extract_claims und zahlen_mit_folgewort lesen beide hieraus, damit
+    sie dieselben Zahlen sehen. `text` hat seine Zahlwörter schon als Ziffern
+    (zahlwoerter_als_ziffern)."""
+    spannen = _datum_spannen(text)
     return [
         match
         for match in _NUMBER.finditer(text)
-        if not _YEAR.fullmatch(match.group(0)) and not _inside_a_date(match.start(), match.end())
+        if not _in_spanne(spannen, match.start(), match.end())
+        and (
+            not _YEAR.fullmatch(match.group(0))
+            or _jahr_ist_anzahl(text, match.start(), match.end())
+        )
     ]
 
 
@@ -154,7 +266,9 @@ def zahlen_mit_folgewort(text: str) -> list[tuple[str, str | None]]:
     """Jede Fundstelle einer "zahl"-Behauptung (in Textreihenfolge, ohne
     Zusammenfassen) mit dem Wort direkt dahinter, so wie es im Text steht.
     None, wenn kein Wort folgt (Satzzeichen, Zeilenende, Ziffer), siehe
-    _FOLGEWORT."""
+    _FOLGEWORT. Zahlwörter zählen als ihre Ziffern ("zwölf Jahre" -> ("12",
+    "Jahre")), Jahreszahlen ohne Jahreskontext als Zahl ("2025 Tests")."""
+    text = zahlwoerter_als_ziffern(text)
     paare: list[tuple[str, str | None]] = []
     for match in _zahl_treffer(text):
         folgewort = _FOLGEWORT.match(text, match.end())

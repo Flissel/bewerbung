@@ -56,7 +56,10 @@ def zahl_kontexte(profil_dir: Path) -> set[tuple[str, str]]:
 def zahl_kontexte_aus_werten(werte: Iterable[object]) -> set[tuple[str, str]]:
     """(Zahl, Stamm des Folgeworts) für jeden Wert, der eine Zahl mit einem Wort
     dahinter trägt — die Regel von zahl_kontexte, auch für Werte jenseits des
-    Profils (die Fakten einer Bewerbung: Antworten, Feedback, Standardwerte)."""
+    Profils (die Fakten einer Bewerbung: Antworten, Feedback, Standardwerte).
+    Zahlwörter zählen als Ziffern ("zwölf Jahre" -> ("12", "jahre")), Jahreszahlen
+    ohne Jahreskontext als Zahl ("2025 Tests" -> ("2025", "tests")), beides
+    in verify, damit Profil und Entwurf gleich lesen."""
     return {
         (zahl, stamm)
         for wert in werte

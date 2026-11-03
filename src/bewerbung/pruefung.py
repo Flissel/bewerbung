@@ -37,14 +37,24 @@ Bewusste Verschaerfungen gegenueber dem frueheren Skript:
     nur zu sichten, wenn "KI" belegt ist; "AWS-Systeme" bleibt MUSS, wenn
     "AWS" nirgends steht. (Frueher meldete die Heuristik jedes "-S" als MUSS.)
 
-Bekannte, bewusst hingenommene Grenzen (Felix liest jeden Brief vor der
-Freigabe):
-  - Jahreszahlen zaehlen allein, ohne Folgewort. Eine Anzahl, die zufaellig
-    einer Jahreszahl aus dem Profil gleicht, geht durch ("2025 Tests", wenn
-    2025 irgendwo im Profil steht).
-  - Zahlwoerter ("zwoelf Jahre", "hundert Kunden", "ein Dutzend") sind keine
-    Behauptungen und werden nicht geprueft — sonst meldete die Pruefung jedes
-    "drei Monate".
+Ausgeschriebene Zahlen und Jahreszahlen, die Anzahlen sind, gehen nicht mehr
+durch (A2.1; mit Autonomie liest niemand mehr jeden Brief). Profil und Entwurf
+lesen ueber dieselben Funktionen in verify, die Regeln gelten auf beiden
+Seiten gleich:
+  - Zahlwoerter sind Zahlen: verify.zahlwoerter_als_ziffern uebersetzt vorab
+    jedes ganze Zahlwort von "zwei" bis "tausend" und "Dutzend" ("zwoelf
+    Jahre", "hundert Kunden", "ein Dutzend Projekte"). "zwoelf Jahre" im Profil
+    belegt "12 Jahre" im Entwurf und umgekehrt. Artikel ("ein Projekt", "eine
+    Stelle") und Ordnungszahlen ("im zweiten Jahr") sind keine Zahlen.
+  - Eine Jahreszahl ist nur eine Jahresangabe ("jahr", nur auf Belegung der
+    Zahl geprueft), wenn ein Jahreswort davor steht ("seit", "im Jahr", "ab",
+    "bis", "von", ein Monatsname ...), sie in einem Zeitraum mit einer zweiten
+    Jahreszahl steht ("2021–2023"), ihr kein Wort folgt ("Abschluss 2020.") oder
+    ihr Folgewort ein Stoppwort ist ("2019 bei BMW"). Sonst ist sie eine Anzahl
+    ("zahl", mit Folgewort): "2025 Tests" faellt durch, auch wenn 2025 als Jahr
+    im Profil steht, solange das Profil nicht dieselbe Zahl mit "Tests" fuehrt.
+    Die Regel raet nicht: "2019 begann ich" gilt als Anzahl, "Im Jahr 2019
+    begann ich" als Jahr. Datum, ISO-Datum und Monat/Jahr bleiben Jahresangaben.
 
 Verbotene Formulierungen: Teilstring ohne Gross-/Kleinschreibung, Leerraum
 (auch geschuetzte Leerzeichen und Tabulatoren) in Text und Formulierung zu

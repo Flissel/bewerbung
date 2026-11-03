@@ -1,4 +1,14 @@
-from bewerbung.verify import extract_claims, uncovered, zahlen_mit_kontext
+import time
+
+import pytest
+
+from bewerbung import verify
+from bewerbung.verify import (
+    extract_claims,
+    uncovered,
+    zahlen_mit_folgewort,
+    zahlen_mit_kontext,
+)
 
 CORPUS = {
     "python", "typescript", "bmw", "2013", "2016", "la_fungus_search",
@@ -279,9 +289,13 @@ def test_numbers_with_an_attached_unit_or_more_than_six_digits_are_claims():
     assert zahlen_mit_kontext("100GB und 42Agenten") == [("100", "gb"), ("42", "agent")]
 
 
-def test_a_year_with_an_attached_unit_is_still_a_year_claim():
+def test_a_year_with_an_attached_unit_is_a_number_claim():
+    """A2.1 Task 2 (vorher: "jahr"): "2048GB" hat kein Jahreswort davor und ein Folgewort
+    ("GB", kein Stoppwort), ist also eine Anzahl wie "2025 Tests". Eine Luecke zwischen
+    _YEAR und _NUMBER bleibt es nicht: die Behauptung wird geprueft."""
     kinds = {(c.kind, c.text) for c in extract_claims("2048GB Speicher")}
-    assert ("jahr", "2048") in kinds
+    assert ("zahl", "2048") in kinds
+    assert ("jahr", "2048") not in kinds
 
 
 def test_month_and_year_with_a_slash_is_a_date_not_a_number():
@@ -289,3 +303,207 @@ def test_month_and_year_with_a_slash_is_a_date_not_a_number():
     assert ("jahr", "2024") in kinds and ("jahr", "2023") in kinds
     assert [text for kind, text in kinds if kind == "zahl"] == []
     assert ("zahl", "13") in {(c.kind, c.text) for c in extract_claims("am 13/2024")}
+
+
+# --- A2.1 Task 2: Zahlwoerter und Jahreszahlen ohne Jahreskontext -----------------
+#
+# Mit Autonomie liest niemand mehr jeden Brief. Zwei Luecken der Zahlenpruefung
+# werden geschlossen: ausgeschriebene Zahlen ("zwoelf Jahre") und Jahreszahlen,
+# die in Wahrheit Anzahlen sind ("2025 Tests"). Profil und Entwurf lesen beide
+# ueber dieselben Funktionen, die Regel gilt also auf beiden Seiten gleich.
+
+ZAHLWOERTER_ERWARTET = {
+    "zwei": "2", "drei": "3", "vier": "4", "fünf": "5", "fuenf": "5", "sechs": "6", "sieben": "7",
+    "acht": "8", "neun": "9", "zehn": "10", "elf": "11", "zwölf": "12", "zwoelf": "12",
+    "zwanzig": "20", "dreißig": "30", "dreissig": "30", "vierzig": "40", "fünfzig": "50",
+    "fuenfzig": "50", "sechzig": "60", "siebzig": "70", "achtzig": "80", "neunzig": "90",
+    "hundert": "100", "tausend": "1000", "dutzend": "12",
+}  # fmt: skip
+
+
+def _kinds(text: str) -> set[tuple[str, str]]:
+    return {(c.kind, c.text) for c in extract_claims(text)}
+
+
+def _zahlen(text: str) -> list[str]:
+    return [c.text for c in extract_claims(text) if c.kind == "zahl"]
+
+
+def _jahre(text: str) -> list[str]:
+    return [c.text for c in extract_claims(text) if c.kind == "jahr"]
+
+
+def test_die_zahlwort_tabelle_ist_genau_die_vereinbarte():
+    assert verify.ZAHLWOERTER == ZAHLWOERTER_ERWARTET
+    # Artikel und Ordnungszahlen sind keine Zahlwoerter.
+    for wort in ("ein", "eine", "einen", "eins", "erste", "zweite", "zweiten", "dritte"):
+        assert wort not in verify.ZAHLWOERTER
+
+
+@pytest.mark.parametrize(("wort", "ziffern"), sorted(ZAHLWOERTER_ERWARTET.items()))
+def test_jedes_zahlwort_wird_zur_ziffer_gross_wie_klein(wort: str, ziffern: str):
+    for schreibweise in (wort, wort.capitalize(), wort.upper()):
+        assert verify.zahlwoerter_als_ziffern(f"{schreibweise} Jahre") == f"{ziffern} Jahre", schreibweise
+
+
+def test_zahlwoerter_als_ziffern_laesst_den_uebrigen_text_unveraendert():
+    text = "Ich habe  drei Agenten,\nsieben Tools (und 5 Repos) – zwölf Jahre!"
+    assert verify.zahlwoerter_als_ziffern(text) == (
+        "Ich habe  3 Agenten,\n7 Tools (und 5 Repos) – 12 Jahre!"
+    )
+    assert verify.zahlwoerter_als_ziffern("Kein Zahlwort hier.") == "Kein Zahlwort hier."
+    assert verify.zahlwoerter_als_ziffern("") == ""
+
+
+def test_zahlwoerter_nur_als_ganzes_wort():
+    """Ordnungszahlen, Ableitungen und Zusammensetzungen sind keine Zahlwoerter."""
+    text = "Im zweiten Jahr: Dreieck, dreimal, Viertel, Zehntel, achtsam, Hundertwasser, zweitens."
+    assert verify.zahlwoerter_als_ziffern(text) == text
+
+
+def test_ein_bindestrich_ist_eine_wortgrenze_wie_bei_ziffern():
+    """"Drei-Tage-Woche" liest die Pruefung wie "3-Tage-Woche": die Zahl zaehlt."""
+    assert verify.zahlwoerter_als_ziffern("Drei-Tage-Woche") == "3-Tage-Woche"
+    assert _zahlen("Eine Drei-Tage-Woche") == ["3"]
+
+
+def test_zahlwoerter_als_ziffern_ist_idempotent():
+    text = "Zwölf Jahre, ein Dutzend Projekte, hundert Prozent, 5 Tools"
+    einmal = verify.zahlwoerter_als_ziffern(text)
+    assert verify.zahlwoerter_als_ziffern(einmal) == einmal
+
+
+def test_ein_zahlwort_ist_eine_zahl_behauptung():
+    assert ("zahl", "12") in _kinds("Ich habe zwölf Jahre Erfahrung.")
+    assert ("zahl", "12") in _kinds("Zwölf Jahre Erfahrung bringe ich mit.")
+    assert {("zahl", "30"), ("zahl", "3")} <= _kinds("Ich betreue dreißig Kunden und drei Teams.")
+    # Als Ziffer und als Wort ist es dieselbe Behauptung.
+    assert _kinds("Ich habe zwölf Jahre Erfahrung.") == _kinds("Ich habe 12 Jahre Erfahrung.")
+
+
+def test_ein_zahlwort_am_satzanfang_ist_kein_begriff_mehr():
+    """"Zwölf" war ein grossgeschriebenes Wort ohne Beleg ("sichten"); jetzt ist es die Zahl 12."""
+    kinds = _kinds("Zwölf Jahre Erfahrung bringe ich mit.")
+    assert ("begriff", "Zwölf") not in kinds
+
+
+def test_artikel_und_ordnungszahlen_sind_keine_zahl():
+    for text in (
+        "Ich leite ein Projekt.",
+        "Ich bewerbe mich auf eine Stelle.",
+        "Ich bleibe einen Monat.",
+        "Ich bin im zweiten Jahr.",
+        "Das ist eins.",
+        "Der dritte Anlauf klappte.",
+    ):
+        assert _zahlen(text) == [], text
+
+
+def test_dutzend_ist_zwoelf_mit_folgewort():
+    assert zahlen_mit_folgewort("ein Dutzend Projekte") == [("12", "Projekte")]
+    assert zahlen_mit_kontext("ein Dutzend Projekte") == [("12", "proje")]
+
+
+def test_zahlen_mit_kontext_liest_zahlwoerter_wie_ziffern():
+    assert zahlen_mit_kontext("zwölf Jahre Praxis") == zahlen_mit_kontext("12 Jahre Praxis") == [
+        ("12", "jahre")
+    ]
+    assert zahlen_mit_kontext("drei bis fünf Jahre") == [("3", "bis"), ("5", "jahre")]
+
+
+@pytest.mark.parametrize(
+    ("text", "jahre"),
+    [
+        ("Ich arbeite seit 2021 dort.", ["2021"]),
+        ("Ich war im Jahr 2024 dort.", ["2024"]),
+        ("Von 2019 bis 2023 war ich dort.", ["2019", "2023"]),
+        ("Ich war 2021–2023 dort.", ["2021", "2023"]),
+        ("Ich war 2021-2023 dort.", ["2021", "2023"]),
+        ("Ich war 2021 – 2023 dort.", ["2021", "2023"]),
+        ("Ich war 2019 bei BMW.", ["2019"]),
+        ("Abschluss 2020.", ["2020"]),
+        ("Abschluss 2020", ["2020"]),
+        ("Abschluss (2020)", ["2020"]),
+        ("Abschluss 2020, danach Praxis.", ["2020"]),
+    ],
+)
+def test_jahreszahl_im_kontext(text: str, jahre: list[str]):
+    assert _jahre(text) == jahre
+    assert _zahlen(text) == []
+
+
+@pytest.mark.parametrize(
+    "vorwort",
+    [
+        "seit", "im", "in", "ab", "bis", "von", "vom", "Jahr", "Jahres", "Anfang", "Ende", "Mitte",
+        "Frühjahr", "Fruehjahr", "Sommer", "Herbst", "Winter",
+        "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
+        "Oktober", "November", "Dezember", "SEIT", "Seit",
+    ],
+)  # fmt: skip
+def test_jahreszahl_nach_einem_jahreswort_bleibt_ein_jahr(vorwort: str):
+    """Das Folgewort ("Projekte") ist weder Stoppwort noch Zahl: nur das Wort davor rettet die Jahreszahl."""
+    text = f"{vorwort} 2022 Projekte"
+    assert _jahre(text) == ["2022"], text
+    assert _zahlen(text) == [], text
+
+
+def test_ein_jahreswort_in_der_vorzeile_zaehlt_nicht():
+    assert _zahlen("seit\n2022 Projekte") == ["2022"]
+    assert _jahre("seit\n2022 Projekte") == []
+
+
+def test_jahreszahl_mit_stoppwort_dahinter_bleibt_ein_jahr():
+    for text in ("2019 bei BMW", "2019 und 2020 war ich dort", "2019 in Berlin", "2019 als Entwickler"):
+        assert "2019" in _jahre(text), text
+        assert "2019" not in _zahlen(text), text
+
+
+def test_jahreszahl_als_anzahl():
+    for text in ("Ich habe 2025 Tests geschrieben.", "Ich habe über 2025 Zeilen geschrieben."):
+        assert "2025" in _zahlen(text), text
+        assert "2025" not in _jahre(text), text
+    assert ("zahl", "2025") in _kinds("2025 Tests")
+
+
+def test_jahreszahl_am_satzanfang_mit_verb():
+    """Die Regel rät nicht: "2019 begann ich" ist keine erkennbare Jahresangabe.
+    Hermes schreibt "Im Jahr 2019 ..."."""
+    assert _zahlen("2019 begann ich bei BMW.") == ["2019"]
+    assert _jahre("Im Jahr 2019 begann ich bei BMW.") == ["2019"]
+    assert _zahlen("Im Jahr 2019 begann ich bei BMW.") == []
+
+
+def test_dieselbe_jahreszahl_als_jahr_und_als_anzahl():
+    kinds = _kinds("Seit 2025 schreibe ich 2025 Tests.")
+    assert {("jahr", "2025"), ("zahl", "2025")} <= kinds
+
+
+def test_datum_iso_datum_und_monat_jahr_bleiben_jahresangaben():
+    for text in ("Am 13.09.2025 Tests", "Stand 2025-12 Tests", "Seit 2025-06-01 Tests", "06/2025 Tests"):
+        assert _jahre(text) == ["2025"], text
+        assert _zahlen(text) == [], text
+
+
+def test_viele_jahreszahlen_auf_einer_langen_zeile_bleiben_schnell():
+    """Das Wort vor der Jahreszahl wird in einem kleinen Fenster gesucht, nicht ab Zeilenanfang:
+    20 000 Jahreszahlen ohne Zeilenumbruch waeren sonst quadratisch (Minuten statt Zehntelsekunden)."""
+    text = "seit 2021 Wort " * 20_000 + "2025 Tests"
+    start = time.perf_counter()
+
+    kinds = _kinds(text)
+
+    assert {("jahr", "2021"), ("zahl", "2025")} <= kinds
+    assert time.perf_counter() - start < 10
+
+
+def test_zahlen_mit_kontext_liest_jahreszahlen_als_anzahl():
+    text = "2025 Tests, seit 2021 dabei, 2019 bei BMW, Abschluss 2020."
+    assert zahlen_mit_kontext(text) == [("2025", "tests")]
+    assert zahlen_mit_folgewort("über 2025 Zeilen") == [("2025", "Zeilen")]
+
+
+def test_zahlen_mit_kontext_sieht_mit_zahlwoertern_und_jahreszahlen_genau_die_zahl_behauptungen():
+    text = "Seit 2024 mit zwölf Agenten, 2025 Tests, am 05.08.2026 um 12:34, Stand 2025-12."
+    zahlen = [zahl for zahl, _stamm in zahlen_mit_kontext(text)]
+    assert zahlen == [c.text for c in extract_claims(text) if c.kind == "zahl"] == ["12", "2025"]

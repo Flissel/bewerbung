@@ -1268,6 +1268,16 @@ def test_skill_nennt_den_fokus_der_auswahl() -> None:
     assert "bei der `stellenart` `andere` zählt der Score höchstens 3,0" in zeile
 
 
+def test_skill_schreiben_nennt_die_zahlenregel() -> None:
+    """A2.1: Zahlen als Ziffern, Jahreszahlen nur mit Jahreskontext. Die Zentrale prueft ausgeschriebene
+    und frei stehende Zahlen wie eine Anzahl (verify.zahlwoerter_als_ziffern, Jahreszahl-Regel)."""
+    schreiben = _flach(_abschnitt(_skill(), "Schreiben"))
+
+    assert "Zahlen immer als Ziffern" in schreiben
+    assert "„seit“, „im Jahr“, „ab“, „bis“, „von … bis“ oder als Zeitraum" in schreiben
+    assert "Eine ausgeschriebene oder frei stehende Zahl prüft die Zentrale wie eine Anzahl" in schreiben
+
+
 def test_skill_nennt_die_grenzen_der_zentrale() -> None:
     from bewerbung.zentrale import agent_werkzeuge, pruefnotiz
 

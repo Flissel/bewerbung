@@ -189,3 +189,30 @@ def test_zahl_kontexte_aus_werten_ist_die_regel_von_zahl_kontexte():
 
     assert fakten.zahl_kontexte_aus_werten(werte) == {("42", "agent"), ("72.000", "euro")}
     assert fakten.zahl_kontexte_aus_werten([]) == set()
+
+
+# --- A2.1 Task 2: Zahlwoerter und Jahreszahlen ohne Jahreskontext -----------------
+
+
+def test_zahl_kontexte_lesen_zahlwoerter_wie_ziffern():
+    """Review Focus 3: "zwölf Jahre Praxis" und "12 Jahre Praxis" tragen dasselbe Paar, und
+    "ein Dutzend Projekte" ist 12 Projekte; Artikel und Ordnungszahlen tragen nichts bei."""
+    werte = ["zwölf Jahre Praxis", "ein Dutzend Projekte", "ein Projekt, eine Stelle, im zweiten Jahr"]
+
+    assert fakten.zahl_kontexte_aus_werten(werte) == {("12", "jahre"), ("12", "proje")}
+    assert fakten.zahl_kontexte_aus_werten(["12 Jahre Praxis"]) == {("12", "jahre")}
+
+
+def test_zahl_kontexte_lesen_jahreszahlen_ohne_jahreskontext_als_anzahl():
+    """Jahresangaben ("seit 2021", "2021–2023", "2019 bei BMW", ohne Folgewort) tragen kein Paar,
+    eine Jahreszahl mit fremdem Folgewort ("2025 Tests") schon."""
+    werte = ["seit 2021", "2021–2023", "2019 bei BMW", "Abschluss 2020.", "2025 Tests im Betrieb"]
+
+    assert fakten.zahl_kontexte_aus_werten(werte) == {("2025", "tests")}
+
+
+def test_korpus_belegt_ein_zahlwort_als_ziffer():
+    korpus = profil.korpus_aus_werten(["zwölf Jahre Praxis", "ein Dutzend Projekte", "Hundert Kunden"])
+
+    assert {"12", "100"} <= korpus
+    assert "11" not in korpus
