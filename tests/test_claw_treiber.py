@@ -234,6 +234,17 @@ def test_dockerfile_kopiert_den_auftrag_jeder_art() -> None:
     assert kopiert == {f"{art}.md" for art in treiber.ARTEN}
 
 
+def test_dockerfile_oeffnet_die_ordner_nach_dem_kopieren() -> None:
+    """`COPY --chmod=0444` setzt auch die dabei angelegten Ordner auf 0444; ohne x-Bit kann
+    hermes nicht hinein, und der Treiber startet mit "Permission denied" (A6, 03.11.2026)."""
+    zeilen = (_CLAW / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    letzte_kopie = max(i for i, zeile in enumerate(zeilen) if zeile.startswith("COPY "))
+    oeffnen = [i for i, zeile in enumerate(zeilen)
+               if zeile.strip() == "RUN chmod 0555 /opt/bewerbung /opt/bewerbung/auftraege"]
+
+    assert oeffnen and oeffnen[0] > letzte_kopie
+
+
 def test_auftrag_unbekannte_art_ist_ein_fehler() -> None:
     for art in ("nichts", "unbekannt", "", "../auswahl"):
         with pytest.raises(ValueError):
