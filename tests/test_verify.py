@@ -1,4 +1,15 @@
-from bewerbung.verify import extract_claims, uncovered, zahlen_mit_kontext
+import time
+import unicodedata
+
+import pytest
+
+from bewerbung import verify
+from bewerbung.verify import (
+    extract_claims,
+    uncovered,
+    zahlen_mit_folgewort,
+    zahlen_mit_kontext,
+)
 
 CORPUS = {
     "python", "typescript", "bmw", "2013", "2016", "la_fungus_search",
@@ -279,9 +290,13 @@ def test_numbers_with_an_attached_unit_or_more_than_six_digits_are_claims():
     assert zahlen_mit_kontext("100GB und 42Agenten") == [("100", "gb"), ("42", "agent")]
 
 
-def test_a_year_with_an_attached_unit_is_still_a_year_claim():
+def test_a_year_with_an_attached_unit_is_a_number_claim():
+    """A2.1 Task 2 (vorher: "jahr"): "2048GB" hat kein Jahreswort davor und ein Folgewort
+    ("GB", kein Stoppwort), ist also eine Anzahl wie "2025 Tests". Eine Luecke zwischen
+    _YEAR und _NUMBER bleibt es nicht: die Behauptung wird geprueft."""
     kinds = {(c.kind, c.text) for c in extract_claims("2048GB Speicher")}
-    assert ("jahr", "2048") in kinds
+    assert ("zahl", "2048") in kinds
+    assert ("jahr", "2048") not in kinds
 
 
 def test_month_and_year_with_a_slash_is_a_date_not_a_number():
@@ -289,3 +304,589 @@ def test_month_and_year_with_a_slash_is_a_date_not_a_number():
     assert ("jahr", "2024") in kinds and ("jahr", "2023") in kinds
     assert [text for kind, text in kinds if kind == "zahl"] == []
     assert ("zahl", "13") in {(c.kind, c.text) for c in extract_claims("am 13/2024")}
+
+
+# --- A2.1 Task 2: Zahlwoerter und Jahreszahlen ohne Jahreskontext -----------------
+#
+# Mit Autonomie liest niemand mehr jeden Brief. Zwei Luecken der Zahlenpruefung
+# werden geschlossen: ausgeschriebene Zahlen ("zwoelf Jahre") und Jahreszahlen,
+# die in Wahrheit Anzahlen sind ("2025 Tests"). Profil und Entwurf lesen beide
+# ueber dieselben Funktionen, die Regel gilt also auf beiden Seiten gleich.
+
+# Kardinalzahlen von 2 bis 999999 (die Umschrift ue/oe/ss gilt wie ü/ö/ß), "Dutzend" und die
+# vagen Plurale "hunderte(n)" und "tausende(n)".
+ZAHLWORT_WERTE = [
+    ("zwei", 2), ("drei", 3), ("vier", 4), ("fünf", 5), ("fuenf", 5), ("sechs", 6), ("sieben", 7),
+    ("acht", 8), ("neun", 9), ("zehn", 10), ("elf", 11), ("zwölf", 12), ("zwoelf", 12),
+    ("dreizehn", 13), ("vierzehn", 14), ("fünfzehn", 15), ("fuenfzehn", 15), ("sechzehn", 16),
+    ("siebzehn", 17), ("achtzehn", 18), ("neunzehn", 19),
+    ("zwanzig", 20), ("dreißig", 30), ("dreissig", 30), ("vierzig", 40), ("fünfzig", 50),
+    ("fuenfzig", 50), ("sechzig", 60), ("siebzig", 70), ("achtzig", 80), ("neunzig", 90),
+    ("einundzwanzig", 21), ("zweiundzwanzig", 22), ("fünfundzwanzig", 25),
+    ("fuenfundzwanzig", 25), ("dreiunddreißig", 33), ("dreiunddreissig", 33),
+    ("sechsundsechzig", 66), ("neunundneunzig", 99),
+    ("hundert", 100), ("einhundert", 100), ("hunderteins", 101), ("hundertzwei", 102),
+    ("hundertzehn", 110), ("hundertfünfzehn", 115), ("hundertundzwanzig", 120),
+    ("zweihundert", 200), ("dreihundertfünfundzwanzig", 325), ("neunhundertneunundneunzig", 999),
+    ("tausend", 1000), ("eintausend", 1000), ("tausendeins", 1001), ("tausendfünfhundert", 1500),
+    ("dreitausend", 3000), ("zweitausendzwanzig", 2020),
+    ("neuntausendneunhundertneunundneunzig", 9999),
+    # A2.1 Final-Review F2: der Faktor vor "tausend" ist jede Zahl von 1 bis 999.
+    ("zehntausend", 10000), ("zwölftausend", 12000), ("zwoelftausend", 12000),
+    ("zwanzigtausend", 20000), ("dreiundzwanzigtausend", 23000), ("hunderttausend", 100000),
+    ("einhunderttausend", 100000), ("dreihunderttausend", 300000),
+    ("zweihundertfünfzigtausend", 250000), ("zweihundertfuenfzigtausend", 250000),
+    ("hundertzwanzigtausend", 120000), ("zwanzigtausendfünfhundert", 20500),
+    ("hunderttausendeins", 100001), ("zweihunderttausenddreihundert", 200300),
+    ("neunhundertneunundneunzigtausend", 999000),
+    ("neunhundertneunundneunzigtausendneunhundertneunundneunzig", 999999),
+    ("dutzend", 12), ("hunderte", 100), ("hunderten", 100), ("tausende", 1000), ("tausenden", 1000),
+]  # fmt: skip
+
+# Kein Zahlwort: Artikel, Ordnungszahlen, Ableitungen, Zusammensetzungen, Zahlen ueber 999999,
+# Buchstabensalat und Schreibweisen, die nur unter Unicode-Regeln wie "i" aussehen. "Million"
+# ist kein Kardinalzahlwort dieser Funktion: zahlwoerter_als_ziffern liest es als Mengenwort
+# (siehe test_million_...).
+KEINE_ZAHLWOERTER = [
+    "", "x", "12", "und", "ein", "Ein", "eine", "einen", "einem", "einer", "eines", "eins",
+    "erste", "zweite", "zweiten", "dritte", "vierte", "zehnte", "hundertste", "zwanzigsten",
+    "null", "halb", "Viertel", "Zehntel", "Drittel", "Dreieck", "achtsam", "Hundertwasser",
+    "zweitens", "Tausendsassa", "Million", "Millionen", "Milliarde",
+    "zweizwei", "undzwanzig", "einund", "einundeins", "dreimal", "zwölfjährige", "zehnfach",
+    "sıeben", "ZWEİ",
+    # F2: "tausend" nur einmal, kein Faktor von 1000 und mehr, Buchstabensalat davor
+    "tausendtausend", "zehntausendtausend", "hundertausend", "hunderttausende", "zehntausende",
+    "fünfhundertsiebenhundertfünfzigtausend", "einsundzwanzigtausend", "xtausend",
+]  # fmt: skip
+
+
+def _kinds(text: str) -> set[tuple[str, str]]:
+    return {(c.kind, c.text) for c in extract_claims(text)}
+
+
+def _zahlen(text: str) -> list[str]:
+    return [c.text for c in extract_claims(text) if c.kind == "zahl"]
+
+
+def _jahre(text: str) -> list[str]:
+    return [c.text for c in extract_claims(text) if c.kind == "jahr"]
+
+
+def _schreibweisen(wort: str) -> list[str]:
+    """klein, gross am Anfang, ganz gross und mit getrenntem Umlaut (NFD)."""
+    return [wort, wort.capitalize(), wort.upper(), unicodedata.normalize("NFD", wort)]
+
+
+@pytest.mark.parametrize(("wort", "wert"), ZAHLWORT_WERTE)
+def test_zahlwort_wert_liest_kardinalzahlen(wort: str, wert: int):
+    for schreibweise in _schreibweisen(wort):
+        assert verify.zahlwort_wert(schreibweise) == wert, schreibweise
+
+
+@pytest.mark.parametrize("wort", KEINE_ZAHLWOERTER)
+def test_zahlwort_wert_ist_none_fuer_alles_andere(wort: str):
+    """Artikel ("ein", "eine", "eins"), Ordnungszahlen, Ableitungen und alles ueber 9999
+    sind keine Zahlwoerter; ein Wort, das sich nicht lesen laesst, ist None statt eines Fehlers."""
+    assert verify.zahlwort_wert(wort) is None
+
+
+@pytest.mark.parametrize(("wort", "wert"), ZAHLWORT_WERTE)
+def test_jedes_zahlwort_wird_zur_ziffer_gross_wie_klein(wort: str, wert: int):
+    for schreibweise in _schreibweisen(wort):
+        assert verify.zahlwoerter_als_ziffern(f"{schreibweise} Kunden") == f"{wert} Kunden", schreibweise
+
+
+def test_ein_wort_das_sich_nicht_lesen_laesst_bleibt_unveraendert_und_wirft_nie():
+    """Fix-Runde 1: "sıeben" (punktloses i) und "ZWEİ" (i mit Punkt) passen zu re.IGNORECASE,
+    nicht aber zur Tabelle; die erste Fassung warf dort einen KeyError."""
+    for text in ("sıeben Jahre", "ZWEİ Jahre", "ſieben Jahre", "İİİ ıııı Jahre"):
+        ergebnis = verify.zahlwoerter_als_ziffern(text)
+        assert ergebnis.endswith(" Jahre"), text
+        assert zahlen_mit_folgewort(text) is not None
+        assert extract_claims(text) is not None
+    assert verify.zahlwoerter_als_ziffern("sıeben Jahre") == "sıeben Jahre"
+    assert verify.zahlwoerter_als_ziffern("ZWEİ Jahre") == "ZWEİ Jahre"
+
+
+def test_getrennte_umlaute_werden_gelesen():
+    """NFC vorab: "fünf" mit u + kombinierendem Trema ist dasselbe Wort wie "fünf"."""
+    getrennt = unicodedata.normalize("NFD", "fünf Jahre")
+    assert getrennt != "fünf Jahre"
+    assert verify.zahlwoerter_als_ziffern(getrennt) == "5 Jahre"
+    assert zahlen_mit_kontext(getrennt) == [("5", "jahre")]
+
+
+@pytest.mark.parametrize(
+    ("text", "erwartet"),
+    [
+        ("zwölfjährige Erfahrung", "12jährige Erfahrung"),
+        ("Zwölfjährige Erfahrung", "12jährige Erfahrung"),
+        ("ZWÖLFJÄHRIGE Erfahrung", "12JÄHRIGE Erfahrung"),
+        ("zwoelfjaehrige Erfahrung", "12jaehrige Erfahrung"),
+        ("dreijährige Ausbildung", "3jährige Ausbildung"),
+        ("fünfundzwanzigjährig", "25jährig"),
+        ("zehnfach schneller", "10fach schneller"),
+        ("Ich war dreimal dort", "Ich war 3mal dort"),
+        ("hundertmal", "100mal"),
+        ("dreißigfach", "30fach"),
+    ],
+)
+def test_zahl_vor_jahr_fach_und_mal_wird_zur_ziffer(text: str, erwartet: str):
+    """Nur der Zahlteil wird zur Ziffer; der Rest ist das Folgewort der Zahl+Folgewort-Regel."""
+    assert verify.zahlwoerter_als_ziffern(text) == erwartet
+
+
+def test_einmal_einfach_und_einjaehrig_bleiben_woerter():
+    """"ein" allein ist eine Artikelform, auch vor einer Endung."""
+    for text in ("einmal", "einfach", "einjährig", "Normal", "Formal", "zweitens", "Zehntel"):
+        assert verify.zahlwoerter_als_ziffern(text) == text
+
+
+def test_zusammensetzung_mit_endung_ist_eine_zahl_mit_folgewort():
+    assert zahlen_mit_folgewort("eine zwölfjährige Erfahrung") == [("12", "jährige")]
+    assert zahlen_mit_kontext("dreimal") == [("3", "mal")]
+    assert _zahlen("Ich bin zehnfach schneller und dreimal so alt.") == ["10", "3"]
+
+
+def test_zahlwoerter_als_ziffern_laesst_den_uebrigen_text_unveraendert():
+    text = "Ich habe  drei Agenten,\nsieben Tools (und 5 Repos) – zwölf Jahre!"
+    assert verify.zahlwoerter_als_ziffern(text) == (
+        "Ich habe  3 Agenten,\n7 Tools (und 5 Repos) – 12 Jahre!"
+    )
+    assert verify.zahlwoerter_als_ziffern("Kein Zahlwort hier.") == "Kein Zahlwort hier."
+    assert verify.zahlwoerter_als_ziffern("") == ""
+
+
+def test_zahlwoerter_nur_als_ganzes_wort():
+    """Ordnungszahlen, Ableitungen und Zusammensetzungen sind keine Zahlwoerter."""
+    text = "Im zweiten Jahr: Dreieck, Viertel, Zehntel, achtsam, Hundertwasser, zweitens, hundertste."
+    assert verify.zahlwoerter_als_ziffern(text) == text
+
+
+def test_ein_bindestrich_ist_eine_wortgrenze_wie_bei_ziffern():
+    """"Drei-Tage-Woche" liest die Pruefung wie "3-Tage-Woche": die Zahl zaehlt."""
+    assert verify.zahlwoerter_als_ziffern("Drei-Tage-Woche") == "3-Tage-Woche"
+    assert _zahlen("Eine Drei-Tage-Woche") == ["3"]
+
+
+def test_zahlwoerter_als_ziffern_ist_idempotent():
+    text = "Zwölf Jahre, ein Dutzend Projekte, hundert Prozent, 5 Tools"
+    einmal = verify.zahlwoerter_als_ziffern(text)
+    assert verify.zahlwoerter_als_ziffern(einmal) == einmal
+
+
+def test_ein_zahlwort_ist_eine_zahl_behauptung():
+    assert ("zahl", "12") in _kinds("Ich habe zwölf Jahre Erfahrung.")
+    assert ("zahl", "12") in _kinds("Zwölf Jahre Erfahrung bringe ich mit.")
+    assert {("zahl", "30"), ("zahl", "3")} <= _kinds("Ich betreue dreißig Kunden und drei Teams.")
+    # Als Ziffer und als Wort ist es dieselbe Behauptung.
+    assert _kinds("Ich habe zwölf Jahre Erfahrung.") == _kinds("Ich habe 12 Jahre Erfahrung.")
+
+
+def test_ein_zahlwort_am_satzanfang_ist_kein_begriff_mehr():
+    """"Zwölf" war ein grossgeschriebenes Wort ohne Beleg ("sichten"); jetzt ist es die Zahl 12."""
+    kinds = _kinds("Zwölf Jahre Erfahrung bringe ich mit.")
+    assert ("begriff", "Zwölf") not in kinds
+
+
+def test_artikel_und_ordnungszahlen_sind_keine_zahl():
+    for text in (
+        "Ich leite ein Projekt.",
+        "Ich bewerbe mich auf eine Stelle.",
+        "Ich bleibe einen Monat.",
+        "Ich bin im zweiten Jahr.",
+        "Das ist eins.",
+        "Der dritte Anlauf klappte.",
+    ):
+        assert _zahlen(text) == [], text
+
+
+def test_dutzend_ist_zwoelf_mit_folgewort():
+    assert zahlen_mit_folgewort("ein Dutzend Projekte") == [("12", "Projekte")]
+    assert zahlen_mit_kontext("ein Dutzend Projekte") == [("12", "proje")]
+
+
+def test_zahlen_mit_kontext_liest_zahlwoerter_wie_ziffern():
+    assert zahlen_mit_kontext("zwölf Jahre Praxis") == zahlen_mit_kontext("12 Jahre Praxis") == [
+        ("12", "jahre")
+    ]
+    assert zahlen_mit_kontext("drei bis fünf Jahre") == [("3", "bis"), ("5", "jahre")]
+
+
+@pytest.mark.parametrize(
+    ("text", "jahre"),
+    [
+        ("Ich arbeite seit 2021 dort.", ["2021"]),
+        ("Ich war im Jahr 2024 dort.", ["2024"]),
+        ("Von 2019 bis 2023 war ich dort.", ["2019", "2023"]),
+        ("Ich war 2021–2023 dort.", ["2021", "2023"]),
+        ("Ich war 2021-2023 dort.", ["2021", "2023"]),
+        ("Ich war 2021 – 2023 dort.", ["2021", "2023"]),
+        ("Ich war 2019 bei BMW.", ["2019"]),
+        ("Abschluss 2020.", ["2020"]),
+        ("Abschluss 2020", ["2020"]),
+        ("Abschluss (2020)", ["2020"]),
+        ("Abschluss 2020, danach Praxis.", ["2020"]),
+    ],
+)
+def test_jahreszahl_im_kontext(text: str, jahre: list[str]):
+    assert _jahre(text) == jahre
+    assert _zahlen(text) == []
+
+
+@pytest.mark.parametrize(
+    "vorwort",
+    [
+        "seit", "im", "in", "ab", "bis", "von", "vom", "Jahr", "Jahres", "Anfang", "Ende", "Mitte",
+        "Jahre", "Jahren", "zwischen", "Frühjahr", "Fruehjahr", "Sommer", "Herbst", "Winter",
+        "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
+        "Oktober", "November", "Dezember", "SEIT", "Seit",
+    ],
+)  # fmt: skip
+def test_jahreszahl_nach_einem_jahreswort_bleibt_ein_jahr(vorwort: str):
+    """Das Folgewort ("Projekte") ist weder Stoppwort noch Zahl: nur das Wort davor rettet die Jahreszahl."""
+    text = f"{vorwort} 2022 Projekte"
+    assert _jahre(text) == ["2022"], text
+    assert _zahlen(text) == [], text
+
+
+def test_ein_jahreswort_in_der_vorzeile_zaehlt_nicht():
+    assert _zahlen("seit\n2022 Projekte") == ["2022"]
+    assert _jahre("seit\n2022 Projekte") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "jahre"),
+    [
+        ("zwischen 2019 und 2021 Projekte", ["2019", "2021"]),
+        ("Zwischen 2019 und 2021 Projekte", ["2019", "2021"]),
+        ("In den Jahren 2019 und 2020 Projekte", ["2019", "2020"]),
+        ("In den Jahren 2019 bis 2020 Projekte", ["2019", "2020"]),
+        ("Die Jahre 2019 Projekte", ["2019"]),
+        ("2019 und 2020 Projekte", ["2019", "2020"]),
+    ],
+)
+def test_zwei_jahreszahlen_mit_und_sind_ein_zeitraum(text: str, jahre: list[str]):
+    """Fix-Runde 1: "zwischen 2019 und 2021" und "In den Jahren 2019 und 2020" sind normale
+    Lebenslauf-Saetze; " und " verbindet zwei Jahreszahlen wie " bis " und "–"."""
+    assert _jahre(text) == jahre
+    assert _zahlen(text) == []
+
+
+def test_und_zwischen_einer_jahreszahl_und_einer_anzahl_ist_kein_zeitraum():
+    """Nur zwei Jahreszahlen bilden einen Zeitraum: "2019 und 12 Projekte" bleibt fuer die 12 eine Zahl."""
+    assert _zahlen("In den Jahren 2019 und 12 Projekte") == ["12"]
+    assert _jahre("In den Jahren 2019 und 12 Projekte") == ["2019"]
+    assert _zahlen("Ich schrieb Tests und 2020 Zeilen") == ["2020"]
+
+
+def test_das_wort_vor_der_jahreszahl_wird_im_64_zeichen_fenster_gesucht():
+    """Das Fenster reicht 64 Zeichen vor die Jahreszahl; das Wort davor darf ganz darin liegen,
+    nicht ein Zeichen weiter weg. Ein am Fensterrand abgeschnittenes Wort ist kein eigenes Wort."""
+    innen = "seit" + " " * 60 + "2022 Projekte"  # "seit" beginnt genau 64 Zeichen vor der Jahreszahl
+    aussen = "seit" + " " * 61 + "2022 Projekte"  # ein Zeichen weiter
+    abgeschnitten = "x" * 70 + "seit 2022 Projekte"  # ein Wort, das auf "seit" endet
+
+    assert (_jahre(innen), _zahlen(innen)) == (["2022"], [])
+    assert (_jahre(aussen), _zahlen(aussen)) == ([], ["2022"])
+    assert (_jahre(abgeschnitten), _zahlen(abgeschnitten)) == ([], ["2022"])
+
+
+def test_jahreszahl_mit_stoppwort_dahinter_bleibt_ein_jahr():
+    for text in ("2019 bei BMW", "2019 und 2020 war ich dort", "2019 in Berlin", "2019 als Entwickler"):
+        assert "2019" in _jahre(text), text
+        assert "2019" not in _zahlen(text), text
+
+
+def test_jahreszahl_als_anzahl():
+    for text in ("Ich habe 2025 Tests geschrieben.", "Ich habe über 2025 Zeilen geschrieben."):
+        assert "2025" in _zahlen(text), text
+        assert "2025" not in _jahre(text), text
+    assert ("zahl", "2025") in _kinds("2025 Tests")
+
+
+def test_jahreszahl_am_satzanfang_mit_verb():
+    """Die Regel rät nicht: "2019 begann ich" ist keine erkennbare Jahresangabe.
+    Hermes schreibt "Im Jahr 2019 ..."."""
+    assert _zahlen("2019 begann ich bei BMW.") == ["2019"]
+    assert _jahre("Im Jahr 2019 begann ich bei BMW.") == ["2019"]
+    assert _zahlen("Im Jahr 2019 begann ich bei BMW.") == []
+
+
+def test_dieselbe_jahreszahl_als_jahr_und_als_anzahl():
+    kinds = _kinds("Seit 2025 schreibe ich 2025 Tests.")
+    assert {("jahr", "2025"), ("zahl", "2025")} <= kinds
+
+
+def test_datum_iso_datum_und_monat_jahr_bleiben_jahresangaben():
+    for text in ("Am 13.09.2025 Tests", "Stand 2025-12 Tests", "Seit 2025-06-01 Tests", "06/2025 Tests"):
+        assert _jahre(text) == ["2025"], text
+        assert _zahlen(text) == [], text
+
+
+def test_viele_jahreszahlen_auf_einer_langen_zeile_bleiben_schnell():
+    """Das Wort vor der Jahreszahl wird in einem kleinen Fenster gesucht, nicht ab Zeilenanfang:
+    20 000 Jahreszahlen ohne Zeilenumbruch waeren sonst quadratisch (Minuten statt Zehntelsekunden)."""
+    text = "seit 2021 Wort " * 20_000 + "2025 Tests"
+    start = time.perf_counter()
+
+    kinds = _kinds(text)
+
+    assert {("jahr", "2021"), ("zahl", "2025")} <= kinds
+    assert time.perf_counter() - start < 10
+
+
+def test_zahlen_mit_kontext_liest_jahreszahlen_als_anzahl():
+    text = "2025 Tests, seit 2021 dabei, 2019 bei BMW, Abschluss 2020."
+    assert zahlen_mit_kontext(text) == [("2025", "tests")]
+    assert zahlen_mit_folgewort("über 2025 Zeilen") == [("2025", "Zeilen")]
+
+
+def test_zahlen_mit_kontext_sieht_mit_zahlwoertern_und_jahreszahlen_genau_die_zahl_behauptungen():
+    text = "Seit 2024 mit zwölf Agenten, 2025 Tests, am 05.08.2026 um 12:34, Stand 2025-12."
+    zahlen = [zahl for zahl, _stamm in zahlen_mit_kontext(text)]
+    assert zahlen == [c.text for c in extract_claims(text) if c.kind == "zahl"] == ["12", "2025"]
+
+
+# --- A2.1 Final-Review F1: Zahl + Endung ("fuenfkoepfig", "dreimonatig") -----------------
+
+# (Wort, Text nach zahlwoerter_als_ziffern): nur die Zahl wird zur Ziffer, die Endung bleibt
+# stehen und ist das Folgewort. Je eine Zeile pro Endung der Liste, dazu die Umlautformen.
+ZAHL_MIT_ENDUNG = [
+    ("fünfköpfigen", "5köpfigen"), ("fuenfkoepfigen", "5koepfigen"), ("Fünfköpfige", "5köpfige"),
+    ("dreimonatiges", "3monatiges"), ("Dreimonatiges", "3monatiges"),
+    ("zweiwöchige", "2wöchige"), ("zweiwoechige", "2woechige"), ("ZWEIWÖCHIGE", "2WÖCHIGE"),
+    ("dreitägiger", "3tägiger"), ("dreitaegiger", "3taegiger"),
+    ("sechsstelliges", "6stelliges"), ("zweistellig", "2stellig"),
+    ("dreijährig", "3jährig"), ("Zweijahresplan", "2jahresplan"), ("zehnfach", "10fach"),
+    ("viermal", "4mal"), ("dreistündiger", "3stündiger"), ("zehnminütige", "10minütige"),
+    ("zweisprachig", "2sprachig"), ("hundertprozentig", "100prozentig"),
+    ("zweiteilig", "2teilig"), ("dreiseitig", "3seitig"), ("zwanzigseitig", "20seitig"),
+    ("zwölfmonatig", "12monatig"), ("fünfundzwanzigköpfig", "25köpfig"),
+    ("zehntausendstellig", "10000stellig"),
+]  # fmt: skip
+
+# Kein Zahlwort mit Endung: das Wort bleibt unveraendert.
+KEIN_ZAHLWORT_MIT_ENDUNG = [
+    "Zweifel", "Achtung", "Dreieck", "Dreisatz", "Achtsamkeit", "Vierteljahr", "Elfmeter",
+    "Zehntel", "Dreikönigstag", "Dreikoenigstag", "Zweitsprache", "Achtelfinale", "Zweigstelle",
+    "Dreirad", "einmal", "einfach", "einmonatig", "einsprachig", "Einwöchige", "Einstellig",
+    "Dreitagewoche", "Zweitaktmotor", "Fünfkampf", "Viertelstunde", "Siebensachen",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("wort", "erwartet"), ZAHL_MIT_ENDUNG)
+def test_zahl_mit_endung_wird_zur_ziffer(wort: str, erwartet: str):
+    assert verify.zahlwoerter_als_ziffern(wort) == erwartet
+
+
+@pytest.mark.parametrize("wort", KEIN_ZAHLWORT_MIT_ENDUNG)
+def test_wort_ohne_zahl_mit_endung_bleibt_unveraendert(wort: str):
+    assert verify.zahlwoerter_als_ziffern(wort) == wort
+    assert _zahlen(f"Das ist {wort} hier.") == []
+
+
+def test_zahl_mit_endung_ist_eine_behauptung_mit_der_endung_als_folgewort():
+    assert zahlen_mit_folgewort("in einem fünfköpfigen Team") == [("5", "köpfigen")]
+    assert zahlen_mit_kontext("in einem fünfköpfigen Team") == [("5", "köpfi")]
+    for text, zahl in (
+        ("ein dreimonatiges Praktikum", "3"),
+        ("eine zweiwöchige Schulung", "2"),
+        ("ein dreitägiger Workshop", "3"),
+        ("ein sechsstelliges Budget", "6"),
+        ("eine zweisprachige Ausbildung", "2"),
+        ("eine hundertprozentige Auslastung", "100"),
+        ("eine dreiteilige Serie", "3"),
+        ("eine vierseitige Anleitung", "4"),
+        ("eine zweistündige Besprechung", "2"),
+        ("ein zehnminütiger Vortrag", "10"),
+        ("ein Zweijahresplan", "2"),
+    ):
+        assert _zahlen(text) == [zahl], text
+
+
+def test_zahl_mit_endung_belegt_der_stamm_wie_bei_der_ziffer():
+    """Profil und Entwurf lesen dieselbe Funktion: "dreimonatiges" ist "3" mit dem Stamm "monat",
+    wie "3 Monate" im Profil."""
+    assert zahlen_mit_kontext("dreimonatiges Praktikum") == zahlen_mit_kontext("3 Monate Praktikum")
+    assert zahlen_mit_kontext("dreimonatiges Praktikum") == [("3", "monat")]
+    assert zahlen_mit_kontext("3monatiges Praktikum") == [("3", "monat")]
+    assert zahlen_mit_kontext("fünfköpfiges Team") == zahlen_mit_kontext("5-köpfiges Team")
+
+
+def test_zahl_mit_endung_wird_nicht_im_wortinneren_gesucht():
+    """Die Endung steht direkt hinter dem Zahlwort; irgendwo im Wort zaehlt nicht."""
+    assert verify.zahlwoerter_als_ziffern("Rundumdreimonatig") == "Rundumdreimonatig"
+
+
+# --- A2.1 Final-Review F2: Zahlen ueber 9999 und Million/Milliarde ------------------------
+
+
+def test_zehntausend_ist_eine_zahl_behauptung():
+    assert _zahlen("Wir haben zehntausend Nutzer.") == ["10000"]
+    assert _zahlen("Wir haben zweihundertfünfzigtausend Nutzer.") == ["250000"]
+    assert _zahlen("Wir haben Dreihunderttausend Nutzer.") == ["300000"]
+    assert zahlen_mit_kontext("zehntausend Nutzer") == zahlen_mit_kontext("10000 Nutzer") == [
+        ("10000", "nutze")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "zahlen"),
+    [
+        ("eine Million Datensätze", ["1000000"]),
+        ("Eine Million Datensätze", ["1000000"]),
+        ("über eine Million Datensätze", ["1000000"]),
+        ("1 Million Datensätze", ["1000000"]),
+        ("zwei Millionen Nutzer", ["2000000"]),
+        ("2 Millionen Nutzer", ["2000000"]),
+        ("zwanzig Millionen Nutzer", ["20000000"]),
+        ("hundert Millionen Nutzer", ["100000000"]),
+        ("1,5 Millionen Euro", ["1500000"]),
+        ("0,5 Millionen Euro", ["500000"]),
+        ("eine Milliarde Euro", ["1000000000"]),
+        ("drei Milliarden Euro", ["3000000000"]),
+        ("3 Mrd. Euro", ["3000000000"]),
+        ("3 Mrd Euro", ["3000000000"]),
+        ("2 Mio. Euro", ["2000000"]),
+        ("2 Mio Euro", ["2000000"]),
+        ("2 MIO. Euro", ["2000000"]),
+        ("zwei MILLIONEN Nutzer", ["2000000"]),
+        ("Millionen von Nutzern", ["1000000"]),
+        ("Eine Milliarde und eine Million", ["1000000000", "1000000"]),
+        # Mehrdeutig (Punkt als Tausender- oder Dezimaltrenner): nicht multipliziert, beide Teile zaehlen.
+        ("2.5 Millionen Euro", ["2.5", "1000000"]),
+        ("1.000 Millionen Euro", ["1.000", "1000000"]),
+    ],
+)
+def test_million_und_milliarde_sind_eine_zahl_behauptung(text: str, zahlen: list[str]):
+    assert _zahlen(text) == zahlen, text
+    assert not any(c.kind == "begriff" and c.text.startswith(("Milli", "Mio")) for c in extract_claims(text))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Millionär", "Millionenprojekt", "Milliardär", "Millionenstadt", "Mio", "Mrd.", "Mio-Projekt",
+        "Er ist Millionär geworden.", "Premio Projekt", "Euromillion Lotterie", "Sie liebt das Camio.",
+    ],
+)
+def test_million_nur_als_ganzes_wort(text: str):
+    assert _zahlen(text) == [], text
+
+
+def test_million_wird_beidseitig_gleich_gelesen():
+    """Wort, Ziffer, Abkuerzung und ausgeschriebene Zahl sind dieselbe Behauptung."""
+    gleich = ("zwei Millionen Datensätze", "2 Millionen Datensätze", "2 Mio. Datensätze", "2000000 Datensätze")
+    for text in gleich:
+        assert zahlen_mit_kontext(text) == [("2000000", "daten")], text
+    assert zahlen_mit_kontext("eine Million Datensätze") == [("1000000", "daten")]
+    assert zahlen_mit_kontext("1 Mio. Datensätze") == [("1000000", "daten")]
+
+
+def test_eine_million_ohne_zahl_davor_bleibt_ein_wort_ohne_fehler():
+    for text in ("", "Million", "Millionen", "Mio. Mrd.", "12 Millionär", "x Million", "- Million -"):
+        assert extract_claims(text) is not None
+        assert verify.zahlwoerter_als_ziffern(text) is not None
+
+
+def test_zahlwoerter_als_ziffern_mit_million_ist_idempotent():
+    text = "Eine Million, zwei Millionen, 1,5 Mio. und drei Milliarden, zehntausend, dreimonatig"
+    einmal = verify.zahlwoerter_als_ziffern(text)
+    assert verify.zahlwoerter_als_ziffern(einmal) == einmal
+
+
+def test_ein_riesiger_faktor_vor_million_wirft_nie():
+    """int() liest hoechstens 4300 Ziffern; die Pruefung darf daran nicht scheitern."""
+    text = "9" * 5000 + " Millionen Nutzer"
+    assert verify.zahlwoerter_als_ziffern(text) is not None
+    assert extract_claims(text) is not None
+    assert zahlen_mit_folgewort(text) is not None
+
+
+def test_lange_texte_mit_vielen_woertern_bleiben_schnell():
+    text = "Mit Python habe ich zwölf Millionen Zeilen und dreimonatig geschrieben. " * 5_000
+    start = time.perf_counter()
+
+    kinds = _kinds(text)
+
+    assert ("zahl", "12000000") in kinds and ("zahl", "3") in kinds
+    assert time.perf_counter() - start < 10
+
+
+# --- A2.1 Final-Review F5: Zahlwoerter, wie der Entwurf sie schreibt ---------------------
+
+
+def test_zahlwoerter_wie_geschrieben_nennt_die_woerter_des_textes():
+    text = "Zwölf Kunden, zehntausend Nutzer, dreimal, zwei Millionen, 5 Tools, ein Dutzend, eine Million"
+    assert verify.zahlwoerter_wie_geschrieben(text) == {
+        "12": ("Zwölf", "Dutzend"),
+        "10000": ("zehntausend",),
+        "3": ("dreimal",),
+        "2000000": ("zwei Millionen",),
+        "1000000": ("eine Million",),
+    }
+
+
+def test_zahlwoerter_wie_geschrieben_nimmt_jedes_wort_einmal_und_ohne_ziffern():
+    text = "Ich hatte zwölf Kunden, ZWÖLF Kunden, zwölf Projekte, 12 Tools und 7 Agenten."
+    assert verify.zahlwoerter_wie_geschrieben(text) == {"12": ("zwölf",)}
+    assert verify.zahlwoerter_wie_geschrieben("12 Kunden und 7 Agenten") == {}
+    assert verify.zahlwoerter_wie_geschrieben("") == {}
+    assert verify.zahlwoerter_wie_geschrieben("Ich leite ein Projekt im zweiten Jahr.") == {}
+
+
+def test_zahlwoerter_wie_geschrieben_gibt_bei_einer_endung_das_ganze_wort():
+    assert verify.zahlwoerter_wie_geschrieben("eine zwölfjährige Erfahrung") == {"12": ("zwölfjährige",)}
+    assert verify.zahlwoerter_wie_geschrieben("ein fünfköpfiges Team") == {"5": ("fünfköpfiges",)}
+
+
+def test_sieht_aus_wie_jahr():
+    for jahr in ("1900", "1999", "2000", "2021", "2099"):
+        assert verify.sieht_aus_wie_jahr(jahr), jahr
+    for kein_jahr in ("", "12", "199", "2100", "1899", "20210", "2021 ", "5000", "abcd", "2.021"):
+        assert not verify.sieht_aus_wie_jahr(kein_jahr), kein_jahr
+
+
+# --- A2.1 Final-Review F6: Jahreszahl vor einem Funktionswort, nicht vor jedem Stoppwort ---
+
+FUNKTIONSWOERTER = [
+    "bei", "bis", "als", "und", "oder", "in", "im", "an", "am", "auf", "zu", "zum", "zur", "von",
+    "vom", "aus", "mit", "nach", "vor", "für", "fuer", "über", "ueber", "durch", "der", "die", "das",
+    "den", "dem", "ein", "eine", "es", "ich", "wir", "sie", "Bei", "UND", "Für", "Ich",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("wort", FUNKTIONSWOERTER)
+def test_jahreszahl_vor_einem_funktionswort_bleibt_ein_jahr(wort: str):
+    text = f"2019 {wort} Berlin"
+    assert _jahre(text) == ["2019"], text
+    assert _zahlen(text) == [], text
+
+
+@pytest.mark.parametrize(
+    "hauptwort",
+    [
+        "Unternehmen", "Team", "Aufgaben", "Kenntnisse", "Jahre", "Jahren", "Jahr", "Bewerbung",
+        "Stelle", "Position", "Rolle", "Firma", "Erfahrung", "Interesse", "Damen", "Herren", "Tag",
+    ],
+)
+def test_jahreszahl_vor_einem_hauptwort_der_stoppliste_ist_eine_anzahl(hauptwort: str):
+    text = f"Für 2000 {hauptwort} im Einsatz"
+    assert _zahlen(text) == ["2000"], text
+    assert _jahre(text) == [], text
+
+
+def test_fuer_2000_unternehmen_ist_eine_anzahl_und_2019_bei_bmw_ein_jahr():
+    assert _zahlen("Für 2000 Unternehmen") == ["2000"]
+    assert _zahlen("Ich betreue 2000 Unternehmen.") == ["2000"]
+    assert _jahre("Für 2000 Unternehmen") == []
+    assert _jahre("2019 bei BMW") == ["2019"]
+    assert _jahre("2021 und 2023") == ["2021", "2023"]
+    assert _jahre("2019 in Berlin") == ["2019"]
+
+
+def test_ein_stoppwort_bleibt_ein_stoppwort_auch_wenn_es_kein_funktionswort_ist():
+    """Die Stoppwortliste selbst ist nicht geaendert: "Unternehmen" ist weiter kein Begriff."""
+    assert verify.ist_stoppwort("Unternehmen") and verify.ist_stoppwort("Team")
+    assert extract_claims("Unternehmen Team Aufgaben") == []

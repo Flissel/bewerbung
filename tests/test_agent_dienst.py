@@ -158,6 +158,24 @@ def test_antworten_lesen_beschreibung_nennt_mailzahl_und_zeichenbudget(client: T
     assert "bis keine" in beschreibung  # wieder aufrufen, bis die Liste leer ist
 
 
+def test_werkzeugbeschreibung_nennt_sichten(client: TestClient) -> None:
+    """A2.1: Hermes liest bei jedem Aufruf, dass er die Sichten-Woerter abhaken muss, und wo."""
+    werkzeuge = _werkzeuge(client)
+    vorlegen = " ".join(werkzeuge["entwurf_vorlegen"]["description"].split())
+    pruefen = " ".join(werkzeuge["entwurf_pruefen"]["description"].split())
+    notiz = " ".join(
+        werkzeuge["entwurf_vorlegen"]["inputSchema"]["properties"]["pruefnotiz"]["description"].split()
+    )
+
+    assert "sichten_ungeprueft" in vorlegen
+    assert "`sichten`" in vorlegen and "`geprueft`" in vorlegen
+    assert "keine Prüfrunde" in vorlegen
+    # Der Abgleich: das ganze Wort, so geschrieben wie im Brief (keine andere Beugung).
+    assert "als ganzes Wort" in vorlegen and "so geschrieben wie im Brief" in vorlegen
+    assert "`sichten`" in pruefen and "blockieren nicht" in pruefen
+    assert "`sichten`" in notiz and "geprueft" in notiz
+
+
 def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
     werkzeuge = _werkzeuge(client)
 

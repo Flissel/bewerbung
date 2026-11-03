@@ -70,7 +70,9 @@ def korpus_aus_werten(werte: Iterable[object]) -> set[str]:
     Das Letzte deckt Zahlen so, wie die Prüfung sie liest: "1,234" zerfällt
     beim Wörter-Zerlegen in "1" und "234", die Prüfung fragt aber nach
     "1,234". Ohne diese Behauptungen im Korpus meldete sie eine belegte Zahl
-    als unbelegt.
+    als unbelegt. Dazu gehören ausgeschriebene Zahlen: "zwölf Jahre Praxis"
+    bringt "12" in den Korpus, denn extract_claims übersetzt Zahlwörter vorab
+    in Ziffern (verify.zahlwoerter_als_ziffern) — beim Entwurf wie hier.
 
     Monat und Tag eines Datums ("2025-12", "2026-08-05", "05.08.2026",
     "06/2024") sowie
