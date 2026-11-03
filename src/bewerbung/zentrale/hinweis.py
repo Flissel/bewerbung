@@ -9,13 +9,20 @@ der Felix etwas getan hat). Darum gilt im Zweifel mehr Beitrag, nie weniger.
 Was Felix beigetragen haben kann (`Beitrag`, in der Reihenfolge von `BEITRAG_TEXT`):
 
     angaben     irgendein `fakten.antwort` der Bewerbung (auch zu einer frueheren Fassung)
-    hinweise    irgendein `feedback.erfasst` der Bewerbung (auch zu einer frueheren Fassung)
+    hinweise    irgendein `feedback.erfasst` der Bewerbung (auch zu einer frueheren Fassung) mit
+                einem Kommentar; ein Ereignis, das nur seinen eigenen `text` traegt, ist kein
+                `hinweise`. Laesst sich ein Ereignis nicht einordnen (Nutzlast unlesbar, weder
+                Kommentar noch Text), zaehlt es im Zweifel als `hinweise`
+    text        irgendein `feedback.erfasst` der Bewerbung mit einem nicht leeren `text` (Felix hat
+                den Brief im Pult selbst geaendert); bei unlesbarer Nutzlast zaehlt das Ereignis
+                auch als `text`
     empfaenger  ein `versand.ziel_bestaetigt` eines anderen Akteurs als `AKTEUR_AUTONOM` (Felix
                 gab im Pult frei und bestaetigte dabei das Ziel), oder ein `versand.ziel_gesetzt`
                 eines Akteurs ausser `aufnahme` und `hermes` (Pult, Betreiber-CLI)
     freigabe    Die Unterlagen der Fassung gab ein anderer Akteur als `AKTEUR_AUTONOM` frei
-                (Mail-Link, Pult ohne Zielbestaetigung), und dieser Akteur hat zur Fassung kein
-                `versand.ziel_bestaetigt` geschrieben (sonst steht dort `empfaenger`)
+                (Mail-Link, Pult, Betreiber). Die Pult-Freigabe mit bestaetigtem Ziel nennt damit
+                beides, `empfaenger` und `freigabe`: Felix bestaetigt den Empfaenger und loest
+                den Versand aus
 
 Welche Fassung des Satzes gilt (`autonomie_hinweis`):
 
@@ -62,10 +69,11 @@ VOLL = (
 )
 BEIGETRAGEN = "Erstellt und versendet von meinem Agentensystem; ich habe nur {beitrag}."
 
-Beitrag = Literal["angaben", "hinweise", "empfaenger", "freigabe"]
+Beitrag = Literal["angaben", "hinweise", "text", "empfaenger", "freigabe"]
 BEITRAG_TEXT: dict[Beitrag, str] = {
     "angaben": "Angaben ergänzt",
     "hinweise": "Hinweise zum Text gegeben",
+    "text": "den Text selbst überarbeitet",
     "empfaenger": "den Empfänger bestätigt",
     "freigabe": "den Versand freigegeben",
 }
@@ -76,13 +84,29 @@ AKTEUR_AUFNAHME = "aufnahme"
 _ZIEL_OHNE_BEITRAG = frozenset({AKTEUR_AUFNAHME, AKTEUR_HERMES})
 
 
-def _fassung_der(nutzlast_json: str) -> int | None:
-    """Die `fassung` einer Nutzlast, oder None, wenn sie nicht lesbar oder keine ganze Zahl ist."""
+def _gefuellt(wert: object) -> bool:
+    """Ob ein Feld des Feedbacks etwas enthaelt: nicht null und, bei einer Zeichenkette, nach
+    `strip` nicht leer. Alles andere (kommt aus dem Pult nicht vor) zaehlt im Zweifel mit."""
+    if wert is None:
+        return False
+    return not isinstance(wert, str) or wert.strip() != ""
+
+
+def _feedback_beitraege(nutzlast_json: str) -> set[Beitrag]:
+    """Was ein `feedback.erfasst` von Felix beitraegt (`hinweise`, `text`; siehe Modulkopf).
+    Im Zweifel mehr: Unlesbar ist beides, und ein Ereignis ohne Kommentar und ohne Text bleibt wie
+    bisher ein `hinweise`."""
     try:
-        fassung = _decode_payload(nutzlast_json).get("fassung")
+        nutzlast = _decode_payload(nutzlast_json)
     except (TypeError, ValueError):
-        return None
-    return fassung if type(fassung) is int else None
+        return {"hinweise", "text"}
+    mit_text = _gefuellt(nutzlast.get("text"))
+    gefunden: set[Beitrag] = set()
+    if mit_text:
+        gefunden.add("text")
+    if _gefuellt(nutzlast.get("kommentar")) or not mit_text:
+        gefunden.add("hinweise")
+    return gefunden
 
 
 def _lage(
@@ -97,7 +121,6 @@ def _lage(
     from bewerbung.zentrale.pult_daten import FEEDBACK_ERFASST
 
     gefunden: set[Beitrag] = set()
-    bestaetigt_von: set[str] = set()  # Akteure, die das Ziel dieser Fassung bestaetigten
     zeilen = repository.connection.execute(
         """
         SELECT event_type, actor, payload_json FROM events
@@ -110,19 +133,19 @@ def _lage(
         if art == ANTWORT:
             gefunden.add("angaben")
         elif art == FEEDBACK_ERFASST:
-            gefunden.add("hinweise")
+            gefunden |= _feedback_beitraege(zeile["payload_json"])
         elif art == EREIGNIS:
             if akteur not in _ZIEL_OHNE_BEITRAG:
                 gefunden.add("empfaenger")
         elif art == EREIGNIS_BESTAETIGT and akteur != AKTEUR_AUTONOM:
             # Auch mit unlesbarer Nutzlast: Ein Ereignis von Felix zaehlt im Zweifel mit.
             gefunden.add("empfaenger")
-            if _fassung_der(zeile["payload_json"]) == artifact_version:
-                bestaetigt_von.add(akteur)
     freigeber = unterlagen_freigabe_akteur(
         repository, application_id, bewerbung.run_id, artifact_version
     )
-    if freigeber is not None and freigeber != AKTEUR_AUTONOM and freigeber not in bestaetigt_von:
+    # Auch wenn derselbe Akteur zugleich das Ziel bestaetigte (Pult): Er bestaetigte den
+    # Empfaenger und loeste den Versand aus, der Hinweis nennt beides.
+    if freigeber is not None and freigeber != AKTEUR_AUTONOM:
         gefunden.add("freigabe")
     return tuple(beitrag for beitrag in BEITRAG_TEXT if beitrag in gefunden), freigeber
 
