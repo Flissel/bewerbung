@@ -201,6 +201,10 @@ def test_auftrag_setzt_lauf_und_bewerbung() -> None:
     assert "Abschnitt „Schreiben“" in schreiben
     assert "nach höchstens 3 Überarbeitungen" in schreiben
     assert "bewerbung_aufgeben" in schreiben
+    # Auf der VM schrieb Hermes zu einer englischen Anzeige englisch, und die Pflichtprüfung fand
+    # die Zahlen des deutschen Profils nicht mehr (A6, 03.11.2026). Der Skill sagt es, der Auftrag
+    # sagt es noch einmal.
+    assert "Schreibe auf Deutsch in der Sie-Form, auch wenn die Anzeige englisch ist." in schreiben
 
     for text in (auswahl, schreiben):
         assert "{" not in text and "}" not in text  # kein Platzhalter blieb stehen
