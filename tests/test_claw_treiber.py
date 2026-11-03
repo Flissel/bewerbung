@@ -162,7 +162,7 @@ def test_konstanten() -> None:
     assert all(isinstance(m, re.Pattern) and m.flags & re.IGNORECASE for m in treiber.KONTINGENT_MUSTER)
     assert treiber.ENDE_WARTEZEITEN_S == (10, 30, 60, 120, 300)
     assert sum(treiber.ENDE_WARTEZEITEN_S) < 15 * 60  # weit unter den 45 min bis zum Verfall
-    assert treiber.TOOLSET == "mcp-bewerbung"
+    assert treiber.TOOLSET == "bewerbung"
     assert treiber.SKILLS == "bewerbung-lauf,bewerbung-durchsicht"
     # Die Zentrale laesst einen Schritt nach 45 min verfallen; der Treiber bricht frueher ab.
     assert treiber.SCHRITT_ZEITLIMIT_S < 45 * 60
@@ -174,13 +174,13 @@ def test_befehl_nur_mcp_toolset_und_skills() -> None:
 
     assert befehl == [
         "hermes", "-p", "bewerbung", "-z", "Auftragstext",
-        "-t", "mcp-bewerbung",
+        "-t", "bewerbung",
         "--skills", "bewerbung-lauf,bewerbung-durchsicht",
         "--usage-file", str(usage),
     ]  # fmt: skip
     # Genau ein Toolset: kein file, terminal, web, skills, memory ...
     assert befehl.count("-t") == 1
-    assert befehl[befehl.index("-t") + 1] == "mcp-bewerbung"
+    assert befehl[befehl.index("-t") + 1] == "bewerbung"
     for verboten in ("file", "terminal", "web", "skills", "memory"):
         assert verboten not in befehl
 
@@ -439,7 +439,7 @@ def test_treiber_auswerten_ohne_lauf_id(
     assert befehl[:5] == [
         "hermes", "-p", "bewerbung", "-z", treiber.auftrag("auswerten", AUSWERTEN, _AUFTRAEGE)
     ]  # fmt: skip
-    assert befehl[befehl.index("-t") + 1] == "mcp-bewerbung"
+    assert befehl[befehl.index("-t") + 1] == "bewerbung"
     assert api.enden == [
         (9, {"exit_code": 0, "dauer_s": 30.0, "modellaufrufe": 5, "kontingent": False, "zeitlimit": False})
     ]

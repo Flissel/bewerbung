@@ -79,7 +79,9 @@ KONTINGENT_MUSTER = (
 # Wartezeiten vor den Wiederholungen von `ende` (Summe 520 s). Danach gibt der Treiber auf; die
 # Zentrale laesst den Schritt nach 45 min verfallen.
 ENDE_WARTEZEITEN_S = (10, 30, 60, 120, 300)
-TOOLSET = "mcp-bewerbung"
+# `hermes -z -t` nimmt einen MCP-Server unter seinem Namen aus config.yaml, nicht als
+# "mcp-<name>" (hermes_cli/oneshot.py, Stand fcbdeca1eb): sonst "did not contain any valid toolsets".
+TOOLSET = "bewerbung"
 SKILLS = "bewerbung-lauf,bewerbung-durchsicht"
 ARTEN = ("auswahl", "schreiben", "auswerten")
 
