@@ -226,3 +226,22 @@ def test_zahl_kontexte_und_korpus_lesen_alle_zahlwoerter():
         ("15", "jahre"), ("25", "kunde"), ("200", "repos"), ("3000", "zeile"),
     }  # fmt: skip
     assert {"15", "25", "200", "3000"} <= profil.korpus_aus_werten(werte)
+
+
+def test_zahl_kontexte_und_korpus_lesen_grosse_zahlwoerter_und_million():
+    """A2.1 Final-Review F1/F2: Zahl + Endung, Zahlen ueber 9999, Million und Milliarde tragen
+    auf der Profilseite dieselben Paare wie im Entwurf."""
+    werte = [
+        "zehntausend Nutzer",
+        "eine Million Datensätze",
+        "zwei Mio. Euro Umsatz",
+        "1,5 Milliarden Aufrufe",
+        "ein dreimonatiges Praktikum",
+        "ein fünfköpfiges Team",
+    ]
+
+    assert fakten.zahl_kontexte_aus_werten(werte) == {
+        ("10000", "nutze"), ("1000000", "daten"), ("2000000", "euro"), ("1500000000", "aufru"),
+        ("3", "monat"), ("5", "köpfi"),
+    }  # fmt: skip
+    assert {"10000", "1000000", "2000000", "1500000000", "3", "5"} <= profil.korpus_aus_werten(werte)

@@ -771,15 +771,180 @@ def test_jahresbereich_mit_und_braucht_beide_jahre_im_profil() -> None:
     assert _muss_gegen("Ich war zwischen 2019 und 2031 dort.", "2019") == [Claim("2031", "jahr")]
 
 
-def test_bekannte_grenze_anzahl_wie_jahreszahl_nach_jahreswort_oder_vor_stoppwort() -> None:
+def test_bekannte_grenze_anzahl_wie_jahreszahl_nach_jahreswort() -> None:
     """Dokumentierte Grenze, keine Zusicherung (siehe Modulkopf von pruefung): Eine Anzahl, die
     zufaellig einer Jahreszahl des Profils gleicht, geht durch, wenn ein Jahreswort davor steht
-    ("von", "in") oder ein Stoppwort folgt ("Unternehmen"). Dort wird nur die Zahl geprueft."""
+    ("von", "in"). Dort wird nur die Zahl geprueft."""
     korpus, kontexte = _belegt_aus("Seit 2000 im Betrieb")
 
-    for text in ("Von 2000 Nutzern.", "In 2000 Fällen.", "Für 2000 Unternehmen."):
+    for text in ("Von 2000 Nutzern.", "In 2000 Fällen."):
         befund = pruefe_entwurf(text, "", korpus, (), zahl_kontexte=kontexte)
 
         assert befund.muss == (), text
     # Ohne das Jahr im Profil faellt dieselbe Zahl durch.
     assert _muss_gegen("Von 2000 Nutzern.", "Python") == [Claim("2000", "jahr")]
+
+
+def test_hauptwort_der_stoppliste_nach_einer_jahreszahl_ist_keine_grenze_mehr() -> None:
+    """A2.1 Final-Review F6: Nur ein Funktionswort ("bei", "und", "in" ...) hinter der Jahreszahl
+    macht sie zur Jahresangabe. "Unternehmen", "Team", "Aufgaben" sind Hauptwoerter, auch wenn
+    sie auf der Stoppliste stehen: "Fuer 2000 Unternehmen" ist eine Anzahl und faellt durch,
+    selbst wenn 2000 als Jahr im Profil steht."""
+    korpus, kontexte = _belegt_aus("Seit 2000 im Betrieb", "2019", "2021", "2023", "BMW")
+
+    for text in ("Für 2000 Unternehmen.", "Ich betreue 2000 Teams.", "Wir lösten 2000 Aufgaben."):
+        befund = pruefe_entwurf(text, "", korpus, (), zahl_kontexte=kontexte)
+
+        assert [c for c in befund.muss if c.text == "2000"] == [Claim("2000", "zahl")], text
+    for text in ("2019 bei BMW", "2021 und 2023", "Ich war 2019 in Berlin."):
+        assert pruefe_entwurf(text, "", korpus | {"berlin"}, (), zahl_kontexte=kontexte).ok, text
+
+
+def test_bekannte_grenze_zwei_jahreszahlen_mit_und_gelten_als_zeitraum() -> None:
+    """A2.1 Final-Review F7, dokumentierte Grenze (siehe Modulkopf von pruefung): Zwei Zahlen, die
+    mit " und " verbunden sind und beide wie Jahreszahlen aussehen, gelten als Zeitraum und werden
+    nur auf Belegung der Zahl geprueft - auch wenn sie Anzahlen meinen ("2019 und 2000 Kunden")."""
+    korpus, kontexte = _belegt_aus("Seit 2019 dabei", "Von 2000 bis 2001 dort")
+    assert {"2019", "2000"} <= korpus and kontexte == set()
+
+    befund = pruefe_entwurf("Ich betreue 2019 und 2000 Kunden.", "", korpus, (), zahl_kontexte=kontexte)
+
+    assert befund.muss == ()
+    assert befund.folgewoerter == ()
+    # Fehlt eine der beiden Zahlen im Profil, faellt der Zeitraum durch.
+    assert _muss_gegen("Ich betreue 2019 und 2000 Kunden.", "Seit 2019 dabei") == [
+        Claim("2000", "jahr")
+    ]
+    # Steht dagegen eine Anzahl ohne zweite Jahreszahl dort, ist es keine Grenze.
+    assert _muss_gegen("Ich betreue 2019 und 12 Kunden.", "Seit 2019 dabei") == [Claim("12", "zahl")]
+
+
+# --- A2.1 Final-Review F1: Zahl + Endung ("fuenfkoepfig", "dreimonatig") ------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "zahl"),
+    [
+        ("Ich arbeite in einem fünfköpfigen Team.", "5"),
+        ("Ich absolvierte ein dreimonatiges Praktikum.", "3"),
+        ("Ich leitete eine zweiwöchige Schulung.", "2"),
+        ("Ich gab einen dreitägigen Workshop.", "3"),
+        ("Ich verantwortete ein sechsstelliges Budget.", "6"),
+        ("Ich bin zweisprachig aufgewachsen und habe eine hundertprozentige Quote.", "2"),
+        ("Ich schrieb eine dreiteilige Serie.", "3"),
+        ("Ich schrieb eine vierseitige Anleitung.", "4"),
+        ("Ich hielt einen zweistündigen Vortrag.", "2"),
+        ("Ich hielt einen zehnminütigen Vortrag.", "10"),
+        ("Ich folgte einem Zweijahresplan.", "2"),
+    ],
+)
+def test_zahl_mit_endung_wird_geprueft(text: str, zahl: str) -> None:
+    """Gegen ein Profil mit nur "Python" blieb jedes dieser Woerter ohne Befund."""
+    befund = pruefe_entwurf(text, "", {"python"}, (), zahl_kontexte=set())
+
+    assert Claim(zahl, "zahl") in befund.muss, text
+    assert not befund.ok, text
+
+
+def test_zahl_mit_endung_und_profil_belegen_sich_ueber_den_stamm() -> None:
+    assert _muss_gegen("Ich absolvierte ein dreimonatiges Praktikum.", "3 Monate Praktikum") == []
+    assert _muss_gegen("Ich absolvierte ein 3monatiges Praktikum.", "dreimonatiges Praktikum") == []
+    assert _muss_gegen("Ich arbeite in einem fünfköpfigen Team.", "5-köpfiges Team") == []
+    assert _muss_gegen("Ich absolvierte ein dreimonatiges Praktikum.", "3 Wochen Praktikum") == [
+        Claim("3", "zahl")
+    ]
+    assert _muss_gegen("Ich absolvierte ein dreimonatiges Praktikum.", "Python") == [Claim("3", "zahl")]
+
+
+@pytest.mark.parametrize(
+    "wort",
+    [
+        "Zweifel", "Achtung", "Dreieck", "Dreisatz", "Achtsamkeit", "Vierteljahr", "Elfmeter",
+        "Zehntel", "Dreikönigstag", "Zweitsprache", "Achtelfinale", "Zweigstelle", "Dreirad",
+        "einmal", "einfach", "einmonatig", "einsprachig",
+    ],
+)  # fmt: skip
+def test_wort_ohne_zahl_mit_endung_ist_keine_behauptung(wort: str) -> None:
+    befund = pruefe_entwurf(f"Ich kenne {wort} gut.", "", {"python", wort.casefold()}, (), zahl_kontexte=set())
+
+    assert [c for c in befund.muss if c.kind in ("zahl", "jahr")] == [], wort
+
+
+# --- A2.1 Final-Review F2: Zahlen ueber 9999, Million und Milliarde ----------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "zahl"),
+    [
+        ("Ich betreue zehntausend Nutzer.", "10000"),
+        ("Ich betreue zweihundertfünfzigtausend Nutzer.", "250000"),
+        ("Ich betreue dreihunderttausend Nutzer.", "300000"),
+        ("Ich verwalte über eine Million Datensätze.", "1000000"),
+        ("Ich verwalte zwei Millionen Datensätze.", "2000000"),
+        ("Ich verwalte 1,5 Millionen Datensätze.", "1500000"),
+        ("Ich verwalte 3 Mio. Datensätze.", "3000000"),
+        ("Der Umsatz lag bei einer Milliarde Euro.", "1000000000"),
+        ("Der Umsatz lag bei 2 Mrd. Euro.", "2000000000"),
+        ("Millionen Nutzer vertrauen mir.", "1000000"),
+    ],
+)
+def test_grosse_zahlen_und_million_werden_geprueft(text: str, zahl: str) -> None:
+    befund = pruefe_entwurf(text, "", {"python"}, (), zahl_kontexte=set())
+
+    assert Claim(zahl, "zahl") in befund.muss, text
+    assert not [c for c in befund.muss if c.kind == "begriff"], text
+    assert not befund.ok, text
+    assert any(zahl in zeile for zeile in befund.zeilen()), text
+
+
+def test_grosse_zahlen_und_million_belegen_sich_beidseitig() -> None:
+    assert _muss_gegen("Ich betreue zehntausend Nutzer.", "10000 Nutzer") == []
+    assert _muss_gegen("Ich betreue 10000 Nutzer.", "zehntausend Nutzer") == []
+    assert _muss_gegen("Ich verwalte eine Million Datensätze.", "1 Million Datensätze") == []
+    assert _muss_gegen("Ich verwalte 1 Mio. Datensätze.", "eine Million Datensätze") == []
+    assert _muss_gegen("Ich verwalte 2 Millionen Datensätze.", "2000000 Datensätze") == []
+    assert _muss_gegen("Ich verwalte zwei Millionen Datensätze.", "2 Mio. Datensätze") == []
+    # Anderes Folgewort oder andere Zahl: faellt durch.
+    assert _muss_gegen("Ich verwalte eine Million Kunden.", "1 Million Datensätze") == [
+        Claim("1000000", "zahl")
+    ]
+    assert _muss_gegen("Ich verwalte zwei Millionen Datensätze.", "1 Million Datensätze") == [
+        Claim("2000000", "zahl")
+    ]
+    assert _muss_gegen("Ich verwalte eine Million Datensätze.", "Python") == [Claim("1000000", "zahl")]
+
+
+# --- A2.1 Final-Review F5: die Befundzeile mit dem Wort, wie der Entwurf es schreibt -------
+
+
+def test_zeile_nennt_auf_wunsch_das_zahlwort_aus_dem_entwurf() -> None:
+    """`Befund.zeilen()` bleibt bei den Ziffern (Format fuer Werkstatt und Pult); `Befund.zeile`
+    haengt die Woerter an, wenn der Aufrufer sie kennt."""
+    befund = pruefe_entwurf("Ich habe zwölf Kunden betreut.", "", {"python"}, (), zahl_kontexte=set())
+    zwoelf = Claim("12", "zahl")
+
+    assert befund.zeilen() == ("unbelegt (zahl): 12",)
+    assert befund.zeile(zwoelf) == "unbelegt (zahl): 12"
+    assert befund.zeile(zwoelf, geschrieben=()) == "unbelegt (zahl): 12"
+    assert befund.zeile(zwoelf, geschrieben=("zwölf",)) == "unbelegt (zahl): 12 (zwölf)"
+    assert befund.zeile(zwoelf, geschrieben=("Zwölf", "Dutzend")) == "unbelegt (zahl): 12 (Zwölf, Dutzend)"
+
+
+def test_zeile_mit_zahlwort_und_abweichendem_folgewort() -> None:
+    korpus, kontexte = _belegt_aus("12 Jahre Praxis")
+    befund = pruefe_entwurf("Ich habe zwölf Kunden betreut.", "", korpus, (), zahl_kontexte=kontexte)
+    zwoelf = Claim("12", "zahl")
+
+    assert befund.zeilen() == ("unbelegt (zahl): 12 Kunden – im Profil nur mit anderem Wort",)
+    assert befund.zeile(zwoelf, geschrieben=("zwölf",)) == (
+        "unbelegt (zahl): 12 (zwölf) Kunden – im Profil nur mit anderem Wort"
+    )
+
+
+def test_zeile_gilt_fuer_jede_behauptung_des_befunds() -> None:
+    befund = pruefe_entwurf(
+        "Seit 2031 habe ich 400 Agenten gebaut.", "", {"python"}, (), zahl_kontexte=set()
+    )
+
+    assert [befund.zeile(claim) for claim in befund.muss] == list(befund.zeilen())
+

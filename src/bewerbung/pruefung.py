@@ -42,36 +42,55 @@ durch (A2.1; mit Autonomie liest niemand mehr jeden Brief). Profil und Entwurf
 lesen ueber dieselben Funktionen in verify, die Regeln gelten auf beiden
 Seiten gleich:
   - Zahlwoerter sind Zahlen: verify.zahlwort_wert liest deutsche
-    Kardinalzahlen von 2 bis 9999 ("zwoelf", "fuenfzehn", "fuenfundzwanzig",
-    "zweihundert", "tausendfuenfhundert"; auch mit Umlaut und ß: fünf, dreißig),
-    dazu "Dutzend" (12) und "hunderte(n)"/"tausende(n)" (100/1000), und
-    verify.zahlwoerter_als_ziffern uebersetzt sie vorab in Ziffern. Steht direkt
-    dahinter "jaehr...", "fach" oder "mal", wird nur die Zahl zur Ziffer
-    ("zwoelfjaehrige" -> "12jaehrige", "dreimal" -> "3mal"); die Endung ist das
-    Folgewort. "zwoelf Jahre" im Profil belegt "12 Jahre" im Entwurf und
-    umgekehrt. Artikel ("ein", "eine", "eins": "ein Projekt") und Ordnungszahlen
-    ("im zweiten Jahr") sind keine Zahlen; ein Wort, das sich nicht als Zahlwort
-    lesen laesst, bleibt unveraendert.
+    Kardinalzahlen von 2 bis 999999 ("zwoelf", "fuenfzehn", "fuenfundzwanzig",
+    "zweihundert", "tausendfuenfhundert", "zehntausend", "dreihunderttausend";
+    auch mit Umlaut und ß: fünf, dreißig), dazu "Dutzend" (12) und
+    "hunderte(n)"/"tausende(n)" (100/1000), und verify.zahlwoerter_als_ziffern
+    uebersetzt sie vorab in Ziffern. Million und Milliarde (auch "Mio."/"Mrd.")
+    zaehlen mit der Zahl davor ("zwei Millionen", "2 Mio.", "1,5 Millionen",
+    "eine Milliarde" -> 2000000, 2000000, 1500000, 1000000000); ohne eine lesbare
+    Zahl davor ("Millionen von Nutzern") ist das Mengenwort selbst die Zahl
+    (1000000 bzw. 1000000000). Steht direkt hinter einem Zahlwort eine Endung
+    aus verify._ZAHL_ENDUNGEN ("jaehr...", "jahres...", "fach", "mal", "monat...",
+    "woech...", "taeg...", "stuend...", "minuet...", "koepf...", "stellig",
+    "sprach...", "prozent...", "teilig", "seitig"), wird nur die Zahl zur Ziffer
+    ("zwoelfjaehrige" -> "12jaehrige", "dreimal" -> "3mal", "dreimonatiges" ->
+    "3monatiges", "fuenfkoepfig" -> "5koepfig"); die Endung ist das Folgewort, und
+    "3 Monate" im Profil belegt "dreimonatiges" im Entwurf ueber den Stamm.
+    "zwoelf Jahre" im Profil belegt "12 Jahre" im Entwurf und umgekehrt. Artikel
+    ("ein", "eine", "eins": "ein Projekt") und Ordnungszahlen ("im zweiten Jahr")
+    sind keine Zahlen, ebenso Woerter wie "Zweifel", "Dreieck", "Vierteljahr"
+    oder "einmonatig"; ein Wort, das sich nicht als Zahlwort lesen laesst,
+    bleibt unveraendert.
   - Eine Jahreszahl ist nur eine Jahresangabe ("jahr", nur auf Belegung der
     Zahl geprueft), wenn ein Jahreswort davor steht ("seit", "im Jahr", "ab",
     "bis", "von", "zwischen", ein Monatsname ...), sie in einem Zeitraum mit
     einer zweiten Jahreszahl steht ("2021–2023", "2019 bis 2021", "zwischen 2019
     und 2021"), ihr kein Wort folgt ("Abschluss 2020.") oder ihr Folgewort ein
-    Stoppwort ist ("2019 bei BMW"). Sonst ist sie eine Anzahl ("zahl", mit
-    Folgewort): "2025 Tests" faellt durch, auch wenn 2025 als Jahr im Profil
-    steht, solange das Profil nicht dieselbe Zahl mit "Tests" fuehrt. Die Regel
-    raet nicht: "2019 begann ich" gilt als Anzahl, "Im Jahr 2019 begann ich" als
-    Jahr. Datum, ISO-Datum und Monat/Jahr bleiben Jahresangaben.
+    Funktionswort ist (Praeposition, Konjunktion, Artikel, Pronomen: "2019 bei
+    BMW", "2021 und 2023"; ein Hauptwort der Stoppliste wie "Unternehmen", "Team"
+    oder "Jahre" zaehlt nicht). Sonst ist sie eine Anzahl ("zahl", mit
+    Folgewort): "2025 Tests" und "Fuer 2000 Unternehmen" fallen durch, auch wenn
+    2025 oder 2000 als Jahr im Profil stehen, solange das Profil nicht dieselbe
+    Zahl mit demselben Folgewort fuehrt. Die Regel raet nicht: "2019 begann ich"
+    gilt als Anzahl, "Im Jahr 2019 begann ich" als Jahr. Datum, ISO-Datum und
+    Monat/Jahr bleiben Jahresangaben.
 
 Bekannte Grenzen (bleiben offen, siehe auch die Tests in test_verify.py):
   - Eine Anzahl, die wie eine Jahreszahl aussieht und zufaellig einer Jahreszahl
-    aus dem Profil gleicht, geht durch, wenn ihr ein Jahreswort davor steht oder
-    ein Stoppwort folgt: "Von 2000 Nutzern" (von), "In 2000 Faellen" (in),
-    "Fuer 2000 Unternehmen" (Stoppwort "Unternehmen"). Dort ist die Zahl nur
+    aus dem Profil gleicht, geht durch, wenn ihr ein Jahreswort davor steht:
+    "Von 2000 Nutzern" (von), "In 2000 Faellen" (in). Dort ist die Zahl nur
     gegen den Korpus geprueft.
-  - Zahlwoerter ueber 9999 ("zwanzigtausend", "Million"), "null", Brueche
-    ("Viertel"), "Dutzende" und gesprochene Jahreszahlen ("neunzehnhundert...")
-    bleiben Woerter. "eine/einen" und "ein" allein sind nie eine Zahl.
+  - Zwei Zahlen, die mit " und " verbunden sind und beide wie Jahreszahlen
+    aussehen, gelten als Zeitraum und werden nur auf Belegung der Zahl geprueft,
+    auch wenn sie Anzahlen meinen: "2019 und 2000 Kunden" geht durch, wenn das
+    Profil die Jahre 2019 und 2000 nennt.
+  - Zahlwoerter ueber 999999, "null", Brueche ("Viertel", "halbe Million" gilt
+    als 1000000), Mengenwoerter im Plural ("Dutzende", "Zehntausende") und
+    gesprochene Jahreszahlen ("neunzehnhundert...") bleiben Woerter. "2.5
+    Millionen" (Punkt als Dezimaltrenner) wird nicht multipliziert; 2.5 und
+    1000000 sind dort zwei Zahlen. "eine/einen" und "ein" allein sind nie eine
+    Zahl.
   - Dekaden und Klammern gelten als Anzahl ("in den 2020er Jahren", "(2021)
     Berlin"): sie fallen durch, statt durchzugehen. Das ist die sichere Richtung.
 
@@ -89,7 +108,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -119,14 +138,19 @@ class Befund:
     def ok(self) -> bool:
         return not self.muss and not self.verboten
 
-    def zeilen(self) -> tuple[str, ...]:
+    def zeile(self, claim: Claim, *, geschrieben: Sequence[str] = ()) -> str:
+        """Die Befundzeile einer Behauptung aus `muss`. `geschrieben` sind die Woerter, mit denen
+        der Entwurf die Zahl schreibt (verify.zahlwoerter_wie_geschrieben): "unbelegt (zahl): 12
+        (zwölf)". Ohne sie steht die Ziffer allein, so wie `zeilen` sie fuer Werkstatt und Pult
+        meldet."""
+        zahl = claim.text if not geschrieben else f"{claim.text} ({', '.join(geschrieben)})"
         anders = dict(self.folgewoerter)
-        zeilen = [
-            f"unbelegt (zahl): {claim.text} {anders[claim.text]} – im Profil nur mit anderem Wort"
-            if claim.kind == "zahl" and claim.text in anders
-            else f"unbelegt ({claim.kind}): {claim.text}"
-            for claim in self.muss
-        ]
+        if claim.kind == "zahl" and claim.text in anders:
+            return f"unbelegt (zahl): {zahl} {anders[claim.text]} – im Profil nur mit anderem Wort"
+        return f"unbelegt ({claim.kind}): {zahl}"
+
+    def zeilen(self) -> tuple[str, ...]:
+        zeilen = [self.zeile(claim) for claim in self.muss]
         zeilen += [f"verbotene Formulierung: {phrase.strip()}" for phrase in self.verboten]
         return tuple(zeilen)
 
