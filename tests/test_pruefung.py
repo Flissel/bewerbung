@@ -701,3 +701,85 @@ def test_jahr_und_anzahl_derselben_zahl_im_selben_brief() -> None:
     muss = _muss_gegen("Seit 2025 schreibe ich 2025 Tests.", "Seit 2025 im Betrieb")
 
     assert muss == [Claim("2025", "zahl")]
+
+
+# --- A2.1 Task 2, Fix-Runde 1: alle Zahlwoerter, Jahresbereiche mit "und" -------------
+
+
+@pytest.mark.parametrize(
+    ("text", "zahl"),
+    [
+        ("Ich habe fünfzehn Jahre Erfahrung.", "15"),
+        ("Ich habe dreizehn Jahre Erfahrung.", "13"),
+        ("Ich betreue fünfundzwanzig Kunden.", "25"),
+        ("Ich betreue zweihundert Kunden.", "200"),
+        ("Ich habe eine zwölfjährige Erfahrung.", "12"),
+        ("Ich habe eine dreijährige Ausbildung.", "3"),
+        ("Ich war dreimal dort.", "3"),
+        ("Ich bin zehnfach schneller.", "10"),
+        ("Ich betreue tausende Kunden.", "1000"),
+        ("Ich betreue hunderte Kunden.", "100"),
+        ("Ich betreue Hunderten Kunden.", "100"),
+        ("Ich habe dreitausendfünfhundert Zeilen geschrieben.", "3500"),
+    ],
+)
+def test_ausgeschriebene_zahlen_ueber_die_tabelle_hinaus_werden_geprueft(
+    text: str, zahl: str
+) -> None:
+    """Fix-Runde 1: gegen ein Profil mit nur "Python" ging jedes dieser Woerter ohne Befund durch."""
+    befund = pruefe_entwurf(text, "", {"python"}, (), zahl_kontexte=set())
+
+    assert Claim(zahl, "zahl") in befund.muss, text
+    assert not befund.ok, text
+
+
+def test_zusammensetzung_ist_beidseitig_dieselbe_behauptung() -> None:
+    """"zwölfjährige" im Profil belegt "12jährige" im Entwurf und umgekehrt (Folgewort "jährige")."""
+    assert fakten.zahl_kontexte_aus_werten(["zwölfjährige Erfahrung"]) == {("12", "jähri")}
+    assert _muss_gegen("Ich bringe eine zwölfjährige Erfahrung mit.", "12jährige Erfahrung") == []
+    assert _muss_gegen("Ich bringe eine 12jährige Erfahrung mit.", "zwölfjährige Erfahrung") == []
+    assert _muss_gegen("Ich bringe eine zwölfjährige Erfahrung mit.", "12 Jahre Erfahrung") == [
+        Claim("12", "zahl")
+    ]
+
+
+def test_ein_wort_das_sich_nicht_lesen_laesst_wirft_in_der_pruefung_nie() -> None:
+    for text in ("Ich habe sıeben Jahre Erfahrung.", "Ich habe ZWEİ Jahre Erfahrung."):
+        befund = pruefe_entwurf(text, "", {"python"}, (), zahl_kontexte=set())
+
+        assert befund.muss == (), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ich war zwischen 2019 und 2021 dort.",
+        "In den Jahren 2019 und 2020 war ich dort.",
+        "Ich war in den Jahren 2019 und 2021 Berlin.",
+    ],
+)
+def test_jahresbereiche_mit_und_bestehen(text: str) -> None:
+    korpus, kontexte = _belegt_aus("2019", "2020", "2021", "Berlin")
+
+    befund = pruefe_entwurf(text, "", korpus, (), zahl_kontexte=kontexte)
+
+    assert befund.muss == (), text
+    assert befund.folgewoerter == (), text
+
+
+def test_jahresbereich_mit_und_braucht_beide_jahre_im_profil() -> None:
+    assert _muss_gegen("Ich war zwischen 2019 und 2031 dort.", "2019") == [Claim("2031", "jahr")]
+
+
+def test_bekannte_grenze_anzahl_wie_jahreszahl_nach_jahreswort_oder_vor_stoppwort() -> None:
+    """Dokumentierte Grenze, keine Zusicherung (siehe Modulkopf von pruefung): Eine Anzahl, die
+    zufaellig einer Jahreszahl des Profils gleicht, geht durch, wenn ein Jahreswort davor steht
+    ("von", "in") oder ein Stoppwort folgt ("Unternehmen"). Dort wird nur die Zahl geprueft."""
+    korpus, kontexte = _belegt_aus("Seit 2000 im Betrieb")
+
+    for text in ("Von 2000 Nutzern.", "In 2000 Fällen.", "Für 2000 Unternehmen."):
+        befund = pruefe_entwurf(text, "", korpus, (), zahl_kontexte=kontexte)
+
+        assert befund.muss == (), text
+    # Ohne das Jahr im Profil faellt dieselbe Zahl durch.
+    assert _muss_gegen("Von 2000 Nutzern.", "Python") == [Claim("2000", "jahr")]

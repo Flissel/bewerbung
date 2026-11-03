@@ -1,4 +1,5 @@
 import time
+import unicodedata
 
 import pytest
 
@@ -312,13 +313,37 @@ def test_month_and_year_with_a_slash_is_a_date_not_a_number():
 # die in Wahrheit Anzahlen sind ("2025 Tests"). Profil und Entwurf lesen beide
 # ueber dieselben Funktionen, die Regel gilt also auf beiden Seiten gleich.
 
-ZAHLWOERTER_ERWARTET = {
-    "zwei": "2", "drei": "3", "vier": "4", "fünf": "5", "fuenf": "5", "sechs": "6", "sieben": "7",
-    "acht": "8", "neun": "9", "zehn": "10", "elf": "11", "zwölf": "12", "zwoelf": "12",
-    "zwanzig": "20", "dreißig": "30", "dreissig": "30", "vierzig": "40", "fünfzig": "50",
-    "fuenfzig": "50", "sechzig": "60", "siebzig": "70", "achtzig": "80", "neunzig": "90",
-    "hundert": "100", "tausend": "1000", "dutzend": "12",
-}  # fmt: skip
+# Kardinalzahlen von 2 bis 9999 (die Umschrift ue/oe/ss gilt wie ü/ö/ß), "Dutzend" und die
+# vagen Plurale "hunderte(n)" und "tausende(n)".
+ZAHLWORT_WERTE = [
+    ("zwei", 2), ("drei", 3), ("vier", 4), ("fünf", 5), ("fuenf", 5), ("sechs", 6), ("sieben", 7),
+    ("acht", 8), ("neun", 9), ("zehn", 10), ("elf", 11), ("zwölf", 12), ("zwoelf", 12),
+    ("dreizehn", 13), ("vierzehn", 14), ("fünfzehn", 15), ("fuenfzehn", 15), ("sechzehn", 16),
+    ("siebzehn", 17), ("achtzehn", 18), ("neunzehn", 19),
+    ("zwanzig", 20), ("dreißig", 30), ("dreissig", 30), ("vierzig", 40), ("fünfzig", 50),
+    ("fuenfzig", 50), ("sechzig", 60), ("siebzig", 70), ("achtzig", 80), ("neunzig", 90),
+    ("einundzwanzig", 21), ("zweiundzwanzig", 22), ("fünfundzwanzig", 25),
+    ("fuenfundzwanzig", 25), ("dreiunddreißig", 33), ("dreiunddreissig", 33),
+    ("sechsundsechzig", 66), ("neunundneunzig", 99),
+    ("hundert", 100), ("einhundert", 100), ("hunderteins", 101), ("hundertzwei", 102),
+    ("hundertzehn", 110), ("hundertfünfzehn", 115), ("hundertundzwanzig", 120),
+    ("zweihundert", 200), ("dreihundertfünfundzwanzig", 325), ("neunhundertneunundneunzig", 999),
+    ("tausend", 1000), ("eintausend", 1000), ("tausendeins", 1001), ("tausendfünfhundert", 1500),
+    ("dreitausend", 3000), ("zweitausendzwanzig", 2020),
+    ("neuntausendneunhundertneunundneunzig", 9999),
+    ("dutzend", 12), ("hunderte", 100), ("hunderten", 100), ("tausende", 1000), ("tausenden", 1000),
+]  # fmt: skip
+
+# Kein Zahlwort: Artikel, Ordnungszahlen, Ableitungen, Zusammensetzungen, Zahlen ueber 9999,
+# Buchstabensalat und Schreibweisen, die nur unter Unicode-Regeln wie "i" aussehen.
+KEINE_ZAHLWOERTER = [
+    "", "x", "12", "und", "ein", "Ein", "eine", "einen", "einem", "einer", "eines", "eins",
+    "erste", "zweite", "zweiten", "dritte", "vierte", "zehnte", "hundertste", "zwanzigsten",
+    "null", "halb", "Viertel", "Zehntel", "Drittel", "Dreieck", "achtsam", "Hundertwasser",
+    "zweitens", "Tausendsassa", "zehntausend", "zwanzigtausend", "hunderttausend", "Million",
+    "zweizwei", "undzwanzig", "einund", "einundeins", "dreimal", "zwölfjährige", "zehnfach",
+    "sıeben", "ZWEİ",
+]  # fmt: skip
 
 
 def _kinds(text: str) -> set[tuple[str, str]]:
@@ -333,17 +358,80 @@ def _jahre(text: str) -> list[str]:
     return [c.text for c in extract_claims(text) if c.kind == "jahr"]
 
 
-def test_die_zahlwort_tabelle_ist_genau_die_vereinbarte():
-    assert verify.ZAHLWOERTER == ZAHLWOERTER_ERWARTET
-    # Artikel und Ordnungszahlen sind keine Zahlwoerter.
-    for wort in ("ein", "eine", "einen", "eins", "erste", "zweite", "zweiten", "dritte"):
-        assert wort not in verify.ZAHLWOERTER
+def _schreibweisen(wort: str) -> list[str]:
+    """klein, gross am Anfang, ganz gross und mit getrenntem Umlaut (NFD)."""
+    return [wort, wort.capitalize(), wort.upper(), unicodedata.normalize("NFD", wort)]
 
 
-@pytest.mark.parametrize(("wort", "ziffern"), sorted(ZAHLWOERTER_ERWARTET.items()))
-def test_jedes_zahlwort_wird_zur_ziffer_gross_wie_klein(wort: str, ziffern: str):
-    for schreibweise in (wort, wort.capitalize(), wort.upper()):
-        assert verify.zahlwoerter_als_ziffern(f"{schreibweise} Jahre") == f"{ziffern} Jahre", schreibweise
+@pytest.mark.parametrize(("wort", "wert"), ZAHLWORT_WERTE)
+def test_zahlwort_wert_liest_kardinalzahlen(wort: str, wert: int):
+    for schreibweise in _schreibweisen(wort):
+        assert verify.zahlwort_wert(schreibweise) == wert, schreibweise
+
+
+@pytest.mark.parametrize("wort", KEINE_ZAHLWOERTER)
+def test_zahlwort_wert_ist_none_fuer_alles_andere(wort: str):
+    """Artikel ("ein", "eine", "eins"), Ordnungszahlen, Ableitungen und alles ueber 9999
+    sind keine Zahlwoerter; ein Wort, das sich nicht lesen laesst, ist None statt eines Fehlers."""
+    assert verify.zahlwort_wert(wort) is None
+
+
+@pytest.mark.parametrize(("wort", "wert"), ZAHLWORT_WERTE)
+def test_jedes_zahlwort_wird_zur_ziffer_gross_wie_klein(wort: str, wert: int):
+    for schreibweise in _schreibweisen(wort):
+        assert verify.zahlwoerter_als_ziffern(f"{schreibweise} Kunden") == f"{wert} Kunden", schreibweise
+
+
+def test_ein_wort_das_sich_nicht_lesen_laesst_bleibt_unveraendert_und_wirft_nie():
+    """Fix-Runde 1: "sıeben" (punktloses i) und "ZWEİ" (i mit Punkt) passen zu re.IGNORECASE,
+    nicht aber zur Tabelle; die erste Fassung warf dort einen KeyError."""
+    for text in ("sıeben Jahre", "ZWEİ Jahre", "ſieben Jahre", "İİİ ıııı Jahre"):
+        ergebnis = verify.zahlwoerter_als_ziffern(text)
+        assert ergebnis.endswith(" Jahre"), text
+        assert zahlen_mit_folgewort(text) is not None
+        assert extract_claims(text) is not None
+    assert verify.zahlwoerter_als_ziffern("sıeben Jahre") == "sıeben Jahre"
+    assert verify.zahlwoerter_als_ziffern("ZWEİ Jahre") == "ZWEİ Jahre"
+
+
+def test_getrennte_umlaute_werden_gelesen():
+    """NFC vorab: "fünf" mit u + kombinierendem Trema ist dasselbe Wort wie "fünf"."""
+    getrennt = unicodedata.normalize("NFD", "fünf Jahre")
+    assert getrennt != "fünf Jahre"
+    assert verify.zahlwoerter_als_ziffern(getrennt) == "5 Jahre"
+    assert zahlen_mit_kontext(getrennt) == [("5", "jahre")]
+
+
+@pytest.mark.parametrize(
+    ("text", "erwartet"),
+    [
+        ("zwölfjährige Erfahrung", "12jährige Erfahrung"),
+        ("Zwölfjährige Erfahrung", "12jährige Erfahrung"),
+        ("ZWÖLFJÄHRIGE Erfahrung", "12JÄHRIGE Erfahrung"),
+        ("zwoelfjaehrige Erfahrung", "12jaehrige Erfahrung"),
+        ("dreijährige Ausbildung", "3jährige Ausbildung"),
+        ("fünfundzwanzigjährig", "25jährig"),
+        ("zehnfach schneller", "10fach schneller"),
+        ("Ich war dreimal dort", "Ich war 3mal dort"),
+        ("hundertmal", "100mal"),
+        ("dreißigfach", "30fach"),
+    ],
+)
+def test_zahl_vor_jahr_fach_und_mal_wird_zur_ziffer(text: str, erwartet: str):
+    """Nur der Zahlteil wird zur Ziffer; der Rest ist das Folgewort der Zahl+Folgewort-Regel."""
+    assert verify.zahlwoerter_als_ziffern(text) == erwartet
+
+
+def test_einmal_einfach_und_einjaehrig_bleiben_woerter():
+    """"ein" allein ist eine Artikelform, auch vor einer Endung."""
+    for text in ("einmal", "einfach", "einjährig", "Normal", "Formal", "zweitens", "Zehntel"):
+        assert verify.zahlwoerter_als_ziffern(text) == text
+
+
+def test_zusammensetzung_mit_endung_ist_eine_zahl_mit_folgewort():
+    assert zahlen_mit_folgewort("eine zwölfjährige Erfahrung") == [("12", "jährige")]
+    assert zahlen_mit_kontext("dreimal") == [("3", "mal")]
+    assert _zahlen("Ich bin zehnfach schneller und dreimal so alt.") == ["10", "3"]
 
 
 def test_zahlwoerter_als_ziffern_laesst_den_uebrigen_text_unveraendert():
@@ -357,7 +445,7 @@ def test_zahlwoerter_als_ziffern_laesst_den_uebrigen_text_unveraendert():
 
 def test_zahlwoerter_nur_als_ganzes_wort():
     """Ordnungszahlen, Ableitungen und Zusammensetzungen sind keine Zahlwoerter."""
-    text = "Im zweiten Jahr: Dreieck, dreimal, Viertel, Zehntel, achtsam, Hundertwasser, zweitens."
+    text = "Im zweiten Jahr: Dreieck, Viertel, Zehntel, achtsam, Hundertwasser, zweitens, hundertste."
     assert verify.zahlwoerter_als_ziffern(text) == text
 
 
@@ -436,7 +524,7 @@ def test_jahreszahl_im_kontext(text: str, jahre: list[str]):
     "vorwort",
     [
         "seit", "im", "in", "ab", "bis", "von", "vom", "Jahr", "Jahres", "Anfang", "Ende", "Mitte",
-        "Frühjahr", "Fruehjahr", "Sommer", "Herbst", "Winter",
+        "Jahre", "Jahren", "zwischen", "Frühjahr", "Fruehjahr", "Sommer", "Herbst", "Winter",
         "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
         "Oktober", "November", "Dezember", "SEIT", "Seit",
     ],
@@ -451,6 +539,43 @@ def test_jahreszahl_nach_einem_jahreswort_bleibt_ein_jahr(vorwort: str):
 def test_ein_jahreswort_in_der_vorzeile_zaehlt_nicht():
     assert _zahlen("seit\n2022 Projekte") == ["2022"]
     assert _jahre("seit\n2022 Projekte") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "jahre"),
+    [
+        ("zwischen 2019 und 2021 Projekte", ["2019", "2021"]),
+        ("Zwischen 2019 und 2021 Projekte", ["2019", "2021"]),
+        ("In den Jahren 2019 und 2020 Projekte", ["2019", "2020"]),
+        ("In den Jahren 2019 bis 2020 Projekte", ["2019", "2020"]),
+        ("Die Jahre 2019 Projekte", ["2019"]),
+        ("2019 und 2020 Projekte", ["2019", "2020"]),
+    ],
+)
+def test_zwei_jahreszahlen_mit_und_sind_ein_zeitraum(text: str, jahre: list[str]):
+    """Fix-Runde 1: "zwischen 2019 und 2021" und "In den Jahren 2019 und 2020" sind normale
+    Lebenslauf-Saetze; " und " verbindet zwei Jahreszahlen wie " bis " und "–"."""
+    assert _jahre(text) == jahre
+    assert _zahlen(text) == []
+
+
+def test_und_zwischen_einer_jahreszahl_und_einer_anzahl_ist_kein_zeitraum():
+    """Nur zwei Jahreszahlen bilden einen Zeitraum: "2019 und 12 Projekte" bleibt fuer die 12 eine Zahl."""
+    assert _zahlen("In den Jahren 2019 und 12 Projekte") == ["12"]
+    assert _jahre("In den Jahren 2019 und 12 Projekte") == ["2019"]
+    assert _zahlen("Ich schrieb Tests und 2020 Zeilen") == ["2020"]
+
+
+def test_das_wort_vor_der_jahreszahl_wird_im_64_zeichen_fenster_gesucht():
+    """Das Fenster reicht 64 Zeichen vor die Jahreszahl; das Wort davor darf ganz darin liegen,
+    nicht ein Zeichen weiter weg. Ein am Fensterrand abgeschnittenes Wort ist kein eigenes Wort."""
+    innen = "seit" + " " * 60 + "2022 Projekte"  # "seit" beginnt genau 64 Zeichen vor der Jahreszahl
+    aussen = "seit" + " " * 61 + "2022 Projekte"  # ein Zeichen weiter
+    abgeschnitten = "x" * 70 + "seit 2022 Projekte"  # ein Wort, das auf "seit" endet
+
+    assert (_jahre(innen), _zahlen(innen)) == (["2022"], [])
+    assert (_jahre(aussen), _zahlen(aussen)) == ([], ["2022"])
+    assert (_jahre(abgeschnitten), _zahlen(abgeschnitten)) == ([], ["2022"])
 
 
 def test_jahreszahl_mit_stoppwort_dahinter_bleibt_ein_jahr():

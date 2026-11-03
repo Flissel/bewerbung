@@ -216,3 +216,13 @@ def test_korpus_belegt_ein_zahlwort_als_ziffer():
 
     assert {"12", "100"} <= korpus
     assert "11" not in korpus
+
+
+def test_zahl_kontexte_und_korpus_lesen_alle_zahlwoerter():
+    """Fix-Runde 1: Zehnerzahlen ab 13, Zusammensetzungen mit "und", Hunderter und Tausender."""
+    werte = ["fünfzehn Jahre Praxis", "fünfundzwanzig Kunden", "zweihundert Repos", "dreitausend Zeilen"]
+
+    assert fakten.zahl_kontexte_aus_werten(werte) == {
+        ("15", "jahre"), ("25", "kunde"), ("200", "repos"), ("3000", "zeile"),
+    }  # fmt: skip
+    assert {"15", "25", "200", "3000"} <= profil.korpus_aus_werten(werte)

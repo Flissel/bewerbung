@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 
 # Zahlen enden an der letzten Ziffer, nicht an einer Wortgrenze: "10x",
 # "40h", "100GB", "42Agenten" und Zahlen mit mehr als sechs Stellen sind
@@ -104,37 +106,126 @@ def ist_stoppwort(wort: str) -> bool:
 
 
 # Ausgeschriebene Zahlen sind Behauptungen wie Ziffern: "zwoelf Jahre" belegt
-# "12 Jahre" und umgekehrt (A2.1 Task 2). Genau diese Woerter, als ganzes Wort
-# und ohne Gross-/Kleinschreibung. Nicht dazu gehoeren "ein", "eine", "eins"
-# (Artikel, kein Zahlenanspruch: "ein Projekt") und Ordnungszahlen ("im
-# zweiten Jahr" - "zweiten" ist kein ganzes Wort "zwei"). Die Umschrift
-# "dreissig" steht neben "dreißig", weil casefold das ß zu "ss" faltet.
-ZAHLWOERTER: dict[str, str] = {
-    "zwei": "2", "drei": "3", "vier": "4", "fünf": "5", "fuenf": "5", "sechs": "6", "sieben": "7",
-    "acht": "8", "neun": "9", "zehn": "10", "elf": "11", "zwölf": "12", "zwoelf": "12",
-    "zwanzig": "20", "dreißig": "30", "dreissig": "30", "vierzig": "40", "fünfzig": "50",
-    "fuenfzig": "50", "sechzig": "60", "siebzig": "70", "achtzig": "80", "neunzig": "90",
-    "hundert": "100", "tausend": "1000", "dutzend": "12",
+# "12 Jahre" und umgekehrt (A2.1 Task 2). Eine feste Wortliste liess "fuenfzehn",
+# "fuenfundzwanzig", "zweihundert" oder "zwoelfjaehrige" durch, deshalb liest
+# zahlwort_wert deutsche Kardinalzahlen von 2 bis 9999 (Fix-Runde 1):
+#   Einer      zwei ... neun ("ein" nur innerhalb einer Zusammensetzung)
+#   10 bis 19  zehn, elf, zwoelf, dreizehn ... neunzehn
+#   Zehner     zwanzig ... neunzig; Einer + "und" + Zehner (einundzwanzig)
+#   Hunderter  [Einer]hundert, Tausender [Einer]tausend (zweihundert,
+#              tausendfuenfhundert); "hundert" und "tausend" allein sind 100/1000
+#   dazu       "dutzend" = 12, "hunderte(n)" = 100, "tausende(n)" = 1000
+# Kein Zahlwort: "ein", "eine", "einen", "eins" allein (Artikel, kein
+# Zahlenanspruch: "ein Projekt"), Ordnungszahlen ("im zweiten Jahr"), alles ueber
+# 9999 und jedes Wort, das sich nicht ganz so lesen laesst.
+_EINER = {
+    "zwei": 2, "drei": 3, "vier": 4, "fuenf": 5, "sechs": 6, "sieben": 7, "acht": 8, "neun": 9,
 }  # fmt: skip
-# Nach casefold gefaltet (ß -> ss); das Muster hat an beiden Enden "\b", die
-# Reihenfolge (laengste zuerst) ist nur Ordnung.
-_ZAHLWOERTER_GEFALTET = {wort.casefold(): ziffern for wort, ziffern in ZAHLWOERTER.items()}
-_ZAHLWORT = re.compile(
-    r"\b(?:" + "|".join(re.escape(wort) for wort in sorted(ZAHLWOERTER, key=len, reverse=True)) + r")\b",
-    re.IGNORECASE,
-)
+_ZEHN_BIS_NEUNZEHN = {
+    "zehn": 10, "elf": 11, "zwoelf": 12, "dreizehn": 13, "vierzehn": 14, "fuenfzehn": 15,
+    "sechzehn": 16, "siebzehn": 17, "achtzehn": 18, "neunzehn": 19,
+}  # fmt: skip
+_ZEHNER = {
+    "zwanzig": 20, "dreissig": 30, "vierzig": 40, "fuenfzig": 50, "sechzig": 60,
+    "siebzig": 70, "achtzig": 80, "neunzig": 90,
+}  # fmt: skip
+_VAGE_PLURALE = {"hunderte": 100, "hunderten": 100, "tausende": 1000, "tausenden": 1000}
+# Endungen, die direkt hinter einer Zahl stehen koennen ("zwoelfjaehrige",
+# "zehnfach", "dreimal"): nur die Zahl wird zur Ziffer, die Endung bleibt als
+# Folgewort der Zahl+Folgewort-Regel stehen ("12jaehrige" -> Folgewort "jaehrige").
+_ZAHL_ENDUNGEN = ("jaehr", "fach", "mal")
+_ZAHLWORT_MAX_LAENGE = 64
+_WORT = re.compile(r"\b[^\W\d_]+\b")
+
+
+def _gefaltet(wort: str) -> str:
+    """NFC, casefold (ß -> ss) und die Umschrift ae/oe/ue fuer ä/ö/ü: "Fünf" und
+    "fuenf", "Dreißig" und "dreissig" sind dasselbe Wort."""
+    gefaltet = unicodedata.normalize("NFC", wort).casefold()
+    return gefaltet.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+
+
+def _faktor(teil: str) -> int | None:
+    """Der Faktor vor "hundert" oder "tausend": nichts oder "ein" ist 1, sonst zwei ... neun."""
+    return 1 if teil in ("", "ein") else _EINER.get(teil)
+
+
+def _unter_hundert(teil: str, nach_hunderter: bool) -> int | None:
+    """Der Rest einer Zahl unter 100. "ein" und "eins" zaehlen nur hinter einem
+    Hunderter oder Tausender ("hunderteins"), nie allein."""
+    if teil in _ZEHN_BIS_NEUNZEHN:
+        return _ZEHN_BIS_NEUNZEHN[teil]
+    if teil in _ZEHNER:
+        return _ZEHNER[teil]
+    if teil in _EINER:
+        return _EINER[teil]
+    if nach_hunderter and teil in ("ein", "eins"):
+        return 1
+    einer, und, zehner = teil.partition("und")
+    if und and zehner in _ZEHNER and (einer == "ein" or einer in _EINER):
+        return (1 if einer == "ein" else _EINER[einer]) + _ZEHNER[zehner]
+    return None
+
+
+def zahlwort_wert(wort: str) -> int | None:
+    """Der Wert eines deutschen Kardinalzahlworts (2 bis 9999, "dutzend" = 12,
+    "hunderte(n)" = 100, "tausende(n)" = 1000), ohne Gross-/Kleinschreibung und
+    mit ä/ö/ü/ß oder ae/oe/ue/ss; None, wenn das Wort kein solches Zahlwort ist
+    (Artikel "ein"/"eine"/"eins", Ordnungszahlen, Zahlen ueber 9999, Ableitungen,
+    jede andere Zeichenfolge). Wirft nie."""
+    gefaltet = _gefaltet(wort)
+    if gefaltet == "dutzend":
+        return 12
+    if gefaltet in _VAGE_PLURALE:
+        return _VAGE_PLURALE[gefaltet]
+    summe = 0
+    rest = gefaltet
+    for marke, wert in (("tausend", 1000), ("hundert", 100)):
+        davor, trenner, danach = rest.partition(marke)
+        if trenner:
+            faktor = _faktor(davor)
+            if faktor is None:
+                return None
+            summe += faktor * wert
+            rest = danach
+    if summe == 0:
+        return _unter_hundert(rest, nach_hunderter=False)
+    if rest == "":
+        return summe
+    if rest.startswith("und"):  # "hundertundzwanzig"
+        rest = rest[3:]
+    einer_zehner = _unter_hundert(rest, nach_hunderter=True)
+    return None if einer_zehner is None else summe + einer_zehner
+
+
+@lru_cache(maxsize=8192)
+def _wort_als_ziffern(wort: str) -> str:
+    if len(wort) > _ZAHLWORT_MAX_LAENGE:
+        return wort
+    wert = zahlwort_wert(wort)
+    if wert is not None:
+        return str(wert)
+    for ende in range(3, len(wort)):
+        if _gefaltet(wort[ende:]).startswith(_ZAHL_ENDUNGEN):
+            wert = zahlwort_wert(wort[:ende])
+            if wert is not None:
+                return str(wert) + wort[ende:]
+    return wort
 
 
 def zahlwoerter_als_ziffern(text: str) -> str:
-    """Ersetzt jedes ganze Zahlwort aus ZAHLWOERTER durch seine Ziffern ("Zwölf
-    Jahre" -> "12 Jahre", "ein Dutzend Projekte" -> "ein 12 Projekte"), den
-    übrigen Text unverändert. Ein Bindestrich ist eine Wortgrenze, wie bei
-    Ziffern ("Drei-Tage-Woche" -> "3-Tage-Woche").
+    """Ersetzt jedes Zahlwort (zahlwort_wert) durch seine Ziffern ("Zwölf Jahre"
+    -> "12 Jahre", "fünfundzwanzig Kunden" -> "25 Kunden", "ein Dutzend
+    Projekte" -> "ein 12 Projekte") und, steht direkt dahinter "jähr...",
+    "fach" oder "mal", nur die Zahl davor ("zwölfjährige" -> "12jährige",
+    "dreimal" -> "3mal"). Der übrige Text bleibt unverändert, aber in NFC. Ein
+    Bindestrich ist eine Wortgrenze, wie bei Ziffern ("Drei-Tage-Woche" ->
+    "3-Tage-Woche"). Ein Wort, das sich nicht lesen lässt, bleibt stehen.
 
     extract_claims und zahlen_mit_folgewort rufen das zuerst auf — fuer den
     Entwurf wie fuer das Profil (profil.korpus_aus_werten und
     fakten.zahl_kontexte_aus_werten lesen ueber dieselben Funktionen)."""
-    return _ZAHLWORT.sub(lambda treffer: _ZAHLWOERTER_GEFALTET[treffer.group(0).casefold()], text)
+    return _WORT.sub(lambda treffer: _wort_als_ziffern(treffer.group(0)), unicodedata.normalize("NFC", text))
 
 
 # Jahreszahl oder Anzahl? "2025 Tests" ist eine Anzahl, die zufaellig wie ein
@@ -143,15 +234,15 @@ def zahlwoerter_als_ziffern(text: str) -> str:
 # eins gilt:
 #   1. das Wort direkt davor (gleiche Zeile) ist ein Jahreswort oder Monatsname,
 #   2. sie steht in einem Zeitraum mit einer zweiten Jahreszahl ("2021–2023",
-#      "2021-2023", "2021 bis 2023"),
+#      "2021-2023", "2021 bis 2023", "zwischen 2019 und 2021"),
 #   3. ihr folgt kein Wort,
 #   4. ihr Folgewort ist ein Stoppwort ("2019 bei BMW").
 # Sonst ist sie eine Anzahl ("zahl", mit Folgewort). Die Regel raet nicht:
 # "2019 begann ich" gilt als Anzahl, geschrieben wird "Im Jahr 2019 ...".
 _JAHRES_VORWOERTER = frozenset(
     {
-        "seit", "im", "in", "ab", "bis", "von", "vom", "jahr", "jahres", "anfang", "ende", "mitte",
-        "frühjahr", "fruehjahr", "sommer", "herbst", "winter",
+        "seit", "im", "in", "ab", "bis", "von", "vom", "zwischen", "jahr", "jahre", "jahren",
+        "jahres", "anfang", "ende", "mitte", "frühjahr", "fruehjahr", "sommer", "herbst", "winter",
         "januar", "februar", "märz", "maerz", "april", "mai", "juni", "juli", "august",
         "september", "oktober", "november", "dezember",
     }
@@ -161,7 +252,8 @@ _VORWORT_FENSTER = 64
 # Zeilenumbruch und Zeichen, die weder Wortzeichen noch Satzzeichen sind
 # ("seit (2021)", wie bei _FOLGEWORT).
 _VORWORT = re.compile(r"(?<![^\W\d_])([^\W\d_]+)(?:[^\S\r\n]|[^\w\s.,;:!?])*\Z")
-_ZEITRAUM_TRENNER = r"(?:[^\S\r\n]*[–-][^\S\r\n]*|[^\S\r\n]+bis[^\S\r\n]+)"
+# Zwischen zwei Jahreszahlen: Strich, " bis " oder " und " ("zwischen 2019 und 2021").
+_ZEITRAUM_TRENNER = r"(?:[^\S\r\n]*[–-][^\S\r\n]*|[^\S\r\n]+(?:bis|und)[^\S\r\n]+)"
 _ZEITRAUM_DAVOR = re.compile(r"\b(?:19|20)\d{2}" + _ZEITRAUM_TRENNER + r"\Z", re.IGNORECASE)
 _ZEITRAUM_DANACH = re.compile(_ZEITRAUM_TRENNER + r"(?:19|20)\d{2}(?!\d)", re.IGNORECASE)
 

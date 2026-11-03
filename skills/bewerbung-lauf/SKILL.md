@@ -173,10 +173,12 @@ Aufgabe, nicht nach dem Titel. Die Zentrale hält sie zur Bewerbung fest; jeden 
    verlangt, bestimmt, was in den Brief und in die Fragen gehört.
 4. **Schreiben:** Text nach `bewerbung-durchsicht` §2 bis §3 und `profil/stil` (kommt mit `profil_lesen`
    als `stil/…`). `datum` im Brief ist genau `datum_vorschlag`. Aufbau des Anschreibens: Abschnitt
-   „Brief“. Zahlen immer als Ziffern, auch kleine („3 Monate“, nicht „drei Monate“). Jahreszahlen nur
-   mit „seit“, „im Jahr“, „ab“, „bis“, „von … bis“ oder als Zeitraum („2021–2023“); beginne keinen Satz
-   mit einer Jahreszahl („Im Jahr 2019 begann ich …“). Eine ausgeschriebene oder frei stehende Zahl
-   prüft die Zentrale wie eine Anzahl und verlangt dafür einen Beleg im Profil mit demselben Wort dahinter.
+   „Brief“. Zahlen immer als Ziffern, auch kleine („3 Monate“, nicht „drei Monate“); das gilt auch für
+   Zusammensetzungen wie „zwölfjährig“ oder „dreimal“, die die Zentrale als Zahl liest. Jahreszahlen nur
+   mit „seit“, „im Jahr“, „ab“, „bis“, „von … bis“, „zwischen … und …“ oder als Zeitraum („2021–2023“);
+   beginne keinen Satz mit einer Jahreszahl („Im Jahr 2019 begann ich …“). Eine ausgeschriebene oder frei
+   stehende Zahl prüft die Zentrale wie eine Anzahl und verlangt dafür einen Beleg im Profil mit demselben
+   Wort dahinter.
 5. **`entwurf_pruefen`**, höchstens 3 Überarbeitungen: Entwurf plus drei Überarbeitungen sind vier
    Prüfungen, mehr gibt es nicht. Die Antwort enthält `bestanden`, `meldungen`, `woerter`, `seiten`,
    `runde` und `runden_uebrig`. Behebe jede Meldung am Text. Fehlt ein Beleg (Zahl, Begriff), nimm die

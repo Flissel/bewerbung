@@ -1274,7 +1274,11 @@ def test_skill_schreiben_nennt_die_zahlenregel() -> None:
     schreiben = _flach(_abschnitt(_skill(), "Schreiben"))
 
     assert "Zahlen immer als Ziffern" in schreiben
-    assert "„seit“, „im Jahr“, „ab“, „bis“, „von … bis“ oder als Zeitraum" in schreiben
+    assert (
+        "„seit“, „im Jahr“, „ab“, „bis“, „von … bis“, „zwischen … und …“ oder als Zeitraum"
+    ) in schreiben
+    # Zahlwoerter in Zusammensetzungen zaehlen auch ("zwölfjährig", "dreimal").
+    assert "„zwölfjährig“" in schreiben and "„dreimal“" in schreiben
     assert "Eine ausgeschriebene oder frei stehende Zahl prüft die Zentrale wie eine Anzahl" in schreiben
 
 

@@ -41,20 +41,39 @@ Ausgeschriebene Zahlen und Jahreszahlen, die Anzahlen sind, gehen nicht mehr
 durch (A2.1; mit Autonomie liest niemand mehr jeden Brief). Profil und Entwurf
 lesen ueber dieselben Funktionen in verify, die Regeln gelten auf beiden
 Seiten gleich:
-  - Zahlwoerter sind Zahlen: verify.zahlwoerter_als_ziffern uebersetzt vorab
-    jedes ganze Zahlwort von "zwei" bis "tausend" und "Dutzend" ("zwoelf
-    Jahre", "hundert Kunden", "ein Dutzend Projekte"). "zwoelf Jahre" im Profil
-    belegt "12 Jahre" im Entwurf und umgekehrt. Artikel ("ein Projekt", "eine
-    Stelle") und Ordnungszahlen ("im zweiten Jahr") sind keine Zahlen.
+  - Zahlwoerter sind Zahlen: verify.zahlwort_wert liest deutsche
+    Kardinalzahlen von 2 bis 9999 ("zwoelf", "fuenfzehn", "fuenfundzwanzig",
+    "zweihundert", "tausendfuenfhundert"; auch mit Umlaut und ß: fünf, dreißig),
+    dazu "Dutzend" (12) und "hunderte(n)"/"tausende(n)" (100/1000), und
+    verify.zahlwoerter_als_ziffern uebersetzt sie vorab in Ziffern. Steht direkt
+    dahinter "jaehr...", "fach" oder "mal", wird nur die Zahl zur Ziffer
+    ("zwoelfjaehrige" -> "12jaehrige", "dreimal" -> "3mal"); die Endung ist das
+    Folgewort. "zwoelf Jahre" im Profil belegt "12 Jahre" im Entwurf und
+    umgekehrt. Artikel ("ein", "eine", "eins": "ein Projekt") und Ordnungszahlen
+    ("im zweiten Jahr") sind keine Zahlen; ein Wort, das sich nicht als Zahlwort
+    lesen laesst, bleibt unveraendert.
   - Eine Jahreszahl ist nur eine Jahresangabe ("jahr", nur auf Belegung der
     Zahl geprueft), wenn ein Jahreswort davor steht ("seit", "im Jahr", "ab",
-    "bis", "von", ein Monatsname ...), sie in einem Zeitraum mit einer zweiten
-    Jahreszahl steht ("2021–2023"), ihr kein Wort folgt ("Abschluss 2020.") oder
-    ihr Folgewort ein Stoppwort ist ("2019 bei BMW"). Sonst ist sie eine Anzahl
-    ("zahl", mit Folgewort): "2025 Tests" faellt durch, auch wenn 2025 als Jahr
-    im Profil steht, solange das Profil nicht dieselbe Zahl mit "Tests" fuehrt.
-    Die Regel raet nicht: "2019 begann ich" gilt als Anzahl, "Im Jahr 2019
-    begann ich" als Jahr. Datum, ISO-Datum und Monat/Jahr bleiben Jahresangaben.
+    "bis", "von", "zwischen", ein Monatsname ...), sie in einem Zeitraum mit
+    einer zweiten Jahreszahl steht ("2021–2023", "2019 bis 2021", "zwischen 2019
+    und 2021"), ihr kein Wort folgt ("Abschluss 2020.") oder ihr Folgewort ein
+    Stoppwort ist ("2019 bei BMW"). Sonst ist sie eine Anzahl ("zahl", mit
+    Folgewort): "2025 Tests" faellt durch, auch wenn 2025 als Jahr im Profil
+    steht, solange das Profil nicht dieselbe Zahl mit "Tests" fuehrt. Die Regel
+    raet nicht: "2019 begann ich" gilt als Anzahl, "Im Jahr 2019 begann ich" als
+    Jahr. Datum, ISO-Datum und Monat/Jahr bleiben Jahresangaben.
+
+Bekannte Grenzen (bleiben offen, siehe auch die Tests in test_verify.py):
+  - Eine Anzahl, die wie eine Jahreszahl aussieht und zufaellig einer Jahreszahl
+    aus dem Profil gleicht, geht durch, wenn ihr ein Jahreswort davor steht oder
+    ein Stoppwort folgt: "Von 2000 Nutzern" (von), "In 2000 Faellen" (in),
+    "Fuer 2000 Unternehmen" (Stoppwort "Unternehmen"). Dort ist die Zahl nur
+    gegen den Korpus geprueft.
+  - Zahlwoerter ueber 9999 ("zwanzigtausend", "Million"), "null", Brueche
+    ("Viertel"), "Dutzende" und gesprochene Jahreszahlen ("neunzehnhundert...")
+    bleiben Woerter. "eine/einen" und "ein" allein sind nie eine Zahl.
+  - Dekaden und Klammern gelten als Anzahl ("in den 2020er Jahren", "(2021)
+    Berlin"): sie fallen durch, statt durchzugehen. Das ist die sichere Richtung.
 
 Verbotene Formulierungen: Teilstring ohne Gross-/Kleinschreibung, Leerraum
 (auch geschuetzte Leerzeichen und Tabulatoren) in Text und Formulierung zu
