@@ -183,6 +183,9 @@ def test_parametertypen_stehen_im_schema(client: TestClient) -> None:
     stellenart = bewertung["properties"]["stellenart"]
     assert stellenart["enum"] == list(agent_werkzeuge.STELLENARTEN)
     assert stellenart["description"].strip()
+    # Das Modell sieht das bei jedem Aufruf: Im Zweifel eine KI-Art, denn `andere` wird nie angelegt.
+    beschreibung = " ".join(stellenart["description"].split())
+    assert "Im Zweifel die passendste KI-Art wählen: andere wird nie angelegt" in beschreibung
 
     einordnen = schema("antwort_einordnen")
     assert set(einordnen["required"]) == {"mail_id", "art"}
@@ -699,7 +702,7 @@ def test_healthz_meldet_schema_version(client: TestClient) -> None:
         200,
         {"status": "ok", "schema_version": SCHEMA_VERSION},
     )
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 9
 
 
 def test_healthz_ohne_schluessel_ist_offen(datenbank: Path, umgebung: AgentUmgebung) -> None:

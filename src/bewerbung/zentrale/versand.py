@@ -27,15 +27,18 @@ ohne Adresse): `kein_email_weg`.
 
 Mailtext (nichts erfinden): nur die Vorlage (BEWERBUNG_VERSAND_VORLAGE) mit
 genau den Platzhaltern {anrede}, {gruss} (Brief), {rolle}, {firma}
-(Bewerbung), {name} (kontakt.name des Profils) und {metadaten} (Angaben zur
-Stelle fuer HR, aus der Tabelle jobs, siehe `metadaten_block`). Jeder andere
-Platzhalter, jede Formatangabe und jede uebrig bleibende Klammer macht die
-Vorlage unbrauchbar (`vorlage_fehlt`): in keiner Mail steht ein rohes "{...}".
-Eine Vorlage ohne {metadaten} bleibt gueltig und ergibt denselben Text wie
-vorher. Gibt es keine Angaben, faellt in einer Vorlage mit {metadaten} alles ab
-der Zeile `--` weg, die den Block einleitet (siehe `_ohne_block`). Die Angaben
-stehen im fertigen Text und damit im Fingerabdruck (`text_sha256`); aendert sich
-die Job-Zeile nach der Freigabe, geht nichts raus.
+(Bewerbung), {name} (kontakt.name des Profils), {metadaten} (Angaben zur
+Stelle fuer HR, aus der Tabelle jobs, siehe `metadaten_block`) und {hinweis}
+(Autonomie-Hinweis dieser Fassung, siehe `hinweis`; leer, wenn es keinen wahren
+gibt). Jeder andere Platzhalter, jede Formatangabe und jede uebrig bleibende
+Klammer macht die Vorlage unbrauchbar (`vorlage_fehlt`): in keiner Mail steht
+ein rohes "{...}". Eine Vorlage ohne {metadaten} oder ohne {hinweis} bleibt
+gueltig und ergibt denselben Text wie vorher (ohne {hinweis} steht kein Hinweis
+in der Mail); zwei oder mehr Leerzeilen hintereinander werden zu einer. Gibt es
+keine Angaben, faellt in einer Vorlage mit {metadaten} alles ab der Zeile `--` weg,
+die den Block einleitet (siehe `_ohne_block`). Die Angaben und der Hinweis stehen im
+fertigen Text und damit im Fingerabdruck (`text_sha256`); aendert sich die Job-Zeile
+oder der Hinweis nach der Freigabe (Felix tut noch etwas), geht nichts raus.
 
 `send_once` baut den Auftrag erst ohne Anhaenge und vergleicht den
 Fingerabdruck mit der Bindung; erst danach rendert es den Lebenslauf — aus
@@ -80,12 +83,12 @@ from typing import Literal, Protocol
 
 from bewerbung import profil
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
-from bewerbung.zentrale import betrieb, durchsicht, entwuerfe, zustellung
+from bewerbung.zentrale import betrieb, durchsicht, entwuerfe, hinweis, zustellung
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.versandziel import adresse_pruefen, versandziel_lesen
 
 MAIL_HOST = "mail.versand.invalid"
-PLATZHALTER = ("anrede", "rolle", "firma", "gruss", "name", "metadaten")
+PLATZHALTER = ("anrede", "rolle", "firma", "gruss", "name", "metadaten", "hinweis")
 
 # Gruende (VersandNichtMoeglich.grund)
 KEIN_EMAIL_WEG = "kein_email_weg"
@@ -427,12 +430,14 @@ def _ohne_block(vorlage: str) -> str:
 
 
 def _mailtext(vorlage: str, werte: dict[str, str]) -> str:
-    """Die Vorlage mit genau den sechs Platzhaltern, ohne Formatangaben; eine
+    """Die Vorlage mit genau den sieben Platzhaltern, ohne Formatangaben; eine
     Klammer, die stehen bliebe ("{{" oder "}}"), macht sie unbrauchbar.
 
-    Eine Vorlage ohne {metadaten} wird nur eingesetzt (wie vor dem Nachtrag). Mit
-    {metadaten}: ohne Angaben faellt der Block samt Trenner weg (`_ohne_block`), und es
-    bleibt hoechstens eine Leerzeile am Stueck und genau ein Zeilenende am Schluss."""
+    Eine Vorlage ohne {metadaten} wird eingesetzt (wie vor dem Nachtrag) und behaelt
+    hoechstens eine Leerzeile am Stueck: ein leerer {hinweis} soll keine zweite
+    hinterlassen. Mit {metadaten}: ohne Angaben faellt der Block samt Trenner weg
+    (`_ohne_block`), und es bleibt hoechstens eine Leerzeile am Stueck und genau ein
+    Zeilenende am Schluss."""
     try:
         teile = list(string.Formatter().parse(vorlage))
     except ValueError:  # einzelne "{" oder "}"
@@ -443,7 +448,7 @@ def _mailtext(vorlage: str, werte: dict[str, str]) -> str:
         if feld is not None and (feld not in PLATZHALTER or formatangabe or umwandlung):
             raise VersandNichtMoeglich(VORLAGE_FEHLT)
     if not any(teil[1] == "metadaten" for teil in teile):
-        return vorlage.format_map(werte)
+        return _LEERZEILEN.sub("\n\n", vorlage.format_map(werte))
     if not werte["metadaten"]:
         vorlage = _ohne_block(vorlage)
     text = _LEERZEILEN.sub("\n\n", vorlage.format_map(werte))
@@ -513,6 +518,7 @@ def _lesen(
             "gruss": entwurf.brief.gruss,
             "name": name,
             "metadaten": metadaten_block(_stelle(repository, application_id)),
+            "hinweis": hinweis.autonomie_hinweis(repository, application_id, artifact_version),
         },
     )
     namen = anhang_namen(name)

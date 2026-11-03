@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from autonomie_hilfen import artefakte_wurzel, hermes_fassung_anlegen
 from bot_hilfen import (
     BRIEF,
     KORPUS,
@@ -30,6 +31,7 @@ from bot_hilfen import (
 from fastapi.testclient import TestClient
 
 from bewerbung.control.runtime import TickResult
+from bewerbung.zentrale import autonomie
 from bewerbung.zentrale import pult as pult_modul
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -43,6 +45,7 @@ from bewerbung.zentrale.laeufe import (
     puls_setzen,
     schritt_beenden,
 )
+from bewerbung.zentrale.not_aus import MAX_GRUND, not_aus_lesen
 from bewerbung.zentrale.pruefnotiz import pruefnotiz_aus_eingabe, pruefnotiz_setzen
 from bewerbung.zentrale.versandziel import FREEMAIL_WARNUNG
 from bewerbung.zentrale.web import _FREIGABE_KOPFZEILEN, create_app
@@ -51,6 +54,7 @@ SCHLUESSEL = "t3st-schluessel-nur-fuer-tests-0123456789abcdef"
 K = {"X-Pult-Key": SCHLUESSEL}
 BASIS = "/api/pult/bewerbungen"
 LAUF = "/api/pult/laeufe"
+NOT_AUS = "/api/pult/not-aus"
 
 
 @dataclass
@@ -169,6 +173,8 @@ _ROUTEN = [
     ("post", LAUF),
     ("post", f"{LAUF}/x/abbrechen"),
     ("post", f"{BASIS}/x/antworten"),
+    ("get", NOT_AUS),
+    ("post", NOT_AUS),
 ]
 
 
@@ -642,9 +648,12 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "seit",
         "feedback_offen_seit",
         "pruefnotiz",
+        "autonom",
     }
     assert set(karte["versand"]) == {"kanal", "an", "warnung"}
     assert karte["pruefnotiz"] is None
+    # Ohne BEWERBUNG_AUTONOM (Standard von create_app) zeigt die Karte keinen Autonomie-Stand.
+    assert karte["autonom"] is None
 
     assert pult.client.post(
         _pfad(pult, "freigeben"), headers=K, json=_entscheidung(karte)
@@ -1688,3 +1697,240 @@ def test_neue_routen_brauchen_den_pult_schluessel(pult: _Pult) -> None:
     # Mit dem Schluessel gehen dieselben Aufrufe durch.
     assert pult.client.get(f"{LAUF}/aktuell", headers=K).status_code == 200
     assert _antworten_senden(pult, _antworten_koerper(("f1", "Ja"))).status_code == 200
+
+
+# --- Autonomie-Stand auf der Karte und Not-Aus (A2, Task 9) --------------------------------
+
+_JETZT = datetime(2026, 10, 30, 8, 0, tzinfo=timezone.utc)
+_AUTONOM_SCHLUESSEL = {"stand", "grund", "faellig_am", "verfaellt_am"}
+_NOT_AUS_SCHLUESSEL = {"an", "quelle", "von", "seit", "grund"}
+_NOT_AUS_AUS = {"an": False, "quelle": None, "von": None, "seit": None, "grund": None}
+
+
+@pytest.fixture
+def ohne_not_aus(tmp_path: Path) -> TestClient:
+    """Pult ohne Bewerbung und ohne Wert in bot.env (`BEWERBUNG_NOT_AUS` leer)."""
+    return _client(tmp_path / "zentrale.sqlite3", tmp_path / "applications")
+
+
+def _not_aus_zeilen(datenbank: Path) -> list[tuple]:
+    """(an, von, grund) jedes Eintrags in `not_aus`, aelteste zuerst."""
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        return [
+            tuple(zeile)
+            for zeile in repository.connection.execute(
+                "SELECT an, von, grund FROM not_aus ORDER BY eintrag_id"
+            )
+        ]
+    finally:
+        repository.connection.close()
+
+
+def test_karte_zeigt_den_autonomie_stand(tmp_path: Path) -> None:
+    datenbank = tmp_path / "zentrale.sqlite3"
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        application_id = hermes_fassung_anlegen(repository, tmp_path)
+        assert autonomie.bereit_vermerken(repository, jetzt=_JETZT) == 1
+        faellig = autonomie.bereitschaft(repository, application_id).faellig_am
+    finally:
+        repository.connection.close()
+    wurzel = artefakte_wurzel(tmp_path)
+
+    ein = _client(datenbank, wurzel, autonom=True).get(f"{BASIS}?status=offen", headers=K)
+    aus = _client(datenbank, wurzel).get(f"{BASIS}?status=offen", headers=K)
+
+    assert ein.status_code == aus.status_code == 200
+    (karte,) = ein.json()["bewerbungen"]
+    assert karte["autonom"] == {
+        "stand": "bereit",
+        "grund": None,
+        "faellig_am": faellig,
+        "verfaellt_am": None,
+    }
+    assert set(karte["autonom"]) == _AUTONOM_SCHLUESSEL
+    assert datetime.fromisoformat(karte["autonom"]["faellig_am"]) == _JETZT + timedelta(hours=4)
+    # Ohne Schalter bleibt die Karte, wie sie war; nur das neue Feld ist da und null.
+    (ohne,) = aus.json()["bewerbungen"]
+    assert ohne["autonom"] is None
+    assert {k: v for k, v in ohne.items() if k != "autonom"} == {
+        k: v for k, v in karte.items() if k != "autonom"
+    }
+
+
+def test_karte_einer_betreiber_fassung_hat_auch_mit_autonomie_keinen_stand(pult: _Pult) -> None:
+    client = _client(pult.datenbank, pult.artefakte, autonom=True)
+
+    (karte,) = client.get(f"{BASIS}?status=offen", headers=K).json()["bewerbungen"]
+
+    assert karte["application_id"] == pult.application_id
+    assert karte["autonom"] is None
+
+
+def test_not_aus_api(ohne_not_aus: TestClient, tmp_path: Path) -> None:
+    client = ohne_not_aus
+    datenbank = tmp_path / "zentrale.sqlite3"
+
+    # Ohne Eintrag und ohne bot.env ist der Not-Aus aus.
+    vorher = client.get(NOT_AUS, headers=K)
+    assert (vorher.status_code, vorher.json()) == (200, _NOT_AUS_AUS)
+
+    gesetzt = client.post(NOT_AUS, headers=K, json={"an": True, "von": "felix", "grund": "Urlaub"})
+
+    assert gesetzt.status_code == 200, gesetzt.text
+    antwort = gesetzt.json()
+    assert set(antwort) == _NOT_AUS_SCHLUESSEL
+    assert (antwort["an"], antwort["quelle"], antwort["grund"]) == (True, "pult", "Urlaub")
+    assert antwort["von"] == "sales-ui:felix"
+    seit = datetime.fromisoformat(antwort["seit"])
+    assert seit.utcoffset() == timedelta(0)
+    assert abs(datetime.now(timezone.utc) - seit) < timedelta(minutes=5)
+    # Dieselbe Auskunft beim Lesen.
+    assert client.get(NOT_AUS, headers=K).json() == antwort
+    assert _not_aus_zeilen(datenbank) == [(1, "sales-ui:felix", "Urlaub")]
+
+    # Loesen ist ein neuer Eintrag (ohne Grund); der juengste gilt, der alte bleibt als Spur.
+    geloest = client.post(NOT_AUS, headers=K, json={"an": False, "von": "felix"})
+    assert geloest.status_code == 200, geloest.text
+    assert (geloest.json()["an"], geloest.json()["quelle"]) == (False, "pult")
+    assert (geloest.json()["von"], geloest.json()["grund"]) == ("sales-ui:felix", None)
+    assert client.get(NOT_AUS, headers=K).json() == geloest.json()
+    assert _not_aus_zeilen(datenbank) == [(1, "sales-ui:felix", "Urlaub"), (0, "sales-ui:felix", None)]
+
+    # Wie alle Pult-Routen: ohne Schluessel 401, ein ungueltiges `von` ist ein 422, beides ohne Wirkung.
+    assert client.get(NOT_AUS).status_code == 401
+    assert client.post(NOT_AUS, json={"an": True, "von": "felix"}).status_code == 401
+    ungueltig = client.post(NOT_AUS, headers=K, json={"an": True, "von": "x y"})
+    assert (ungueltig.status_code, ungueltig.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert client.get(NOT_AUS, headers=K).json() == geloest.json()
+    assert len(_not_aus_zeilen(datenbank)) == 2
+
+
+def test_not_aus_api_braucht_den_schluessel(ohne_not_aus: TestClient, tmp_path: Path) -> None:
+    koerper = {"an": True, "von": "felix", "grund": None}
+    for kopf in ({}, {"X-Pult-Key": "falsch"}, {"X-Pult-Key": SCHLUESSEL + "x"}):
+        lesen = ohne_not_aus.get(NOT_AUS, headers=kopf)
+        setzen = ohne_not_aus.post(NOT_AUS, headers=kopf, json=koerper)
+        assert (lesen.status_code, lesen.json()) == (401, {"detail": "unauthorized"})
+        assert (setzen.status_code, setzen.json()) == (401, {"detail": "unauthorized"})
+
+    # Nichts gesetzt: mit dem Schluessel ist der Not-Aus noch aus.
+    assert ohne_not_aus.get(NOT_AUS, headers=K).json() == _NOT_AUS_AUS
+    assert _not_aus_zeilen(tmp_path / "zentrale.sqlite3") == []
+
+
+def test_not_aus_api_von_mit_leerzeichen_ist_422(ohne_not_aus: TestClient, tmp_path: Path) -> None:
+    antwort = ohne_not_aus.post(NOT_AUS, headers=K, json={"an": True, "von": "x y"})
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _not_aus_zeilen(tmp_path / "zentrale.sqlite3") == []
+
+
+@pytest.mark.parametrize(
+    "aenderung",
+    [
+        {"an": "true"},
+        {"an": "ja"},
+        {"an": "yes"},
+        {"an": 1},
+        {"an": 0},
+        {"an": None},
+        {"an": []},
+        {"von": "x y"},
+        {"von": ""},
+        {"von": "x" * 61},
+        {"von": "<script>"},
+        {"von": "felix:admin"},
+        {"von": 5},
+        {"von": None},
+        {"grund": "a" * (MAX_GRUND + 1)},
+        {"grund": "zwei\nZeilen"},
+        {"grund": "ein\x07Steuerzeichen"},
+        {"grund": 5},
+        {"grund": ["Urlaub"]},
+        {"unbekannt": 1},
+    ],
+)
+def test_not_aus_api_ungueltige_eingabe_422_und_nichts_geschrieben(
+    ohne_not_aus: TestClient, tmp_path: Path, aenderung: dict
+) -> None:
+    """Jede ungueltige Eingabe ist ein 422 mit festem Code, nie ein 500 (`not_aus_setzen` wirft bei
+    einem Nicht-bool `TypeError`, bei ungueltigem `von` oder `grund` `ValueError`)."""
+    koerper = {"an": True, "von": "felix", "grund": "Urlaub", **aenderung}
+
+    antwort = ohne_not_aus.post(NOT_AUS, headers=K, json=koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+    assert _not_aus_zeilen(tmp_path / "zentrale.sqlite3") == []
+    assert ohne_not_aus.get(NOT_AUS, headers=K).json() == _NOT_AUS_AUS
+
+
+@pytest.mark.parametrize("fehlt", ["an", "von"])
+def test_not_aus_api_fehlendes_feld_ist_422(ohne_not_aus: TestClient, fehlt: str) -> None:
+    koerper = {"an": True, "von": "felix"}
+    del koerper[fehlt]
+
+    antwort = ohne_not_aus.post(NOT_AUS, headers=K, json=koerper)
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+
+
+@pytest.mark.parametrize("roh", [b"", b"{kaputt", b"[]", b'"x"', b"null"])
+def test_not_aus_api_unlesbarer_rumpf_ist_422(ohne_not_aus: TestClient, roh: bytes) -> None:
+    antwort = ohne_not_aus.post(
+        NOT_AUS, headers={**K, "Content-Type": "application/json"}, content=roh
+    )
+
+    assert (antwort.status_code, antwort.json()) == (422, {"detail": "eingabe_ungueltig"})
+
+
+def test_not_aus_api_grenzen_gehen_durch(ohne_not_aus: TestClient, tmp_path: Path) -> None:
+    koerper = {"an": True, "von": "f" * 60, "grund": "g" * MAX_GRUND}
+    antwort = ohne_not_aus.post(NOT_AUS, headers=K, json=koerper)
+    assert antwort.status_code == 200, antwort.text
+    assert antwort.json()["grund"] == "g" * MAX_GRUND
+
+    # Nur Leerraum heisst "kein Grund".
+    leer = ohne_not_aus.post(NOT_AUS, headers=K, json={"an": False, "von": "felix", "grund": "   "})
+    assert (leer.status_code, leer.json()["grund"]) == (200, None)
+
+
+def test_not_aus_api_zeigt_keine_ausnahmetexte(
+    ohne_not_aus: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ein Fehler beim Schreiben ist ein 500 mit festem Code, ohne Text und ohne Schluessel."""
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(f"Datenbank kaputt {SCHLUESSEL}")
+
+    monkeypatch.setattr(pult_modul, "not_aus_setzen", kaputt)
+    antwort = ohne_not_aus.post(NOT_AUS, headers=K, json={"an": True, "von": "felix"})
+
+    assert (antwort.status_code, antwort.json()) == (500, {"detail": "fehler"})
+    assert SCHLUESSEL not in antwort.text and "Datenbank kaputt" not in antwort.text
+
+
+def test_not_aus_api_bot_env(tmp_path: Path) -> None:
+    """Steht `BEWERBUNG_NOT_AUS` in bot.env, gilt der Not-Aus: Das Pult kann ihn nicht loesen."""
+    datenbank = tmp_path / "zentrale.sqlite3"
+    client = _client(datenbank, tmp_path / "applications", not_aus_umgebung=True)
+    aus_der_umgebung = {"an": True, "quelle": "bot.env", "von": None, "seit": None, "grund": None}
+
+    assert client.get(NOT_AUS, headers=K).json() == aus_der_umgebung
+
+    antwort = client.post(NOT_AUS, headers=K, json={"an": False, "von": "felix"})
+
+    assert (antwort.status_code, antwort.json()) == (200, aus_der_umgebung)
+    assert client.get(NOT_AUS, headers=K).json() == aus_der_umgebung
+    # Der Eintrag des Pults steht trotzdem da (Spur); ohne den Wert in bot.env gaelte er.
+    assert _not_aus_zeilen(datenbank) == [(0, "sales-ui:felix", None)]
+    repository = ZentraleRepository.open(datenbank)
+    try:
+        assert not_aus_lesen(repository, umgebung=False).an is False
+    finally:
+        repository.connection.close()
+
+    # Setzen im Pult ändert an der Antwort nichts: bot.env bleibt die Quelle.
+    gesetzt = client.post(NOT_AUS, headers=K, json={"an": True, "von": "felix", "grund": "Urlaub"})
+    assert (gesetzt.status_code, gesetzt.json()) == (200, aus_der_umgebung)

@@ -18,7 +18,9 @@ from bewerbung.zentrale.versandziel import (
     FREEMAIL_DOMAINS,
     Versandziel,
     adresse_pruefen,
+    anzeigentext_lesen,
     freemail_warnung,
+    steht_in_anzeige,
     versandziel_lesen,
     versandziel_setzen,
     vorschlag_aus_anzeige,
@@ -256,6 +258,41 @@ def test_vorschlag_schreibt_nichts(repo: ZentraleRepository) -> None:
     assert vorschlag == "betrueger@gmail.com" and freemail_warnung(vorschlag)
     assert repo.list_events(app) == ereignisse
     assert versandziel_lesen(repo, app).an is None
+
+
+# --- Anzeigentext lesen, Adresse darin suchen --------------------------------------
+
+
+def test_anzeigentext_lesen_gibt_den_anzeigentext_der_bewerbung(repo: ZentraleRepository) -> None:
+    app = neue_bewerbung(repo, anzeigentext=ANZEIGE_MIT_ADRESSE)
+
+    assert anzeigentext_lesen(repo, app) == ANZEIGE_MIT_ADRESSE
+
+
+def test_anzeigentext_lesen_ohne_anzeige_oder_bewerbung_ist_leer(repo: ZentraleRepository) -> None:
+    # Eine Bewerbung ohne Job-Datensatz hat keinen Text; eine unbekannte ist kein Fehler.
+    repo.create_application(NewApplication("alt-1", "alt-job-1", "Firma", "Rolle", "email", "lauf"))
+
+    assert anzeigentext_lesen(repo, "alt-1") == ""
+    assert anzeigentext_lesen(repo, "gibt-es-nicht") == ""
+
+
+@pytest.mark.parametrize(
+    ("adresse", "anzeige", "erwartet"),
+    [
+        ("jobs@firma.de", "Bewerbung an jobs@firma.de.", True),  # Satzzeichen dahinter
+        ("jobs@firma.de", "Bewerbung an (Jobs@Firma.DE) bitte", True),  # Schreibweise egal
+        ("obs@firma.de", "Bewerbung an jobs@firma.de", False),  # Ende einer laengeren Adresse
+        ("jobs@firma.de", "Bewerbung an xjobs@firma.de", False),
+        ("jobs@firma.de", "Bewerbung an jobs@firma.de.evil.com", False),  # Anfang einer laengeren
+        ("jobs@firma.de", "Bewerbung an jobs@firma.deutschland", False),
+        ("jobs@firma.de", "Bewerbung an jobs@firma.de-evil.com", False),
+        ("jobs@firma.de", "keine Adresse", False),
+        ("jobs@firma.de", "", False),
+    ],
+)
+def test_steht_in_anzeige_nur_als_ganze_adresse(adresse: str, anzeige: str, erwartet: bool) -> None:
+    assert steht_in_anzeige(adresse, anzeige) is erwartet
 
 
 # --- Aufnahme ----------------------------------------------------------------------

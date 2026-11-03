@@ -40,6 +40,12 @@ _BENACHRICHTIGUNG_VARIABLEN = (
     # Durchsicht raus und die Freigabe-Mail wartet auf das GO (M4 Teil 1, Task 5).
     # Fehlte sie hier, mailte dieser Tick an der Durchsicht vorbei.
     "BENACHRICHTIGUNG_DURCHSICHT_AN",
+    # Autonomer Versand (A2): dieselben Schalter und Parser wie bei zentrale-tick
+    # (`Betriebsumgebung.aus_umgebung`); ein unbekannter Wert ist ein ungueltiger
+    # Betrieb. BEWERBUNG_AUTONOM=an verweigert `_tick_once` (siehe dort), der
+    # Not-Aus aus bot.env gilt auch hier.
+    "BEWERBUNG_AUTONOM",
+    "BEWERBUNG_NOT_AUS",
 )
 _PATH_ENVIRONMENT = {
     "database": "BEWERBUNG_DATABASE",
@@ -271,13 +277,24 @@ async def _tick_once(paths: _ControlPaths, environ: Mapping[str, str]) -> TickBe
     jede so ausgestellte Freigabe war unerreichbar. Ohne Zustellweg wird
     deshalb gar nicht erst getickt (kein Claim, keine geoeffnete Datenbank)."""
     from bewerbung.zentrale.betrieb import (
+        AUTONOM_VARIABLE,
         Betriebsumgebung,
+        autonom_schalter,
         baue_runtime,
         tick_und_zustellen,
     )
     from bewerbung.zentrale.datenbank import ZentraleRepository
 
     try:
+        # A2: Dieser Tick kennt weder den Mail-Weg noch die Pruefungen, die zentrale-tick mit
+        # BEWERBUNG_AUTONOM=an verlangt (Versand email, keine Pruefadresse, {hinweis} in der
+        # Vorlage). Statt sie nachzubauen, verweigert er den Start (fail closed, Exit 2). Ein
+        # unbekannter Wert wirft hier denselben ValueError wie in `aus_umgebung`.
+        if autonom_schalter(environ.get(AUTONOM_VARIABLE)):
+            raise ValueError(
+                f"{AUTONOM_VARIABLE}=an gilt nur fuer zentrale-tick; "
+                "bewerbung-control tick startet nicht"
+            )
         # Pfade: die validierten Argumente. Benachrichtigung: die Umgebung, geprueft
         # wie bei zentrale-tick (leer, nur Leerraum oder ungueltig -> ValueError,
         # dessen Text nur den Variablennamen nennt, nie den Wert).
@@ -311,6 +328,10 @@ async def _tick_once(paths: _ControlPaths, environ: Mapping[str, str]) -> TickBe
             basis_url=umgebung.basis_url,
             artifact_root=umgebung.artefakte,
             worker_id=_WORKER_ID,
+            # Der Not-Aus aus bot.env haelt auch hier jedes send.approve an. Ohne `autonom`: Der
+            # Versand einer autonom freigegebenen Fassung geht trotzdem nie an Felix, die
+            # Aussonderung gilt in jedem Tick.
+            not_aus_umgebung=umgebung.not_aus_umgebung,
         )
     finally:
         repository.connection.close()

@@ -5,6 +5,7 @@ import re
 import shutil
 import smtplib
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -38,11 +39,14 @@ from bewerbung.zentrale.freigaben import (
 )
 from bewerbung.zentrale.versandziel import EREIGNIS, EREIGNIS_BESTAETIGT
 from bewerbung.zentrale.zustellung import (
+    AUTONOM,
     FEHLGESCHLAGEN,
     UNTERLAGE_FEHLT,
     ZUGESTELLT,
     ZURUECKGEHALTEN,
+    Freigabepaket,
     Zustellbilanz,
+    autonom_vermerken,
     basis_url_pruefen,
     nachricht,
     nachzustellende_freigaben,
@@ -1199,3 +1203,96 @@ def test_zurueckhalten_ist_pflicht_ohne_standardwert() -> None:
     parameter = inspect.signature(zustellen_mit_bilanz).parameters["zurueckhalten"]
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
     assert parameter.default is inspect.Parameter.empty
+
+
+# --- A2 Task 6: Freigaben der Autonomie werden nie gemailt, auch nicht nachgestellt -------------
+
+
+def _autonomes_paket(ergebnis) -> Freigabepaket:
+    (paket,) = pakete(ergebnis.approvals)
+    return paket
+
+
+def test_autonom_vermerken_schreibt_ein_ereignis_ohne_token(tmp_path: Path, monkeypatch) -> None:
+    _smtp, repository, application_id, ergebnis, _benachrichtiger = _bereit(tmp_path, monkeypatch)
+    paket = _autonomes_paket(ergebnis)
+
+    autonom_vermerken(repository, paket)
+
+    assert AUTONOM == "benachrichtigung.autonom"
+    (vermerk,) = [e for e in repository.list_events(application_id) if e.event_type == AUTONOM]
+    assert vermerk.actor == "control-plane"
+    assert vermerk.payload == {
+        "stage": "documents",
+        "artifact_version": 1,
+        "approval_ids": [umschlag_.approval_id for umschlag_ in paket.envelopes],
+    }
+    alle = "".join(z[0] for z in repository.connection.execute("SELECT payload_json FROM events"))
+    assert all(umschlag_.token not in alle for umschlag_ in paket.envelopes)
+    assert repository.connection.in_transaction is False
+
+
+@pytest.mark.parametrize("vermerkt", [False, True])
+def test_vermerk_haelt_die_nachzustellung_an(tmp_path: Path, monkeypatch, vermerkt: bool) -> None:
+    """Gegenprobe: Dieselbe nie zugestellte Freigabe wird ohne Vermerk nach der Schonfrist neu
+    ausgestellt, mit Vermerk nie (auch nicht nach Monaten)."""
+    _smtp, repository, _application_id, ergebnis, _benachrichtiger = _bereit(tmp_path, monkeypatch)
+    if vermerkt:
+        autonom_vermerken(repository, _autonomes_paket(ergebnis))
+    jetzt = datetime.now(timezone.utc)
+
+    neu = [
+        nachzustellende_freigaben(repository, jetzt=jetzt + abstand)
+        for abstand in (timedelta(minutes=16), timedelta(days=1), timedelta(days=60))
+    ]
+
+    if vermerkt:
+        assert neu == [(), (), ()]
+        assert repository.connection.execute(
+            "SELECT COUNT(*) FROM approvals WHERE revoked_at IS NOT NULL"
+        ).fetchone()[0] == 0
+    else:
+        assert {e.decision for e in neu[0]} == {"approve", "revise", "reject"}
+
+
+def test_vermerk_gilt_nur_fuer_stufe_und_fassung(tmp_path: Path, monkeypatch) -> None:
+    _smtp, repository, _application_id, ergebnis, _benachrichtiger = _bereit(tmp_path, monkeypatch)
+    paket = _autonomes_paket(ergebnis)
+    fremde_stufe = replace(paket, stage="send")
+    andere_fassung = replace(paket, artifact_version=2)
+    autonom_vermerken(repository, fremde_stufe)
+    autonom_vermerken(repository, andere_fassung)
+
+    neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc) + timedelta(hours=1))
+
+    assert {e.decision for e in neu} == {"approve", "revise", "reject"}
+
+
+def test_unlesbarer_vermerk_haelt_die_nachzustellung_an(tmp_path: Path, monkeypatch) -> None:
+    """Fail closed: Ein Vermerk der Autonomie, den man nicht lesen kann, gilt als Vermerk."""
+    _smtp, repository, application_id, _ergebnis, _benachrichtiger = _bereit(tmp_path, monkeypatch)
+    bewerbung = repository.get_application(application_id)
+    assert bewerbung is not None
+    with repository.connection:
+        repository.connection.execute(
+            "INSERT INTO events (application_id, run_id, event_type, actor, payload_json, created_at) "
+            "VALUES (?, ?, ?, 'control-plane', 'kein json', ?)",
+            (application_id, bewerbung.run_id, AUTONOM, datetime.now(timezone.utc).isoformat()),
+        )
+
+    neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc) + timedelta(days=1))
+
+    assert neu == ()
+
+
+def test_vermerk_der_anderen_bewerbung_zaehlt_nicht(tmp_path: Path, monkeypatch) -> None:
+    _smtp, repository, application_id, ergebnis, _benachrichtiger = _bereit(tmp_path, monkeypatch)
+    andere = neue_bewerbung(repository, url="https://jobs.example.test/stelle/2", firma="Zwei GmbH")
+    paket = _autonomes_paket(ergebnis)
+    bewerbung = repository.get_application(andere)
+    assert bewerbung is not None
+    autonom_vermerken(repository, replace(paket, application_id=andere, run_id=bewerbung.run_id))
+
+    neu = nachzustellende_freigaben(repository, jetzt=datetime.now(timezone.utc) + timedelta(hours=1))
+
+    assert {e.application_id for e in neu} == {application_id}

@@ -481,6 +481,31 @@ def test_belegte_domains_ohne_firmenschluessel_belegt_nichts(repo: ZentraleRepos
     assert belegte_domains(repo, application_id) == ()
 
 
+def test_belegt_nur_ganzes_wort(repo: ZentraleRepository) -> None:
+    """Der Firmenname muss als ganze Wortfolge im Impressum stehen: "Bosch" in "Boschmann" belegt
+    nichts, sonst hielte sich die Domain eines fremden Unternehmens fuer die der Firma."""
+    application_id = _versendet(repo, 1, firma="Bosch GmbH")
+    _impressum(repo, application_id, "boschmann.de", "Impressum\nBoschmann Logistik GmbH\nHafenstr. 3")
+
+    assert belegte_domains(repo, application_id) == ()
+
+    _impressum(repo, application_id, "bosch.de", "Impressum\nRobert Bosch GmbH, Stuttgart")
+
+    assert belegte_domains(repo, application_id) == ("bosch.de",)
+
+
+def test_belegt_mehrwortname(repo: ZentraleRepository) -> None:
+    """Ein Name aus mehreren Woertern belegt nur, wenn alle in dieser Folge dastehen."""
+    application_id = _versendet(repo, 1, firma="Acme Data Solutions GmbH")
+    _impressum(repo, application_id, "acme-data.de", "Impressum\nAcme Data GmbH\nMusterstr. 1")
+
+    assert belegte_domains(repo, application_id) == ()
+
+    _impressum(repo, application_id, "acme-solutions.de", "Impressum\nAcme Data Solutions GmbH\nMusterstr. 1")
+
+    assert belegte_domains(repo, application_id) == ("acme-solutions.de",)
+
+
 def test_warteliste_an_ist_die_bestaetigte_adresse(repo: ZentraleRepository) -> None:
     application_id = _versendet(repo, 1, an="alt@firma-alt.example.org")
     bewerbung = repo.get_application(application_id)

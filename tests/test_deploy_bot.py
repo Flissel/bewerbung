@@ -140,6 +140,9 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
     assert tick["environment"]["BEWERBUNG_VERSAND_VORLAGE"] == "/vorlagen/versand_mail.txt"
     assert tick["environment"]["VERSAND_DIENST_URL"] == "http://versand:8790"
     assert tick["environment"]["VERSAND_DIENST_KEY"] == "${VERSAND_DIENST_KEY:-}"
+    # A2: Autonomie (Vorgabe aus) und Not-Aus aus bot.env (Vorgabe leer = aus), bei Tick und UI gleich.
+    assert tick["environment"]["BEWERBUNG_AUTONOM"] == "${BEWERBUNG_AUTONOM:-aus}"
+    assert tick["environment"]["BEWERBUNG_NOT_AUS"] == "${BEWERBUNG_NOT_AUS:-}"
     assert ui["environment"] == {
         "BEWERBUNG_IM_CONTAINER": "1",
         # H1 (Pult-API): Schluessel aus bot.env, nur hier; leer = Pult geschlossen.
@@ -148,6 +151,9 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         "BEWERBUNG_EINGANG_KEY": "${BEWERBUNG_EINGANG_KEY:-}",
         # Nur der Schalter "1" oder leer; die Pruefadresse selbst kommt nie in die UI.
         "BEWERBUNG_DURCHSICHT_AKTIV": "${BENACHRICHTIGUNG_DURCHSICHT_AN:+1}",
+        # A2: dieselben zwei Schalter wie beim Tick (das Pult zeigt Autonomie und Not-Aus).
+        "BEWERBUNG_AUTONOM": "${BEWERBUNG_AUTONOM:-aus}",
+        "BEWERBUNG_NOT_AUS": "${BEWERBUNG_NOT_AUS:-}",
     }
     assert "env_file" not in ui and "env_file" not in tick
     assert ui["command"] == [

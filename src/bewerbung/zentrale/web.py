@@ -153,11 +153,16 @@ def create_app(
     pult_schluessel: str = "",
     durchsicht_aktiv: bool = False,
     eingang_schluessel: str = "",
+    autonom: bool = False,
+    not_aus_umgebung: bool = False,
 ) -> FastAPI:
     """`pult_schluessel` schaltet die Pult-API unter /api/pult frei (Kopf
     `X-Pult-Key`); leer heisst: jede Pult-Route antwortet 503. `durchsicht_aktiv`
     ist die Sperre der Durchsicht (BEWERBUNG_DURCHSICHT_AKTIV) fuer Karten und
-    Entscheidungen im Pult. `eingang_schluessel` schaltet die Eingangs-API unter
+    Entscheidungen im Pult. `autonom` (BEWERBUNG_AUTONOM=an) zeigt den Autonomie-Stand
+    auf den Karten, `not_aus_umgebung` (BEWERBUNG_NOT_AUS in bot.env) ist der Not-Aus,
+    den das Pult nicht loesen kann (A2); beide liest `zentrale-start` mit denselben
+    Funktionen wie der Tick. `eingang_schluessel` schaltet die Eingangs-API unter
     /api/eingang frei (Kopf `X-Eingang-Key`, ein eigener Schluessel, nie der des
     Pults); leer heisst: jede Eingangsroute antwortet 503."""
     module_directory = Path(__file__).resolve().parent
@@ -499,6 +504,8 @@ def create_app(
             schluessel=pult_schluessel,
             durchsicht_aktiv=durchsicht_aktiv,
             pdf_kopfzeilen={**_FREIGABE_KOPFZEILEN, "Content-Disposition": _PDF_ANZEIGE},
+            autonom=autonom,
+            not_aus_umgebung=not_aus_umgebung,
         ),
         prefix="/api/pult",
     )

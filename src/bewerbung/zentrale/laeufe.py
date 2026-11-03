@@ -24,6 +24,10 @@ Ortszeit bekommt der Treiber einen Schritt `auswerten`, solange gemeldete Mails
 gehoert. Er sperrt und verfaellt wie jeder Schritt; scheitern an einem Berliner Kalendertag
 `MAX_FEHLVERSUCHE` Auswertungen (`fehler`, `zeitlimit`), ruht sie bis zum naechsten Tag.
 
+Der Tick fordert mit eingeschalteter Autonomie (A2) jeden Tag einen Lauf an (`taeglicher_lauf`):
+ab `LAUF_AB` Berliner Ortszeit, `ziel` 5, hoechstens einen je Berliner Kalendertag und nie neben
+einem offenen Lauf. Der Akteur ist `AKTEUR_ZENTRALE`.
+
 Was Hermes tut, kommt ueber die Werkzeuge (Task 3 bis 5) in die Tabellen:
 `bewertung_vermerken` haelt jede Bewertung fest, `auswahl_fertig_am` setzt die
 Auswahl, `entwurf.eingereicht` ist das Ziel eines Schreib-Schritts. Dieses Modul
@@ -61,6 +65,10 @@ MAX_KONTINGENT_SCHRITTE = 12
 # Ab dieser Berliner Ortszeit (`durchsicht.berliner_zeit`) ordnet Hermes die gemeldeten
 # Antworten ein, solange welche uneingeordnet sind (Schritt `auswerten`, siehe `aufgabe_holen`).
 AUSWERTUNG_AB = time(20, 0)
+# Ab dieser Berliner Ortszeit fordert der Tick mit Autonomie den Lauf des Tages an
+# (`taeglicher_lauf`), im Namen von `AKTEUR_ZENTRALE`.
+LAUF_AB = time(7, 0)
+AKTEUR_ZENTRALE = "zentrale"
 AUFGEGEBEN = "hermes.aufgegeben"
 # Unter diesem Namen meldet der Treiber seinen Puls; das Pult liest ihn von dort.
 PULS_AGENT = "bewerbung-claw"
@@ -399,12 +407,15 @@ def _angelegte_archivieren(
 # --- Lauf anlegen und lesen ------------------------------------------------------------
 
 
-def lauf_anfordern(repository: ZentraleRepository, *, von: str, ziel: int = 5) -> Lauf:
-    """Legt einen Lauf `angefordert` an. Ist schon einer offen: `lauf_laeuft`."""
+def lauf_anfordern(
+    repository: ZentraleRepository, *, von: str, ziel: int = 5, jetzt: datetime | None = None
+) -> Lauf:
+    """Legt einen Lauf `angefordert` an. Ist schon einer offen: `lauf_laeuft`. `jetzt` ist der
+    Zeitpunkt der Anforderung (mit Zeitzone, sonst ValueError); ohne ihn gilt die Wanduhr."""
     _text(von, "von")
     if type(ziel) is not int or not 1 <= ziel <= 5:
         raise ValueError("ziel muss eine ganze Zahl von 1 bis 5 sein")
-    jetzt = _zeitpunkt(None)
+    jetzt = _zeitpunkt(jetzt)
     with schreibtransaktion(repository) as verbindung:
         if _offener_lauf(verbindung) is not None:
             raise LaufFehler("lauf_laeuft")
@@ -417,6 +428,43 @@ def lauf_anfordern(repository: ZentraleRepository, *, von: str, ziel: int = 5) -
         lauf = _lauf_lesen(verbindung, lauf_id)
         assert lauf is not None
         return lauf
+
+
+def _lauf_heute(verbindung: sqlite3.Connection, zeitpunkt: datetime, tag: date) -> bool:
+    """Ob ein Lauf (von wem auch immer, in jedem Zustand) am Berliner Kalendertag `tag`
+    angefordert wurde."""
+    zeilen = verbindung.execute(
+        "SELECT angefordert_am FROM laeufe WHERE angefordert_am >= ?",
+        ((zeitpunkt - timedelta(days=2)).isoformat(),),  # mehr als ein Kalendertag
+    ).fetchall()
+    return any(
+        berliner_zeit(datetime.fromisoformat(zeile["angefordert_am"])).date() == tag
+        for zeile in zeilen
+    )
+
+
+def taeglicher_lauf(repository: ZentraleRepository, *, jetzt: datetime) -> Lauf | None:
+    """Fordert den Lauf des Tages an (`AKTEUR_ZENTRALE`, `ziel` 5), wenn es Zeit ist: Berliner
+    Ortszeit ab `LAUF_AB`, kein offener Lauf, und am Berliner Kalendertag von `jetzt` wurde noch
+    keiner angefordert (auch keiner von Felix, auch keiner, der schon fertig ist). Sonst None,
+    ebenso wenn Felix zwischen Pruefen und Anlegen einen Lauf anforderte (`lauf_laeuft`). `jetzt`
+    ohne Zeitzone: ValueError."""
+    if not isinstance(jetzt, datetime):
+        raise ValueError("jetzt braucht eine Zeitzone")
+    zeitpunkt = _zeitpunkt(jetzt)
+    berlin = berliner_zeit(zeitpunkt)
+    if berlin.time() < LAUF_AB:
+        return None
+    if _offener_lauf(repository.connection) is not None:
+        return None
+    if _lauf_heute(repository.connection, zeitpunkt, berlin.date()):
+        return None
+    try:
+        return lauf_anfordern(repository, von=AKTEUR_ZENTRALE, ziel=5, jetzt=zeitpunkt)
+    except LaufFehler as fehler:
+        if fehler.code == "lauf_laeuft":
+            return None
+        raise
 
 
 def offener_lauf(repository: ZentraleRepository) -> Lauf | None:

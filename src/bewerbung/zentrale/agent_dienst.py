@@ -14,7 +14,7 @@ Routen:
   Die Aufgabe ist `asdict(Aufgabe)`: `art`, `lauf_id`, `schritt_id`, `application_id`, `ziel`;
   nicht belegte Felder sind JSON `null`, bei der Art `auswerten` (Antworten einordnen, zu
   keinem Lauf gehoerig) auch `lauf_id`.
-- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 8}`, 503
+- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 9}`, 503
   bei unbrauchbarer Datenbank oder abweichender Schema-Version (Image-Mix).
 
 Schluessel: Alles ausser `/healthz` verlangt den Kopf `X-Agent-Key` (verglichen mit
@@ -237,7 +237,8 @@ _STELLENART = Annotated[
     Literal["ki_automatisierung", "ai_developer", "ai_consulting", "andere"],
     _beschreibung(
         "Die Art der Stelle nach dem Kern ihrer Aufgabe, nicht nach dem Titel: ki_automatisierung, "
-        "ai_developer, ai_consulting oder andere (Pflicht, auch unter der Schwelle)."
+        "ai_developer, ai_consulting oder andere (Pflicht, auch unter der Schwelle). "
+        "Im Zweifel die passendste KI-Art wählen: andere wird nie angelegt."
     ),
 ]
 _MAIL_ID = Annotated[int, _beschreibung("Kennung der Mail, wie antworten_lesen sie liefert.")]
@@ -339,7 +340,8 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
         name="bewertung_einreichen",
         description=(
             f"Hält deine Bewertung einer Stelle fest. Ab Score {_SCHWELLE} entsteht eine "
-            "Bewerbung; mit absagegrund zählt der Score höchstens 3,0. Eine Stelle wird je Lauf "
+            "Bewerbung; mit absagegrund zählt der Score höchstens 3,0. Die Stellenart andere "
+            "wird bewertet, aber nie angelegt (Score höchstens 3,0). Eine Stelle wird je Lauf "
             "nur einmal bewertet. Die Stellenart gibst du immer an."
         ),
     )

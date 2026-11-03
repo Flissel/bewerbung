@@ -322,8 +322,9 @@ def _belegt(firma: str, impressen: list[tuple[str, str]]) -> tuple[str, ...]:
     """Die Domains der Impressen, deren Text den Firmennamen enthaelt, in der Reihenfolge der
     Abrufe und ohne Doppelte. Verglichen wird der Firmenschluessel der Aufnahme
     (`aufnahme._firmenschluessel`: NFKC, Gross-/Kleinschreibung, Satzzeichen und Rechtsform
-    entfallen) des Namens mit dem des Texts, als Teilzeichenkette. Ein leerer Schluessel
-    belegt nichts: Er stuende in jedem Text."""
+    entfallen) des Namens mit dem des Texts, als ganze Wortfolge: Beide Schluessel bestehen aus
+    Woertern mit einem Leerzeichen dazwischen, also zaehlt "bosch" in "robert bosch" und nicht in
+    "boschmann logistik". Ein leerer Schluessel belegt nichts: Er stuende in jedem Text."""
     schluessel = _firmenschluessel(firma)
     if not schluessel:
         return ()
@@ -332,7 +333,7 @@ def _belegt(firma: str, impressen: list[tuple[str, str]]) -> tuple[str, ...]:
         domain = _firmendomain(roh)
         if domain is None or domain in gefunden:
             continue
-        if schluessel in _firmenschluessel(text):
+        if f" {schluessel} " in f" {_firmenschluessel(text)} ":
             gefunden.append(domain)
     return tuple(gefunden)
 

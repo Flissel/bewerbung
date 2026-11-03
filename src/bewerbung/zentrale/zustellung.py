@@ -60,6 +60,17 @@ offen ist, nie nach `unterlage_fehlt` fuer diese Fassung, und erst:
     sofort (ohne Wartezeit), sobald fuer genau diese Fassung `durchsicht.go`
     vorliegt, sonst nie — auch nicht, wenn die Durchsicht inzwischen aus ist
     (dann gibt `bewerbung durchsicht-go` sie frei).
+
+Autonomie (A2 Task 6): Freigaben, die der autonome Weg entscheidet (die Unterlagen einer
+Hermes-Fassung, der Versand nach einer autonomen Unterlagenfreigabe), gehen nie per Mail an
+Felix. `betrieb.tick_und_zustellen` sondert ihre Pakete aus und haelt sie mit
+`autonom_vermerken` fest: `benachrichtigung.autonom` {stage, artifact_version, approval_ids}.
+Nach diesem Vermerk stellt die Nachzustellung fuer genau diese Stufe und Fassung nie neu aus
+(`_neu_ausstellen_in_transaktion`); ein Vermerk, den man nicht lesen kann, gilt als Vermerk. Er
+bleibt auch stehen, wenn die Autonomie spaeter ausgeschaltet wird: Die Unterlagen solcher
+Fassungen entscheidet Felix dann im Pult. Der Versand einer Fassung, deren Unterlagen die
+Autonomie freigab, wird auch von einem Tick ohne Autonomie vermerkt (nie eine Mail an Felix); die
+Fassung wartet dann, bis die Autonomie wieder an ist.
 """
 
 from __future__ import annotations
@@ -87,7 +98,12 @@ from bewerbung.zentrale.benachrichtigung import (
     BenachrichtigungsFehler,
     betreff_mit_fassung,
 )
-from bewerbung.zentrale.datenbank import ZentraleRepository, _control_sha256, _utc_now
+from bewerbung.zentrale.datenbank import (
+    ZentraleRepository,
+    _control_sha256,
+    _utc_now,
+    schreibtransaktion,
+)
 from bewerbung.zentrale.freigaben import _COMMAND_TYPES, _REQUIRED_STATUS, ApprovalBinding
 from bewerbung.zentrale.versandziel import bestaetigung_lesen, versandziel_lesen
 from bewerbung.zentrale.werkstatt import ANSCHREIBEN_PDF
@@ -96,6 +112,9 @@ ZUGESTELLT = "benachrichtigung.zugestellt"
 FEHLGESCHLAGEN = "benachrichtigung.fehlgeschlagen"
 UNTERLAGE_FEHLT = "benachrichtigung.unterlage_fehlt"
 ZURUECKGEHALTEN = "benachrichtigung.zurueckgehalten"
+# A2 Task 6: Die Freigaben gehoeren der Autonomie; es geht keine Mail an Felix und es wird
+# nichts nachgestellt. Nutzlast {stage, artifact_version, approval_ids}.
+AUTONOM = "benachrichtigung.autonom"
 # (application_id, Fassung) -> True, solange die Freigabe-Mail der Unterlagen
 # auf das GO der Pruefadresse wartet (betrieb.tick_und_zustellen).
 Zurueckhalten = Callable[[str, int], bool]
@@ -459,6 +478,23 @@ def _festhalten(
     )
 
 
+def autonom_vermerken(repository: ZentraleRepository, paket: Freigabepaket) -> None:
+    """Haelt fest, dass die Freigaben dieses Pakets der Autonomie gehoeren: das Ereignis `AUTONOM`
+    {stage, artifact_version, approval_ids} (Akteur `control-plane`, ohne Token) in einer
+    Schreibtransaktion. Danach stellt die Nachzustellung fuer diese Stufe und Fassung nie neu aus.
+    Anders als `_festhalten` wirft es: Wer den Vermerk nicht schreiben kann, darf das Paket nicht
+    als vermerkt zaehlen (der Aufrufer, `betrieb`, haelt die Mail dann trotzdem zurueck)."""
+    nutzlast: dict[str, object] = {
+        "stage": paket.stage,
+        "artifact_version": paket.artifact_version,
+        "approval_ids": [umschlag.approval_id for umschlag in paket.envelopes],
+    }
+    with schreibtransaktion(repository):
+        repository._insert_event(
+            paket.application_id, paket.run_id, AUTONOM, "control-plane", nutzlast, _utc_now()
+        )
+
+
 @dataclass(frozen=True)
 class Zustellbilanz:
     """Ausgang je Paket, nur Anzahlen (fuer die Tick-Ausgabe): zugestellt,
@@ -613,6 +649,26 @@ def _zuletzt_zurueckgehalten(
     return letztes == ZURUECKGEHALTEN
 
 
+def _autonom_vermerkt(
+    repository: ZentraleRepository, application_id: str, stage: str, version: int
+) -> bool:
+    """Ob es fuer diese Stufe und Fassung einen Vermerk `AUTONOM` gibt. Ein Vermerk, dessen Nutzlast
+    sich nicht lesen laesst, gilt als Vermerk (im Zweifel keine Mail an Felix)."""
+    for zeile in repository.connection.execute(
+        "SELECT payload_json FROM events WHERE application_id = ? AND event_type = ?",
+        (application_id, AUTONOM),
+    ):
+        try:
+            nutzlast = json.loads(zeile["payload_json"])
+        except ValueError:
+            return True
+        if not isinstance(nutzlast, dict):
+            return True
+        if nutzlast.get("stage") == stage and nutzlast.get("artifact_version") == version:
+            return True
+    return False
+
+
 def _go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_version: int) -> bool:
     """durchsicht.go_liegt_vor; laesst es sich nicht pruefen, gilt: kein GO
     (geloggt wird nur der Typname)."""
@@ -699,6 +755,8 @@ def _neu_ausstellen_in_transaktion(
         return []
     run_id = bewerbung["run_id"]
     version = bewerbung["artifact_version"]
+    if _autonom_vermerkt(repository, application_id, stage, version):
+        return []  # die Autonomie entscheidet diese Freigaben: Felix bekommt dazu keine Mail
     bindung = verbindung.execute(
         """
         SELECT sha256 FROM artifacts

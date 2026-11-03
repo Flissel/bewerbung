@@ -105,7 +105,13 @@ from bewerbung.zentrale.kandidaten import KandidatenZeile
 from bewerbung.zentrale.kandidaten import lesen as kandidaten_lesen
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, Channel
 from bewerbung.zentrale.pruefnotiz import antworten, pruefnotiz_aus_eingabe, pruefnotiz_setzen
-from bewerbung.zentrale.versandziel import adresse_pruefen, versandziel_lesen, versandziel_setzen
+from bewerbung.zentrale.versandziel import (
+    adresse_pruefen,
+    anzeigentext_lesen,
+    steht_in_anzeige,
+    versandziel_lesen,
+    versandziel_setzen,
+)
 from bewerbung.zentrale.werkstatt import baue_anschreiben_pdf
 
 _LOG = logging.getLogger(__name__)
@@ -117,6 +123,8 @@ IMPRESSUM_EREIGNIS = "impressum.geholt"
 MERKMALE = "merkmale.erfasst"
 # Die Stellenart, die Hermes zu jeder Bewertung angibt (Pflicht, auch unter der Schwelle).
 STELLENARTEN: tuple[str, ...] = ("ki_automatisierung", "ai_developer", "ai_consulting", "andere")
+# Eine Stelle der Art `andere` liegt ausserhalb des Fokus: Sie wird bewertet, aber nicht angelegt.
+FOKUS_ABSAGEGRUND = "Außerhalb des Fokus (Stellenart andere)"
 # So viele Mails liefert `antworten_lesen` je Aufruf; Hermes ruft wieder auf, bis keine kommt.
 MAX_MAILS = 20
 
@@ -547,6 +555,9 @@ def bewertung_einreichen(
     (`lauf_voll`) oder die Stelle ist gesperrt oder vergeben. Mit `absagegrund`
     zaehlt der Score hoechstens 3,0. `stellenart` ist Pflicht (eine aus `STELLENARTEN`,
     sonst `ungueltig`) und steht im Ereignis `bewertung.bericht` der angelegten Bewerbung.
+    Die Art `andere` liegt ausserhalb des Fokus: Sie wird bewertet und gilt als bewertet, legt
+    aber nie eine Bewerbung an. Dafuer wird ein fehlender `absagegrund` zu `FOKUS_ABSAGEGRUND`
+    (es gilt der Deckel von 3,0); ein eigener Absagegrund bleibt.
 
     Nur im offenen Schritt `auswahl` (`kein_schritt`). Dann wird erst alles geprueft, was die
     Bewertung unmoeglich macht (Eingaben, Lauf, doppelte Bewertung, unbekannte Stelle); danach
@@ -564,6 +575,10 @@ def bewertung_einreichen(
     if absagegrund is not None:
         text = _text(absagegrund, "absagegrund", hoechstens=MAX_ABSAGEGRUND, nicht_leer=False)
         grund = text if text.strip() else None
+    if art == "andere" and grund is None:
+        # Ausserhalb des Fokus: Ein fehlender Grund wird der Fokus-Grund, und damit gilt derselbe
+        # Deckel wie mit Absagegrund. Ein eigener Absagegrund bleibt, wie er ist.
+        grund = FOKUS_ABSAGEGRUND
     wirksam = min(punkte, 3.0) if grund is not None else punkte
 
     lauf = _laufender_lauf(repository, kennung_lauf)
@@ -721,16 +736,6 @@ def _in_arbeit(repository: ZentraleRepository, application_id: object) -> Applic
     return bewerbung
 
 
-def _anzeige(repository: ZentraleRepository, application_id: str) -> str:
-    """Der Anzeigentext der Bewerbung (`jobs.description`); leer, wenn es keinen gibt."""
-    zeile = repository.connection.execute(
-        "SELECT j.description FROM applications AS a LEFT JOIN jobs AS j ON j.job_id = a.job_id "
-        "WHERE a.application_id = ?",
-        (application_id,),
-    ).fetchone()
-    return (zeile[0] or "") if zeile is not None else ""
-
-
 def _erwartetes_datum(umgebung: AgentUmgebung) -> str:
     """Was in `brief.datum` stehen muss: `datum_vorschlag`, sonst (das Profil nennt keinen
     Ort) nur das heutige Datum."""
@@ -803,7 +808,7 @@ def _pruefen(
     pflicht = pflichtpruefung(
         text,
         geprueft,
-        _anzeige(repository, application_id),
+        anzeigentext_lesen(repository, application_id),
         korpus=fakten.korpus,
         zahl_kontexte=fakten.zahl_kontexte,
         verboten=fakten.verboten,
@@ -937,15 +942,6 @@ def entwurf_pruefen(
     }
 
 
-def _steht_in_anzeige(adresse: str, anzeige: str) -> bool:
-    """Ob die Adresse (klein, ASCII) als ganze Adresse in der Anzeige steht, ohne auf Gross-
-    und Kleinschreibung zu achten. Ein Stueck einer laengeren Adresse zaehlt nicht
-    ("obs@firma.de" in "jobs@firma.de", "jobs@firma.de" in "jobs@firma.de.evil.com"); ein
-    Satzzeichen dahinter schon."""
-    muster = r"(?<![\w.+%-])" + re.escape(adresse) + r"(?![\w+%-]|\.\w)"
-    return re.search(muster, anzeige, re.IGNORECASE | re.ASCII) is not None
-
-
 def _bewerbungsadresse(repository: ZentraleRepository, application_id: str, wert: object) -> str:
     """Die Adresse, wie sie gespeichert wird (klein), oder `ungueltig` (keine einzelne Adresse)
     beziehungsweise `adresse_nicht_in_anzeige`."""
@@ -953,7 +949,7 @@ def _bewerbungsadresse(repository: ZentraleRepository, application_id: str, wert
         adresse = adresse_pruefen(cast(str, wert))
     except ValueError as fehler:
         raise _ungueltig(str(fehler)) from None
-    if not _steht_in_anzeige(adresse, _anzeige(repository, application_id)):
+    if not steht_in_anzeige(adresse, anzeigentext_lesen(repository, application_id)):
         raise AgentFehler(
             "adresse_nicht_in_anzeige",
             "Die Adresse steht nicht als ganze Adresse in der Anzeige und wird nicht gesetzt",

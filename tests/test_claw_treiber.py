@@ -207,6 +207,20 @@ def test_auftrag_setzt_lauf_und_bewerbung() -> None:
         assert "None" not in text
 
 
+def test_auftrag_auswahl_nennt_fokus() -> None:
+    """Zuerst KI-Automatisierung, mit KI-Entwicklung und -Beratung nur auffüllen, `andere` nicht
+    anlegen, Steuerungstechnik bleibt draußen. Allgemein gehalten (öffentliches Repo)."""
+    text = _flach(treiber.auftrag("auswahl", AUSWAHL, _AUFTRAEGE))
+
+    assert text.index("`ki_automatisierung`") < text.index("`ai_developer`")
+    assert text.index("`ki_automatisierung`") < text.index("`ai_consulting`")
+    assert "Bleiben weniger als 5 Stellen, fülle mit `ai_developer` und `ai_consulting` auf" in text
+    assert "`andere`: bewerten und melden, aber nicht anlegen" in text
+    assert "Steuerungstechnik bleibt ausgeschlossen" in text
+    for wort in ("Felix", "Baumann", "München", "@"):
+        assert wort not in text, wort
+
+
 def test_dockerfile_kopiert_den_auftrag_jeder_art() -> None:
     """Ohne die Datei im Abbild scheitert der Auftrag der Art im Container (FileNotFoundError)."""
     dockerfile = (_CLAW / "Dockerfile").read_text(encoding="utf-8")
@@ -1221,6 +1235,39 @@ def test_skill_nennt_die_stellenarten_der_bewertung() -> None:
     assert "Pflicht" in bewertung and "unter 3,5" in bewertung
 
 
+def test_skill_nennt_den_fokus_der_auswahl() -> None:
+    """Der Fokus steht im Skill so wie im Auftrag und wie die Zentrale ihn umsetzt."""
+    from bewerbung.zentrale.agent_werkzeuge import FOKUS_ABSAGEGRUND
+
+    text = _skill()
+    bewertung = _flach(_abschnitt(text, "Bewertung"))
+    fokus = bewertung[bewertung.index("**Fokus**") :]
+    zeile = _flach(
+        next(z for z in _abschnitt(text, "Werkzeuge").splitlines() if z.startswith("| `bewertung_einreichen("))
+    )
+    andere = _flach(next(z for z in _abschnitt(text, "Bewertung").splitlines() if z.startswith("| `andere` |")))
+    auswahl = _flach(_abschnitt(text, "Auswahl"))
+
+    # `andere` wird nie angelegt und eine falsch eingeordnete Stelle kommt nie wieder: Im Zweifel
+    # gilt die KI-Art, nicht `andere`.
+    assert "Nur, was keiner KI-Art dient." in andere
+    assert "Schwankst du zwischen einer KI-Art und `andere`, wähle die KI-Art" in andere
+    assert "`andere` wird bewertet, aber nie angelegt (Fokus)" in andere
+    assert "im Zweifel" not in andere.lower()
+    assert "und im Zweifel" not in bewertung
+    # Die Reihenfolge der Meldungen: nach Fokus geordnet, in der Gruppe die beste zuerst.
+    assert "nach Fokus geordnet, in der Gruppe die beste zuerst, eine je Zug (nicht bündeln)" in auswahl
+
+    assert fokus.index("`ki_automatisierung`") < fokus.index("`ai_developer`")
+    assert fokus.index("`ki_automatisierung`") < fokus.index("`ai_consulting`")
+    assert "weniger als `ziel` Stellen" in fokus and "`ai_developer` und `ai_consulting`" in fokus
+    assert "`andere`: bewerten und melden, aber nicht anlegen" in fokus
+    assert FOKUS_ABSAGEGRUND in fokus
+    assert "Steuerungstechnik bleibt ausgeschlossen" in fokus
+    # Das Werkzeug nennt die Deckelung auch für `andere` (nicht nur die mit `absagegrund`).
+    assert "bei der `stellenart` `andere` zählt der Score höchstens 3,0" in zeile
+
+
 def test_skill_nennt_die_grenzen_der_zentrale() -> None:
     from bewerbung.zentrale import agent_werkzeuge, pruefnotiz
 
@@ -1272,7 +1319,7 @@ def test_skill_buendelt_bewertungen_nicht() -> None:
 
     assert "alle `bewertung_einreichen`" not in text
     assert "`bewertung_einreichen` nicht bündeln" in kopf
-    assert "ab 3,5 meldest du einzeln, die beste zuerst, eine je Zug" in kopf
+    assert "ab 3,5 meldest du einzeln, nach Fokus geordnet, in der Gruppe die beste zuerst, eine je Zug" in kopf
     # Andere Werkzeuge duerfen weiter gebuendelt werden.
     assert "alle `anzeige_lesen`" in kopf
 

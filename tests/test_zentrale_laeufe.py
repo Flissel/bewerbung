@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -16,8 +16,10 @@ from bot_hilfen import entwurf_ablegen, neue_bewerbung
 from bewerbung.zentrale import antworten, laeufe
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.laeufe import (
+    AKTEUR_ZENTRALE,
     AUFGEGEBEN,
     AUSWERTUNG_AB,
+    LAUF_AB,
     MAX_FEHLVERSUCHE,
     MAX_KONTINGENT_SCHRITTE,
     PULS_AGENT,
@@ -41,6 +43,7 @@ from bewerbung.zentrale.laeufe import (
     puls_setzen,
     schritt_beenden,
     schritt_lesen,
+    taeglicher_lauf,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus
 
@@ -1749,3 +1752,171 @@ def test_offener_auswertungsschritt_kennt_nur_offene_auswertungen(
     _mail_einordnen(repo, mail)
     _beenden(repo, auswerten.schritt_id)
     assert offener_auswertungsschritt(repo) is None
+
+
+# --- A2 Task 6: der taegliche Lauf und lauf_anfordern(jetzt=) ----------------------------
+
+
+def _berlin(tag: date, stunde: int, minute: int, *, versatz: int) -> datetime:
+    """Berliner Ortszeit `stunde:minute` am `tag` (MEZ `versatz=1`, MESZ `versatz=2`) als UTC."""
+    ortszeit = datetime(tag.year, tag.month, tag.day, stunde, minute, tzinfo=timezone.utc)
+    return ortszeit - timedelta(hours=versatz)
+
+
+def _fertig(repo: ZentraleRepository, lauf_id: str) -> None:
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE laeufe SET status = 'fertig', beendet_am = ?, ende_grund = 'ziel_erreicht' "
+            "WHERE lauf_id = ?",
+            (datetime.now(timezone.utc).isoformat(), lauf_id),
+        )
+
+
+def _alle_laeufe(repo: ZentraleRepository) -> list[str]:
+    return [
+        zeile[0]
+        for zeile in repo.connection.execute("SELECT lauf_id FROM laeufe ORDER BY angefordert_am")
+    ]
+
+
+def test_konstanten_des_taeglichen_laufs() -> None:
+    assert LAUF_AB == time(7, 0)
+    assert AKTEUR_ZENTRALE == "zentrale"
+
+
+@pytest.mark.parametrize(
+    ("tag", "versatz"),
+    [(date(2026, 11, 2), 1), (date(2026, 7, 1), 2)],
+    ids=["winter", "sommer"],
+)
+def test_taeglicher_lauf_um_sieben(repo: ZentraleRepository, tag: date, versatz: int) -> None:
+    vor_sieben = _berlin(tag, 6, 59, versatz=versatz)
+    um_sieben = _berlin(tag, 7, 0, versatz=versatz)
+
+    assert taeglicher_lauf(repo, jetzt=vor_sieben) is None
+    assert letzter_lauf(repo) is None
+
+    lauf = taeglicher_lauf(repo, jetzt=um_sieben)
+
+    assert lauf is not None
+    assert (lauf.angefordert_von, lauf.ziel, lauf.status) == ("zentrale", 5, "angefordert")
+    # Die Zeit des Aufrufs, nicht die Wanduhr: UTC-ISO, und die Kennung traegt das Datum.
+    assert lauf.angefordert_am == um_sieben.isoformat()
+    assert lauf.lauf_id.startswith(f"hl-{tag:%Y%m%d}-")
+    assert offener_lauf(repo) == lauf
+
+    # Offen: kein zweiter, auch nicht spaeter am Tag.
+    assert taeglicher_lauf(repo, jetzt=um_sieben + timedelta(minutes=1)) is None
+    assert taeglicher_lauf(repo, jetzt=_berlin(tag, 23, 59, versatz=versatz)) is None
+
+    # Fertig: am selben Berliner Tag trotzdem keiner (ein Lauf je Tag).
+    _fertig(repo, lauf.lauf_id)
+    assert offener_lauf(repo) is None
+    assert taeglicher_lauf(repo, jetzt=_berlin(tag, 7, 5, versatz=versatz)) is None
+    assert taeglicher_lauf(repo, jetzt=_berlin(tag, 20, 0, versatz=versatz)) is None
+    assert _alle_laeufe(repo) == [lauf.lauf_id]
+
+    # Am naechsten Tag um sieben: ein neuer.
+    morgen = tag + timedelta(days=1)
+    assert taeglicher_lauf(repo, jetzt=_berlin(morgen, 6, 59, versatz=versatz)) is None
+    neu = taeglicher_lauf(repo, jetzt=_berlin(morgen, 7, 0, versatz=versatz))
+    assert neu is not None and neu.lauf_id != lauf.lauf_id
+    assert (neu.angefordert_von, neu.ziel) == ("zentrale", 5)
+    assert _alle_laeufe(repo) == [lauf.lauf_id, neu.lauf_id]
+
+
+def test_taeglicher_lauf_bei_offenem_lauf_nichts(repo: ZentraleRepository) -> None:
+    gestern = lauf_anfordern(
+        repo, von="sales-ui:felix", jetzt=datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+    )
+
+    assert taeglicher_lauf(repo, jetzt=datetime(2026, 11, 3, 8, 0, tzinfo=timezone.utc)) is None
+    assert taeglicher_lauf(repo, jetzt=datetime(2026, 11, 9, 8, 0, tzinfo=timezone.utc)) is None
+
+    assert _alle_laeufe(repo) == [gestern.lauf_id]
+
+
+def test_taeglicher_lauf_zaehlt_den_berliner_tag_nicht_den_utc_tag(
+    repo: ZentraleRepository,
+) -> None:
+    # 23:30 UTC am 2.11. ist 00:30 Berlin am 3.11. (MEZ): Das ist der Lauf des 3.11.
+    nachts = lauf_anfordern(
+        repo, von="sales-ui:felix", jetzt=datetime(2026, 11, 2, 23, 30, tzinfo=timezone.utc)
+    )
+    _fertig(repo, nachts.lauf_id)
+
+    assert taeglicher_lauf(repo, jetzt=_berlin(date(2026, 11, 3), 7, 0, versatz=1)) is None
+    # Und umgekehrt: Der Lauf des Vortags (UTC-Tag gleich) steht dem 2.11. nicht im Weg.
+    assert taeglicher_lauf(repo, jetzt=_berlin(date(2026, 11, 4), 7, 0, versatz=1)) is not None
+
+
+def test_taeglicher_lauf_nach_einem_lauf_von_felix_am_selben_tag_keiner(
+    repo: ZentraleRepository,
+) -> None:
+    felix = lauf_anfordern(
+        repo, von="sales-ui:felix", jetzt=_berlin(date(2026, 11, 3), 6, 0, versatz=1)
+    )
+    _fertig(repo, felix.lauf_id)
+
+    assert taeglicher_lauf(repo, jetzt=_berlin(date(2026, 11, 3), 7, 0, versatz=1)) is None
+    assert _alle_laeufe(repo) == [felix.lauf_id]
+
+
+def test_taeglicher_lauf_ohne_zeitzone(repo: ZentraleRepository) -> None:
+    with pytest.raises(ValueError):
+        taeglicher_lauf(repo, jetzt=datetime(2026, 11, 3, 8, 0))
+
+    assert _alle_laeufe(repo) == []
+
+
+def test_taeglicher_lauf_lauf_laeuft_ist_kein_fehler(
+    repo: ZentraleRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zwischen Pruefen und Anlegen kann Felix einen Lauf anfordern: `lauf_laeuft` heisst nur
+    "kein Lauf", keine Ausnahme."""
+
+    def besetzt(*_args: object, **_kwargs: object) -> object:
+        raise LaufFehler("lauf_laeuft")
+
+    monkeypatch.setattr(laeufe, "lauf_anfordern", besetzt)
+
+    assert taeglicher_lauf(repo, jetzt=_berlin(date(2026, 11, 3), 7, 0, versatz=1)) is None
+
+
+def test_taeglicher_lauf_reicht_andere_fehler_weiter(
+    repo: ZentraleRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def kaputt(*_args: object, **_kwargs: object) -> object:
+        raise LaufFehler("lauf_unbekannt")
+
+    monkeypatch.setattr(laeufe, "lauf_anfordern", kaputt)
+
+    with pytest.raises(LaufFehler):
+        taeglicher_lauf(repo, jetzt=_berlin(date(2026, 11, 3), 7, 0, versatz=1))
+
+
+def test_lauf_anfordern_mit_jetzt(repo: ZentraleRepository) -> None:
+    # Eine andere Zone als UTC: gespeichert wird UTC.
+    berlin = timezone(timedelta(hours=1))
+    jetzt = datetime(2026, 11, 3, 9, 15, tzinfo=berlin)
+
+    lauf = lauf_anfordern(repo, von="felix", ziel=3, jetzt=jetzt)
+
+    assert lauf.angefordert_am == datetime(2026, 11, 3, 8, 15, tzinfo=timezone.utc).isoformat()
+    assert lauf.lauf_id.startswith("hl-20261103-")
+    assert (lauf.ziel, lauf.angefordert_von, lauf.status) == (3, "felix", "angefordert")
+
+
+def test_lauf_anfordern_mit_jetzt_ohne_zeitzone(repo: ZentraleRepository) -> None:
+    with pytest.raises(ValueError):
+        lauf_anfordern(repo, von="felix", jetzt=datetime(2026, 11, 3, 9, 15))
+
+    assert _alle_laeufe(repo) == []
+
+
+def test_lauf_anfordern_ohne_jetzt_nimmt_die_wanduhr(repo: ZentraleRepository) -> None:
+    vorher = datetime.now(timezone.utc)
+
+    lauf = lauf_anfordern(repo, von="felix")
+
+    assert vorher <= datetime.fromisoformat(lauf.angefordert_am) <= datetime.now(timezone.utc)

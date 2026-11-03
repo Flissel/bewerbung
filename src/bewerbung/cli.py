@@ -319,6 +319,8 @@ def cmd_zentrale_start(args) -> int:
 
     import uvicorn
 
+    from .zentrale.betrieb import autonom_schalter
+    from .zentrale.not_aus import umgebung_not_aus
     from .zentrale.web import create_app
 
     # Wie das SMTP-Passwort in zentrale-tick: Ab hier lebt der Schluessel nur im
@@ -341,6 +343,15 @@ def cmd_zentrale_start(args) -> int:
     # wenn eine Pruefadresse eingerichtet ist, sonst leer. Die Adresse selbst
     # kommt nie in diesen Container.
     durchsicht_aktiv = os.environ.get("BEWERBUNG_DURCHSICHT_AKTIV", "").strip() not in {"", "0"}
+    # Autonomer Versand (A2): dieselben Variablen und Funktionen wie zentrale-tick, damit Pult
+    # und Tick denselben Wert lesen. Ein unbekannter Wert beendet den Start (wie dort mit Exit 2),
+    # statt als "aus" zu gelten; die Meldung nennt nur den Namen der Variable, nie den Wert.
+    try:
+        autonom = autonom_schalter(os.environ.get("BEWERBUNG_AUTONOM"))
+        not_aus_umgebung = umgebung_not_aus(os.environ.get("BEWERBUNG_NOT_AUS"))
+    except ValueError as fehler:
+        print(f"FEHLER  {fehler}; der Dienst startet nicht.", file=sys.stderr)
+        return 2
 
     uvicorn.run(
         create_app(
@@ -349,6 +360,8 @@ def cmd_zentrale_start(args) -> int:
             pult_schluessel=pult_schluessel,
             durchsicht_aktiv=durchsicht_aktiv,
             eingang_schluessel=eingang_schluessel,
+            autonom=autonom,
+            not_aus_umgebung=not_aus_umgebung,
         ),
         host=args.host,
         port=args.port,

@@ -46,10 +46,44 @@ Nachricht (Benachrichtiger.senden, nur an seine eigene Adresse). Reserviert
 wird vor dem Senden; eine gescheiterte oder unterbrochene Nachricht wird nie
 wiederholt, sondern erscheint nach 10 Minuten als sofort_unklar.
 
+Autonomer Versand (A2): BEWERBUNG_AUTONOM=an schaltet ihn ein (`aus`, leer oder
+fehlend: wie bisher; jeder andere Wert beendet den Start mit Exit 2). Der Tick
+ruft dann am Ende `autonomie.autonom_schritt` (Vermerke, Freigaben nach vier
+Stunden, Tagesgrenze, Verfall) und fordert einmal je Berliner Tag den Hermes-Lauf
+an (`laeufe.taeglicher_lauf`). Die Autonomie umgeht das GO der Pruefadresse und
+verlangt den Mail-Weg samt Hinweis in der Mail; darum startet der Tick mit `an`
+nur, wenn BEWERBUNG_VERSAND=email ist, BENACHRICHTIGUNG_DURCHSICHT_AN fehlt und die
+Datei BEWERBUNG_VERSAND_VORLAGE `{hinweis}` enthaelt. Felix bekommt fuer Freigaben,
+die die Autonomie entscheidet (Unterlagen einer Hermes-Fassung, Versand nach
+autonomer Unterlagenfreigabe), keine Freigabe-Mail: Der Tick sondert ihre Pakete
+nach `runtime.tick` und nach der Nachzustellung aus und vermerkt sie
+(`zustellung.autonom_vermerken`), noch vor `pult_versand_freigeben` und der
+Zustellung. Im Zweifel (Herkunft oder Vermerk nicht pruefbar) geht keine Mail raus;
+die Nachzustellung holt es nach. Fassungen, die nicht von Hermes stammen, und
+Freigaben, die Felix per Mail-Link oder im Pult erteilte, laufen wie bisher. Der
+Versand nach autonomer Unterlagenfreigabe gehoert der Autonomie auch dann, wenn ein
+Tick ohne sie ihn ausstellt (`bewerbung-control tick`, ein Neustart mit anderem
+Schalter): Der Tick sondert und vermerkt ihn ebenso, Felix bekommt dazu nie eine Mail,
+und die Fassung wartet, bis die Autonomie wieder an ist.
+
+Not-Aus (A2): Ist er an (im Pult gesetzt oder BEWERBUNG_NOT_AUS=1 in bot.env), holt
+der Tick kein `send.approve`: Steht ein Versand vorn in der Schlange, laeuft
+`runtime.tick` nicht (Bericht: idle, `not_aus`). Das gilt auch ohne Autonomie und
+auch fuer das, was Felix selbst freigab. Verarbeitung und Archivieren laufen
+weiter, solange kein Versand vorn steht; Zustellung, Durchsicht und Eingang bleiben
+unberuehrt, die Autonomie vermerkt weiter, gibt aber nichts frei.
+
+Tagesuebersicht (A2): Mit `autonom` schickt der Tick nach `autonom_schritt` und dem taeglichen
+Lauf einmal je Berliner Tag ab 20:30 die Uebersicht an Felix (`tagesuebersicht.uebersicht_senden`,
+nur an seine eigene Adresse): was rausging und noch rausgeht, was auf ihn wartet, was gestoppt
+wurde, die Antworten des Tages und der Not-Aus. Nach einem Fehler folgt der naechste Versuch nach
+15 Minuten, hoechstens fuenfmal. Der Bericht traegt nur den Code (`uebersicht`).
+
 Ausgabe je Tick: eine JSON-Zeile mit Code und Anzahlen (verarbeitet,
 zugestellt, nachgestellt, fehlgeschlagen, Unterlage fehlt, Durchsicht
 zugestellt/fehlgeschlagen, zurueckgehalten, Eingang neu/fremd und sein Code,
-keine Antwort, Sofort-Nachrichten gesendet/Fehler/unklar)
+keine Antwort, Sofort-Nachrichten gesendet/Fehler/unklar, Not-Aus, die Zaehler
+der Autonomie und der Code der Tagesuebersicht)
 — nie Tokens, Links, Adressen oder Mailrumpf. Scheitert eine Durchsicht
 endgueltig, nennt die Zeile zusaetzlich Bewerbung, Fassung, festen Grund und
 einen festen Hinweis (durchsicht_endgueltig): ohne Durchsicht kein GO, die
@@ -82,12 +116,17 @@ from bewerbung.control.contracts import (
     PortalExecutionPort,
     SendExecutionPort,
 )
-from bewerbung.control.runtime import ControlRuntime, PortalBindingProvider
+from bewerbung.control.runtime import ControlRuntime, PortalBindingProvider, TickResult
+from bewerbung.control.store import _validate_claimable_command
 from bewerbung.zentrale import antworten as _antworten
+from bewerbung.zentrale import autonomie as _autonomie
 from bewerbung.zentrale import durchsicht
 from bewerbung.zentrale import eingang as _eingang
 from bewerbung.zentrale import freigaben as _freigaben
 from bewerbung.zentrale import herzschlag as _herzschlag
+from bewerbung.zentrale import laeufe as _laeufe
+from bewerbung.zentrale import not_aus as _not_aus
+from bewerbung.zentrale import tagesuebersicht as _tagesuebersicht
 from bewerbung.zentrale import versand as _versand
 from bewerbung.zentrale import zustellung
 from bewerbung.zentrale.benachrichtigung import (
@@ -114,7 +153,10 @@ _PAUSENSCHRITT_S = 1.0
 _GESPERRTES_PORTAL = "https://versand-gesperrt.invalid/meilenstein-5"
 EINGANG_VARIABLE = "BEWERBUNG_EINGANG"
 VERSAND_VARIABLE = "BEWERBUNG_VERSAND"
+AUTONOM_VARIABLE = "BEWERBUNG_AUTONOM"
 Versandschalter = Literal["aus", "email"]
+# Das Kommando, das der Not-Aus anhaelt (siehe `_naechstes_kommando`).
+_SEND_APPROVE = _freigaben._COMMAND_TYPES["send"]["approve"]
 _LOG = logging.getLogger(__name__)
 
 
@@ -140,6 +182,12 @@ class Betriebsumgebung:
     versand_dienst_url: str | None = None
     versand_dienst_schluessel: str | None = field(default=None, repr=False)
     versand_vorlage: Path | None = None
+    # Schalter BEWERBUNG_AUTONOM (A2): True = autonomer Versand (siehe Modultext). Mit True
+    # sind versand == "email", keine Pruefadresse und {hinweis} in der Vorlage Pflicht
+    # (`aus_umgebung`).
+    autonom: bool = False
+    # BEWERBUNG_NOT_AUS=1 in bot.env: der Not-Aus gilt, und das Pult kann ihn nicht loesen.
+    not_aus_umgebung: bool = False
 
     @classmethod
     def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
@@ -162,7 +210,7 @@ class Betriebsumgebung:
             # Prueft Form von URL und Schluessel schon beim Start; die Meldung
             # nennt keinen Wert (wie bei `bewerbung versand-probe`).
             _versand.DienstClient(dienst_url, dienst_schluessel)
-        return cls(
+        umgebung = cls(
             datenbank=Path(wert("BEWERBUNG_DATABASE")),
             artefakte=artefakte,
             profil=Path(wert("BEWERBUNG_PROFILE")),
@@ -178,7 +226,35 @@ class Betriebsumgebung:
             versand_dienst_url=dienst_url,
             versand_dienst_schluessel=dienst_schluessel,
             versand_vorlage=versand_vorlage,
+            autonom=autonom_schalter(environ.get(AUTONOM_VARIABLE)),
+            not_aus_umgebung=_not_aus.umgebung_not_aus(environ.get(_not_aus.UMGEBUNG)),
         )
+        umgebung._autonomie_pruefen()
+        return umgebung
+
+    def _autonomie_pruefen(self) -> None:
+        """Die Bedingungen von BEWERBUNG_AUTONOM=an; jede verletzte ist ein ValueError, der nur
+        Variablennamen nennt (Tick-Start endet mit Exit 2):
+
+        - BEWERBUNG_VERSAND=email: Nur der Mail-Weg hat die Mail-Bindung, an der die Autonomie
+          ihre Freigaben festmacht.
+        - keine Pruefadresse: Die Autonomie umgeht das GO der Durchsicht (die Freigabe geschieht
+          ohne Mail an Felix); beides zusammen waere ein Tor, das nicht haelt.
+        - {hinweis} in der Vorlage: Ohne ihn verschickte die Autonomie Bewerbungen ohne den Satz,
+          der sagt, wer sie schrieb."""
+        if not self.autonom:
+            return
+        if self.versand != "email":
+            raise ValueError(f"{AUTONOM_VARIABLE}=an braucht {VERSAND_VARIABLE}=email")
+        if self.durchsicht_an is not None:
+            raise ValueError(
+                f"{AUTONOM_VARIABLE}=an und {DURCHSICHT_VARIABLE} schliessen sich aus"
+            )
+        if self.versand_vorlage is None or not _vorlage_hat_hinweis(self.versand_vorlage):
+            raise ValueError(
+                f"{AUTONOM_VARIABLE}=an braucht den Platzhalter {{hinweis}} "
+                "in der Datei von BEWERBUNG_VERSAND_VORLAGE"
+            )
 
     def versand_quellen(self) -> _versand.VersandQuellen:
         """Woher die Mail kommt: Artefakte, Profil, Mailtext-Vorlage und die
@@ -246,6 +322,30 @@ def _versand_schalter(wert: object) -> Versandschalter:
     if inhalt == "email":
         return "email"
     raise ValueError(f"{VERSAND_VARIABLE} muss aus oder email sein")
+
+
+def autonom_schalter(wert: object) -> bool:
+    """BEWERBUNG_AUTONOM: fehlend, leer oder `aus` heisst aus, `an` heisst an. Jeder andere
+    Wert ist ein ValueError, der nur den Namen und die erlaubten Werte nennt (Tick-Start endet
+    mit Exit 2). Oeffentlich, damit das Pult denselben Wert liest wie der Tick (A2 Task 9)."""
+    inhalt = str(wert or "").strip()
+    if inhalt in ("", "aus"):
+        return False
+    if inhalt == "an":
+        return True
+    raise ValueError(f"{AUTONOM_VARIABLE} muss aus oder an sein")
+
+
+def _vorlage_hat_hinweis(pfad: Path) -> bool:
+    """Ob die Mailtext-Vorlage den Platzhalter `{hinweis}` enthaelt. Eine Datei, die sich nicht
+    lesen laesst, ist ein ValueError ohne Pfad und ohne Fehlertext."""
+    try:
+        text = Path(pfad).read_bytes().decode("utf-8-sig")
+    except (OSError, ValueError):  # auch UnicodeDecodeError
+        raise ValueError(
+            f"{AUTONOM_VARIABLE}=an: BEWERBUNG_VERSAND_VORLAGE ist nicht lesbar"
+        ) from None
+    return "{hinweis}" in text
 
 
 class GesperrterVersand:
@@ -366,6 +466,20 @@ class TickBericht:
     dieses Ticks; sofort_unklar die Mails, deren Nachricht seit mehr als 10
     Minuten reserviert ist, ohne dass sie als gesendet vermerkt waere (sie wird
     nie wiederholt; A1 Task 5).
+    not_aus: der Not-Aus war in diesem Tick an (Pult oder bot.env); ein vorn
+    wartender Versand wurde dann nicht geholt (code idle, processed 0). Ab hier
+    zaehlt die Autonomie (A2 Task 6; ohne BEWERBUNG_AUTONOM alles 0):
+    autonom_zurueckgehalten sind die Freigabe-Pakete dieses Ticks (Bewerbung und
+    Stufe, auch aus der Nachzustellung), die die Autonomie entscheidet und die
+    darum keine Mail an Felix bekamen. autonom_vermerkt, autonom_freigegeben,
+    autonom_versendet, autonom_tagesgrenze, autonom_verfallen sind die Zaehler des
+    autonomen Schritts (`autonomie.AutonomBilanz`), autonom_fehler zaehlt dazu die
+    Pakete, die sich nicht aussondern liessen (die Mail wartet dann), und einen
+    gescheiterten taeglichen Lauf. lauf_angefordert: der Tick hat den Lauf des
+    Tages angefordert.
+    uebersicht: der Code der Tagesuebersicht an Felix (A2 Task 7; nur mit Autonomie):
+    None, wenn sie in diesem Tick nicht faellig war, "gesendet" oder "fehler:<Typname>".
+    Die JSON-Zeile traegt den Schluessel immer.
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -389,6 +503,16 @@ class TickBericht:
     sofort_gesendet: int = 0
     sofort_fehler: int = 0
     sofort_unklar: int = 0
+    not_aus: bool = False
+    autonom_zurueckgehalten: int = 0
+    autonom_vermerkt: int = 0
+    autonom_freigegeben: int = 0
+    autonom_versendet: int = 0
+    autonom_tagesgrenze: int = 0
+    autonom_verfallen: int = 0
+    autonom_fehler: int = 0
+    lauf_angefordert: bool = False
+    uebersicht: str | None = None
 
     def als_json(self) -> str:
         daten: dict[str, object] = {
@@ -412,6 +536,16 @@ class TickBericht:
             "sofort_gesendet": self.sofort_gesendet,
             "sofort_fehler": self.sofort_fehler,
             "sofort_unklar": self.sofort_unklar,
+            "not_aus": self.not_aus,
+            "autonom_zurueckgehalten": self.autonom_zurueckgehalten,
+            "autonom_vermerkt": self.autonom_vermerkt,
+            "autonom_freigegeben": self.autonom_freigegeben,
+            "autonom_versendet": self.autonom_versendet,
+            "autonom_tagesgrenze": self.autonom_tagesgrenze,
+            "autonom_verfallen": self.autonom_verfallen,
+            "autonom_fehler": self.autonom_fehler,
+            "lauf_angefordert": self.lauf_angefordert,
+            "uebersicht": self.uebersicht,
         }
         if self.durchsicht_endgueltig:
             daten["durchsicht_endgueltig"] = [
@@ -513,6 +647,104 @@ def pult_versand_freigeben(
     return VersandAusDemPult(frozenset(uebersprungen), selbst, rueckfall, fehler_anzahl)
 
 
+def _naechstes_kommando(repository: ZentraleRepository, jetzt: datetime) -> str | None:
+    """Die Art des Kommandos, das `claim_next_command` jetzt holen wuerde (None: keines) — nur
+    lesend, fuer den Not-Aus. Dieselbe Bedingung und Reihenfolge wie dort: nicht verbraucht, nicht
+    unter einer lebenden Lease, aelteste zuerst. Ein Kommando, das der Claim als ungueltig
+    abschliessen und uebergehen wuerde (`_validate_claimable_command`), uebergeht auch dieser
+    Blick; sonst stuende ein `send.approve` hinter ihm ungesehen an der Spitze."""
+    if not isinstance(jetzt, datetime) or jetzt.tzinfo is None:
+        raise ValueError("jetzt braucht eine Zeitzone")
+    verbindung = repository.connection
+    kandidaten = verbindung.execute(
+        """
+        SELECT * FROM commands
+        WHERE consumed_at IS NULL
+          AND (claimed_by IS NULL OR lease_until <= ?)
+        ORDER BY created_at, rowid
+        """,
+        (jetzt.astimezone(timezone.utc).isoformat(),),
+    ).fetchall()
+    for zeile in kandidaten:
+        try:
+            _validate_claimable_command(verbindung, zeile)
+        except (RecursionError, TypeError, ValueError):
+            continue
+        return str(zeile["command_type"])
+    return None
+
+
+def _autonomes_paket(
+    repository: ZentraleRepository, paket: zustellung.Freigabepaket, *, autonom: bool
+) -> bool:
+    """Ob die Autonomie die Freigaben dieses Pakets entscheidet und Felix dazu keine Mail
+    bekommt.
+
+    Der Versand einer Fassung, deren Unterlagen `zentrale:autonom` freigab, gehoert der Autonomie
+    immer, auch in einem Tick ohne sie (`autonom=False`: `bewerbung-control tick`, ein Neustart mit
+    falschem Schalter): Gaebe Felix sie dann frei, ginge die Bewerbung "ohne menschliches Zutun"
+    raus, obwohl er sie freigab. Die Fassung wartet, bis die Autonomie wieder an ist. Hat Felix
+    die Unterlagen im Pult oder per Mail-Link freigegeben, ist der Versand sein Weg (wie bisher).
+
+    Die Unterlagen einer Hermes-Fassung (`autonomie.hermes_fassung`) gehoeren der Autonomie nur
+    mit `autonom`; ohne sie braucht Felix diese Mails."""
+    if paket.stage == "documents":
+        return autonom and _autonomie.hermes_fassung(
+            repository, paket.application_id, paket.artifact_version
+        )
+    if paket.stage == "send":
+        akteur = _freigaben.unterlagen_freigabe_akteur(
+            repository, paket.application_id, paket.run_id, paket.artifact_version
+        )
+        return akteur == _freigaben.AKTEUR_AUTONOM
+    return False
+
+
+@dataclass(frozen=True)
+class _Ausgesondert:
+    """Was `_autonome_aussondern` aus den Freigaben gemacht hat: der `rest` fuer Pult und
+    Zustellung, die Zahl der vermerkten Pakete und die Zahl der Pakete, die sich nicht
+    sicher aussondern liessen (sie bleiben zurueckgehalten)."""
+
+    rest: tuple[ApprovalEnvelope, ...]
+    vermerkt: int = 0
+    fehler: int = 0
+
+
+def _autonome_aussondern(
+    repository: ZentraleRepository, approvals: Iterable[ApprovalEnvelope], *, autonom: bool
+) -> _Ausgesondert:
+    """Sondert die Pakete der Autonomie (`_autonomes_paket`, mit dem `autonom` des Ticks) aus den
+    neu ausgestellten Freigaben aus und vermerkt sie (`zustellung.autonom_vermerken`); die
+    uebrigen bleiben im `rest`.
+
+    Fail closed: Laesst sich die Herkunft eines Pakets nicht klaeren oder der Vermerk nicht
+    schreiben, geht dieses Paket nicht an Pult und Zustellung — im Zweifel keine Mail, die Felix
+    nie bekommen sollte. Es zaehlt als `fehler`; die Nachzustellung stellt die Freigaben nach der
+    Schonfrist neu aus, und der naechste Versuch klaert es dann. Das Log nennt nur Bewerbung,
+    Stufe und den Typnamen der Ausnahme."""
+    neue = tuple(approvals)
+    ausgesondert: set[str] = set()
+    vermerkt = fehler = 0
+    for paket in zustellung.pakete(neue):
+        try:
+            if not _autonomes_paket(repository, paket, autonom=autonom):
+                continue
+            zustellung.autonom_vermerken(repository, paket)
+            vermerkt += 1
+        except Exception as ausnahme:  # noqa: BLE001 - nur der Typname; im Zweifel keine Mail
+            fehler += 1
+            _LOG.warning(
+                "Autonomie: Freigaben fuer %s (%s) nicht vermerkt (%s); keine Freigabe-Mail",
+                paket.application_id,
+                paket.stage,
+                type(ausnahme).__name__,
+            )
+        ausgesondert.update(umschlag.approval_id for umschlag in paket.envelopes)
+    rest = tuple(umschlag for umschlag in neue if umschlag.approval_id not in ausgesondert)
+    return _Ausgesondert(rest, vermerkt, fehler)
+
+
 def _eingang_lesen(
     repository: ZentraleRepository,
     aufruf: _eingang.EingangAufruf | None,
@@ -551,6 +783,8 @@ async def tick_und_zustellen(
     worker_id: str = WORKER_ID,
     jetzt: datetime | None = None,
     eingang: _eingang.EingangAufruf | None = None,
+    autonom: bool = False,
+    not_aus_umgebung: bool = False,
 ) -> TickBericht:
     """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
     (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
@@ -558,6 +792,23 @@ async def tick_und_zustellen(
     Zwischen Tick und Zustellung verbucht `pult_versand_freigeben` die
     Versand-Freigaben, die eine Freigabe im Pult deckt; nur der Rest geht per
     Mail. Die Nachzustellung stellt verbuchte Freigaben nie neu aus.
+
+    Not-Aus (immer, auch ohne `autonom`): `not_aus_umgebung` ist BEWERBUNG_NOT_AUS aus
+    bot.env, dazu gilt der Schalter des Pults (`not_aus.not_aus_lesen`). Ist er an und
+    haette der Claim als Naechstes ein `send.approve` geholt (`_naechstes_kommando`),
+    laeuft `runtime.tick` nicht: Der Bericht ist `idle` und traegt `not_aus`. Das
+    Kommando bleibt unberuehrt in der Schlange und geht nach dem Loesen hinaus.
+
+    Vor `pult_versand_freigeben` und der Zustellung sondert `_autonome_aussondern` die
+    Pakete aus, die die Autonomie entscheidet, und vermerkt sie; das gilt ebenso fuer das, was
+    die Nachzustellung neu ausstellt (Absturz zwischen Tick und Vermerk). Der Versand nach
+    autonomer Unterlagenfreigabe gehoert ihr immer, auch ohne `autonom`: Felix bekommt dazu nie
+    eine Mail, und die Fassung wartet, bis die Autonomie wieder an ist. Die Unterlagen einer
+    Hermes-Fassung sondert nur ein Tick mit `autonom` (BEWERBUNG_AUTONOM=an) aus; dann folgen am
+    Ende `autonomie.autonom_schritt` (mit dem Not-Aus dieses Ticks), `taeglicher_lauf` und die
+    Tagesuebersicht an Felix (`tagesuebersicht.uebersicht_senden`: ab 20:30 Berliner Zeit einmal
+    je Tag; ihr Code steht im Bericht, ein Fehler dort haelt den Tick nie auf).
+    Ohne `autonom` und ohne eine autonom freigegebene Fassung aendert sich am Ablauf nichts.
 
     artifact_root ist die Artefaktwurzel der Werkstatt (Betriebsumgebung.artefakte):
     Mail-Anhang und Pruefhinweise werden nur gelesen, wenn sie darunter liegen.
@@ -577,13 +828,29 @@ async def tick_und_zustellen(
     antwort.keine und hoechstens eine Sofort-Nachricht je eingeordneter
     Einladung, Testaufgabe oder Rueckfrage an Felix' eigene Adresse. Reserviert
     wird vor dem Senden und nie wiederholt; die Zaehler stehen im Bericht."""
+    not_aus_stand = _not_aus.not_aus_lesen(repository, umgebung=not_aus_umgebung)
+    not_aus = not_aus_stand.an
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
-    ergebnis = await runtime.tick(worker_id)
+    if (
+        not_aus
+        and _naechstes_kommando(repository, jetzt or datetime.now(timezone.utc)) == _SEND_APPROVE
+    ):
+        ergebnis = TickResult(code="idle", processed=0)
+    else:
+        ergebnis = await runtime.tick(worker_id)
+    freigaben = ergebnis.approvals
+    # Vor pult_versand_freigeben: Es zaehlte autonome Pakete als Rueckfall. Die Mail geht nur
+    # fuer den Rest. Auch ohne `autonom`: Der Versand einer autonom freigegebenen Fassung geht
+    # nie an Felix (siehe `_autonomes_paket`).
+    ausgesondert = _autonome_aussondern(repository, freigaben, autonom=autonom)
+    freigaben = ausgesondert.rest
+    autonom_zurueckgehalten = ausgesondert.vermerkt
+    autonom_fehler = ausgesondert.fehler
     # Versand-Freigaben, die eine Freigabe im Pult deckt, sind verbucht: keine Mail.
-    aus_dem_pult = pult_versand_freigeben(repository, ergebnis.approvals)
+    aus_dem_pult = pult_versand_freigeben(repository, freigaben)
     neu = zustellung.zustellen_mit_bilanz(
         repository,
-        tuple(u for u in ergebnis.approvals if u.approval_id not in aus_dem_pult.uebersprungen),
+        tuple(u for u in freigaben if u.approval_id not in aus_dem_pult.uebersprungen),
         benachrichtiger,
         basis_url=basis_url,
         artifact_root=artifact_root,
@@ -593,6 +860,12 @@ async def tick_und_zustellen(
     # Eine zurueckgehaltene Fassung stellt die Nachzustellung nur nach ihrem GO
     # neu aus, auch wenn die Durchsicht inzwischen aus ist.
     nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
+    # Starb ein frueherer Tick vor dem Vermerk, stellt die Nachzustellung die Freigaben einer
+    # autonomen Fassung neu aus: Auch sie gehen nicht an Felix.
+    ausgesondert = _autonome_aussondern(repository, nachzustellen, autonom=autonom)
+    nachzustellen = ausgesondert.rest
+    autonom_zurueckgehalten += ausgesondert.vermerkt
+    autonom_fehler += ausgesondert.fehler
     nachgeholt = zustellung.zustellen_mit_bilanz(
         repository,
         nachzustellen,
@@ -606,6 +879,22 @@ async def tick_und_zustellen(
     )
     gelesen = _eingang_lesen(repository, eingang, zeitpunkt)
     antwortlage = _antworten.antworten_pflegen(repository, benachrichtiger, jetzt=zeitpunkt)
+    bilanz = _autonomie.AutonomBilanz()
+    lauf_angefordert = False
+    uebersicht: str | None = None
+    if autonom:
+        bilanz = _autonomie.autonom_schritt(repository, jetzt=zeitpunkt, not_aus=not_aus)
+        try:
+            lauf_angefordert = _laeufe.taeglicher_lauf(repository, jetzt=zeitpunkt) is not None
+        except Exception as ausnahme:  # noqa: BLE001 - der Lauf haelt den Tick nie auf
+            autonom_fehler += 1
+            _LOG.warning(
+                "Autonomie: taeglicher Lauf nicht angefordert (%s)", type(ausnahme).__name__
+            )
+        # Zuletzt: Sie nennt, was `autonom_schritt` in diesem Tick vermerkt hat.
+        uebersicht = _tagesuebersicht.uebersicht_senden(
+            repository, benachrichtiger, jetzt=zeitpunkt, not_aus=not_aus_stand
+        )
     return TickBericht(
         code=ergebnis.code,
         processed=ergebnis.processed,
@@ -628,6 +917,16 @@ async def tick_und_zustellen(
         sofort_gesendet=antwortlage["sofort_gesendet"],
         sofort_fehler=antwortlage["sofort_fehler"],
         sofort_unklar=antwortlage["sofort_unklar"],
+        not_aus=not_aus,
+        autonom_zurueckgehalten=autonom_zurueckgehalten,
+        autonom_vermerkt=bilanz.vermerkt,
+        autonom_freigegeben=bilanz.freigegeben,
+        autonom_versendet=bilanz.versendet,
+        autonom_tagesgrenze=bilanz.tagesgrenze,
+        autonom_verfallen=bilanz.verfallen,
+        autonom_fehler=autonom_fehler + bilanz.fehler,
+        lauf_angefordert=lauf_angefordert,
+        uebersicht=uebersicht,
     )
 
 
@@ -690,6 +989,8 @@ def schleife(
                         basis_url=umgebung.basis_url,
                         artifact_root=umgebung.artefakte,
                         eingang=eingang,
+                        autonom=umgebung.autonom,
+                        not_aus_umgebung=umgebung.not_aus_umgebung,
                     )
                 )
                 ziel.write(bericht.als_json() + "\n")

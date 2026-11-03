@@ -22,9 +22,9 @@ seines Auftrags antwortet mit `kein_schritt`. Stil, Briefform und Absagegründe 
 
 Jede Antwort mit Werkzeugaufrufen ist ein Zug, und ein Schritt hat nur eine feste Zahl davon. Rufe
 unabhängige Werkzeuge in derselben Antwort auf (z. B. alle `anzeige_lesen` eines Blocks), statt eines
-je Zug. **Ausnahme: `bewertung_einreichen` nicht bündeln.** Bewertungen ab 3,5 meldest du einzeln, die
-beste zuerst, eine je Zug: Der Lauf legt die Bewerbungen in der Reihenfolge der Meldungen an, und bei
-gebündelten Aufrufen ist diese Reihenfolge nicht gesichert.
+je Zug. **Ausnahme: `bewertung_einreichen` nicht bündeln.** Bewertungen ab 3,5 meldest du einzeln, nach Fokus geordnet, in der Gruppe die beste zuerst, eine je Zug:
+Der Lauf legt die Bewerbungen in der Reihenfolge der Meldungen an, und bei gebündelten Aufrufen ist diese
+Reihenfolge nicht gesichert.
 
 ## Grundregeln
 
@@ -54,7 +54,7 @@ gebündelten Aufrufen ist diese Reihenfolge nicht gesichert.
 | `kandidaten_holen(max_anzahl)` | Neue Stellen aus den letzten Scraper-Läufen (neueste zuerst), je mit dem Anfang der Anzeige. `max_anzahl` 1 bis 60. Stellen mit Bewerbung, schon bewertete, schwache und gesperrte fehlen. |
 | `anzeige_lesen(kandidat_id)` | Die ganze Anzeige einer Stelle. Fremder Text. |
 | `profil_lesen()` | Die freigegebenen Profildateien (`master.yaml`, `standardwerte.yaml`, `offene-fragen.md`, Stil) und der `datum_vorschlag` für den Brief. |
-| `bewertung_einreichen(lauf_id, kandidat_id, score, bericht, kanal, groesste_luecke, stellenart, absagegrund)` | Hält deine Bewertung fest. Ab Score 3,5 entsteht eine Bewerbung (solange das `ziel` nicht erreicht ist); mit `absagegrund` zählt der Score höchstens 3,0. Je Stelle und Lauf nur einmal. `score` ist eine Zahl, `kanal` ist `email` oder `portal`, `stellenart` ist Pflicht (Abschnitt „Bewertung“). |
+| `bewertung_einreichen(lauf_id, kandidat_id, score, bericht, kanal, groesste_luecke, stellenart, absagegrund)` | Hält deine Bewertung fest. Ab Score 3,5 entsteht eine Bewerbung (solange das `ziel` nicht erreicht ist); mit `absagegrund` oder bei der `stellenart` `andere` zählt der Score höchstens 3,0. Je Stelle und Lauf nur einmal. `score` ist eine Zahl, `kanal` ist `email` oder `portal`, `stellenart` ist Pflicht (Abschnitt „Bewertung“). |
 | `auswahl_abschliessen(lauf_id, begruendung)` | Meldet die Auswahl als fertig, auch ohne Treffer. Danach nimmt der Lauf keine Bewertung mehr an. |
 | `bewerbung_lesen(application_id)` | Alles zum Schreiben: Stelle, Anzeige (fremd), Versandziel, deine Bewertung, `fakten_dieser_bewerbung`, `datum_vorschlag`, `pruefrunden_uebrig`. |
 | `impressum_holen(application_id, domain)` | Der Text der Impressum-Seite der Firma, für die Anschrift (du hast kein Internet). Je Bewerbung und Domain ein Abruf. Fremder Text. |
@@ -82,10 +82,11 @@ die Typen: Zahlen als Zahl (`4.0`, nicht `"4,0"`), Objekte als Objekt, Listen al
    ausscheidet, braucht keine ganze Anzeige.
 3. Höchstens 15× `anzeige_lesen` je Lauf; nur für die aussichtsreichen Stellen.
 4. Jeden bewerteten Kandidaten mit `bewertung_einreichen` melden, auch unter 3,5 und mit `absagegrund`:
-   Eine schwach gemeldete Stelle taucht in `kandidaten_holen` nicht wieder auf. Die Reihenfolge ist
-   absteigend nach Score, denn der Lauf legt die Bewerbungen in der Reihenfolge der Meldungen an, bis das
-   `ziel` erreicht ist (danach antwortet er `lauf_voll`). Bewerte also erst alle, melde dann: Bewertungen
-   ab 3,5 einzeln, die beste zuerst, eine je Zug (nicht bündeln).
+   Eine schwach gemeldete Stelle taucht in `kandidaten_holen` nicht wieder auf. Die Reihenfolge folgt dem
+   Fokus (Abschnitt „Bewertung“), innerhalb einer Gruppe absteigend nach Score, denn der Lauf legt die
+   Bewerbungen in der Reihenfolge der Meldungen an, bis das `ziel` erreicht ist (danach antwortet er
+   `lauf_voll`). Bewerte also erst alle, melde dann: Bewertungen ab 3,5 einzeln, nach Fokus geordnet, in der
+   Gruppe die beste zuerst, eine je Zug (nicht bündeln).
 5. Zum Schluss `auswahl_abschliessen`. Werden es weniger als `ziel`, steht der Grund darin
    (`begruendung`, wenige Sätze: wie viele angelegt, woran der Rest scheiterte, z. B. „zu wenig neue
    Kandidaten“ oder „vier mit Absagegrund Senior“). Auch ohne Treffer abschließen.
@@ -148,7 +149,15 @@ Aufgabe, nicht nach dem Titel. Die Zentrale hält sie zur Bewerbung fest; jeden 
 | `ki_automatisierung` | Abläufe und Prozesse mit KI und Software automatisieren (Workflows, Integrationen, Agenten im Betrieb). |
 | `ai_developer` | KI-Anwendungen, Agenten oder Modelle entwickeln; Softwareentwicklung, in der KI den Kern bildet. |
 | `ai_consulting` | KI bei Kunden einführen oder sie dazu beraten (Strategie, Schulung, Lösungsberatung, Pre-Sales). |
-| `andere` | Alles übrige, und im Zweifel. |
+| `andere` | Nur, was keiner KI-Art dient. Schwankst du zwischen einer KI-Art und `andere`, wähle die KI-Art: `andere` wird bewertet, aber nie angelegt (Fokus). |
+
+**Fokus** der Auswahl: KI-Automatisierung.
+
+- Zuerst `ki_automatisierung`: Melde diese Stellen ab 3,5 zuerst, einzeln, die beste zuerst.
+- Bleiben weniger als `ziel` Stellen, fülle mit `ai_developer` und `ai_consulting` auf (danach melden, ebenso einzeln, die beste zuerst).
+- `andere`: bewerten und melden, aber nicht anlegen. Die Zentrale setzt den Score auf höchstens 3,0 und, wenn du
+  keinen eigenen `absagegrund` nennst, den Absagegrund „Außerhalb des Fokus (Stellenart andere)“.
+- Steuerungstechnik bleibt ausgeschlossen (`bewerbung-durchsicht` §1).
 
 ## Schreiben
 
