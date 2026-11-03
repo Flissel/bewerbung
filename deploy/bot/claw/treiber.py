@@ -81,7 +81,9 @@ KONTINGENT_MUSTER = (
 ENDE_WARTEZEITEN_S = (10, 30, 60, 120, 300)
 # `hermes -z -t` nimmt einen MCP-Server unter seinem Namen aus config.yaml, nicht als
 # "mcp-<name>" (hermes_cli/oneshot.py, Stand fcbdeca1eb): sonst "did not contain any valid toolsets".
-TOOLSET = "bewerbung"
+# Dazu `skills`: -z reicht --skills nicht weiter, Hermes holt die Skills deshalb selbst mit
+# skill_view (der Auftrag sagt es). /skills ist nur lesend eingehaengt.
+TOOLSET = "bewerbung,skills"
 SKILLS = "bewerbung-lauf,bewerbung-durchsicht"
 ARTEN = ("auswahl", "schreiben", "auswerten")
 
