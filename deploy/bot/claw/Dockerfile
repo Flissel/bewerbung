@@ -9,6 +9,9 @@ FROM ${HERMES_IMAGE}
 # $HERMES_HOME/profiles/<profil>/ (Vorgabe /opt/data, ein Volume).
 COPY --chmod=0444 treiber.py config.yaml /opt/bewerbung/
 COPY --chmod=0444 auftraege/auswahl.md auftraege/schreiben.md auftraege/auswerten.md /opt/bewerbung/auftraege/
+# --chmod gilt auch fuer die dabei angelegten Ordner (dann dr--r--r--): ohne x-Bit kommt hermes
+# nicht hinein. Die Ordner bleiben root-eigen und nur les- und betretbar.
+RUN chmod 0555 /opt/bewerbung /opt/bewerbung/auftraege
 
 # Der main-wrapper.sh des Hermes-Images fuehrt ein ausfuehrbares erstes Argument direkt als Nutzer
 # hermes aus; der Treiber braucht nur die Standardbibliothek.

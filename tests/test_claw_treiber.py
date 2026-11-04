@@ -162,7 +162,7 @@ def test_konstanten() -> None:
     assert all(isinstance(m, re.Pattern) and m.flags & re.IGNORECASE for m in treiber.KONTINGENT_MUSTER)
     assert treiber.ENDE_WARTEZEITEN_S == (10, 30, 60, 120, 300)
     assert sum(treiber.ENDE_WARTEZEITEN_S) < 15 * 60  # weit unter den 45 min bis zum Verfall
-    assert treiber.TOOLSET == "mcp-bewerbung"
+    assert treiber.TOOLSET == "bewerbung,skills"
     assert treiber.SKILLS == "bewerbung-lauf,bewerbung-durchsicht"
     # Die Zentrale laesst einen Schritt nach 45 min verfallen; der Treiber bricht frueher ab.
     assert treiber.SCHRITT_ZEITLIMIT_S < 45 * 60
@@ -174,15 +174,16 @@ def test_befehl_nur_mcp_toolset_und_skills() -> None:
 
     assert befehl == [
         "hermes", "-p", "bewerbung", "-z", "Auftragstext",
-        "-t", "mcp-bewerbung",
+        "-t", "bewerbung,skills",
         "--skills", "bewerbung-lauf,bewerbung-durchsicht",
         "--usage-file", str(usage),
     ]  # fmt: skip
-    # Genau ein Toolset: kein file, terminal, web, skills, memory ...
+    # Der MCP-Server und `skills` (hermes -z laedt --skills nicht vor, Hermes holt sie mit
+    # skill_view; /skills ist nur lesend eingehaengt). Kein file, terminal, web, memory ...
     assert befehl.count("-t") == 1
-    assert befehl[befehl.index("-t") + 1] == "mcp-bewerbung"
-    for verboten in ("file", "terminal", "web", "skills", "memory"):
-        assert verboten not in befehl
+    assert befehl[befehl.index("-t") + 1].split(",") == ["bewerbung", "skills"]
+    for verboten in ("file", "terminal", "web", "memory"):
+        assert verboten not in befehl[befehl.index("-t") + 1].split(",")
 
 
 # --- Auftrag ---------------------------------------------------------------------------------
@@ -201,6 +202,10 @@ def test_auftrag_setzt_lauf_und_bewerbung() -> None:
     assert "Abschnitt „Schreiben“" in schreiben
     assert "nach höchstens 3 Überarbeitungen" in schreiben
     assert "bewerbung_aufgeben" in schreiben
+    # Auf der VM schrieb Hermes zu einer englischen Anzeige englisch, und die Pflichtprüfung fand
+    # die Zahlen des deutschen Profils nicht mehr (A6, 03.11.2026). Der Skill sagt es, der Auftrag
+    # sagt es noch einmal.
+    assert "Schreibe auf Deutsch in der Sie-Form, auch wenn die Anzeige englisch ist." in schreiben
 
     for text in (auswahl, schreiben):
         assert "{" not in text and "}" not in text  # kein Platzhalter blieb stehen
@@ -234,6 +239,28 @@ def test_dockerfile_kopiert_den_auftrag_jeder_art() -> None:
     assert kopiert == {f"{art}.md" for art in treiber.ARTEN}
 
 
+def test_dockerfile_oeffnet_die_ordner_nach_dem_kopieren() -> None:
+    """`COPY --chmod=0444` setzt auch die dabei angelegten Ordner auf 0444; ohne x-Bit kann
+    hermes nicht hinein, und der Treiber startet mit "Permission denied" (A6, 03.11.2026)."""
+    zeilen = (_CLAW / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    letzte_kopie = max(i for i, zeile in enumerate(zeilen) if zeile.startswith("COPY "))
+    oeffnen = [i for i, zeile in enumerate(zeilen)
+               if zeile.strip() == "RUN chmod 0555 /opt/bewerbung /opt/bewerbung/auftraege"]
+
+    assert oeffnen and oeffnen[0] > letzte_kopie
+
+
+def test_jeder_auftrag_laedt_zuerst_die_skills() -> None:
+    """hermes -z reicht --skills nicht an den Lauf weiter (hermes_cli/main.py, fcbdeca1eb): Ohne
+    diese Zeile arbeitete Hermes auf der VM ohne die Skills (A6, 03.11.2026)."""
+    for art in treiber.ARTEN:
+        text = (_AUFTRAEGE / f"{art}.md").read_text(encoding="utf-8")
+        assert (
+            "Lade zuerst mit skill_view die Skills bewerbung-lauf und bewerbung-durchsicht "
+            "(sie sind nicht vorgeladen)." in text
+        ), art
+
+
 def test_auftrag_unbekannte_art_ist_ein_fehler() -> None:
     for art in ("nichts", "unbekannt", "", "../auswahl"):
         with pytest.raises(ValueError):
@@ -253,7 +280,8 @@ def test_auftrag_auswerten_hat_keine_platzhalter() -> None:
     erwartet = (
         "Ordne die neuen Antworten auf Bewerbungen ein.\n"
         "Arbeite nach dem Skill bewerbung-lauf, Abschnitt „Auswerten“. "
-        "Nutze nur die Werkzeuge des Servers bewerbung.\n"
+        "Lade zuerst mit skill_view die Skills bewerbung-lauf und bewerbung-durchsicht "
+        "(sie sind nicht vorgeladen). Sonst nutze nur die Werkzeuge des Servers bewerbung.\n"
         "Beende, wenn antworten_lesen keine Mail mehr liefert."
     )
 
@@ -428,7 +456,7 @@ def test_treiber_auswerten_ohne_lauf_id(
     assert befehl[:5] == [
         "hermes", "-p", "bewerbung", "-z", treiber.auftrag("auswerten", AUSWERTEN, _AUFTRAEGE)
     ]  # fmt: skip
-    assert befehl[befehl.index("-t") + 1] == "mcp-bewerbung"
+    assert befehl[befehl.index("-t") + 1] == "bewerbung,skills"
     assert api.enden == [
         (9, {"exit_code": 0, "dauer_s": 30.0, "modellaufrufe": 5, "kontingent": False, "zeitlimit": False})
     ]
