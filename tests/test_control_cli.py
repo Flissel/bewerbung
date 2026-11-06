@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import sysconfig
 import tomllib
 
 import pytest
@@ -293,9 +295,16 @@ def test_installed_control_script_executes_exact_allowlisted_idle_tick(
         }
     )
     environment.update(BOT_UMGEBUNG)
+    # Das Skript aus der Installation dieses Interpreters, nicht das erste im PATH: Ohne
+    # aktiviertes venv (`.venv/Scripts/python.exe -m pytest`) steht dessen Skriptordner nicht im
+    # PATH, und ein `bewerbung-control` aus einer anderen Installation waere der falsche Pruefling.
+    skript = Path(sysconfig.get_path("scripts")) / (
+        "bewerbung-control.exe" if sys.platform == "win32" else "bewerbung-control"
+    )
+    assert skript.is_file(), f"{skript} fehlt: ist das Paket in dieser Umgebung installiert?"
 
     completed = subprocess.run(
-        ("bewerbung-control", "tick"),
+        (str(skript), "tick"),
         capture_output=True,
         check=False,
         text=True,
