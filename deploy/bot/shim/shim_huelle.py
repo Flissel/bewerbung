@@ -3,7 +3,7 @@ Werkzeuge der Claude-Code-CLI.
 
 Nach dem Muster der Rowboat-Huelle (Vibemind_V1, rowboat_shim_huelle.py): Der Shim
 (claude_code_openai_shim.py, am PC ~/.local/bin) bleibt unveraendert; diese Huelle laedt ihn und
-umhuellt `run_claude()`:
+umhuellt `run_claude()` und Teile seines Werkzeugmoduls:
 
 - `eingebaute_werkzeuge_aus`: `disable_builtin_tools=True` bei jedem Aufruf (`claude --tools ""`).
   Hermes ruft seine Werkzeuge selbst; die CLI darf weder Dateien lesen noch Befehle ausfuehren.
@@ -11,6 +11,10 @@ umhuellt `run_claude()`:
   CLI-Aufruf und wird einzeln gebucht. Lehnt der Waechter ab, beginnt die Fehlermeldung mit
   "budget: abgelehnt"; daran erkennt der Treiber in claw das Kontingent.
 - `textaufrufe_abfangen`: ein als Text geschriebener Werkzeugaufruf wird zum Fehler.
+- `verlauf_als_block`: fruehere Aufrufe stehen im Verlauf als <tool_calls>-Block, in der Form, die
+  Claude selbst schreiben soll (nicht als Textzeile, die Claude nachahmte).
+- `vertrag_ersetzen`: Antwortvertrag und Korrektursatz sagen, dass eine Antwort ohne Block die
+  Sitzung beendet; ein kurzer Satz vor dem Block ist erlaubt.
 - `transkripte_aufraeumen`: die Claude-CLI legt je Aufruf ein Transkript unter
   ~/.claude/projects/<kodierter Arbeitsordner>/ ab (der Shim startet sie in einem frischen
   `claude-shim-*`-Ordner, ohne Sitzungs-Flag). Bei bis zu 200 Aufrufen am Tag fuellte das HOME
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -171,10 +176,32 @@ def transkripte_aufraeumen(shim: ModuleType) -> None:
     shim.run_claude = run_claude
 
 
+def _textaufruf(text: str, namen: list[str]) -> str | None:
+    """Der Name eines als Text geschriebenen Aufrufs, sonst None. Als Aufruf gilt ein Werkzeugname
+    mit Argumenten dahinter ('name({...})', 'name(feld=...)', 'name {...}') und eine Zeile, die nur
+    aus dem Namen besteht, auch als 'Werkzeugaufruf: name' oder in Backticks. Ein Name mitten im
+    Satz ist keiner."""
+    muster = re.compile(
+        r"(?<![\w.])(" + "|".join(map(re.escape, namen)) + r")(?![\w.])\s*(?:\(\s*(?:[\[{]|\w+\s*=)|\{)"
+    )
+    treffer = muster.search(text)
+    if treffer is not None:
+        return treffer.group(1)
+    for zeile in text.splitlines():
+        rest = zeile.strip().strip("`*").strip()
+        if rest.lower().startswith("werkzeugaufruf:"):
+            rest = rest[len("werkzeugaufruf:"):].strip().strip("`*").strip()
+        if rest in namen:
+            return rest
+    return None
+
+
 def textaufrufe_abfangen(werkzeuge: ModuleType) -> None:
-    """Macht einen als Text geschriebenen Aufruf ('name({...})') zum Fehler, damit der Shim in
+    """Macht einen als Text geschriebenen Aufruf (`_textaufruf`) zum Fehler, damit der Shim in
     Runde 1 einmal nach einem gueltigen <tool_calls>-Block fragt, statt ihn als Endantwort
-    durchzureichen (wie brain_devops_shim.py, 24.10.2026)."""
+    durchzureichen (wie brain_devops_shim.py, 24.10.2026). Jede Form, die hier durchrutschte,
+    beendete die Hermes-Sitzung ohne Ergebnis (04.-06.11.2026: 'Werkzeugaufruf: name', der nackte
+    Name, 'name {...}')."""
     original = werkzeuge.parse_reply
 
     @functools.wraps(original)
@@ -184,17 +211,139 @@ def textaufrufe_abfangen(werkzeuge: ModuleType) -> None:
             return ergebnis
         namen = [n for n in ((t.get("name") or (t.get("function") or {}).get("name")) for t in (tools or [])
                              if isinstance(t, dict)) if n]
-        if not namen:
-            return ergebnis
-        muster = re.compile(r"(?<![\w.])(" + "|".join(map(re.escape, namen)) + r")\s*\(\s*[\[{]")
-        treffer = muster.search(text)
-        if treffer is None:
+        name = _textaufruf(text, namen) if namen else None
+        if name is None:
             return ergebnis
         return werkzeuge.ParsedReply(calls=[], text="", had_block=True, errors=[
-            f"Werkzeugaufruf als Text geschrieben ({treffer.group(1)}(...)). Rufe Werkzeuge ausschliesslich "
+            f"Werkzeugaufruf als Text geschrieben ({name}). Rufe Werkzeuge ausschliesslich "
             "ueber den <tool_calls>-Block auf, nie als Funktionsschreibweise im Antworttext."])
 
     werkzeuge.parse_reply = parse_reply
+
+
+def _inhalt(content: Any) -> str:
+    """Text einer Nachricht; bei Teilen (OpenAI-Liste) nur die Textteile, wie im Shim."""
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        return "".join(t.get("text", "") for t in content if isinstance(t, dict) and t.get("type") == "text")
+    return str(content)
+
+
+def _argumente(roh: Any) -> Any:
+    """Argumente eines frueheren Aufrufs als JSON-Wert; ein String, der kein JSON ist, bleibt String."""
+    if roh is None:
+        return {}
+    if isinstance(roh, str):
+        try:
+            return json.loads(roh)
+        except ValueError:
+            return roh
+    return roh
+
+
+def aufrufe_als_block(messages: list[Any]) -> list[Any]:
+    """Der Verlauf mit jedem frueheren Aufruf als <tool_calls>-Block im Text der Assistenten-Nachricht
+    (auf eigener Zeile, nach dem Text), ohne `tool_calls`. Ergebnisse ohne "name" bekommen den Namen
+    ihres Aufrufs, denn der Shim findet ihn sonst nur ueber `tool_calls`. Die Eingabe bleibt, wie
+    sie war."""
+    namen: dict[str, str] = {}
+    neu: list[Any] = []
+    for nachricht in messages or []:
+        if not isinstance(nachricht, dict):
+            neu.append(nachricht)
+            continue
+        rolle, aufrufe = nachricht.get("role"), nachricht.get("tool_calls")
+        gueltig = [a for a in aufrufe if isinstance(a, dict)] if isinstance(aufrufe, list) else []
+        if rolle == "assistant" and gueltig:
+            eintraege = []
+            for aufruf in gueltig:
+                funktion = aufruf.get("function") if isinstance(aufruf.get("function"), dict) else {}
+                name = str(funktion.get("name") or "unbekannt")
+                if aufruf.get("id"):
+                    namen[str(aufruf["id"])] = name
+                eintraege.append({"name": name, "arguments": _argumente(funktion.get("arguments"))})
+            block = "<tool_calls>\n" + json.dumps(eintraege, ensure_ascii=False) + "\n</tool_calls>"
+            text = _inhalt(nachricht.get("content")).strip()
+            neu.append({"role": "assistant", "content": f"{text}\n{block}" if text else f"\n{block}"})
+        elif rolle == "tool" and not nachricht.get("name") and str(nachricht.get("tool_call_id") or "") in namen:
+            neu.append({**nachricht, "name": namen[str(nachricht["tool_call_id"])]})
+        else:
+            neu.append(nachricht)
+    return neu
+
+
+def verlauf_als_block(werkzeuge: ModuleType) -> None:
+    """Der Shim schrieb fruehere Aufrufe als Zeile 'Assistant (Werkzeugaufruf): name({...}) [id]' in den
+    Verlauf, verlangte von Claude aber einen <tool_calls>-Block. Claude folgte dem Verlauf: In 63 von 244
+    Runden (04.-06.11.2026) kam der Aufruf als Text. Davor baut die Huelle die Aufrufe in Bloecke um
+    (`aufrufe_als_block`); alles Uebrige rendert der Shim wie bisher."""
+    original = werkzeuge.render_messages_with_tools
+
+    @functools.wraps(original)
+    def render_messages_with_tools(messages: list[Any]) -> tuple[str, str]:
+        return original(aufrufe_als_block(messages))
+
+    werkzeuge.render_messages_with_tools = render_messages_with_tools
+
+
+VERTRAG = (
+    "Antwortvertrag fuer Werkzeuge. Du fuehrst Werkzeuge NICHT selbst aus und erfindest nie ein "
+    "Werkzeugergebnis. Ergebnisse stehen nur im Verlauf als \"Werkzeugergebnis [...]\". Brauchst du ein "
+    "Werkzeug, antworte mit genau einem Block, so wie deine frueheren Aufrufe im Verlauf:\n"
+    "<tool_calls>\n"
+    "[{\"name\": \"<werkzeug>\", \"arguments\": {...}}]\n"
+    "</tool_calls>\n"
+    "Der Block enthaelt ein JSON-Array; jedes Element hat \"name\" (ein Name aus der Liste unten) und "
+    "\"arguments\" (ein JSON-Objekt, das zum Schema passt, mit allen Pflichtfeldern). Mehrere "
+    "unabhaengige Aufrufe gehoeren in dasselbe Array. Vor dem Block darf ein kurzer Satz stehen, nach "
+    "dem Block nichts. Kein Code-Zaun, nur ein Block, das Tag <tool_calls> nie in Erklaerungen. "
+    "Schreibe einen Aufruf nie anders, etwa als \"Werkzeugaufruf: name\", als nackten Namen oder als "
+    "name({...}): So wird er nicht ausgefuehrt.\n"
+    "Wichtig: Eine Antwort ohne Block ist deine Schlussantwort, danach kannst du nichts mehr tun. "
+    "Antworte darum nur ohne Block, wenn die Aufgabe ganz erledigt ist. Willst du erst etwas planen "
+    "oder erklaeren und dann weitermachen, schreib den Satz und haenge den Block an."
+)
+
+
+def werkzeugabschnitt(tools: list[dict[str, Any]], mode: str, forced: str | None) -> str:
+    """Wie `tools_prompt_section` des Shims, mit `VERTRAG` statt dessen Vertrag. Dort stand, Text
+    duerfe nie neben dem Block stehen, und ohne Werkzeug solle Claude 'ganz normal als Text'
+    antworten. Hermes nimmt aber jede Antwort ohne Aufruf als Schluss: Claude schrieb Plaene und
+    Zwischenstaende als Text, und die Sitzung endete ohne Ergebnis."""
+    if mode == "none" or not tools:
+        return ""
+    zeilen = ["# Verfuegbare Werkzeuge", "", VERTRAG, ""]
+    if forced:
+        zeilen += [f"Pflicht: Antworte jetzt mit einem Werkzeugaufruf an \"{forced}\", nicht mit Text.", ""]
+    elif mode == "required":
+        zeilen += ["Pflicht: Antworte jetzt mit mindestens einem Werkzeugaufruf, nicht mit Text.", ""]
+    for tool in tools:
+        zeilen.append(f"## {tool['name']}")
+        if tool.get("description"):
+            zeilen.append(tool["description"])
+        zeilen += ["Parameter (JSON-Schema): " + json.dumps(tool["parameters"], ensure_ascii=False), ""]
+    return "\n".join(zeilen).rstrip()
+
+
+def korrektur(errors: list[str]) -> str:
+    """Wie `correction_prompt` des Shims, aber Text ohne Block nur fuer eine erledigte Aufgabe: Die
+    Korrektur folgt auf einen gemeinten Aufruf, und eine Textantwort beendete dann die Sitzung."""
+    liste = "\n".join(f"- {e}" for e in errors)
+    return (
+        "Dein letzter Werkzeugaufruf war ungueltig und wurde nicht ausgefuehrt:\n"
+        f"{liste}\n\n"
+        "Antworte jetzt erneut mit einem korrekten Block "
+        "<tool_calls>[{\"name\": \"...\", \"arguments\": {...}}]</tool_calls> (nur Namen aus der "
+        "Werkzeugliste, alle Pflichtfelder, passende Typen). Nur wenn die Aufgabe schon ganz erledigt "
+        "ist, antworte stattdessen mit deiner Schlussantwort als Text."
+    )
+
+
+def vertrag_ersetzen(werkzeuge: ModuleType) -> None:
+    """Setzt `werkzeugabschnitt` und `korrektur` an die Stelle der Shim-Fassungen."""
+    werkzeuge.tools_prompt_section = werkzeugabschnitt
+    werkzeuge.correction_prompt = korrektur
 
 
 def _laden(pfad: Path, name: str) -> ModuleType:
@@ -221,10 +370,13 @@ def main() -> None:
     eingebaute_werkzeuge_aus(shim)
     umhuellen(shim, claude_budget, agent)
     transkripte_aufraeumen(shim)
-    textaufrufe_abfangen(shim.load_tools_module())
+    werkzeuge = shim.load_tools_module()
+    textaufrufe_abfangen(werkzeuge)
+    verlauf_als_block(werkzeuge)
+    vertrag_ersetzen(werkzeuge)
     sys.stderr.write(
         f"budget-waechter aktiv fuer {agent} (shim: {shim_pfad}, eingebaute Werkzeuge aus, "
-        "Transkripte werden aufgeraeumt)\n"
+        "Transkripte werden aufgeraeumt, Verlauf mit Bloecken)\n"
     )
     shim.main()
 

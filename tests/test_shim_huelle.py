@@ -72,6 +72,9 @@ class FalscherShim:
         self.werkzeuge = SimpleNamespace(
             parse_reply=lambda text, tools: SimpleNamespace(calls=[], errors=[], text=text),
             ParsedReply=lambda **kw: SimpleNamespace(**kw),
+            render_messages_with_tools=lambda messages: ("", ""),
+            tools_prompt_section=lambda tools, mode, forced: "",
+            correction_prompt=lambda errors: "",
         )
 
     def _run(self, **kwargs: Any) -> str:
@@ -199,6 +202,133 @@ def test_textaufruf_wird_zum_fehler() -> None:
 
     assert ergebnis.errors and ergebnis.had_block
     assert normal.errors == [] and normal.text == "Hier ist die Antwort."
+
+
+_TOOLS = [
+    {"name": "mcp__bewerbung__entwurf_pruefen"},
+    {"name": "mcp__bewerbung__entwurf_vorlegen"},
+    {"function": {"name": "mcp__bewerbung__impressum_holen"}},
+]
+
+
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        # Antworten, mit denen am 04.-06.11.2026 eine Hermes-Sitzung endete (state.db der claw).
+        "Werkzeugaufruf: mcp__bewerbung__entwurf_pruefen",
+        "mcp__bewerbung__entwurf_pruefen",
+        'mcp__bewerbung__impressum_holen {"application_id": "bw-co-0e04d2bc9a4be5c3"}',
+        'mcp__bewerbung__entwurf_pruefen {"application_id":"bw-co-1","anschreiben":"In VibeMind ..."}',
+        "`mcp__bewerbung__entwurf_vorlegen`",
+        'Ich rufe mcp__bewerbung__entwurf_pruefen({"brief": {}}) auf',
+        # Aus der Wiedergabe am 06.11.2026 (alter Verlauf): Argumente in Python-Schreibweise.
+        'mcp__bewerbung__entwurf_pruefen(lauf_id="hl-1", kandidat_id="co-1", score=2.8)',
+    ],
+)
+def test_textaufruf_in_jeder_beobachteten_form_wird_zum_fehler(antwort: str) -> None:
+    werkzeuge = FalscherShim().werkzeuge
+    huelle.textaufrufe_abfangen(werkzeuge)
+
+    ergebnis = werkzeuge.parse_reply(antwort, _TOOLS)
+
+    assert ergebnis.errors and ergebnis.had_block and ergebnis.text == ""
+
+
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        "Der Entwurf wurde mit entwurf_vorlegen erfolgreich hinterlegt (vorgelegt: true).",
+        "Eingereicht mit `mcp__bewerbung__entwurf_vorlegen`, Pruefung bestanden.",
+        "Erst mcp__bewerbung__impressum_holen, dann die Pruefung: alles erledigt.",
+        "Vorgelegt mit mcp__bewerbung__entwurf_vorlegen (vorgelegt: true).",
+    ],
+)
+def test_schlussantwort_mit_werkzeugnamen_bleibt_text(antwort: str) -> None:
+    werkzeuge = FalscherShim().werkzeuge
+    huelle.textaufrufe_abfangen(werkzeuge)
+
+    ergebnis = werkzeuge.parse_reply(antwort, _TOOLS)
+
+    assert ergebnis.errors == [] and ergebnis.text == antwort
+
+
+def test_verlauf_zeigt_fruehere_aufrufe_als_block() -> None:
+    """Fruehere Aufrufe stehen im Verlauf in der Form, die der Vertrag verlangt. Als Textzeile
+    ('Assistant (Werkzeugaufruf): name(...)') ahmte Claude sie in jeder vierten Runde nach."""
+    gesehen: list[list[dict[str, Any]]] = []
+
+    def rendern(messages: list[dict[str, Any]]) -> tuple[str, str]:
+        gesehen.append(messages)
+        return "s", "t"
+
+    werkzeuge = SimpleNamespace(render_messages_with_tools=rendern)
+    huelle.verlauf_als_block(werkzeuge)
+    nachrichten: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Auftrag"},
+        {"role": "assistant", "content": "Ich lese beides.", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "profil_lesen", "arguments": "{}"}},
+            {"id": "c2", "type": "function", "function": {"name": "anzeige_lesen", "arguments": '{"job_id": "j-1"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "profil"},
+        {"role": "tool", "tool_call_id": "c2", "content": "anzeige", "name": "eigener_name"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c3", "function": {"name": "entwurf_pruefen", "arguments": "kein json"}},
+        ]},
+        {"role": "assistant", "content": "Fertig."},
+    ]  # fmt: skip
+
+    assert werkzeuge.render_messages_with_tools(nachrichten) == ("s", "t")
+
+    (umgebaut,) = gesehen
+    assert umgebaut[:2] == nachrichten[:2]
+    assert umgebaut[2] == {
+        "role": "assistant",
+        "content": 'Ich lese beides.\n<tool_calls>\n[{"name": "profil_lesen", "arguments": {}}, '
+        '{"name": "anzeige_lesen", "arguments": {"job_id": "j-1"}}]\n</tool_calls>',
+    }
+    # Ohne `tool_calls` findet der Shim den Namen eines Ergebnisses nur noch unter "name".
+    assert umgebaut[3] == {"role": "tool", "tool_call_id": "c1", "content": "profil", "name": "profil_lesen"}
+    assert umgebaut[4]["name"] == "eigener_name"
+    # Der Block steht auf eigener Zeile, auch ohne Text davor.
+    assert umgebaut[5] == {
+        "role": "assistant",
+        "content": '\n<tool_calls>\n[{"name": "entwurf_pruefen", "arguments": "kein json"}]\n</tool_calls>',
+    }
+    assert umgebaut[6] == nachrichten[6]
+    assert "tool_calls" in nachrichten[2]  # die Eingabe bleibt, wie sie war
+
+
+def test_vertrag_sagt_dass_eine_antwort_ohne_block_die_arbeit_beendet() -> None:
+    """Hermes endet bei der ersten Antwort ohne Aufruf. Claude schrieb Plaene und Zwischenstaende als
+    Text, weil der alte Vertrag Text neben dem Block verbot und Text ohne Block als normal anbot."""
+    werkzeuge = SimpleNamespace()
+    huelle.vertrag_ersetzen(werkzeuge)
+    tools = [{"name": "entwurf_pruefen", "description": "Prueft.", "parameters": {"type": "object"}}]
+
+    abschnitt = werkzeuge.tools_prompt_section(tools, "auto", None)
+
+    assert abschnitt.startswith("# Verfuegbare Werkzeuge\n\n")
+    assert "Schlussantwort" in abschnitt and "kurzer Satz" in abschnitt
+    assert "ganz normal als Text" not in abschnitt and "Werkzeugaufruf: name" in abschnitt
+    assert abschnitt.endswith('## entwurf_pruefen\nPrueft.\nParameter (JSON-Schema): {"type": "object"}')
+    assert werkzeuge.tools_prompt_section(tools, "none", None) == ""
+    assert werkzeuge.tools_prompt_section([], "auto", None) == ""
+    assert 'Pflicht: Antworte jetzt mit einem Werkzeugaufruf an "entwurf_pruefen"' in (
+        werkzeuge.tools_prompt_section(tools, "required", "entwurf_pruefen")
+    )
+    assert "mindestens einem Werkzeugaufruf" in werkzeuge.tools_prompt_section(tools, "required", None)
+
+
+def test_korrektur_bietet_text_nur_fuer_eine_erledigte_aufgabe_an() -> None:
+    werkzeuge = SimpleNamespace()
+    huelle.vertrag_ersetzen(werkzeuge)
+
+    korrektur = werkzeuge.correction_prompt(["Werkzeugaufruf als Text geschrieben (x)"])
+
+    assert "- Werkzeugaufruf als Text geschrieben (x)\n" in korrektur
+    assert "<tool_calls>" in korrektur and "ganz erledigt" in korrektur
+    assert "oder du antwortest als normaler Text" not in korrektur
 
 
 # --- Transkripte der Claude-CLI --------------------------------------------------------------
@@ -439,7 +569,7 @@ def test_main_haengt_budget_werkzeugschalter_und_textabfang_ein(
     monkeypatch.setattr(huelle, "_laden", lambda pfad, name: shim)
     monkeypatch.setitem(sys.modules, "claude_budget", budget)
     monkeypatch.setattr(sys, "path", list(sys.path))  # main stellt den Ordner der Huelle voran
-    original_parse = shim.werkzeuge.parse_reply
+    original = vars(shim.werkzeuge).copy()
 
     huelle.main()
 
@@ -447,7 +577,8 @@ def test_main_haengt_budget_werkzeugschalter_und_textabfang_ein(
     shim.run_claude(system_prompt="s", transcript="t", disable_builtin_tools=False)
     assert shim.aufrufe[0]["disable_builtin_tools"] is True
     assert budget.log == [("pruefen", "bewerbung-claw"), ("buchen", "bewerbung-claw", "ok")]
-    assert shim.werkzeuge.parse_reply is not original_parse
+    for name in ("parse_reply", "render_messages_with_tools", "tools_prompt_section", "correction_prompt"):
+        assert getattr(shim.werkzeuge, name) is not original[name], name
 
 
 def test_main_haengt_das_aufraeumen_der_transkripte_ueber_das_budget(
