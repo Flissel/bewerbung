@@ -40,6 +40,7 @@ Erfolg heißt:
 | 09.11.2026 | **Testphase:** Es werden echte Menschen angeschrieben, erst muss alles passen. Der Weg zur Produktion geht schrittweise. |
 | 09.11.2026 | Die Portal-Karten vom Oktober sind erledigt (abgegeben oder zurückgewiesen). **Keine Übernahme alter Karten**, der neue Ablauf startet mit neuen Karten. |
 | 09.11.2026 | **Die Abgabe macht Felix zusammen mit dem Bot, über die Sales-UI.** Das Fenster öffnet sich im Bewerbungs-Tab der Freigaben. Die Freigaben bekommen Tabs je Kategorie, und Bewerbung ist ein eigener Tab, weil eine eigene Pipeline. Die Tabs sind ein eigener Entwurf in sales-claw, siehe §15. |
+| 09.11.2026 | **Entwurf freigegeben**, einschließlich der Entscheidungen in §13 („Okay", nachdem die Kernpunkte im Chat vorgelegt waren). |
 
 Weiter gültig:
 - **Inhalt:** Nichts erfinden. Keinen Abschluss behaupten. Keine Steuerungstechnik (SPS) in Profil oder Briefe.
@@ -367,3 +368,9 @@ Bewerbung als eigenem Tab.
 
 Das ist ein eigener Entwurf in sales-claw und kommt vor dem Bau dieses
 Entwurfs.
+
+**Erledigt 09.11.2026:** Die Freigaben stehen in Reitern (sales-claw
+`edb7f1f` auf `feat/stufe-1-fundament`, auf der VM live). Der Reiter
+*Bewerbungen* liegt unter `/freigaben?tab=bewerbungen` und zeigt den Abschnitt
+aus `ui_freigabe_bewerbung.abschnitt`. Rückleitungen der Bewerbungs-Aktionen
+landen über ihre `bw_*`-Parameter von selbst in diesem Reiter.
