@@ -22,6 +22,19 @@ und stellt sie nicht zu; der naechste Tick versendet. Passt etwas nicht
 (Freigabe per Mail-Link, keine Bestaetigung, Ziel seitdem geaendert), geht wie
 bisher die Versand-Freigabe-Mail an Felix.
 
+Portal-Weg (Portal-Abgabe Teil 1): Der Schalter BEWERBUNG_PORTAL (`aus`, leer oder
+fehlend: wie bisher; `an`; jeder andere Wert beendet den Start mit Exit 2) setzt vor
+die Wege oben eine Weiche (`portal_weg.Versandweiche`): Bewerbungen mit Versandziel
+Portal und erlaubter https-Anzeige uebergibt die Zentrale nach der Unterlagen-Freigabe
+im Pult an den Portal-Worker (Auftrag unter BEWERBUNG_PORTAL_AUFTRAEGE, Meldungen unter
+BEWERBUNG_PORTAL_MELDUNGEN, Portal-Adresse BEWERBUNG_PORTAL_EMAIL; mit `an` sind alle
+drei Pflicht); alles andere geht den bisherigen Weg. Ihre Versand-Freigaben gehen nie
+per Mail an Felix und werden nie aus dem Pult verbucht (`portal_freigaben_aussondern`,
+noch vor der Autonomie); verbucht wird erst, wenn der Worker das Absenden meldet. Am
+Ende jedes Ticks laeuft `portal_weg.portal_schritt` (Not-Aus spiegeln, Aufraeumen,
+Meldungen); eine Ausnahme darin erscheint nur mit ihrem Typnamen im Log und haelt den
+Tick nicht auf.
+
 Fail closed: Ohne Benachrichtiger (Profil, Basis-URL, Zugangsdaten) startet
 keine Schleife. Ein Tick ohne Zustellung erzeugte Tokens, die niemand
 erreicht. Zugangsdaten kommen nur aus der Umgebung; Meldungen nennen nur
@@ -102,7 +115,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -126,6 +139,9 @@ from bewerbung.zentrale import freigaben as _freigaben
 from bewerbung.zentrale import herzschlag as _herzschlag
 from bewerbung.zentrale import laeufe as _laeufe
 from bewerbung.zentrale import not_aus as _not_aus
+
+# portal_weg importiert versand, versand importiert dieses Modul: nur als Modul.
+from bewerbung.zentrale import portal_weg as _portal_weg
 from bewerbung.zentrale import tagesuebersicht as _tagesuebersicht
 from bewerbung.zentrale import versand as _versand
 from bewerbung.zentrale import zustellung
@@ -136,6 +152,7 @@ from bewerbung.zentrale.benachrichtigung import (
 )
 from bewerbung.zentrale.bewerbungsfakten import zusatzwerte
 from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.versandziel import adresse_pruefen
 from bewerbung.zentrale.werkstatt import WerkstattVerarbeitung, eingabe_anbieter
 
 WORKER_ID = "bewerbung-zentrale-tick"
@@ -154,6 +171,10 @@ _GESPERRTES_PORTAL = "https://versand-gesperrt.invalid/meilenstein-5"
 EINGANG_VARIABLE = "BEWERBUNG_EINGANG"
 VERSAND_VARIABLE = "BEWERBUNG_VERSAND"
 AUTONOM_VARIABLE = "BEWERBUNG_AUTONOM"
+PORTAL_VARIABLE = "BEWERBUNG_PORTAL"
+PORTAL_AUFTRAEGE_VARIABLE = "BEWERBUNG_PORTAL_AUFTRAEGE"
+PORTAL_MELDUNGEN_VARIABLE = "BEWERBUNG_PORTAL_MELDUNGEN"
+PORTAL_EMAIL_VARIABLE = "BEWERBUNG_PORTAL_EMAIL"
 Versandschalter = Literal["aus", "email"]
 # Das Kommando, das der Not-Aus anhaelt (siehe `_naechstes_kommando`).
 _SEND_APPROVE = _freigaben._COMMAND_TYPES["send"]["approve"]
@@ -188,6 +209,13 @@ class Betriebsumgebung:
     autonom: bool = False
     # BEWERBUNG_NOT_AUS=1 in bot.env: der Not-Aus gilt, und das Pult kann ihn nicht loesen.
     not_aus_umgebung: bool = False
+    # Schalter BEWERBUNG_PORTAL (Portal-Abgabe Teil 1): True = Portal-Weg (siehe Modultext). Mit
+    # True sind Auftrags- und Meldungsverzeichnis und die Portal-Adresse Pflicht; die Adresse
+    # steht in keinem repr.
+    portal: bool = False
+    portal_auftraege: Path | None = None
+    portal_meldungen: Path | None = None
+    portal_email: str | None = field(default=None, repr=False)
 
     @classmethod
     def aus_umgebung(cls, environ: Mapping[str, str]) -> Betriebsumgebung:
@@ -210,6 +238,19 @@ class Betriebsumgebung:
             # Prueft Form von URL und Schluessel schon beim Start; die Meldung
             # nennt keinen Wert (wie bei `bewerbung versand-probe`).
             _versand.DienstClient(dienst_url, dienst_schluessel)
+        portal = _portal_schalter(environ.get(PORTAL_VARIABLE))
+        portal_auftraege: Path | None = None
+        portal_meldungen: Path | None = None
+        portal_email: str | None = None
+        if portal:
+            portal_auftraege = Path(wert(PORTAL_AUFTRAEGE_VARIABLE))
+            portal_meldungen = Path(wert(PORTAL_MELDUNGEN_VARIABLE))
+            adresse = wert(PORTAL_EMAIL_VARIABLE)
+            try:
+                portal_email = adresse_pruefen(adresse)
+            except ValueError:
+                # Die Meldung nennt nur den Variablennamen, nie die Adresse.
+                raise ValueError(f"{PORTAL_EMAIL_VARIABLE} ist keine gueltige Adresse") from None
         umgebung = cls(
             datenbank=Path(wert("BEWERBUNG_DATABASE")),
             artefakte=artefakte,
@@ -228,9 +269,46 @@ class Betriebsumgebung:
             versand_vorlage=versand_vorlage,
             autonom=autonom_schalter(environ.get(AUTONOM_VARIABLE)),
             not_aus_umgebung=_not_aus.umgebung_not_aus(environ.get(_not_aus.UMGEBUNG)),
+            portal=portal,
+            portal_auftraege=portal_auftraege,
+            portal_meldungen=portal_meldungen,
+            portal_email=portal_email,
         )
         umgebung._autonomie_pruefen()
         return umgebung
+
+    def portal_pfade(self) -> _portal_weg.PortalPfade | None:
+        """Die Austauschverzeichnisse des Portal-Wegs fuer den Tick; None, wenn er aus ist."""
+        if not self.portal:
+            return None
+        if self.portal_auftraege is None:
+            raise ValueError(f"Umgebungsvariable fehlt: {PORTAL_AUFTRAEGE_VARIABLE}")
+        if self.portal_meldungen is None:
+            raise ValueError(f"Umgebungsvariable fehlt: {PORTAL_MELDUNGEN_VARIABLE}")
+        return _portal_weg.PortalPfade(
+            auftraege=self.portal_auftraege, meldungen=self.portal_meldungen
+        )
+
+    def portal_uebergabe(
+        self, repository: ZentraleRepository, clock: Callable[[], datetime]
+    ) -> _portal_weg.PortalUebergabe:
+        """Der Portal-Port: Auftraege an den Worker, Lebenslauf-Vorlage wie bei Durchsicht und
+        Versand (`anschreiben.vorlage_pfad()`), Profil und Standardwerte aus dem
+        Profilverzeichnis."""
+        pfade = self.portal_pfade()
+        if pfade is None:
+            raise ValueError(f"{PORTAL_VARIABLE} ist aus")
+        if not self.portal_email:
+            raise ValueError(f"Umgebungsvariable fehlt: {PORTAL_EMAIL_VARIABLE}")
+        return _portal_weg.PortalUebergabe(
+            repository,
+            auftraege=pfade.auftraege,
+            artefakte=self.artefakte,
+            lebenslauf_vorlage=anschreiben.vorlage_pfad(),
+            profil_dir=self.profil.parent,
+            portal_email=self.portal_email,
+            clock=clock,
+        )
 
     def _autonomie_pruefen(self) -> None:
         """Die Bedingungen von BEWERBUNG_AUTONOM=an; jede verletzte ist ein ValueError, der nur
@@ -336,6 +414,18 @@ def autonom_schalter(wert: object) -> bool:
     raise ValueError(f"{AUTONOM_VARIABLE} muss aus oder an sein")
 
 
+def _portal_schalter(wert: object) -> bool:
+    """BEWERBUNG_PORTAL: fehlend, leer oder `aus` heisst aus, `an` heisst an. Jeder andere Wert
+    ist ein ValueError, der nur den Namen und die erlaubten Werte nennt (Tick-Start endet mit
+    Exit 2)."""
+    inhalt = str(wert or "").strip()
+    if inhalt in ("", "aus"):
+        return False
+    if inhalt == "an":
+        return True
+    raise ValueError(f"{PORTAL_VARIABLE} muss aus oder an sein")
+
+
 def _vorlage_hat_hinweis(pfad: Path) -> bool:
     """Ob die Mailtext-Vorlage den Platzhalter `{hinweis}` enthaelt. Eine Datei, die sich nicht
     lesen laesst, ist ein ValueError ohne Pfad und ohne Fehlertext."""
@@ -398,18 +488,36 @@ def _versandwege(
     umgebung: Betriebsumgebung,
     repository: ZentraleRepository,
     dienst: _versand.VersandDienst | None,
+    *,
+    clock: Callable[[], datetime] | None = None,
 ) -> tuple[PortalExecutionPort, SendExecutionPort, PortalBindingProvider]:
     """Portal-Port, Versand-Port und Bindung je Schalter. Bei `email` bekommen
     Mail-Bindung und MailVersand dieselbe VersandQuellen-Instanz (mit
-    verschiedenen Quellen passten Bindung und Versand nie zusammen)."""
+    verschiedenen Quellen passten Bindung und Versand nie zusammen).
+
+    Mit `portal` steht davor die Weiche: Portal-Bindung (wo es sie gibt) und
+    `PortalUebergabe` fuer Portal-Bewerbungen, sonst der Weg des Schalters
+    BEWERBUNG_VERSAND. `clock` ist die Uhr der Runtime (die Uebergabe legt damit
+    den Lauf an)."""
+    port: GesperrterVersand | _versand.MailVersand
+    bindung: PortalBindingProvider
     if umgebung.versand != "email":
-        gesperrt = GesperrterVersand()
-        return gesperrt, gesperrt, gesperrte_portalbindung
-    quellen = umgebung.versand_quellen()
-    mail = _versand.MailVersand(
-        repository, dienst if dienst is not None else umgebung.versand_dienst(), quellen
+        port, bindung = GesperrterVersand(), gesperrte_portalbindung
+    else:
+        quellen = umgebung.versand_quellen()
+        port = _versand.MailVersand(
+            repository, dienst if dienst is not None else umgebung.versand_dienst(), quellen
+        )
+        bindung = _versand.versand_bindung(repository, quellen)
+    if not umgebung.portal:
+        return port, port, bindung
+    weiche = _portal_weg.Versandweiche(
+        port,
+        umgebung.portal_uebergabe(repository, clock or (lambda: datetime.now(timezone.utc))),
     )
-    return mail, mail, _versand.versand_bindung(repository, quellen)
+    return weiche, weiche, _portal_weg.weichen_bindung(
+        bindung, _portal_weg.portal_bindung(repository)
+    )
 
 
 def baue_runtime(
@@ -423,13 +531,14 @@ def baue_runtime(
     """Die Runtime des Ticks. `dienst` ersetzt den Versanddienst-Client (Tests);
     ohne ihn baut der Schalter `email` den DienstClient aus der Umgebung."""
     port = verarbeitung if verarbeitung is not None else werkstatt(umgebung, repository)
-    portal_port, send_port, bindung = _versandwege(umgebung, repository, dienst)
+    uhr = clock or (lambda: datetime.now(timezone.utc))
+    portal_port, send_port, bindung = _versandwege(umgebung, repository, dienst, clock=uhr)
     return ControlRuntime(
         repository=repository,
         processing_service=port,  # type: ignore[arg-type]
         portal_port=portal_port,
         send_port=send_port,
-        clock=clock or (lambda: datetime.now(timezone.utc)),
+        clock=uhr,
         lease_seconds=LEASE_SEKUNDEN,
         processing_input_provider=eingabe_anbieter(repository, umgebung.profil),
         portal_binding_provider=bindung,
@@ -480,6 +589,9 @@ class TickBericht:
     uebersicht: der Code der Tagesuebersicht an Felix (A2 Task 7; nur mit Autonomie):
     None, wenn sie in diesem Tick nicht faellig war, "gesendet" oder "fehler:<Typname>".
     Die JSON-Zeile traegt den Schluessel immer.
+    portal: was `portal_weg.portal_schritt` in diesem Tick tat (Portal-Abgabe Teil 1); None
+    ohne Portal-Weg oder wenn der Schritt an einer Ausnahme scheiterte. Die JSON-Zeile traegt
+    den Schluessel nur, wenn er gesetzt ist.
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -513,6 +625,7 @@ class TickBericht:
     autonom_fehler: int = 0
     lauf_angefordert: bool = False
     uebersicht: str | None = None
+    portal: _portal_weg.PortalBericht | None = None
 
     def als_json(self) -> str:
         daten: dict[str, object] = {
@@ -557,6 +670,8 @@ class TickBericht:
                 }
                 for application_id, fassung, grund in self.durchsicht_endgueltig
             ]
+        if self.portal is not None:
+            daten["portal"] = asdict(self.portal)
         return json.dumps(daten, sort_keys=True, separators=(",", ":"))
 
 
@@ -785,9 +900,19 @@ async def tick_und_zustellen(
     eingang: _eingang.EingangAufruf | None = None,
     autonom: bool = False,
     not_aus_umgebung: bool = False,
+    portal: _portal_weg.PortalPfade | None = None,
 ) -> TickBericht:
     """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
     (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
+
+    Portal-Weg: Versand-Freigaben von Portal-Bewerbungen (neu ausgestellt wie
+    nachgestellt) sondert `portal_weg.portal_freigaben_aussondern` als Erstes aus,
+    noch vor der Autonomie und `pult_versand_freigeben`: Sie gehen nie per Mail an
+    Felix und werden nicht aus dem Pult verbucht (das tut erst die Meldung
+    `abgeschickt`). Das gilt auch ohne `portal`. Mit `portal` laeuft nach der
+    Nachzustellung `portal_weg.portal_schritt` (mit dem Not-Aus dieses Ticks); eine
+    Ausnahme darin erscheint nur mit ihrem Typnamen im Log, der Bericht traegt dann
+    `portal=None`.
 
     Zwischen Tick und Zustellung verbucht `pult_versand_freigeben` die
     Versand-Freigaben, die eine Freigabe im Pult deckt; nur der Rest geht per
@@ -838,7 +963,9 @@ async def tick_und_zustellen(
         ergebnis = TickResult(code="idle", processed=0)
     else:
         ergebnis = await runtime.tick(worker_id)
-    freigaben = ergebnis.approvals
+    # Vor allem anderen: Die Versand-Freigabe einer Portal-Bewerbung geht nie an Felix und nie an
+    # pult_versand_freigeben; verbucht wird sie erst, wenn der Worker das Absenden meldet.
+    freigaben = _portal_weg.portal_freigaben_aussondern(repository, ergebnis.approvals)
     # Vor pult_versand_freigeben: Es zaehlte autonome Pakete als Rueckfall. Die Mail geht nur
     # fuer den Rest. Auch ohne `autonom`: Der Versand einer autonom freigegebenen Fassung geht
     # nie an Felix (siehe `_autonomes_paket`).
@@ -860,6 +987,8 @@ async def tick_und_zustellen(
     # Eine zurueckgehaltene Fassung stellt die Nachzustellung nur nach ihrem GO
     # neu aus, auch wenn die Durchsicht inzwischen aus ist.
     nachzustellen = zustellung.nachzustellende_freigaben(repository, jetzt=zeitpunkt)
+    # Auch nachgestellt geht die Versand-Freigabe einer Portal-Bewerbung nicht an Felix.
+    nachzustellen = _portal_weg.portal_freigaben_aussondern(repository, nachzustellen)
     # Starb ein frueherer Tick vor dem Vermerk, stellt die Nachzustellung die Freigaben einer
     # autonomen Fassung neu aus: Auch sie gehen nicht an Felix.
     ausgesondert = _autonome_aussondern(repository, nachzustellen, autonom=autonom)
@@ -874,6 +1003,19 @@ async def tick_und_zustellen(
         artifact_root=artifact_root,
         zurueckhalten=zurueckhalten,
     )
+    portal_bericht: _portal_weg.PortalBericht | None = None
+    if portal is not None:
+        try:
+            portal_bericht = _portal_weg.portal_schritt(
+                repository,
+                auftraege=portal.auftraege,
+                meldungen=portal.meldungen,
+                artefakte=artifact_root,
+                not_aus=not_aus,
+                jetzt=zeitpunkt,
+            )
+        except Exception as ausnahme:  # noqa: BLE001 - der Portal-Weg haelt den Tick nie auf
+            _LOG.warning("Portal: Schritt im Tick gescheitert (%s)", type(ausnahme).__name__)
     durchgesehen = durchsicht.durchsichten_zustellen(
         repository, benachrichtiger, artifact_root=artifact_root, jetzt=zeitpunkt
     )
@@ -927,6 +1069,7 @@ async def tick_und_zustellen(
         autonom_fehler=autonom_fehler + bilanz.fehler,
         lauf_angefordert=lauf_angefordert,
         uebersicht=uebersicht,
+        portal=portal_bericht,
     )
 
 
@@ -991,6 +1134,7 @@ def schleife(
                         eingang=eingang,
                         autonom=umgebung.autonom,
                         not_aus_umgebung=umgebung.not_aus_umgebung,
+                        portal=umgebung.portal_pfade(),
                     )
                 )
                 ziel.write(bericht.als_json() + "\n")

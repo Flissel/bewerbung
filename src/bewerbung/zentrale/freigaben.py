@@ -28,6 +28,9 @@ AKTEUR_AUTONOM = "zentrale:autonom"
 VERFALLEN = "autonom.verfallen"
 # Grund des Widerrufs der Geschwister einer autonomen Entscheidung (statt `entschieden_im_pult`).
 _WIDERRUF_AUTONOM = "entschieden_autonom"
+# Der Grund einer Ablehnung aus dem Pult; wie `pult.ENTSCHEIDUNG_GRUND` (pult laedt FastAPI und
+# wird hier nicht importiert).
+_ENTSCHEIDUNG_GRUND = "entscheidung.grund"
 
 ApprovalStage = Literal["documents", "send"]
 ApprovalDecision = Literal["approve", "revise", "reject"]
@@ -390,9 +393,9 @@ def _ohne_token_verbrauchen(
     widerruf_grund: str = "entschieden_im_pult",
 ) -> CommandRecord:
     """Der eine Waechter der tokenlosen Wege (`entscheiden_ohne_token`,
-    `versand_freigeben_ohne_token` und die autonomen Wege `autonom_unterlagen_freigeben`,
-    `autonom_versand_freigeben`, `autonom_ablehnen`): alles in einer Transaktion unter
-    `BEGIN IMMEDIATE`, jede Ausnahme rollt alles zurueck.
+    `versand_freigeben_ohne_token`, `versand_ablehnen_ohne_token` und die autonomen Wege
+    `autonom_unterlagen_freigeben`, `autonom_versand_freigeben`, `autonom_ablehnen`): alles in
+    einer Transaktion unter `BEGIN IMMEDIATE`, jede Ausnahme rollt alles zurueck.
 
     Reihenfolge: unbekannte Bewerbung KeyError; PultAblehnung `nicht_offen`
     (nicht im Wartezustand der Stufe), `fassung_veraltet` (Fassung oder Bindung
@@ -508,6 +511,7 @@ def versand_freigeben_ohne_token(
     binding_sha256: str,
     actor: str,
     approval_id: str,
+    kanal: Literal["email", "portal"] = "email",
 ) -> CommandRecord:
     """Die Versand-Freigabe einer Fassung ohne Einmal-Token, wenn Felix die
     Unterlagen dieser Fassung im Pult freigegeben und dabei das Versandziel
@@ -534,12 +538,20 @@ def versand_freigeben_ohne_token(
     `versand.ziel_bestaetigt` dieser Fassung von `actor` (das juengste gilt) mit
     E-Mail-Weg, dessen Adresse das aktuelle Versandziel ist, und seitdem kein
     `versand.ziel_gesetzt` — auch keins, das dieselbe Adresse noch einmal setzt.
-    So geht ohne zweite Freigabe nur raus, was Felix gesehen hat."""
+    So geht ohne zweite Freigabe nur raus, was Felix gesehen hat.
+
+    `kanal="portal"` (Portal-Abgabe, `portal_weg.abgeschickt_verbuchen`): Felix hat das
+    Formular selbst abgeschickt, die Runtime verbucht danach nur noch, was geschehen ist
+    (`PortalUebergabe.send_once` schickt nichts). Statt der E-Mail-Bestaetigung gilt dann:
+    das aktuelle Versandziel ist das Portal (sonst, auch unlesbar, `versandziel_geaendert`).
+    Alles andere wie oben, auch die Pruefung des Akteurs."""
     _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
     if not isinstance(actor, str) or not actor.startswith(AKTEUR_PRAEFIX):
         raise ApprovalError("Ohne Token deckt nur eine Freigabe aus dem Pult den Versand")
     if not isinstance(approval_id, str):
         raise ApprovalError("Freigabe muss ein Text sein")
+    if kanal not in ("email", "portal"):
+        raise ApprovalError("Kanal muss email oder portal sein")
 
     def im_pult_bestaetigt(bewerbung: ApplicationRecord) -> None:
         im_pult = pult_freigabe_akteur(
@@ -547,7 +559,12 @@ def versand_freigeben_ohne_token(
         )
         if im_pult != actor:
             raise ApprovalError("Die Unterlagen dieser Fassung gab ein anderer Weg frei")
-        _bestaetigtes_ziel(repository, application_id, bewerbung.run_id, artifact_version, actor)
+        if kanal == "portal":
+            _portal_ziel(repository, application_id)
+        else:
+            _bestaetigtes_ziel(
+                repository, application_id, bewerbung.run_id, artifact_version, actor
+            )
 
     return _ohne_token_verbrauchen(
         repository,
@@ -559,6 +576,63 @@ def versand_freigeben_ohne_token(
         actor=actor,
         approval_id=approval_id,
         zuletzt=im_pult_bestaetigt,
+    )
+
+
+def versand_ablehnen_ohne_token(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_version: int,
+    binding_sha256: str,
+    actor: str,
+    grund: str | None,
+) -> CommandRecord:
+    """"Nicht bewerben" auf der Versandstufe aus dem Pult (Portal-Abgabe): das Gegenstueck zu
+    `versand_freigeben_ohne_token` mit der Entscheidung reject. Verbraucht die lebendige
+    send/reject-Freigabe der Fassung (Kommando `application.archive` und `approval.consumed`
+    mit `actor`) und widerruft die send/approve-Freigabe derselben Fassung (Grund
+    `entschieden_im_pult`); ein nicht leerer `grund` steht danach im Ereignis
+    `entscheidung.grund` {fassung, grund, von} wie beim Ablehnen der Unterlagen — alles in
+    einer Transaktion unter `BEGIN IMMEDIATE`.
+
+    `actor` muss `sales-ui:<von>` sein; ein anderer Akteur, eine Fassung, die keine ganze Zahl
+    ist, eine Bindung, die kein Text ist, und ein `grund`, der weder None noch Text ist, sind
+    ein ApprovalError vor jedem Zugriff. Pruefreihenfolge: unbekannte Bewerbung KeyError; dann
+    PultAblehnung `nicht_offen` (nicht in `wartet_auf_absendefreigabe` oder keine lebendige
+    send/reject-Freigabe), `fassung_veraltet`, `schon_entschieden`. Ablehnen ist der sichere
+    Weg: Wer die Unterlagen freigab, spielt hier keine Rolle."""
+    _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
+    if not isinstance(actor, str) or not actor.startswith(AKTEUR_PRAEFIX):
+        raise ApprovalError("Ohne Token lehnt nur das Pult den Versand ab")
+    if grund is not None and not isinstance(grund, str):
+        raise ApprovalError("Grund muss ein Text sein")
+
+    def grund_vermerken(bewerbung: ApplicationRecord) -> _Danach | None:
+        if grund is None or not grund.strip():
+            return None
+
+        def vermerken() -> None:
+            repository._insert_event(
+                application_id,
+                bewerbung.run_id,
+                _ENTSCHEIDUNG_GRUND,
+                actor,
+                {"fassung": artifact_version, "grund": grund, "von": actor[len(AKTEUR_PRAEFIX) :]},
+                _utc_now(),
+            )
+
+        return vermerken
+
+    return _ohne_token_verbrauchen(
+        repository,
+        application_id,
+        stage="send",
+        entscheidung="reject",
+        artifact_version=artifact_version,
+        binding_sha256=binding_sha256,
+        actor=actor,
+        zuletzt=grund_vermerken,
     )
 
 
@@ -837,6 +911,18 @@ def _bestaetigtes_ziel(
             and ziel.an is not None
             and adresse_pruefen(ziel.an) == adresse_pruefen(an)
         )
+    except ValueError:
+        passt = False
+    if not passt:
+        raise PultAblehnung("versandziel_geaendert")
+
+
+def _portal_ziel(repository: ZentraleRepository, application_id: str) -> None:
+    """PultAblehnung `versandziel_geaendert`, ausser das aktuelle Versandziel ist das Portal
+    (ein unlesbares Ziel ist keins). Nur lesend, auf der Verbindung der laufenden
+    Transaktion."""
+    try:
+        passt = versandziel_lesen(repository, application_id).kanal == "portal"
     except ValueError:
         passt = False
     if not passt:

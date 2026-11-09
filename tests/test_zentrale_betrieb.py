@@ -1675,7 +1675,9 @@ def test_tick_bericht_uebersicht_steht_ganz_hinten_mit_default_und_immer_im_json
     assert json.loads(replace(leer, uebersicht="gesendet").als_json())["uebersicht"] == "gesendet"
     fehler = replace(leer, uebersicht="fehler:OSError")
     assert json.loads(fehler.als_json())["uebersicht"] == "fehler:OSError"
-    assert list(TickBericht.__dataclass_fields__)[-1] == "uebersicht"
+    # Hinten angefuegt: dahinter nur Felder spaeterer Aufgaben (Portal-Abgabe Teil 1: `portal`).
+    felder = list(TickBericht.__dataclass_fields__)
+    assert felder[felder.index("uebersicht") - 1 :] == ["lauf_angefordert", "uebersicht", "portal"]
 
 
 # --- A2 Task 6: der Tick mit Autonomie und Not-Aus ---------------------------------------------
