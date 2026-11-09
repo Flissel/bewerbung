@@ -1,0 +1,191 @@
+"""Austauschformat Zentrale <-> Worker."""
+
+import json
+import os
+from datetime import datetime, timezone
+
+import pytest
+from pydantic import ValidationError
+
+from bewerbung.portal import protokoll
+from bewerbung.portal.protokoll import (
+    AuftragV1,
+    BefehlV1,
+    MeldungV1,
+    auftraege_lesen,
+    auftrag_schreiben,
+    befehl_schreiben,
+    befehle_lesen,
+    meldung_schreiben,
+    meldungen_lesen,
+    not_aus_gesetzt,
+    not_aus_spiegeln,
+)
+
+LAUF = "pl-" + "a" * 20
+PNG = b"\x89PNG\r\n\x1a\n" + b"rest"
+DATEIEN = {
+    "gesamt": "Felix_Baumann_Bewerbung.pdf",
+    "anschreiben": "Anschreiben.pdf",
+    "lebenslauf": "Lebenslauf.pdf",
+}
+PDFS = {name: b"%PDF-" + name.encode() for name in DATEIEN.values()}
+
+
+def _auftrag(**kw) -> AuftragV1:
+    daten = dict(
+        schema_version="1",
+        lauf_id=LAUF,
+        application_id="app-1",
+        artifact_version=1,
+        firma="Acme",
+        rolle="Entwickler",
+        formular_url="https://example.com/apply",
+        werte={"vorname": "Max", "email": "max@example.com"},
+        standardwerte={"gehalt": "70000"},
+        dateien=DATEIEN,
+    )
+    daten.update(kw)
+    return AuftragV1(**daten)
+
+
+def _meldung(nr: int = 1, lauf_id: str = LAUF, **kw) -> MeldungV1:
+    daten = dict(
+        schema_version="1",
+        lauf_id=lauf_id,
+        nr=nr,
+        art="vorbereitet",
+        am=datetime(2026, 11, 9, 12, 0, tzinfo=timezone.utc),
+    )
+    daten.update(kw)
+    return MeldungV1(**daten)
+
+
+def test_auftrag_hin_und_zurueck(tmp_path):
+    auftrag = _auftrag()
+    auftrag_schreiben(tmp_path, auftrag, PDFS)
+    assert auftraege_lesen(tmp_path) == [auftrag]
+    for name, inhalt in PDFS.items():
+        assert (tmp_path / LAUF / name).read_bytes() == inhalt
+
+
+def test_schreiben_ist_atomar(tmp_path, monkeypatch):
+    auftrag_schreiben(tmp_path, _auftrag(), PDFS)
+    assert list(tmp_path.rglob("*.tmp")) == []
+
+    def kaputt(*_a, **_k):
+        raise OSError("abgebrochen")
+
+    monkeypatch.setattr(os, "replace", kaputt)
+    with pytest.raises(OSError):
+        befehl_schreiben(
+            tmp_path,
+            BefehlV1(
+                schema_version="1", lauf_id=LAUF, nr=1, art="oeffnen",
+                feldtabelle_sha256=None, antworten={},
+            ),
+        )
+    assert not (tmp_path / LAUF / "befehl-1.json").exists()
+    assert list(tmp_path.rglob("*.tmp")) == []
+    monkeypatch.undo()
+    assert befehle_lesen(tmp_path, LAUF, 1) == []
+
+
+def test_formular_url_nur_https():
+    with pytest.raises(ValidationError):
+        _auftrag(formular_url="http://example.com/apply")
+
+
+def test_werte_schluessel_nur_erlaubte():
+    with pytest.raises(ValidationError):
+        _auftrag(werte={"lebenslauf": "x"})
+    with pytest.raises(ValidationError):
+        _auftrag(werte={"quatsch": "x"})
+
+
+def test_modelle_sind_streng_und_unveraenderlich():
+    with pytest.raises(ValidationError):
+        _auftrag(zusatz="x")
+    with pytest.raises(ValidationError):
+        _auftrag().firma = "Andere"
+
+
+def test_befehle_ab_nr(tmp_path):
+    for nr in (1, 2, 3):
+        befehl_schreiben(
+            tmp_path,
+            BefehlV1(
+                schema_version="1", lauf_id=LAUF, nr=nr, art="oeffnen",
+                feldtabelle_sha256=None, antworten={},
+            ),
+        )
+    assert [b.nr for b in befehle_lesen(tmp_path, LAUF, 2)] == [2, 3]
+
+
+def test_not_aus_spiegel(tmp_path):
+    assert not_aus_gesetzt(tmp_path) is False
+    not_aus_spiegeln(tmp_path, True)
+    assert not_aus_gesetzt(tmp_path) is True
+    not_aus_spiegeln(tmp_path, False)
+    assert not_aus_gesetzt(tmp_path) is False
+
+
+def test_meldung_mit_bild_hin_und_zurueck(tmp_path):
+    meldung = _meldung(bild=True)
+    meldung_schreiben(tmp_path, meldung, PNG)
+    assert meldungen_lesen(tmp_path, LAUF, 1) == [(meldung, 1, PNG)]
+
+
+def test_meldungen_lesen_ueberspringt_kaputte_und_fremde(tmp_path, caplog):
+    ordner = tmp_path / LAUF
+    ordner.mkdir()
+    meldung_schreiben(tmp_path, _meldung(1), None)
+    (ordner / "meldung-2.json").write_bytes(b" " * (protokoll.MELDUNG_MAX + 1))
+    (ordner / "meldung-3.json").write_text("kein json", encoding="utf-8")
+    fremd = _meldung(4, lauf_id="pl-" + "b" * 20)
+    (ordner / "meldung-4.json").write_text(fremd.model_dump_json(), encoding="utf-8")
+    meldung_schreiben(tmp_path, _meldung(5, bild=True), None)
+    (ordner / "bild-5.png").write_bytes(b"kein png")
+    (tmp_path / "..x").mkdir()
+
+    with caplog.at_level("WARNING"):
+        ergebnis = meldungen_lesen(tmp_path, LAUF, 1)
+
+    assert [nr for _m, nr, _b in ergebnis] == [1, 2, 3, 4, 5]
+    assert ergebnis[0][0] is not None
+    assert [m for m, _n, _b in ergebnis[1:4]] == [None, None, None]
+    assert ergebnis[4][0] is not None and ergebnis[4][2] is None
+    assert LAUF in caplog.text
+    assert "kein json" not in caplog.text
+
+
+def test_meldungen_lesen_ignoriert_symlink_ordner(tmp_path):
+    echt = tmp_path / "echt"
+    echt.mkdir()
+    ziel = tmp_path / "wurzel"
+    ziel.mkdir()
+    meldung_schreiben(tmp_path, _meldung(1), None)
+    (echt / "meldung-1.json").write_bytes((tmp_path / LAUF / "meldung-1.json").read_bytes())
+    link = ziel / LAUF
+    try:
+        os.symlink(echt, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks hier nicht erlaubt")
+    assert meldungen_lesen(ziel, LAUF, 1) == []
+
+
+def test_meldungen_lesen_ungueltige_lauf_id(tmp_path):
+    assert meldungen_lesen(tmp_path, "../x", 1) == []
+
+
+def test_auftraege_lesen_ueberspringt_kaputtes(tmp_path):
+    auftrag_schreiben(tmp_path, _auftrag(), PDFS)
+    kaputt = tmp_path / ("pl-" + "c" * 20)
+    kaputt.mkdir()
+    (kaputt / "auftrag.json").write_text("{", encoding="utf-8")
+    (tmp_path / "..x").mkdir()
+    (tmp_path / "..x" / "auftrag.json").write_text(
+        _auftrag().model_dump_json(), encoding="utf-8"
+    )
+    assert [a.lauf_id for a in auftraege_lesen(tmp_path)] == [LAUF]
+    assert json.loads((tmp_path / LAUF / "auftrag.json").read_text("utf-8"))["firma"] == "Acme"
