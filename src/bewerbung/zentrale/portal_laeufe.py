@@ -54,9 +54,6 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
 }
 
 _ZUSTAENDE: frozenset[str] = frozenset(get_args(Zustand))
-_NICHT_SETZBAR = frozenset(
-    {"lauf_id", "application_id", "artifact_version", "zustand", "erstellt", "geaendert"}
-)
 _SPALTEN = (
     "lauf_id, application_id, artifact_version, formular_url, zustand, hindernis, "
     "feldtabelle, feldtabelle_sha256, fragen, antworten, fehler, status_code, "
@@ -68,7 +65,6 @@ _SETZBAR = frozenset(
         "formular_url",
         "hindernis",
         "feldtabelle",
-        "feldtabelle_sha256",
         "fragen",
         "antworten",
         "fehler",
@@ -77,7 +73,6 @@ _SETZBAR = frozenset(
         "am_pc",
         "bild_version",
         "letzte_meldung",
-        "letzter_befehl",
         "freigabe_von",
     }
 )
@@ -279,6 +274,13 @@ def _schreiben(
         for name, wert in felder.items():
             zuweisungen.append(f"{name} = ?")
             werte.append(_json_wert(wert))
+        if "feldtabelle" in felder or "antworten" in felder:
+            # Der Hash gehoert der Zeile, nicht dem Aufrufer: immer aus dem zusammengefuehrten Stand.
+            alt = _aus_zeile(zeile)
+            zeilen_neu = cast("Sequence[FeldZeileV1]", felder.get("feldtabelle", alt.feldtabelle))
+            antworten_neu = cast("Mapping[str, str]", felder.get("antworten", alt.antworten))
+            zuweisungen.append("feldtabelle_sha256 = ?")
+            werte.append(feldtabelle_sha256(zeilen_neu, antworten_neu))
         werte.extend([lauf_id, aktuell])
         aenderung = verbindung.execute(
             f"UPDATE portal_laeufe SET {', '.join(zuweisungen)} "

@@ -165,13 +165,12 @@ def test_felder_werden_gespeichert_und_unbekannte_abgelehnt(repo: ZentraleReposi
     neu = uebergang(
         repo, lauf.lauf_id, von="wartet_auf_worker", nach="bereit", akteur="portal-worker",
         jetzt=JETZT, art="meldung", feldtabelle=zeilen, antworten=antworten,
-        feldtabelle_sha256=feldtabelle_sha256(zeilen, antworten),
         hindernis="keins", am_pc=True,
     )
     assert neu.feldtabelle == zeilen and neu.antworten == {"a": "1", "b": "2"}
     assert neu.hindernis == "keins" and neu.am_pc is True
     assert neu.feldtabelle_sha256 == feldtabelle_sha256(zeilen, {"a": "1", "b": "2"})
-    for falsch in ({"zustand_neu": "x"}, {"application_id": "x"}, {"erstellt": "x"}, {"geaendert": "x"}):
+    for falsch in ({"feldtabelle_sha256": "x"}, {"letzter_befehl": 5}, {"zustand_neu": "x"}, {"application_id": "x"}, {"erstellt": "x"}, {"geaendert": "x"}):
         with pytest.raises(ValueError):
             aktualisieren(
                 repo, lauf.lauf_id, zustand="bereit", akteur="zentrale", jetzt=JETZT, art="t",
@@ -254,3 +253,39 @@ def test_befehl_nummer_zaehlt_hoch(repo: ZentraleRepository) -> None:
     with pytest.raises(PortalLaufFehler) as fehler:
         befehl_nummer(repo, UNBEKANNT)
     assert fehler.value.grund == "unbekannt"
+
+
+def test_hash_folgt_nur_geaenderten_antworten(repo: ZentraleRepository) -> None:
+    lauf = _lauf(repo)
+    zeilen = (FeldZeileV1(feld="Name", wert="W", quelle="profil"),)
+    mit_tabelle = uebergang(
+        repo, lauf.lauf_id, von="wartet_auf_worker", nach="bereit", akteur="portal-worker",
+        jetzt=JETZT, art="meldung", feldtabelle=zeilen,
+    )
+    assert mit_tabelle.feldtabelle_sha256 == feldtabelle_sha256(zeilen, {})
+    neu = aktualisieren(
+        repo, lauf.lauf_id, zustand="bereit", akteur="zentrale", jetzt=JETZT, art="antwort",
+        antworten={"gehalt": "1"},
+    )
+    assert neu.feldtabelle_sha256 == feldtabelle_sha256(mit_tabelle.feldtabelle, {"gehalt": "1"})
+    assert neu.feldtabelle_sha256 != mit_tabelle.feldtabelle_sha256
+
+
+def test_hash_folgt_nur_geaenderter_feldtabelle(repo: ZentraleRepository) -> None:
+    lauf = _lauf(repo)
+    erste = (FeldZeileV1(feld="A", wert="1", quelle="profil"),)
+    zweite = (FeldZeileV1(feld="B", wert="2", quelle="profil"),)
+    uebergang(
+        repo, lauf.lauf_id, von="wartet_auf_worker", nach="bereit", akteur="portal-worker",
+        jetzt=JETZT, art="meldung", feldtabelle=erste, antworten={"x": "1"},
+    )
+    neu = uebergang(
+        repo, lauf.lauf_id, von="bereit", nach="fenster_angefragt", akteur="zentrale",
+        jetzt=JETZT, art="meldung", feldtabelle=zweite,
+    )
+    assert neu.feldtabelle_sha256 == feldtabelle_sha256(zweite, {"x": "1"})
+    ohne = aktualisieren(
+        repo, lauf.lauf_id, zustand="fenster_angefragt", akteur="zentrale", jetzt=JETZT,
+        art="x", fehler="e",
+    )
+    assert ohne.feldtabelle_sha256 == neu.feldtabelle_sha256
