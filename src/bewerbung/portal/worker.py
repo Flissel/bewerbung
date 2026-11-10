@@ -20,8 +20,11 @@ hoechstens eine grosse Sache:
   (`nach_erfolg`), und bleibt danach zu, auch ueber einen Neustart hinweg (`erfolg` im Zustand).
   Ein Klick vor der Uebergabe schaerft nicht: Die Anfragen des Bots (Upload, Autosave) waeren
   vom Absenden nicht zu unterscheiden. Folgt ihm eine Nicht-GET-Anfrage an den Formular-Host,
-  setzt der Worker die Marke `absendung_offen`: Der Lauf wird nie neu gefuellt, und die Sitzung
-  endet ohne Erfolg als `absenden_unklar` (nach einem Absturz `absturz_beim_absenden`).
+  setzt der Worker die Marke `absendung_offen`: Die Sitzung endet ohne Erfolg als
+  `absenden_unklar` (nach einem Absturz `absturz_beim_absenden`), und der Lauf wird erst wieder
+  gefuellt, wenn nach dieser Meldung ein neuerer `oeffnen` kommt (Felix entschied im Pult, R44).
+  Ist `zustand.json` unlesbar, beantwortet der Worker ein offenes `oeffnen` mit `abgelehnt`
+  (`zustand_unlesbar`, R45).
 
 Der Worker klickt nie auf Absenden, setzt nie das AGB-Haekchen und umgeht keine Bot-Falle
 und kein CAPTCHA. Die Sperre ist der einzige route-Handler am Kontext; Service Worker sind
@@ -110,6 +113,8 @@ _ZUSTAND = "zustand.json"
 _PNG_KOPF = b"\x89PNG\r\n\x1a\n"
 _DNS_FEHLER = ("ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED")
 _IM_FENSTER = frozenset({"im_fenster", "fehlgeschlagen"})  # letzte Meldung einer offenen Sitzung
+# `sitzung_ende` mit diesen Codes macht den Lauf in der Zentrale immer `unklar` (R30a).
+_MARKE_GEMELDET = frozenset({"absenden_unklar", "absturz_beim_absenden"})
 _OFFLINE = frozenset({"dns_fehler", "http_404", "http_410"})
 
 Grund = Literal["ruhe", "beendet", "verworfen", "not_aus"]
@@ -223,16 +228,22 @@ class _Zustand:
     versuche: int = 0  # gestartete Anlaeufe seit der letzten Meldung; Absturz-Grenze (R25, R29)
     # Vielleicht ist eine Bewerbung raus und ihr Ergebnis offen: nie neu fuellen (R26.4b, R28).
     absendung_offen: bool = False
+    # Der Befehl, in dessen Sitzung die Marke gesetzt wurde. Nur ein neuerer `oeffnen` loescht
+    # sie, und nur, wenn die Marke der Zentrale gemeldet ist (Felix entschied; R44, R31).
+    marke_befehl: int = 0
+    marke_gemeldet: bool = False
 
     @classmethod
     def aus_json(cls, daten: object) -> _Zustand:
         if not isinstance(daten, dict):
             raise ValueError("kein Objekt")
         z = cls(**{k: daten[k] for k in asdict(cls()) if k in daten})
-        for flag in (z.vorbereitet, z.erfolg, z.absendung_offen):
+        for flag in (z.vorbereitet, z.erfolg, z.absendung_offen, z.marke_gemeldet):
             if not isinstance(flag, bool):
                 raise ValueError("Flag ist kein bool")
-        for zahl, minimum in ((z.letzter_befehl, 0), (z.naechste_meldung, 1), (z.versuche, 0)):
+        for zahl, minimum in (
+            (z.letzter_befehl, 0), (z.naechste_meldung, 1), (z.versuche, 0), (z.marke_befehl, 0)
+        ):
             if type(zahl) is not int or zahl < minimum:
                 raise ValueError("Zaehler ungueltig")
         return z
@@ -546,13 +557,20 @@ class Worker:
     def _oeffnen(self, auftrag: AuftragV1, befehl: BefehlV1, *, wieder: bool) -> bool:
         """`wieder`: Der Lauf war vor einem Absturz schon im Fenster. Scheitert das neue
         Fuellen, endet die Sitzung (`sitzung_ende`), denn `abgelehnt` gilt nur vor dem Fenster.
-        Steht die Marke, wird nie gefuellt (R30b). False: Der Browser startete nicht (R29)."""
+        Steht die Marke, wird nicht gefuellt (R30b), ausser ein neuerer Befehl kam, nachdem die
+        Marke gemeldet war (R44). False: Der Browser startete nicht (R29)."""
         lauf = auftrag.lauf_id
-        if self._zustand(lauf).absendung_offen:
-            # Vielleicht ist schon eine Bewerbung raus; neu fuellen droht eine zweite (R30b).
-            _LOG.warning("Worker: Lauf %s hat ein unklares Absenden, kein neues Fuellen", lauf)
-            self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
-            return True
+        z = self._zustand(lauf)
+        if z.absendung_offen:
+            if wieder or befehl.nr <= z.marke_befehl or not z.marke_gemeldet:
+                # Vielleicht ist schon eine Bewerbung raus; neu fuellen droht eine zweite (R30b).
+                # Eine Wiederholung des Befehls nach einem Absturz gilt nie als Entscheidung.
+                _LOG.warning("Worker: Lauf %s hat ein unklares Absenden, kein neues Fuellen", lauf)
+                self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
+                return True
+            # Felix sah das unklare Absenden ("nicht raus") und forderte das Fenster neu an.
+            _LOG.info("Worker: Lauf %s neu angefordert, die Absende-Marke gilt nicht mehr", lauf)
+            self._zustand_aendern(lauf, absendung_offen=False)
         if self._grenze_erreicht(lauf):
             _LOG.warning("Worker: Fenster fuer Lauf %s nach Abstuerzen aufgegeben", lauf)
             self._melden(lauf, "sitzung_ende" if wieder else "abgelehnt", fehler="browser_absturz")
@@ -789,11 +807,15 @@ class Worker:
         s.gruppe.append(absendung)
         s.gruppe_um = jetzt
         s.zugeordnet_um = jetzt
-        self._marke_speichern(s.auftrag.lauf_id)
+        self._marke_speichern(s)
 
-    def _marke_speichern(self, lauf_id: str) -> None:
+    def _marke_speichern(self, s: _Sitzung) -> None:
+        """Die Marke gehoert zum Befehl dieser Sitzung und ist noch nicht gemeldet (R44)."""
+        lauf_id = s.auftrag.lauf_id
         try:
-            self._zustand_aendern(lauf_id, absendung_offen=True)
+            self._zustand_aendern(
+                lauf_id, absendung_offen=True, marke_befehl=s.befehl.nr, marke_gemeldet=False
+            )
         except OSError as fehler:
             _LOG.warning("Worker: Absende-Marke fuer Lauf %s nicht gespeichert (%s)",
                          lauf_id, type(fehler).__name__)
@@ -817,7 +839,7 @@ class Worker:
         s.marke = True
         _LOG.warning("Worker: Absenden von Lauf %s unklar (Anfrage nach Klick beim Fuellen)",
                      s.auftrag.lauf_id)
-        self._marke_speichern(s.auftrag.lauf_id)
+        self._marke_speichern(s)
 
     def _bei_eingabe(self, *_args: object) -> None:
         """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
@@ -1121,20 +1143,38 @@ class Worker:
             pass
         # Unlesbar: aus den eigenen Dateien ableiten, im Zweifel gesperrt (abgeschickt bleibt
         # abgeschickt; vorhandene Befehle gelten als erledigt; ohne `abgeschickt` ist ein offenes
-        # Absenden nicht auszuschliessen: Marke, nie neu fuellen, R30c), und gleich neu schreiben.
+        # Absenden nicht auszuschliessen: Marke bis zum naechsten neueren `oeffnen`, R30c, R44),
+        # und gleich neu schreiben.
         _LOG.warning("Worker: zustand.json von Lauf %s unlesbar, aus den Dateien abgeleitet", lauf_id)
         meldungen = [m for m, _, _ in meldungen_lesen(self._meldungen, lauf_id, 1) if m is not None]
         befehle = befehle_lesen(self._auftraege, lauf_id, 1)
         erfolg = any(m.art == "abgeschickt" for m in meldungen)
+        letzter = befehle[-1].nr if befehle else 0
         z = _Zustand(
             vorbereitet=bool(meldungen),
-            letzter_befehl=befehle[-1].nr if befehle else 0,
+            letzter_befehl=letzter,
             erfolg=erfolg,
             naechste_meldung=1,
             absendung_offen=not erfolg,
+            marke_befehl=letzter,
+            marke_gemeldet=True,
         )
         self._zustand_schreiben(lauf_id, z)
-        return z
+        offen = (
+            not erfolg
+            and bool(befehle)
+            and befehle[-1].art == "oeffnen"
+            and (not meldungen or meldungen[-1].art not in _IM_FENSTER)
+        )
+        if not offen:
+            return z
+        # Ein noch offenes `oeffnen` gilt nicht still als erledigt: Ohne Antwort hinge der Lauf in
+        # der Zentrale in `fenster_angefragt`. Felix fordert neu an, dann wird gefuellt (R45).
+        self._melden(lauf_id, "abgelehnt", fehler="zustand_unlesbar")
+        try:
+            return _Zustand.aus_json(json.loads((self._meldungen / lauf_id / _ZUSTAND).read_bytes()))
+        except (OSError, ValueError, TypeError):
+            return z
 
     def _zustand_schreiben(self, lauf_id: str, z: _Zustand) -> None:
         ordner = self._meldungen / lauf_id
@@ -1196,6 +1236,8 @@ class Worker:
         )
         meldung_schreiben(self._meldungen, meldung, bild)
         z.naechste_meldung = nr + 1
+        if art == "sitzung_ende" and felder.get("fehler") in _MARKE_GEMELDET:
+            z.marke_gemeldet = True  # die Zentrale macht den Lauf `unklar`, Felix entscheidet (R44)
         if art not in _IM_FENSTER:
             # Der Schritt ist abgeschlossen (R25). In der Fensterphase erst mit dem Ende der
             # Sitzung (`sitzung_ende`, `abgeschickt`): `im_fenster` setzt nie zurueck (R27c).

@@ -1659,6 +1659,7 @@ def test_marke_verhindert_neues_fuellen_nach_absturz_vor_der_uebergabe(u, danach
         w.schritt()
     assert u.arten() == ["vorbereitet"]
     assert _zustand(u)["absendung_offen"] is True
+    assert _zustand(u)["marke_befehl"] == 1  # die Marke gehoert zum Befehl, der sie setzte (R44)
     if danach == "beenden":
         u.befehl(LAUF_A, 2, "beenden")
 
@@ -1671,6 +1672,58 @@ def test_marke_verhindert_neues_fuellen_nach_absturz_vor_der_uebergabe(u, danach
     assert _zustand(u)["absendung_offen"] is True  # die Marke bleibt
     neu.schritt()
     assert u.arten() == ["vorbereitet", "sitzung_ende"]  # der Befehl ist erledigt
+
+
+def _marke_beim_fuellen_dann_absturz(u: Umgebung) -> None:
+    """Felix schickt beim Fuellen von `oeffnen` 1 ab (Marke), dann stirbt der Browser."""
+    w = _zum_oeffnen(u)
+
+    def absenden_dann_absturz(ms):
+        if ms == 5000:
+            _felix_schickt_ab(u)
+            raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_warten = absenden_dann_absturz
+    with pytest.raises(TargetClosedError):
+        w.schritt()
+    assert _zustand(u)["absendung_offen"] is True
+
+
+def test_neueres_oeffnen_nach_nicht_raus_fuellt_wieder(u):
+    """Die Wiederholung von `oeffnen` 1 nach dem Absturz bleibt gesperrt und meldet das unklare
+    Absenden. Sagt Felix im Pult "nicht raus" und fordert das Fenster neu an (`oeffnen` 2), gilt die
+    Marke nicht mehr: Der Worker fuellt wieder (R44, R31)."""
+    _marke_beim_fuellen_dann_absturz(u)
+    neu = u.neustart()
+    neu.schritt()  # Wiederholung von `oeffnen` 1: gesperrt
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []
+
+    u.befehl(LAUF_A, 2, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    neu.schritt()
+
+    assert u.arten() == ["vorbereitet", "sitzung_ende", "im_fenster"]
+    assert ("fill", "[id='gehalt']", "60000") in u.welt.aufrufe
+    assert _zustand(u)["absendung_offen"] is False
+
+
+def test_neueres_oeffnen_ohne_gemeldete_marke_bleibt_gesperrt(u):
+    """Die Marke wurde noch nie gemeldet (der Worker war weg; die Zentrale setzte das Fenster
+    nach der Zeitgrenze zurueck, Felix forderte neu an). Auch ein neueres `oeffnen` fuellt dann
+    nicht, sondern meldet das unklare Absenden zuerst; erst das naechste fuellt (R44, R45)."""
+    _marke_beim_fuellen_dann_absturz(u)
+    u.befehl(LAUF_A, 2, "beenden")  # Zeitgrenze der Zentrale
+    u.befehl(LAUF_A, 3, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []
+    u.befehl(LAUF_A, 4, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    neu.schritt()
+    assert u.arten()[-1] == "im_fenster"
 
 
 def test_kaputter_zustand_ohne_erfolg_fuellt_nicht_neu(u):
@@ -1686,6 +1739,33 @@ def test_kaputter_zustand_ohne_erfolg_fuellt_nicht_neu(u):
     assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
     assert u.fabrik.kontexte == []
     assert _zustand(u)["absendung_offen"] is True
+    assert _zustand(u)["marke_befehl"] == 1  # der Abgleich setzt die Marke auf den letzten Befehl
+
+    # Ein neueres `oeffnen` (Felix entschied im Pult) fuellt wieder (R44).
+    u.befehl(LAUF_A, 2, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    neu.schritt()
+    assert u.arten()[-1] == "im_fenster"
+
+
+def test_kaputter_zustand_beantwortet_offenes_oeffnen(u):
+    """Ist zustand.json unlesbar, waehrend ein `oeffnen` noch offen ist, gilt es nicht still als
+    erledigt (sonst haenge der Lauf in der Zentrale in `fenster_angefragt`): Der Worker antwortet
+    `abgelehnt` mit `zustand_unlesbar`, ohne Browser. Ein neues `oeffnen` fuellt (R45)."""
+    _zum_oeffnen(u)
+    (u.meldungen / LAUF_A / "zustand.json").write_bytes(b"{kaputt")
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("abgelehnt", "zustand_unlesbar")
+    assert u.fabrik.kontexte == []
+    neu.schritt()
+    assert u.arten() == ["vorbereitet", "abgelehnt"]  # einmal, der Befehl ist erledigt
+
+    u.befehl(LAUF_A, 2, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    neu.schritt()
+    assert u.arten()[-1] == "im_fenster"
 
 
 def test_browser_start_scheitert_beim_vorbereiten_zaehlt_nicht(u):
