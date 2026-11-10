@@ -1,56 +1,62 @@
-#!/bin/sh
-# Startet die X11-Anzeige plus die VNC/noVNC-Bruecke, ueber die der Nutzer
-# sich einmal je Portal von Hand anmeldet (Entwurf, Abschnitt 5.5:
-# docs/superpowers/specs/2026-08-05-openclaw-portale-design.md). Dieses
-# Skript startet KEINE Ereignisschleife, die Laeufe selbststaendig annimmt -
-# siehe README.md, Abschnitt "Stand dieses Containers".
+#!/bin/bash
+# Startet im Container bewerbung-portal vier Prozesse: Xvfb (die Anzeige),
+# x11vnc (nur auf einem Unix-Socket), websockify (WebSocket-Bruecke mit
+# Passwortschutz) und den Worker (python -m bewerbung.portal.worker). Das Fenster
+# sieht Felix ueber das Relay der sales-ui im Netz `bewerbung-fenster`; der Dienst
+# steht im Bot-Compose: deploy/bot/docker-compose.yml, Profil `portal`.
+#
+# Das Fenster ist ohne Geheimnis nicht erreichbar: x11vnc hoert nicht auf TCP,
+# websockify verlangt HTTP Basic (Nutzer `portal`, Passwort aus der Umgebung
+# PORTAL_FENSTER_SCHLUESSEL). Fehlt das Geheimnis, startet nichts. Der Wert wird
+# nie ausgegeben, die Shell laeuft ohne Ablaufprotokoll.
 set -eu
 
-# DISPLAY kommt aus dem Dockerfile (ENV DISPLAY=:99) - hier nur die reine
-# Nummer fuer den Socket-Pfad ableiten, damit die Zahl nicht doppelt
-# gepflegt werden muss.
-disp_num=${DISPLAY#:}
-socket="/tmp/.X11-unix/X${disp_num}"
-
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp &
-xvfb_pid=$!
-
-# Auf den X11-Socket warten statt blind zu schlafen - Xvfb braucht auf
-# langsamer Hardware messbar laenger als eine feste Pause.
-warte=0
-while [ ! -e "$socket" ]; do
-    warte=$((warte + 1))
-    if [ "$warte" -ge 50 ]; then
-        echo "entrypoint: Xvfb kam nach 10s nicht hoch (Socket $socket fehlt)" >&2
-        kill "$xvfb_pid" 2>/dev/null || true
-        exit 1
-    fi
-    sleep 0.2
-done
-
-# Nur ueber localhost erreichbar (-localhost): der einzige veroeffentlichte
-# Weg nach aussen ist websockify auf 6080, das compose.yml zusaetzlich auf
-# 127.0.0.1 bindet. Kein Passwort (-nopw) - im Container liegt kein
-# Geheimnis, das ein VNC-Passwort schuetzen wuerde (siehe README, Abschnitt
-# "Sitzungen herstellen"); die Zugriffsschranke ist der SSH-Tunnel.
-x11vnc -display "$DISPLAY" -rfbport 5900 -localhost -forever -shared -nopw -quiet &
-x11vnc_pid=$!
-
-# Kurzer Check gegen den haeufigsten Fehlerfall (falsche Flags, Display
-# schon belegt): stuerzt x11vnc sofort ab, soll das Skript das melden statt
-# websockify gegen eine tote Bruecke laufen zu lassen.
-sleep 0.5
-if ! kill -0 "$x11vnc_pid" 2>/dev/null; then
-    echo "entrypoint: x11vnc ist direkt nach dem Start beendet" >&2
-    kill "$xvfb_pid" 2>/dev/null || true
+if [ -z "${PORTAL_FENSTER_SCHLUESSEL:-}" ]; then
+    echo "entrypoint: PORTAL_FENSTER_SCHLUESSEL fehlt oder ist leer, Start abgebrochen" >&2
     exit 1
 fi
+# Nur websockify bekommt das Geheimnis; Worker und Browser erben es nicht.
+auth="portal:${PORTAL_FENSTER_SCHLUESSEL}"
+unset PORTAL_FENSTER_SCHLUESSEL
 
-# Ab hier ist websockify (per exec) der Hauptprozess des Containers, also
-# PID 1. Beendet es sich - Fehler oder Signal von aussen (docker stop) -
-# endet damit der Container selbst; der Kernel raeumt beim Ende von PID 1
-# automatisch alle uebrigen Prozesse im selben PID-Namensraum ab (Xvfb,
-# x11vnc), siehe man pid_namespaces. Deshalb kein eigener Signal-Handler
-# noetig: ein Beenden von noVNC beendet den Container, statt ihn als
-# Zombie mit totem noVNC weiterlaufen zu lassen.
-exec websockify --web=/usr/share/novnc "0.0.0.0:6080" "localhost:5900"
+# DISPLAY kommt aus dem Dockerfile (ENV DISPLAY=:99).
+disp_num=${DISPLAY#:}
+socket="/tmp/.X11-unix/X${disp_num}"
+vnc_sock="/tmp/vnc.sock"
+
+# Ein Neustart des Containers behaelt das Dateisystem: Reste weg.
+rm -f "$socket" "/tmp/.X${disp_num}-lock" "$vnc_sock"
+
+warte_auf() {
+    # warte_auf <Pfad> <Name>: bis zu 10 s auf Socket warten.
+    local n=0
+    while [ ! -e "$1" ]; do
+        n=$((n + 1))
+        if [ "$n" -ge 50 ]; then
+            echo "entrypoint: $2 kam nach 10s nicht hoch ($1 fehlt)" >&2
+            exit 1
+        fi
+        sleep 0.2
+    done
+}
+
+Xvfb "$DISPLAY" -screen 0 1280x900x24 -nolisten tcp &
+warte_auf "$socket" Xvfb
+
+# Kein TCP-Port (-rfbport 0), nur der Unix-Socket; -localhost bleibt als zweite
+# Sicherung, falls -rfbport 0 TCP nicht ganz abschaltet.
+x11vnc -display "$DISPLAY" -rfbport 0 -unixsock /tmp/vnc.sock -localhost -forever -shared -nopw -quiet &
+warte_auf "$vnc_sock" x11vnc
+
+# Ohne statische Webseite: Die Bruecke liefert nur den WebSocket.
+websockify --unix-target /tmp/vnc.sock \
+    --auth-plugin websockify.auth_plugins.BasicHTTPAuth \
+    --auth-source "$auth" 0.0.0.0:6080 &
+unset auth
+
+python -m bewerbung.portal.worker &
+
+# Endet einer der vier, endet der Container (Compose startet ihn neu).
+wait -n || true
+echo "entrypoint: ein Prozess ist beendet, Container wird beendet" >&2
+exit 1

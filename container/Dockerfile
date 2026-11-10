@@ -1,36 +1,33 @@
-# Playwright-Abbild bringt Browser und Systemabhaengigkeiten schon mit.
-FROM mcr.microsoft.com/playwright/python:v1.47.0-jammy
+# Portal-Container: Xvfb + Chromium (Playwright) + x11vnc/websockify.
+# Gebaut und gestartet wird er aus deploy/bot/docker-compose.yml (Profil `portal`).
+FROM python:3.12-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends x11vnc xvfb novnc websockify \
+ && apt-get install -y --no-install-recommends \
+      xvfb x11vnc x11-xkb-utils fonts-dejavu-core fonts-liberation \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# Kein README.md im Repo-Wurzelverzeichnis (pyproject.toml verweist auch
-# nicht per readme-Feld darauf) - nur kopieren, was wirklich da ist.
+# Kein README.md im Repo-Wurzelverzeichnis - nur kopieren, was wirklich da ist.
 COPY pyproject.toml ./
 COPY src ./src
-RUN pip install --no-cache-dir ".[portal]"
+# Browser an einen Ort, den auch der Nutzer `portal` lesen kann.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN pip install --no-cache-dir ".[portal]" websockify==0.12.0 \
+ && python -m playwright install --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY container/entrypoint.sh ./entrypoint.sh
-RUN chmod +x ./entrypoint.sh
+RUN chmod +x ./entrypoint.sh \
+ && useradd --uid 1000 --create-home portal \
+ && chown portal:portal /app
 
-# Zustand: Browserprofil mit den vom Nutzer hergestellten Sitzungen,
-# eingehende Auftragspakete, Belege und laeufe.jsonl.
-ENV BEWERBUNG_STATE=/state
-VOLUME /state
-
-# X11-Anzeige fuer x11vnc und einen Browser (von Hand oder spaeter
-# automatisiert gestartet) - eine Stelle fuer die Zahl; entrypoint.sh liest
-# sie von hier statt sie zu duplizieren.
+USER portal
 ENV DISPLAY=:99
 
-# noVNC nur containerintern; die Veroeffentlichung regelt compose.yml.
+# Nur im Container-Netz; veroeffentlicht wird nichts (kein `ports` im Compose).
 EXPOSE 6080
 
-# Stand heute: entrypoint.sh stellt nur die X11/VNC/noVNC-Infrastruktur
-# bereit, damit sich der Nutzer von Hand anmelden kann (README.md,
-# Abschnitt "Stand dieses Containers"). Es startet keine Ereignisschleife,
-# die Laeufe selbststaendig annimmt - bewerbung.portal.dienst bekommt in
-# Task 9 zunaechst nur eine einmalige Rueckimportfunktion, keine Schleife.
 CMD ["./entrypoint.sh"]
