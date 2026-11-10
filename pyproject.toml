@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-portal = ["playwright==1.49.1"]
+portal = ["playwright==1.62.0"]
 ui = [
     "fastapi==0.139.2",
     "httpx2==2.10.0",

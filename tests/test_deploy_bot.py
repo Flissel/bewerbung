@@ -1237,7 +1237,7 @@ def test_env_beispiel_portal_werte() -> None:
 
 def test_playwright_ist_fest_gepinnt() -> None:
     daten = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))
-    assert daten["project"]["optional-dependencies"]["portal"] == ["playwright==1.49.1"]
+    assert daten["project"]["optional-dependencies"]["portal"] == ["playwright==1.62.0"]
 
 
 def test_alte_compose_datei_ist_weg() -> None:
