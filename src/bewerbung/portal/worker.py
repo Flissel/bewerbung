@@ -5,15 +5,16 @@ Verzeichnis und schreibt Meldungen (`portal.protokoll`). Je Takt (`schritt`) tut
 hoechstens eine grosse Sache:
 
 - **Vorbereiten:** Formular laden, Cookie-Abfrage sparsam beantworten, Felder zuordnen,
-  den Plan eintragen und ein Bild machen. Die Sperre ist dabei zu, nichts von Felix
-  verlaesst den Browser. Bricht die Sperre ab dem ersten Fuellen eine Nicht-GET-Anfrage an
-  den Formular-Host ab, meldet er `rest_nach_freigabe`.
+  den Plan eintragen und ein Bild machen. Die Sperre ist dabei zu: Sie bricht jede Anfrage
+  ausser GET, HEAD und OPTIONS ab. GET-Anfragen gehen raus, auch solche, die eine Seite
+  selbst aus Feldinhalten baut (etwa eine Suche beim Tippen). Bricht die Sperre ab dem ersten
+  Fuellen eine Nicht-GET-Anfrage an den Formular-Host ab, meldet er `rest_nach_freigabe`.
 - **Fenster:** Auf den Befehl `oeffnen` laedt er neu, oeffnet die Sperre und fuellt erst
   dann, mit Felix' Antworten. Danach ruehrt er die Seite nicht mehr an (Spec §13 Nr. 9).
   Felix klickt selbst auf Absenden. Ein Init-Skript meldet den Klick (Binding
   `__bewerbung_absenden`, macht die Erkennung scharf), Ereignisse am Kontext liefern die
-  Antwort. Nach Erfolg ist die Sperre wieder zu, auch ueber einen Neustart hinweg
-  (`erfolg` im Zustand).
+  Antwort. Die Sperre schliesst erst, wenn ein Takt den Erfolg bewertet (`nach_erfolg`),
+  und bleibt danach zu, auch ueber einen Neustart hinweg (`erfolg` im Zustand).
 
 Der Worker klickt nie auf Absenden, setzt nie das AGB-Haekchen und umgeht keine Bot-Falle
 und kein CAPTCHA. Die Sperre ist der einzige route-Handler am Kontext; Service Worker sind
@@ -91,6 +92,7 @@ _VOR_ERFOLGSBILD_MS = 2_000
 # zieht das Klick-Binding nach, wenn sie hoechstens so alt sind (siehe _bei_absenden).
 _NACHZUEGLER_S = 0.05
 _KANDIDATEN_MAX = 8
+_VERSUCHE_MAX = 3  # beim dritten Anlauf nach Abstuerzen: Meldung statt neuem Versuch (R25)
 _ZUSTAND = "zustand.json"
 _PNG_KOPF = b"\x89PNG\r\n\x1a\n"
 _DNS_FEHLER = ("ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED")
@@ -205,15 +207,18 @@ class _Zustand:
     letzter_befehl: int = 0
     erfolg: bool = False
     naechste_meldung: int = 1
+    versuche: int = 0  # Anlaeufe seit der letzten Meldung; Absturz-Grenze (R25)
+    absendung_offen: bool = False  # Absende-Anfrage zugeordnet, Ergebnis noch offen (R26.4b)
 
     @classmethod
     def aus_json(cls, daten: object) -> _Zustand:
         if not isinstance(daten, dict):
             raise ValueError("kein Objekt")
         z = cls(**{k: daten[k] for k in asdict(cls()) if k in daten})
-        if not isinstance(z.vorbereitet, bool) or not isinstance(z.erfolg, bool):
-            raise ValueError("Flag ist kein bool")
-        for zahl, minimum in ((z.letzter_befehl, 0), (z.naechste_meldung, 1)):
+        for flag in (z.vorbereitet, z.erfolg, z.absendung_offen):
+            if not isinstance(flag, bool):
+                raise ValueError("Flag ist kein bool")
+        for zahl, minimum in ((z.letzter_befehl, 0), (z.naechste_meldung, 1), (z.versuche, 0)):
             if type(zahl) is not int or zahl < minimum:
                 raise ValueError("Zaehler ungueltig")
         return z
@@ -226,7 +231,6 @@ class _Absendung:
     fertig: bool = False
     abgebrochen: bool = False
     seit: float = 0.0
-    nachgezogen: bool = False
 
 
 @dataclass
@@ -245,6 +249,7 @@ class _Sitzung:
     absendungen: list[_Absendung] = field(default_factory=list)
     kandidaten: list[_Absendung] = field(default_factory=list)  # Nicht-GET vor dem Klick
     zugeordnet_um: float = float("-inf")  # wann zuletzt eine Absende-Anfrage zugeordnet wurde
+    scharf_um: float | None = None  # wann der letzte Absende-Klick die Erkennung schaerfte
 
 
 def _jetzt_utc() -> datetime:
@@ -364,7 +369,7 @@ class Worker:
         auftraege = auftraege_lesen(self._auftraege)
         if not self._wieder_geprueft:
             self._wieder_geprueft = True
-            self._wieder = self._offenes_fenster(auftraege)
+            self._wieder = self._nach_dem_start(auftraege)
         oeffnen: list[tuple[float, str, AuftragV1, BefehlV1]] = []
         for auftrag in auftraege:
             lauf = auftrag.lauf_id
@@ -404,12 +409,27 @@ class Worker:
                 self.vorbereiten(auftrag)
                 return
 
-    def _offenes_fenster(self, auftraege: list[AuftragV1]) -> tuple[AuftragV1, BefehlV1] | None:
-        """Der Lauf, der beim letzten Ende des Workers ohne Erfolg im Fenster war."""
+    def _nach_dem_start(self, auftraege: list[AuftragV1]) -> tuple[AuftragV1, BefehlV1] | None:
+        """Abgleich nach einem (Neu-)Start (R26.4). Gibt den Lauf zurueck, der ohne Erfolg im
+        Fenster war und neu gefuellt wird.
+
+        - `erfolg` gespeichert, aber die Meldung `abgeschickt` fehlt: wird nachgeholt (ohne Bild
+          und Statuscode).
+        - War eine Absende-Anfrage zugeordnet und ihr Ergebnis offen, wird nicht neu gefuellt
+          (sonst droht eine zweite Bewerbung): `sitzung_ende` mit `absturz_beim_absenden`.
+          Das weicht bewusst von §8 "Lauf neu fuellen" ab.
+        """
+        wieder: tuple[AuftragV1, BefehlV1] | None = None
         for auftrag in auftraege:
             lauf = auftrag.lauf_id
             z = self._zustand(lauf)
-            if z.erfolg or z.letzter_befehl < 1:
+            if z.erfolg:
+                gelesen = meldungen_lesen(self._meldungen, lauf, 1)
+                if not any(m is not None and m.art == "abgeschickt" for m, _, _ in gelesen):
+                    _LOG.warning("Worker: Lauf %s war abgeschickt, die Meldung wird nachgeholt", lauf)
+                    self._melden(lauf, "abgeschickt")
+                continue
+            if z.letzter_befehl < 1:
                 continue
             gelesen = meldungen_lesen(self._meldungen, lauf, max(1, z.naechste_meldung - 1))
             letzte = next((m for m, _, _ in reversed(gelesen) if m is not None), None)
@@ -419,16 +439,27 @@ class Worker:
                 (b for b in befehle_lesen(self._auftraege, lauf, z.letzter_befehl) if b.nr == z.letzter_befehl),
                 None,
             )
-            if befehl is not None and befehl.art == "oeffnen":
+            if befehl is None or befehl.art != "oeffnen":
+                continue
+            if z.absendung_offen:
+                _LOG.warning("Worker: Lauf %s stuerzte beim Absenden ab, kein neues Fuellen", lauf)
+                self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
+                continue
+            if wieder is None:
                 _LOG.warning("Worker: Lauf %s war im Fenster und wird neu gefuellt", lauf)
-                return auftrag, befehl
-        return None
+                wieder = (auftrag, befehl)
+        return wieder
 
     # --- Vorbereiten ------------------------------------------------------------------------
 
     def vorbereiten(self, auftrag: AuftragV1) -> None:
         """Bereitet einen Lauf bei geschlossener Sperre vor; schreibt genau eine Meldung."""
         lauf = auftrag.lauf_id
+        if self._neuer_versuch(lauf):
+            _LOG.warning("Worker: Vorbereiten von Lauf %s nach Abstuerzen aufgegeben", lauf)
+            self._melden(lauf, "selbst_bewerben", fehler="browser_absturz")
+            self._zustand_aendern(lauf, vorbereitet=True)
+            return
         self.sperre.neuer_lauf()
         self._balken = BALKEN_BOT
         seite = self._neue_seite()
@@ -485,6 +516,12 @@ class Worker:
         """`wieder`: Der Lauf war vor einem Absturz schon im Fenster. Scheitert das neue
         Fuellen, endet die Sitzung (`sitzung_ende`), denn `abgelehnt` gilt nur vor dem Fenster."""
         lauf = auftrag.lauf_id
+        if self._neuer_versuch(lauf):
+            _LOG.warning("Worker: Fenster fuer Lauf %s nach Abstuerzen aufgegeben", lauf)
+            self._melden(lauf, "sitzung_ende" if wieder else "abgelehnt", fehler="browser_absturz")
+            self._zustand_aendern(lauf, vorbereitet=True)
+            return
+        self._zustand_aendern(lauf, absendung_offen=False)  # neues Fenster, noch nichts zugeordnet
         self.sperre.neuer_lauf()
         self._balken = BALKEN_BOT
         seite = self._neue_seite()
@@ -493,12 +530,14 @@ class Worker:
         try:
             ablehnung, bild = self._oeffnen_auf(seite, sitzung)
         except Exception as fehler:
+            self._sitzung = None
             self.sperre.schliessen()
             if self._browser_weg(fehler):
                 raise  # Neustart; der Befehl ist noch nicht erledigt
             _LOG.warning("Worker: Fenster fuer Lauf %s gescheitert (%s)", lauf, type(fehler).__name__)
             ablehnung, bild = {"fehler": "oeffnen_fehlgeschlagen"}, None
         if ablehnung is not None:
+            self._sitzung = None
             self.sperre.schliessen()
             self._seite_schliessen(seite)
             if wieder:
@@ -509,7 +548,6 @@ class Worker:
             return
         # Uebergabe: Ab jetzt ruehrt der Worker die Seite nicht mehr an (§13 Nr. 9).
         sitzung.letzte_eingabe = self._uhr()
-        self._sitzung = sitzung
         self._melden(lauf, "im_fenster", bild=bild)
         self._zustand_aendern(lauf, vorbereitet=True)
         _LOG.info("Worker: Lauf %s im Fenster uebergeben", lauf)
@@ -520,8 +558,11 @@ class Worker:
         if adresse is None:
             return fehler, None
         art = portalart(adresse)
-        # Scharf macht erst Felix' Absende-Klick (Binding), nie das Oeffnen (R3).
+        # Scharf macht erst Felix' Absende-Klick (Binding), nie das Oeffnen (R3). Die Sitzung gilt
+        # ab hier, vor der Freigabe: Ein Klick waehrend des Fuellens geht nicht verloren (R26.1).
         sitzung.erkennung = AbsendeErkennung(formular_host=_host(adresse), portal=art, uhr=self._uhr)
+        sitzung.letzte_eingabe = self._uhr()
+        self._sitzung = sitzung
         # Erst die Freigabe, dann fuellen: Ein Upload bei der Dateiauswahl darf jetzt raus.
         self.sperre.oeffnen()
         self._fuellen(seite, auftrag, art, antworten=sitzung.befehl.antworten)
@@ -535,9 +576,10 @@ class Worker:
         s = self._sitzung
         if s is None:
             return
-        if not s.erfolg:
-            self._ergebnisse_melden()  # was schon geantwortet hat, geht nicht verloren
+        # Erst zu, dann bewerten: Ab hier geht nichts mehr raus, auch kein zweiter Klick (R26.2).
         self.sperre.schliessen()
+        if not s.erfolg:
+            self._ergebnisse_melden(beim_beenden=True)  # was schon geantwortet hat, zaehlt
         self._sitzung = None
         self._seite_schliessen(s.seite)
         lauf = s.auftrag.lauf_id
@@ -549,8 +591,9 @@ class Worker:
 
     # --- Absende-Ergebnis -------------------------------------------------------------------
 
-    def _ergebnisse_melden(self) -> None:
-        """Bewertet erkannte Absende-Anfragen in der Reihenfolge, in der Felix sie ausloeste."""
+    def _ergebnisse_melden(self, *, beim_beenden: bool = False) -> None:
+        """Bewertet erkannte Absende-Anfragen in der Reihenfolge, in der Felix sie ausloeste.
+        Die Sperre schliesst nur `nach_erfolg`; geoeffnet wird sie hier nie (R23, R26.2)."""
         s = self._sitzung
         if s is None or s.erkennung is None:
             return
@@ -560,11 +603,11 @@ class Worker:
             ausgang, code = s.erkennung.ergebnis(status, art, inhalt)
             lauf = s.auftrag.lauf_id
             if ausgang == "abgeschickt":
-                self._erfolg(s, status)
+                self._erfolg(s, status, warten=not beim_beenden)
                 return
             s.letzter_fehler = code or "fehlgeschlagen"
-            if not self.sperre.offen:
-                self.sperre.oeffnen()  # Felix korrigiert im Fenster und schickt erneut
+            if not s.absendungen:
+                self._zustand_aendern(lauf, absendung_offen=False)  # Felix darf erneut absenden
             self._melden(lauf, "fehlgeschlagen", fehler=s.letzter_fehler, status_code=_status(status))
             _LOG.info("Worker: Absenden von Lauf %s fehlgeschlagen (%s)", lauf, s.letzter_fehler)
 
@@ -590,18 +633,20 @@ class Worker:
             inhalt = b""
         return status, art, inhalt if isinstance(inhalt, bytes) else b""
 
-    def _erfolg(self, s: _Sitzung, status: int | None) -> None:
+    def _erfolg(self, s: _Sitzung, status: int | None, *, warten: bool = True) -> None:
         """Nach Erfolg wieder sperren und `erfolg` speichern, bevor irgendetwas anderes passiert.
-        Danach darf nichts mehr werfen, bis die Meldung `abgeschickt` geschrieben ist."""
+        Danach darf nichts mehr werfen, bis die Meldung `abgeschickt` geschrieben ist.
+        `warten=False` beim Sitzungsende: kein Warten auf das Bild, die Seite geht gleich zu."""
         lauf = s.auftrag.lauf_id
         self.sperre.nach_erfolg()
         s.erfolg = True
-        self._zustand_aendern(lauf, erfolg=True)
+        self._zustand_aendern(lauf, erfolg=True, absendung_offen=False)
         _LOG.info("Worker: Lauf %s abgeschickt (Status %s)", lauf, status)
-        try:
-            s.seite.wait_for_timeout(_VOR_ERFOLGSBILD_MS)
-        except Exception:  # noqa: BLE001 - das Bild ist Beiwerk, die Meldung nicht
-            pass
+        if warten:
+            try:
+                s.seite.wait_for_timeout(_VOR_ERFOLGSBILD_MS)
+            except Exception:  # noqa: BLE001 - das Bild ist Beiwerk, die Meldung nicht
+                pass
         self._melden(lauf, "abgeschickt", status_code=_status(status), bild=self._bild(s.seite))
         self._balken_setzen(s.seite, BALKEN_FERTIG)
         s.schliessen_um = self._uhr() + ERFOLG_ZEIGEN_S
@@ -616,34 +661,66 @@ class Worker:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
                 return
-            s.letzte_eingabe = self._uhr()
-            if s.letzte_eingabe - s.zugeordnet_um <= _NACHZUEGLER_S:
+            jetzt = self._uhr()
+            s.letzte_eingabe = jetzt
+            if jetzt - s.zugeordnet_um <= _NACHZUEGLER_S:
                 return  # derselbe Klick, zweite Meldung (click, dann submit): nicht neu scharf
             s.erkennung.scharf()
+            s.scharf_um = jetzt
             self._nachziehen(s, s.erkennung)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
 
     def _nachziehen(self, s: _Sitzung, erkennung: AbsendeErkennung) -> None:
-        """Zieht die juengste Nicht-GET-Anfrage nach, die hoechstens _NACHZUEGLER_S vor diesem
-        Binding ankam: Sie lag mit dem Klick im selben Paket. Aeltere zaehlen nie als Absenden."""
+        """Zieht die juengste noch unbeantwortete Nicht-GET-Anfrage nach, die hoechstens
+        _NACHZUEGLER_S vor diesem Binding ankam: Sie lag mit dem Klick im selben Paket. Aeltere
+        oder schon beantwortete Anfragen zaehlen nie als Absenden (R26.3)."""
         jetzt = self._uhr()
         kandidaten, s.kandidaten = s.kandidaten, []
         for kandidat in reversed(kandidaten):
             if jetzt - kandidat.seit > _NACHZUEGLER_S:
                 return
+            if kandidat.antwort is not None or kandidat.fertig:
+                continue
             anfrage = kandidat.anfrage
             if erkennung.ist_absendeanfrage(anfrage.method, anfrage.url):
-                kandidat.nachgezogen = True
-                s.absendungen.append(kandidat)
-                s.zugeordnet_um = jetzt
+                self._zuordnen(s, kandidat, jetzt)
                 _LOG.info("Worker: Absende-Anfrage %s an %s (nachgezogen)",
                           anfrage.method, _host(anfrage.url))
                 return
 
+    def _zuordnen(self, s: _Sitzung, absendung: _Absendung, jetzt: float) -> None:
+        """Die Anfrage gilt als Felix' Absenden. Die Marke im Zustand verhindert, dass ein
+        Neustart den Lauf vor dem Ergebnis neu fuellt (R26.4b)."""
+        s.absendungen.append(absendung)
+        s.zugeordnet_um = jetzt
+        try:
+            self._zustand_aendern(s.auftrag.lauf_id, absendung_offen=True)
+        except OSError as fehler:
+            _LOG.warning("Worker: Absende-Marke fuer Lauf %s nicht gespeichert (%s)",
+                         s.auftrag.lauf_id, type(fehler).__name__)
+
     def _bei_eingabe(self, *_args: object) -> None:
-        if self._sitzung is not None:
-            self._sitzung.letzte_eingabe = self._uhr()
+        """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
+        ohne Anfrage (etwa von der Pruefung im Browser aufgehalten), endet sein scharfer Zustand
+        mit der naechsten Eingabe: Ein spaeterer Upload ist kein Absenden (R24). Das pointerdown
+        des Klicks selbst kommt vor dem Klick-Binding und entschaerft ihn darum nie."""
+        try:
+            s = self._sitzung
+            if s is None:
+                return
+            jetzt = self._uhr()
+            s.letzte_eingabe = jetzt
+            if (
+                s.erkennung is not None
+                and s.scharf_um is not None
+                and s.zugeordnet_um < s.scharf_um
+                and jetzt - s.scharf_um > _NACHZUEGLER_S
+            ):
+                s.erkennung.entschaerfen()
+                s.scharf_um = None
+        except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
+            _LOG.warning("Worker: Eingabe nicht bewertet (%s)", type(fehler).__name__)
 
     def _balken_holen(self, *_args: object) -> str:
         return self._balken
@@ -662,8 +739,8 @@ class Worker:
             if s is None or s.erfolg or s.erkennung is None:
                 return
             if s.erkennung.ist_absendeanfrage(anfrage.method, anfrage.url):
-                s.zugeordnet_um = self._uhr()
-                s.absendungen.append(_Absendung(anfrage, seit=s.zugeordnet_um))
+                jetzt = self._uhr()
+                self._zuordnen(s, _Absendung(anfrage, seit=jetzt), jetzt)
                 _LOG.info("Worker: Absende-Anfrage %s an %s", anfrage.method, _host(anfrage.url))
             elif str(anfrage.method).upper() not in _LESENDE_METHODEN:
                 s.kandidaten.append(_Absendung(anfrage, seit=self._uhr()))
@@ -672,26 +749,12 @@ class Worker:
             _LOG.warning("Worker: Anfrage nicht bewertet (%s)", type(fehler).__name__)
 
     def _bei_antwort(self, antwort: Any) -> None:
+        """Merkt sich nur die Antwort. Gesperrt wird erst, wenn ein Takt den Erfolg bewertet
+        (R23): Eine Abgabe aus mehreren Anfragen (anlegen, dann Anhaenge) muss ganz raus."""
         try:
             absendung = self._absendung(antwort.request)
-            if absendung is None:
-                return
-            absendung.antwort = antwort
-            status = antwort.status
-            s = self._sitzung
-            if (
-                s is not None
-                and not s.erfolg
-                and not absendung.nachgezogen
-                and any(a is absendung for a in s.absendungen)
-                and type(status) is int
-                and status < 400
-            ):
-                # Vorsichtig sofort zu: Ein zweiter Klick vor dem naechsten Schritt geht nicht
-                # mehr raus. Bewertet der Schritt die Antwort als Fehlschlag, oeffnet er wieder.
-                # Nur fuer sicher erkannte Anfragen: Eine nachgezogene koennte falsch sein und
-                # duerfte dann die echte Absende-Anfrage nicht blockieren.
-                self.sperre.schliessen()
+            if absendung is not None:
+                absendung.antwort = antwort
         except Exception as fehler:  # noqa: BLE001
             _LOG.warning("Worker: Antwort nicht bewertet (%s)", type(fehler).__name__)
 
@@ -900,6 +963,14 @@ class Worker:
         befehle = befehle_lesen(self._auftraege, lauf_id, self._zustand(lauf_id).letzter_befehl + 1)
         return befehle[-1] if befehle else None
 
+    def _neuer_versuch(self, lauf_id: str) -> bool:
+        """Zaehlt einen Anlauf und speichert ihn vor dem Versuch (ein Absturz kommt nicht mehr
+        dazu). True heisst: Grenze erreicht, Meldung statt neuem Versuch (R25)."""
+        z = self._zustand(lauf_id)
+        z.versuche += 1
+        self._zustand_schreiben(lauf_id, z)
+        return z.versuche >= _VERSUCHE_MAX
+
     def _befehl_erledigt(self, lauf_id: str, nr: int) -> None:
         z = self._zustand(lauf_id)
         z.letzter_befehl = max(z.letzter_befehl, nr)
@@ -923,6 +994,7 @@ class Worker:
         )
         meldung_schreiben(self._meldungen, meldung, bild)
         z.naechste_meldung = nr + 1
+        z.versuche = 0  # der Schritt hat seine Meldung geschrieben (R25)
         self._zustand_schreiben(lauf_id, z)
         _LOG.info("Worker: Meldung %d (%s) fuer Lauf %s", nr, art, lauf_id)
         return nr

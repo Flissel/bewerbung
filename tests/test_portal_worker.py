@@ -7,6 +7,7 @@ Aufrufe protokollieren. Ein Klick auf ein Absende-Element wirft immer.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -100,6 +101,12 @@ class Welt:
         self.upload_post = False
         self.knoepfe = ["Alle ablehnen", "Alle akzeptieren", "Bewerbung absenden", "Jetzt bewerben"]
         self.weitergeleitet: list[bytes | None] = []  # Inhalt jeder Anfrage, die continue_() bekam
+        self.absturz_beim_laden = False  # der Browser stirbt bei jedem goto
+        self.beim_warten = None  # Rueckruf(ms) waehrend wait_for_timeout: Felix handelt
+
+
+class TargetClosedError(Exception):
+    """Wie Playwrights Fehler, wenn Browser oder Seite weg sind (der Worker prueft den Namen)."""
 
 
 class FakeAntwort:
@@ -177,6 +184,8 @@ class FakeSeite:
 
     def goto(self, url, **kwargs):
         self._log("goto", url)
+        if self.welt.absturz_beim_laden:
+            raise TargetClosedError("Target page, context or browser has been closed")
         self.kontext.anfrage("GET", url)
         if self.welt.laden_fehler:
             raise RuntimeError(self.welt.laden_fehler)
@@ -188,6 +197,8 @@ class FakeSeite:
 
     def wait_for_timeout(self, ms):
         self._log("warten", ms)
+        if self.welt.beim_warten is not None:
+            self.welt.beim_warten(ms)
 
     def content(self):
         return self.welt.html
@@ -313,6 +324,15 @@ class FakeKontext:
     def binding(self, name):
         offen = self.offene_seiten()
         return self.bindings[name]({"context": self, "page": offen[-1] if offen else None, "frame": None})
+
+    def klick(self, beschriftung):
+        """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden,
+        ausser die Schrittregel aus ABSENDE_SKRIPT nimmt den Knopf aus (R24)."""
+        from bewerbung.portal.absenden import ist_schritt_knopf
+
+        self.binding("__bewerbung_eingabe")
+        if not ist_schritt_knopf(beschriftung):
+            self.binding("__bewerbung_absenden")
 
     def offene_seiten(self):
         return [s for s in self.seiten if not s.geschlossen]
@@ -603,11 +623,12 @@ def test_absenden_erfolg_meldet_abgeschickt_und_sperrt(u):
     k = u.kontext
     anfrage = _felix_schickt_ab(u)
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
-    assert w.sperre.offen is False  # schon mit der Antwort zu, nicht erst im Schritt
+    assert w.sperre.offen is True  # zu erst, wenn der Schritt den Erfolg bewertet (R23)
     u.welt.aufrufe.clear()
 
     w.schritt()
 
+    assert w.sperre.offen is False
     meldung, nr, bild = u.letzte()
     assert (meldung.art, nr, meldung.status_code, bild) == ("abgeschickt", 3, 201, PNG)
     assert ("warten", 2000) in u.welt.aufrufe
@@ -649,18 +670,137 @@ def test_fehlschlag_bleibt_offen_und_meldet_fehler(u):
     assert k.offene_seiten() == []
 
 
-def test_fehlerliste_trotz_200_oeffnet_die_sperre_wieder(u):
+def test_fehlerliste_trotz_200_laesst_die_sperre_offen(u):
     w = _im_fenster(u)
     k = u.kontext
     anfrage = _felix_schickt_ab(u)
     k.antworten(anfrage, 200, "application/json", b'{"errors": ["E-Mail fehlt"]}')
-    assert w.sperre.offen is False  # vorsichtig zu, bis die Antwort bewertet ist
+    assert w.sperre.offen is True  # kein vorzeitiges Sperren (R23)
     w.schritt()
 
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "fehlerliste", 200)
     assert w.sperre.offen is True
     assert w.sperre.erfolg is False
+
+
+def test_absenden_aus_mehreren_anfragen_wird_nicht_vor_dem_schritt_gesperrt(u):
+    """Erst die Bewerbung anlegen (201), dann die Anhaenge: Beide muessen raus (R23)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anlegen = _felix_schickt_ab(u)
+    k.antworten(anlegen, 201, "application/json", b'{"id": 7}')
+    anhaenge = k.anfrage("POST", f"https://{HOST}/bewerbung/7/anhaenge", post_data=b"pdf")
+    assert anhaenge.route_ergebnis == "continue"
+    k.antworten(anhaenge, 201, "application/json", b'{"ok": true}')
+
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+    assert w.sperre.offen is False
+
+
+def test_absende_klick_ohne_anfrage_macht_spaetere_uploads_nicht_zum_absenden(u):
+    """Die Pruefung im Browser haelt den Klick auf (keine Anfrage). 5 s spaeter waehlt Felix eine
+    Datei, die Seite laedt sie per POST hoch: Das ist kein Absenden (R24a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe")  # pointerdown auf die Dateiauswahl
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    assert upload.route_ergebnis == "continue"
+    k.antworten(upload, 200, "application/json", b'{"ok": true}')
+    assert w.sperre.offen is True
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+    # Der naechste echte Klick zaehlt.
+    k.klick("Bewerbung absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_weiter_knopf_im_mehrschritt_formular_ist_kein_absenden(u):
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Weiter")
+    schritt_2 = k.anfrage("POST", f"https://{HOST}/bewerbung/schritt-2", post_data=b"x=1")
+    k.antworten(schritt_2, 200, "text/html", b"<form><h2>Schritt 2</h2></form>")
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+    k.klick("Bewerbung absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_beantwortete_anfrage_kurz_vor_dem_klick_wird_nicht_nachgezogen(u):
+    """Ein Autosave ist 30 ms vor dem Klick schon beantwortet: Er lag nicht im selben Paket wie
+    der Klick. Bewertet wird die echte Absende-Anfrage danach (R26.3)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    entwurf = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(entwurf, 200, "application/json", b'{"ok": true}')
+    u.uhr.t += 0.03
+    k.binding("__bewerbung_absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_klick_waehrend_des_fuellens_wird_erkannt(u):
+    """Die Sitzung gilt schon vor dem Oeffnen der Sperre: Klickt Felix waehrend der 5 s nach
+    dem Fuellen ab, geht das Ergebnis nicht verloren (R26.1)."""
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    u.befehl(LAUF_A, 1, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    geschickt = []
+
+    def felix_klickt(ms):
+        if ms == 5000 and not geschickt:
+            geschickt.append(_felix_schickt_ab(u))
+            u.kontext.antworten(geschickt[0], 201, "application/json", b'{"ok": true}')
+
+    u.welt.beim_warten = felix_klickt
+    w.schritt()  # oeffnen
+    assert geschickt and u.arten()[-1] == "im_fenster"
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+    assert w.sperre.offen is False
+
+
+def test_not_aus_bewertet_ergebnisse_bei_geschlossener_sperre_ohne_warten(u):
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    offen_beim_bewerten = []
+    inhalt = anfrage.antwort.body
+    anfrage.antwort.body = lambda: (offen_beim_bewerten.append(w.sperre.offen), inhalt())[1]
+    u.welt.aufrufe.clear()
+    not_aus_spiegeln(u.auftraege, True)
+
+    w.schritt()
+
+    assert u.arten()[-1] == "abgeschickt"  # das Ergebnis geht nicht verloren
+    assert offen_beim_bewerten == [False]  # erst zu, dann bewerten (R26.2)
+    assert ("warten", 2000) not in u.welt.aufrufe
+    assert w.sperre.offen is False
+    assert k.offene_seiten() == []
 
 
 def test_absende_anfrage_vor_dem_binding_wird_erkannt(u):
@@ -673,7 +813,7 @@ def test_absende_anfrage_vor_dem_binding_wird_erkannt(u):
     assert anfrage.route_ergebnis == "continue"
     k.binding("__bewerbung_absenden")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
-    assert w.sperre.offen is True  # nachgezogene Anfragen sperren erst im Schritt
+    assert w.sperre.offen is True  # gesperrt wird erst im Schritt (R23)
 
     w.schritt()
 
@@ -821,6 +961,116 @@ def test_absturz_und_neues_fuellen_scheitert_beendet_die_sitzung(u):
     assert (meldung.art, meldung.fehler) == ("sitzung_ende", "http_404")
     assert neu.sperre.offen is False
     assert u.kontext.offene_seiten() == []
+
+
+def _stuerzt_zweimal_ab(u: Umgebung, w: Worker) -> Worker:
+    """Zwei Takte, in denen der Browser beim Laden stirbt; danach ein neuer Worker (wie main)."""
+    for _ in range(2):
+        u.welt.absturz_beim_laden = True
+        with pytest.raises(TargetClosedError):
+            w.schritt()
+        w = u.neustart()
+    u.welt.absturz_beim_laden = True
+    return w
+
+
+def test_absturz_beim_vorbereiten_gibt_nach_drei_versuchen_auf(u):
+    u.auftrag(LAUF_A)
+    u.auftrag(LAUF_B)
+    w = _stuerzt_zweimal_ab(u, u.worker())
+
+    w.schritt()  # dritter Takt: Meldung statt neuem Versuch
+
+    meldung, _, _ = u.letzte(LAUF_A)
+    assert (meldung.art, meldung.fehler) == ("selbst_bewerben", "browser_absturz")
+    assert u.fabrik.kontexte == []
+    u.welt.absturz_beim_laden = False
+    w.schritt()
+    assert u.arten(LAUF_B) == ["vorbereitet"]
+    assert u.arten(LAUF_A) == ["selbst_bewerben"]
+
+
+def test_absturz_beim_oeffnen_gibt_nach_drei_versuchen_auf(u):
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    u.befehl(LAUF_A, 1, "oeffnen")
+    w = _stuerzt_zweimal_ab(u, w)
+
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("abgelehnt", "browser_absturz")
+    assert u.fabrik.kontexte == []
+    w.schritt()  # der Befehl ist erledigt
+    assert u.arten() == ["vorbereitet", "abgelehnt"]
+
+
+def test_absturz_beim_neu_fuellen_gibt_nach_drei_versuchen_auf(u):
+    _im_fenster(u)
+    w = _stuerzt_zweimal_ab(u, u.neustart())
+
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "browser_absturz")
+    assert u.fabrik.kontexte == []
+    w.schritt()
+    assert u.arten() == ["vorbereitet", "im_fenster", "sitzung_ende"]
+
+
+def test_erfolg_ohne_meldung_wird_nach_dem_start_nachgemeldet(u):
+    """Absturz zwischen `erfolg` speichern und der Meldung `abgeschickt` (R26.4a)."""
+    _im_fenster(u)
+    pfad = u.meldungen / LAUF_A / "zustand.json"
+    zustand = json.loads(pfad.read_text(encoding="utf-8"))
+    zustand["erfolg"] = True
+    pfad.write_text(json.dumps(zustand), encoding="utf-8")
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, bild = u.letzte()
+    assert (meldung.art, meldung.status_code, meldung.bild, bild) == ("abgeschickt", None, False, None)
+    assert u.fabrik.kontexte == []  # nie neu gefuellt
+    neu.schritt()
+    assert u.arten() == ["vorbereitet", "im_fenster", "abgeschickt"]
+
+
+def test_absturz_nach_erkanntem_absenden_fuellt_nicht_neu(u):
+    """Die Absende-Anfrage ist zugeordnet, ihr Ergebnis fehlt: Neu fuellen koennte eine zweite
+    Bewerbung ausloesen. Die Sitzung endet als `absturz_beim_absenden` (R26.4b)."""
+    w = _im_fenster(u)
+    _felix_schickt_ab(u)  # noch keine Antwort
+    u.kontext.emit("close", u.kontext)
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []
+    neu.schritt()
+    assert u.arten()[-1] == "sitzung_ende"
+
+
+def test_absturz_nach_fehlgeschlagenem_absenden_fuellt_neu(u):
+    w = _im_fenster(u)
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    u.kontext.emit("close", u.kontext)
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+
+    neu = u.neustart()
+    neu.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert neu.sperre.offen is True
 
 
 def test_not_aus_verhindert_vorbereiten_und_beendet_sitzung(u):

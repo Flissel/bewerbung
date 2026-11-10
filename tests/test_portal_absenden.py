@@ -160,3 +160,57 @@ def test_absende_skript_loest_nichts_aus() -> None:
     assert "true)" in ABSENDE_SKRIPT and "try" in ABSENDE_SKRIPT
     for ereignis in ('"submit"', '"click"', '"keydown"', '"pointerdown"'):
         assert ereignis in ABSENDE_SKRIPT
+
+
+def test_entschaerfen_beendet_scharf_ohne_ergebnis() -> None:
+    zeit = [0.0]
+    e = _erkennung(zeit)
+    url = "https://jobs.example.org/apply"
+    e.entschaerfen()  # ungescharft: harmlos
+    e.scharf()
+    e.entschaerfen()
+    assert not e.ist_absendeanfrage("POST", url)
+    e.scharf()
+    assert e.ist_absendeanfrage("POST", url)
+
+
+@pytest.mark.parametrize(
+    ("beschriftung", "schritt"),
+    [
+        ("Weiter", True),
+        ("  weiter\n zu Schritt 2 ", True),
+        ("Weiter zur Bewerbung", True),
+        ("Nächste Seite", True),
+        ("NÄCHSTE", True),
+        ("Next", True),
+        ("Continue", True),
+        ("Fortfahren", True),
+        ("Zurück", True),
+        ("Back", True),
+        ("Vorherige Seite", True),
+        ("Previous step", True),
+        ("Speichern", True),
+        ("Save draft", True),
+        ("Bewerbung absenden", False),
+        ("Jetzt bewerben", False),
+        ("Absenden", False),
+        ("Senden", False),
+        ("", False),
+        ("Weiter und absenden", False),
+        ("Speichern und Bewerbung abschicken", False),
+        ("Weiter: Bewerbung senden", False),
+        ("Continue to submit application", False),
+    ],
+)
+def test_schritt_knoepfe_machen_nicht_scharf(beschriftung: str, schritt: bool) -> None:
+    from bewerbung.portal.absenden import ist_schritt_knopf
+
+    assert ist_schritt_knopf(beschriftung) is schritt
+
+
+def test_absende_skript_prueft_die_schrittregel_bei_klick_und_submit() -> None:
+    from bewerbung.portal.absenden import ECHT_MUSTER, SCHRITT_MUSTER
+
+    assert f"/{SCHRITT_MUSTER}/i" in ABSENDE_SKRIPT
+    assert f"/{ECHT_MUSTER}/i" in ABSENDE_SKRIPT
+    assert "ev.submitter" in ABSENDE_SKRIPT  # submit ueber einen Weiter-Knopf zaehlt nicht

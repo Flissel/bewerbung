@@ -9,6 +9,7 @@ ohne erkanntes Absenden.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable, Mapping
 from html.parser import HTMLParser
@@ -30,6 +31,23 @@ DIENSTE: Mapping[str, frozenset[str]] = {
     "arbeitnow": frozenset({"www.arbeitnow.com", "arbeitnow.com"}),
 }
 
+# Schritt-Knoepfe mehrseitiger Formulare ("Weiter", "Zurueck", "Speichern") machen die
+# Erkennung nicht scharf, ausser die Beschriftung sagt selbst, dass sie absendet (R24).
+SCHRITT_MUSTER = (
+    r"^(weiter|nächste|next|continue|fortfahren|zurück|back|vorherige|previous|speichern|save)"
+)
+ECHT_MUSTER = r"absend|abschick|bewerbung (ab)?senden|submit application"
+
+
+def ist_schritt_knopf(beschriftung: str) -> bool:
+    """Die Regel aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
+    auf einen Knopf mit dieser Beschriftung macht die Erkennung nicht scharf."""
+    text = " ".join(beschriftung.split())
+    return bool(re.search(SCHRITT_MUSTER, text, re.IGNORECASE)) and not re.search(
+        ECHT_MUSTER, text, re.IGNORECASE
+    )
+
+
 ABSENDE_SKRIPT = r"""
 (() => {
   const melde = (name) => {
@@ -38,20 +56,34 @@ ABSENDE_SKRIPT = r"""
     } catch (e) { /* nie die Seite stoeren */ }
   };
   const TEXT = /bewerb|apply|absenden|senden|submit/i;
-  const istAbsendeElement = (el) => {
+  const SCHRITT = /__SCHRITT__/i;
+  const ECHT = /__ECHT__/i;
+  const knopfVon = (el) => {
     try {
-      if (!el || typeof el.closest !== "function") { return false; }
+      if (!el || typeof el.closest !== "function") { return null; }
       const k = el.closest("button, input[type=submit], [role=button]");
-      if (!k) { return false; }
+      if (!k) { return null; }
       const tag = k.tagName.toLowerCase();
       const typ = (k.getAttribute("type") || "").toLowerCase();
-      if (tag === "input") { return typ === "submit"; }
+      if (tag === "input") { return typ === "submit" ? k : null; }
       if (tag === "button") {
-        if (typ === "submit") { return true; }
-        if (typ === "" && k.closest("form")) { return true; }
+        if (typ === "submit") { return k; }
+        if (typ === "" && k.closest("form")) { return k; }
       }
-      return TEXT.test(k.textContent || "");
-    } catch (e) { return false; }
+      return TEXT.test(k.textContent || "") ? k : null;
+    } catch (e) { return null; }
+  };
+  const beschriftung = (k) => {
+    try {
+      let t = k.tagName.toLowerCase() === "input" ? (k.value || "") : (k.textContent || "");
+      if (!t.trim()) { t = k.getAttribute("aria-label") || ""; }
+      return t.replace(/\s+/g, " ").trim();
+    } catch (e) { return ""; }
+  };
+  const istSchritt = (k) => {
+    if (!k) { return false; }
+    const b = beschriftung(k);
+    return SCHRITT.test(b) && !ECHT.test(b);
   };
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
@@ -59,14 +91,19 @@ ABSENDE_SKRIPT = r"""
   const aufEingabe = () => {
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
   };
-  document.addEventListener("submit", () => { try { aufAbsenden(); } catch (e) {} }, true);
+  document.addEventListener("submit", (ev) => {
+    try { if (!istSchritt(ev && ev.submitter)) { aufAbsenden(); } } catch (e) {}
+  }, true);
   document.addEventListener("click", (ev) => {
-    try { if (istAbsendeElement(ev.target)) { aufAbsenden(); } } catch (e) {}
+    try {
+      const k = knopfVon(ev.target);
+      if (k && !istSchritt(k)) { aufAbsenden(); }
+    } catch (e) {}
   }, true);
   document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
   document.addEventListener("pointerdown", () => { try { aufEingabe(); } catch (e) {} }, true);
 })();
-"""
+""".replace("__SCHRITT__", SCHRITT_MUSTER).replace("__ECHT__", ECHT_MUSTER)
 
 
 def _nicht_leer(wert: object) -> bool:
@@ -181,6 +218,10 @@ class AbsendeErkennung:
 
     def scharf(self) -> None:
         self._scharf_seit = self._uhr()
+
+    def entschaerfen(self) -> None:
+        """Beendet den scharfen Zustand ohne Ergebnis (der Klick fuehrte zu keiner Anfrage)."""
+        self._scharf_seit = None
 
     def _host_passt(self, url: str) -> bool:
         try:
