@@ -421,3 +421,17 @@ def test_ein_dateifeld_bekommt_gesamt_pdf_zwei_getrennte():
     p = _plan([_f("cv", typ="file")], {"cv": "lebenslauf"}, dateien={})
     assert p.dateien == {}
     assert p.zeilen[0].hinweis == "im Fenster hochladen"
+
+
+def test_gesperrtes_dateifeld_wird_keine_frage():
+    p = _plan(
+        [_f("gn", "Gehaltsnachweis", typ="file", pflicht=True)],
+        {"gn": "lebenslauf"},
+        standard={"gehalt": "70k"},
+        antworten={_fid("gn"): "70k"},
+    )
+    assert p.werte == {}
+    assert p.dateien == {}
+    assert p.fragen == ()
+    assert p.zeilen[0].quelle == "leer"
+    assert p.zeilen[0].hinweis == "im Fenster hochladen"

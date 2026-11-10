@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .felder import Feld
-from .protokoll import FeldZeileV1, FrageV1
+from .protokoll import FeldZeileV1, FrageV1, Quelle
 
 GesperrtArt = Literal["gehalt", "eintritt", "arbeitserlaubnis", "sensibel"]
 
@@ -234,8 +234,8 @@ def plane(
     fragen: list[FrageV1] = []
     dateifelder = [f for f in felder if f.typ == "file" and not _ist_agb(f)]
 
-    def zeile(feld: Feld, wert: str, quelle: str, hinweis: str | None = None) -> None:
-        zeilen.append(FeldZeileV1(feld=_anzeige(feld), wert=wert[:2000], quelle=quelle, hinweis=hinweis))  # type: ignore[arg-type]
+    def zeile(feld: Feld, wert: str, quelle: Quelle, hinweis: str | None = None) -> None:
+        zeilen.append(FeldZeileV1(feld=_anzeige(feld), wert=wert[:2000], quelle=quelle, hinweis=hinweis))
         if quelle in ("profil", "standardwert", "keine_angabe", "antwort") and wert:
             plan_werte[feld.feld_id] = wert[:2000]
 
@@ -257,6 +257,10 @@ def plane(
 
         art = gesperrt_art(feld)
         if art is not None:
+            if feld.typ == "file":
+                # Ein Upload bekommt nie einen Textwert und wird keine Frage.
+                zeile(feld, "", "leer", _HINWEIS_HOCHLADEN)
+                continue
             antwort = (antworten.get(_frage_id(feld.feld_id)) or "").strip()
             if art == "sensibel":
                 option = next((o for o in feld.optionen if KEINE_ANGABE.search(o)), "")

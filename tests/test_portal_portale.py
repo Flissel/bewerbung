@@ -201,3 +201,20 @@ def test_finde_formular_nichts_gefunden():
         "https://a.example/job",
     )
     assert finde_formular(seite, "https://a.example/job") is None
+
+
+def test_cookie_sparsam_arbeitnow_bricht_ab_ohne_nur_notwendige():
+    seite = _CookieSeite(["Alle akzeptieren", "Optionen verwalten", "Speichern"])
+    assert cookie_sparsam(seite, "arbeitnow") is False
+    assert "Speichern" not in seite.geklickt
+    assert "Alle akzeptieren" not in seite.geklickt
+
+
+def test_cookie_sparsam_arbeitnow_nur_notwendige_akzeptieren_ist_zustimmung():
+    seite = _CookieSeite(
+        ["Alle akzeptieren", "Optionen verwalten", "Nur notwendige akzeptieren", "Speichern"]
+    )
+    assert cookie_sparsam(seite, "arbeitnow") is False
+    assert "Speichern" not in seite.geklickt
+    assert "Nur notwendige akzeptieren" not in seite.geklickt
+    assert "Alle akzeptieren" not in seite.geklickt
