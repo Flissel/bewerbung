@@ -48,6 +48,9 @@ def test_200_mit_fehlerliste_ist_nicht_abgeschickt(ct: str, name: str) -> None:
         b'{"error": null}',
         b'{"error": false}',
         b'{"error": ""}',
+        b'{"error": 0}',
+        b'{"error": []}',
+        b'{"error": {}}',
         b'{"success": "false"}',
         b'{kaputt',
     ],
@@ -63,6 +66,8 @@ def test_leere_fehlerfelder_sind_kein_fehler(body: bytes) -> None:
         b'{"validation_errors": ["x"]}',
         b'{"errors": "x"}',
         b'{"error": true}',
+        b'{"error": 1}',
+        b'{"error": {"code": "x"}}',
     ],
 )
 def test_nicht_leere_fehlerfelder_sind_fehler(body: bytes) -> None:
@@ -97,28 +102,62 @@ def test_4xx_5xx_und_abbruch_sind_fehlgeschlagen(status: int) -> None:
 
 
 def _erkennung(zeit: list[float]) -> AbsendeErkennung:
-    return AbsendeErkennung(
-        formular_host="Jobs.Example.org.", portal="arbeitnow", uhr=lambda: zeit[0]
-    )
+    return AbsendeErkennung(formular_host="Jobs.Example.org.", portal="", uhr=lambda: zeit[0])
 
 
 def test_nur_scharfe_nicht_get_an_formular_host_zaehlt() -> None:
     zeit = [100.0]
     e = _erkennung(zeit)
-    url = "https://www.arbeitnow.com/api/abc/send_application"
+    url = "https://jobs.example.org/bewerbung/senden"
     assert not e.ist_absendeanfrage("POST", url)  # ungescharft
     e.scharf()
     for methode in ("GET", "head", "OPTIONS"):
         assert not e.ist_absendeanfrage(methode, url)
     assert not e.ist_absendeanfrage("POST", "https://fremd.example.com/x")
     assert e.ist_absendeanfrage("POST", url)
-    assert not e.ist_absendeanfrage("POST", url)  # danach unscharf
+    e.gruppe_schliessen()
+    assert not e.ist_absendeanfrage("POST", url)  # nach der Gruppe unscharf
     e.scharf()
     zeit[0] += SCHARF_S + 1
     assert not e.ist_absendeanfrage("POST", url)  # nach 61 s
     e.scharf()
     zeit[0] += SCHARF_S
     assert e.ist_absendeanfrage("PUT", url)  # genau 60 s zaehlt noch
+
+
+def test_nach_dem_ersten_treffer_sammelt_die_erkennung_bis_die_gruppe_schliesst() -> None:
+    """Die Entscheidung faellt nicht nach der ersten Anfrage: Weitere passende Anfragen gehoeren
+    zur Gruppe, auch nach SCHARF_S, bis der Worker sie schliesst (R42)."""
+    zeit = [0.0]
+    e = _erkennung(zeit)
+    url = "https://jobs.example.org/bewerbung/senden"
+    e.scharf()
+    assert e.ist_absendeanfrage("POST", "https://jobs.example.org/upload")
+    assert e.sammelt
+    zeit[0] = SCHARF_S + 10
+    assert e.ist_absendeanfrage("POST", url)
+    assert not e.ist_absendeanfrage("GET", url)
+    assert not e.ist_absendeanfrage("POST", "https://fremd.example.com/x")
+    e.entschaerfen()  # Eingabe beendet nur den Klick, nicht die offene Gruppe
+    assert e.ist_absendeanfrage("POST", url)
+    e.gruppe_schliessen()
+    assert not e.sammelt
+    assert not e.ist_absendeanfrage("POST", url)
+
+
+def test_arbeitnow_zaehlt_nur_den_absende_endpunkt() -> None:
+    """Spec §9: Bei arbeitnow ist `POST …/api/<anzeige>/send_application` das Absenden; andere
+    Nicht-GET-Anfragen an arbeitnow (Upload, Statistik) zaehlen nicht (R42)."""
+    e = AbsendeErkennung(formular_host="www.arbeitnow.com", portal="arbeitnow", uhr=lambda: 0.0)
+    e.scharf()
+    assert not e.ist_absendeanfrage("POST", "https://www.arbeitnow.com/api/abc/upload")
+    assert not e.ist_absendeanfrage("POST", "https://www.arbeitnow.com/api/abc/send_application/x")
+    assert not e.ist_absendeanfrage("POST", "https://www.arbeitnow.com/send_application")
+    assert not e.sammelt
+    assert e.ist_absendeanfrage("POST", "https://arbeitnow.com/api/abc-123/send_application?x=1")
+    assert e.ist_absendeanfrage("PUT", "https://www.arbeitnow.com/api/abc/send_application/")
+    # Fuer den Zweifel vor der Uebergabe (R28) bleibt jede Nicht-GET-Anfrage an den Host verdaechtig.
+    assert e.geht_ans_formular("POST", "https://www.arbeitnow.com/api/abc/upload")
 
 
 def test_scharf_startet_fenster_neu() -> None:
@@ -144,7 +183,7 @@ def test_formular_host_vergleich() -> None:
 
 def test_geht_ans_formular_ohne_scharf() -> None:
     """Fuer den Zweifel vor der Uebergabe (R28): dieselbe Host-Regel, ohne Klick-Fenster."""
-    e = _erkennung([0.0])
+    e = AbsendeErkennung(formular_host="Jobs.Example.org.", portal="arbeitnow", uhr=lambda: 0.0)
     assert e.geht_ans_formular("POST", "https://JOBS.example.org:443/apply?x=1")
     assert e.geht_ans_formular("PUT", "https://www.arbeitnow.com/api/abc/send_application")
     for methode in ("GET", "head", "OPTIONS"):
@@ -234,13 +273,54 @@ def test_schritt_und_upload_knoepfe_machen_nicht_scharf(beschriftung: str, schri
     assert schaerft_nicht(beschriftung) is schritt
 
 
+@pytest.mark.parametrize(
+    ("beschriftung", "formular_submit", "scharf"),
+    [
+        # Positivliste (R42): Beschriftung mit starkem Absende-Muster ...
+        ("Bewerbung absenden", False, True),
+        ("Jetzt bewerben", False, True),
+        ("Apply now", False, True),
+        ("Senden", False, True),
+        ("Submit", False, True),
+        ("Antrag abschicken", False, True),
+        # ... oder der ausdrueckliche Submit-Knopf des erkannten Bewerbungsformulars.
+        ("OK", True, True),
+        ("", True, True),
+        # Typlose Knoepfe ohne Treffer schaerfen nicht, auch im Formular.
+        ("Hinzufügen", False, False),
+        ("OK", False, False),
+        ("", False, False),
+        ("Weitere Sprache", False, False),
+        # Schritt- und Upload-Knoepfe nie, auch als Submit des Formulars (R24, R27a).
+        ("Weiter", True, False),
+        ("Lebenslauf hochladen", True, False),
+        ("Weiter und absenden", False, True),
+    ],
+)
+def test_nur_die_positivliste_schaerft(beschriftung: str, formular_submit: bool, scharf: bool) -> None:
+    from bewerbung.portal.absenden import schaerft
+
+    assert schaerft(beschriftung, formular_submit=formular_submit) is scharf
+
+
 def test_absende_skript_prueft_die_schrittregel_bei_klick_und_submit() -> None:
-    from bewerbung.portal.absenden import ECHT_MUSTER, SCHRITT_MUSTER, UPLOAD_MUSTER
+    from bewerbung.portal.absenden import ECHT_MUSTER, SCHRITT_MUSTER, TEXT_MUSTER, UPLOAD_MUSTER
 
     assert f"/{SCHRITT_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{UPLOAD_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{ECHT_MUSTER}/i" in ABSENDE_SKRIPT
+    assert f"/{TEXT_MUSTER}/i" in ABSENDE_SKRIPT
     assert "ev.submitter" in ABSENDE_SKRIPT  # submit ueber einen Weiter-Knopf zaehlt nicht
+
+
+def test_absende_skript_schaerft_typlose_knoepfe_nicht_mehr() -> None:
+    """R42: Der typlose <button> im Formular schaerft nicht mehr von selbst; ein Submit ohne
+    passende Beschriftung zaehlt nur fuer das vom Worker markierte Bewerbungsformular."""
+    from bewerbung.portal.absenden import FORMULAR_MARKE
+
+    assert 'typ === "" && k.closest("form")' not in ABSENDE_SKRIPT
+    assert f'"{FORMULAR_MARKE}"' in ABSENDE_SKRIPT
+    assert 'typ === "submit"' in ABSENDE_SKRIPT
 
 
 def test_absende_skript_meldet_dateiauswahl_als_eingabe() -> None:

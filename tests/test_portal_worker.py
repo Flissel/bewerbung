@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from bewerbung.portal import worker as worker_modul
-from bewerbung.portal.absenden import ABSENDE_SKRIPT
+from bewerbung.portal.absenden import ABSENDE_SKRIPT, FORMULAR_MARKIEREN, SAMMEL_S
 from bewerbung.portal.portale import FELDER_SKRIPT
 from bewerbung.portal.protokoll import (
     AuftragV1,
@@ -219,6 +219,9 @@ class FakeSeite:
             return True
         if skript == worker_modul._FORMULAR_RECHTECK:
             return {"x": 0, "y": 120, "width": 800, "height": 640}
+        if skript == FORMULAR_MARKIEREN:
+            self._log("formular_markiert", sorted(arg))
+            return 1
         raise AssertionError(f"unerwartetes Skript: {skript[:80]}")
 
     def query_selector(self, waehler):
@@ -273,6 +276,17 @@ class FakeSeite:
         self.geschlossen = True
         for handler in list(self.handler["close"]):
             handler(self)
+
+    def navigiert(self, hauptrahmen=True):
+        """Ein Rahmen der Seite navigiert (Playwright: `framenavigated` mit dem Frame)."""
+        rahmen = FakeRahmen(None if hauptrahmen else FakeRahmen(None))
+        for handler in list(self.handler["framenavigated"]):
+            handler(rahmen)
+
+
+class FakeRahmen:
+    def __init__(self, eltern):
+        self.parent_frame = eltern
 
 
 class FakeKontext:
@@ -336,13 +350,14 @@ class FakeKontext:
         offen = self.offene_seiten()
         return self.bindings[name]({"context": self, "page": offen[-1] if offen else None, "frame": None})
 
-    def klick(self, beschriftung):
-        """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden,
-        ausser die Regel aus ABSENDE_SKRIPT nimmt den Knopf aus (Schritt, Upload: R24, R27a)."""
-        from bewerbung.portal.absenden import schaerft_nicht
+    def klick(self, beschriftung, formular_submit=False):
+        """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden, wenn
+        die Positivliste aus ABSENDE_SKRIPT ihn nimmt (R42; Schritt, Upload nie: R24, R27a).
+        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars."""
+        from bewerbung.portal.absenden import schaerft
 
         self.binding("__bewerbung_eingabe")
-        if not schaerft_nicht(beschriftung):
+        if schaerft(beschriftung, formular_submit=formular_submit):
             self.binding("__bewerbung_absenden")
 
     def datei_gewaehlt(self):
@@ -484,6 +499,11 @@ def _felix_schickt_ab(u: Umgebung) -> FakeAnfrage:
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     assert anfrage.route_ergebnis == "continue"
     return anfrage
+
+
+def _ruhe(u: Umgebung) -> None:
+    """Nach der letzten Anfrage der Absende-Gruppe vergeht das Sammelfenster (R42)."""
+    u.uhr.t += SAMMEL_S + 0.1
 
 
 def _zum_oeffnen(u: Umgebung) -> Worker:
@@ -700,7 +720,11 @@ def test_absenden_erfolg_meldet_abgeschickt_und_sperrt(u):
     anfrage = _felix_schickt_ab(u)
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
     assert w.sperre.offen is True  # zu erst, wenn der Schritt den Erfolg bewertet (R23)
+    w.schritt()
+    assert w.sperre.offen is True  # vor der Ruhe im Sammelfenster faellt keine Entscheidung (R42)
+    assert u.arten()[-1] == "im_fenster"
     u.welt.aufrufe.clear()
+    _ruhe(u)
 
     w.schritt()
 
@@ -729,6 +753,7 @@ def test_fehlschlag_bleibt_offen_und_meldet_fehler(u):
     k = u.kontext
     anfrage = _felix_schickt_ab(u)
     k.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
     w.schritt()
 
     meldung, _, _ = u.letzte()
@@ -752,6 +777,7 @@ def test_fehlerliste_trotz_200_laesst_die_sperre_offen(u):
     anfrage = _felix_schickt_ab(u)
     k.antworten(anfrage, 200, "application/json", b'{"errors": ["E-Mail fehlt"]}')
     assert w.sperre.offen is True  # kein vorzeitiges Sperren (R23)
+    _ruhe(u)
     w.schritt()
 
     meldung, _, _ = u.letzte()
@@ -769,6 +795,7 @@ def test_absenden_aus_mehreren_anfragen_wird_nicht_vor_dem_schritt_gesperrt(u):
     anhaenge = k.anfrage("POST", f"https://{HOST}/bewerbung/7/anhaenge", post_data=b"pdf")
     assert anhaenge.route_ergebnis == "continue"
     k.antworten(anhaenge, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
 
     w.schritt()
 
@@ -797,6 +824,7 @@ def test_absende_klick_ohne_anfrage_macht_spaetere_uploads_nicht_zum_absenden(u)
     k.klick("Bewerbung absenden")
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
@@ -815,6 +843,7 @@ def test_weiter_knopf_im_mehrschritt_formular_ist_kein_absenden(u):
     k.klick("Bewerbung absenden")
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
@@ -838,6 +867,227 @@ def test_upload_knopf_ist_kein_absenden(u):
     k.klick("Bewerbung absenden")  # schaerft weiterhin
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_oeffnen_markiert_das_bewerbungsformular_vor_der_uebergabe(u):
+    """Nur der ausdrueckliche Submit des erkannten Formulars schaerft ohne Absende-Beschriftung:
+    Der Worker markiert das Formular der gefuellten Felder, bevor Felix dran ist (R42)."""
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    assert not any(a[0] == "formular_markiert" for a in u.welt.aufrufe)  # nur im Fenster
+    u.befehl(LAUF_A, 1, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    w.schritt()
+
+    aufrufe = u.welt.aufrufe
+    i = _index(aufrufe, "formular_markiert")
+    assert set(aufrufe[i][1]) == {"vn", "nn", "em", "cv", "gehalt"}  # gefuellt; das AGB-Haekchen nie
+    assert max(j for j, a in enumerate(aufrufe) if a[0] == "fill") < i < aufrufe.index(("balken", BALKEN_FELIX))
+
+
+def test_hinzufuegen_knopf_im_formular_ist_kein_absenden(u):
+    """Ein typloser <button> "Hinzufügen" im Formular (etwa eine weitere Sprache) schaerft nicht
+    mehr: Der POST an den Formular-Host danach ist kein Absenden (R42)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Hinzufügen")
+    zeile = k.anfrage("POST", f"https://{HOST}/bewerbung/sprachen", post_data=b"x=1")
+    k.antworten(zeile, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+    # Der Submit-Knopf des erkannten Formulars schaerft auch ohne Absende-Beschriftung.
+    k.klick("OK", formular_submit=True)
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_upload_erfolg_dann_bewerbung_fehlschlag_ist_fehlgeschlagen(u):
+    """Nach dem Absende-Klick laedt die Seite erst den Lebenslauf hoch (200), dann scheitert die
+    Bewerbung selbst (422): Die letzte Anfrage entscheidet, nicht die erste (R42)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 200, "application/json", b'{"ok": true}')
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 422, "application/json", b'{"errors": ["E-Mail fehlt"]}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
+    assert "abgeschickt" not in u.arten()
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+
+def test_im_sammelfenster_entscheidet_die_letzte_anfrage(u):
+    """Zwei Anfragen binnen SAMMEL_S: Vor der Ruhe faellt keine Entscheidung, dann zaehlt die
+    letzte (R42)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    erste = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(erste, 422, "application/json", b'{"errors": ["x"]}')
+    u.uhr.t += SAMMEL_S - 0.5
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"  # das Fenster sammelt noch
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(zweite, 201, "application/json", b'{"ok": true}')
+    u.uhr.t += SAMMEL_S - 0.5
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"  # Ruhe zaehlt ab der letzten Anfrage
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+    assert u.arten().count("fehlgeschlagen") == 0
+
+
+def test_offene_anfrage_haelt_das_sammelfenster_offen(u):
+    """Solange eine Anfrage der Gruppe laeuft (langer Upload), schliesst die Ruhe sie nicht."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    u.uhr.t += 10 * SAMMEL_S
+    w.schritt()
+    k.antworten(upload, 200, "application/json", b'{"ok": true}')
+    u.uhr.t += 0.5
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 500, "text/html", b"")
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_500")
+
+
+def test_navigation_des_hauptrahmens_beendet_das_sammelfenster(u):
+    """Navigiert der Hauptrahmen, ist die Gruppe zu: Ihre letzte Anfrage entscheidet sofort, eine
+    Anfrage der neuen Seite gehoert nicht mehr dazu. Ein Unterrahmen zaehlt nicht (R42)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    erste = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(erste, 201, "application/json", b'{"ok": true}')
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    seite.navigiert(hauptrahmen=False)  # etwa ein Werbe-iframe
+    k.antworten(zweite, 422, "text/html", b"<p>Fehler</p>")
+    seite.navigiert()
+    danach = k.anfrage("POST", f"https://{HOST}/statistik", post_data=b"x=1")
+    k.antworten(danach, 200, "application/json", b'{"ok": true}')
+    w.schritt()  # ohne Ruhe
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_422")
+    assert "abgeschickt" not in u.arten()
+
+
+def test_navigation_ohne_anfrage_entschaerft_den_klick(u):
+    """Fuehrt der Klick nur zu einer Navigation (etwa "Jetzt bewerben" auf die Formularseite),
+    ist ein spaeterer Upload kein Absenden (R42)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Jetzt bewerben")
+    k.offene_seiten()[-1].navigiert()
+    u.uhr.t += 5
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+
+def test_klick_ohne_ergebnis_nach_fehlschlag_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix noch einmal Absenden, eine Anfrage wird nicht erkannt
+    (fremder Host, verpasst). Die Sitzung endet `absenden_unklar`, nicht mit dem alten Fehler,
+    sonst fuehrt der Weg ueber `bereit` zu einer zweiten Bewerbung (R48)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    u.uhr.t += 5
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_mit_neuem_fehlschlag_endet_mit_dem_fehler(u):
+    """Endet auch der zweite Klick erkannt mit einem Fehler, ist nichts offen: Der Fehler steht
+    im Sitzungsende (R1, R48)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    for status in (422, 500):
+        anfrage = _felix_schickt_ab(u)
+        k.antworten(anfrage, status, "text/html", b"<p>Fehler</p>")
+        _ruhe(u)
+        w.schritt()
+        assert u.arten()[-1] == "fehlgeschlagen"
+        u.uhr.t += 5
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "http_500")
+
+
+def test_anfrage_kurz_vor_der_uebergabe_mit_klick_danach_setzt_die_marke(u):
+    """Die Anfrage kam noch in der Fuellzeit, das Klick-Binding (als Task) erst nach der
+    Uebergabe, binnen _NACHZUEGLER_S: Vielleicht war es Felix' Absenden. Nicht zugeordnet und nie
+    bewertet, aber die Marke steht; das Sitzungsende ist unklar (R48, T8 M1)."""
+    w = _zum_oeffnen(u)
+    gesendet = []
+
+    def sendet(ms):
+        if ms == 5000 and not gesendet:
+            gesendet.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1"))
+
+    u.welt.beim_warten = sendet
+    w.schritt()  # oeffnen
+    assert gesendet and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    u.kontext.binding("__bewerbung_absenden")  # gleich nach der Uebergabe
+    u.kontext.antworten(gesendet[0], 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_alte_anfrage_vor_der_uebergabe_setzt_keine_marke(u):
+    """Liegt die Anfrage aus der Fuellzeit laenger als _NACHZUEGLER_S vor dem Klick, zaehlt sie
+    nicht: keine Marke, der Klick schaerft wie sonst (R48)."""
+    w = _zum_oeffnen(u)
+
+    def autosave(ms):
+        if ms == 5000:
+            u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+    u.uhr.t += 1
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
@@ -854,6 +1104,7 @@ def test_beantwortete_anfrage_kurz_vor_dem_klick_wird_nicht_nachgezogen(u):
     k.binding("__bewerbung_absenden")
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
@@ -943,6 +1194,7 @@ def test_klick_beim_fuellen_ohne_anfrage_setzt_nichts(u):
     u.uhr.t += 5
     anfrage = _felix_schickt_ab(u)
     u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
@@ -992,6 +1244,7 @@ def test_marke_aus_dem_fuellen_bleibt_nach_fehlgeschlagenem_absenden(u):
     u.uhr.t += 5
     anfrage = _felix_schickt_ab(u)
     u.kontext.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
     w.schritt()
     assert u.arten()[-1] == "fehlgeschlagen"
     assert _zustand(u)["absendung_offen"] is True
@@ -1088,6 +1341,7 @@ def test_absende_anfrage_vor_dem_binding_wird_erkannt(u):
     k.binding("__bewerbung_absenden")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
     assert w.sperre.offen is True  # gesperrt wird erst im Schritt (R23)
+    _ruhe(u)
 
     w.schritt()
 
@@ -1105,6 +1359,7 @@ def test_klick_und_submit_ereignis_machen_nur_einmal_scharf(u):
     k.binding("__bewerbung_absenden")  # click
     k.binding("__bewerbung_absenden")  # submit
     k.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
     w.schritt()
     assert u.arten()[-1] == "fehlgeschlagen"
 
@@ -1130,6 +1385,7 @@ def test_fruehere_anfrage_vor_dem_klick_zaehlt_nicht_als_absenden(u):
     # Die Erkennung bleibt scharf: Die eigentliche Absende-Anfrage zaehlt.
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
@@ -1182,6 +1438,7 @@ def test_nach_erfolg_bleibt_gesperrt_auch_nach_neustart(u):
     w = _im_fenster(u)
     anfrage = _felix_schickt_ab(u)
     u.kontext.antworten(anfrage, 200, "text/html", b"<h1>Danke</h1>")
+    _ruhe(u)
     w.schritt()
     assert u.arten()[-1] == "abgeschickt"
 
@@ -1201,6 +1458,7 @@ def test_kaputter_zustand_oeffnet_abgeschickten_lauf_nie(u):
     w = _im_fenster(u)
     anfrage = _felix_schickt_ab(u)
     u.kontext.antworten(anfrage, 200, "text/html", b"<h1>Danke</h1>")
+    _ruhe(u)
     w.schritt()
     (u.meldungen / LAUF_A / "zustand.json").write_bytes(b"{kaputt")
 
@@ -1370,6 +1628,7 @@ def test_absturz_nach_fehlgeschlagenem_absenden_fuellt_neu(u):
     w = _im_fenster(u)
     anfrage = _felix_schickt_ab(u)
     u.kontext.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
     w.schritt()
     assert u.arten()[-1] == "fehlgeschlagen"
     u.kontext.emit("close", u.kontext)

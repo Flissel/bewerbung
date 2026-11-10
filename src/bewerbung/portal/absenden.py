@@ -4,6 +4,13 @@ Der Bot klickt nie auf "Absenden". Das Init-Skript beobachtet nur; der Worker
 fragt je Anfrage ``ist_absendeanfrage`` und bewertet die zugehoerige Antwort
 mit ``ergebnis``. "Unklar" entsteht hier nie, sondern erst beim Sitzungsende
 ohne erkanntes Absenden.
+
+Scharf macht nur eine Positivliste (R42): ein Knopf mit starker Absende-Beschriftung
+(``TEXT_MUSTER``, ``ECHT_MUSTER``) oder der ausdrueckliche Submit des Bewerbungsformulars, das
+der Worker beim Fuellen markiert (``FORMULAR_MARKE``). Ab dem ersten Treffer sammelt die
+Erkennung passende Anfragen zu einer Gruppe, bis der Worker sie schliesst (``SAMMEL_S`` Ruhe
+oder Navigation des Hauptrahmens); die letzte Anfrage der Gruppe entscheidet. Bei arbeitnow
+zaehlt nur der Absende-Endpunkt aus Spec §9 (``ENDPUNKTE``).
 """
 
 from __future__ import annotations
@@ -19,6 +26,9 @@ from urllib.parse import urlsplit
 Ausgang = Literal["abgeschickt", "fehlgeschlagen"]
 
 SCHARF_S = 60.0
+# Nach der letzten Anfrage einer Absende-Gruppe (fertig, keine neue): so lange Ruhe, dann
+# entscheidet ihre letzte Anfrage (R42).
+SAMMEL_S = 2.0
 _MAX_LESEN = 1024 * 1024
 _LESENDE_METHODEN = frozenset({"GET", "HEAD", "OPTIONS"})
 _STANDARD_PORTS = {"http": 80, "https": 443}
@@ -30,6 +40,12 @@ _VOID = frozenset(
 DIENSTE: Mapping[str, frozenset[str]] = {
     "arbeitnow": frozenset({"www.arbeitnow.com", "arbeitnow.com"}),
 }
+# Kennt die Spec den Absende-Endpunkt eines Portals, zaehlt nur er (Pfad, ganz; R42, Spec §9).
+ENDPUNKTE: Mapping[str, re.Pattern[str]] = {
+    "arbeitnow": re.compile(r"/api/[^/]+/send_application/?"),
+}
+# Diese Eigenschaft setzt der Worker nach dem Fuellen am Bewerbungsformular (R42).
+FORMULAR_MARKE = "__bewerbung_formular"
 
 # Schritt-Knoepfe mehrseitiger Formulare ("Weiter", "Zurueck", "Speichern"; Anfang der
 # Beschriftung, R24) und Upload-Knoepfe ("hochladen", "Datei auswaehlen"; irgendwo in der
@@ -40,16 +56,31 @@ SCHRITT_MUSTER = (
 )
 UPLOAD_MUSTER = r"hochlad|upload|anhang|anhäng|attach|datei|durchsuchen|browse|auswählen|choose"
 ECHT_MUSTER = r"absend|abschick|bewerbung (ab)?senden|submit application"
+# Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
+# Bewerbungsformulars schaerft.
+TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
 
 
 def schaerft_nicht(beschriftung: str) -> bool:
-    """Die Regel aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
-    auf einen Knopf mit dieser Beschriftung macht die Erkennung nicht scharf."""
+    """Die Ausnahme aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
+    auf einen Knopf mit dieser Beschriftung macht die Erkennung nie scharf (R24, R27a)."""
     text = " ".join(beschriftung.split())
     ausgenommen = re.search(SCHRITT_MUSTER, text, re.IGNORECASE) or re.search(
         UPLOAD_MUSTER, text, re.IGNORECASE
     )
     return bool(ausgenommen) and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
+
+
+def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
+    """Die Positivliste aus ``ABSENDE_SKRIPT`` in Python (R42): True heisst, Klick oder Submit
+    ueber diesen Knopf macht die Erkennung scharf. `formular_submit`: Der Knopf ist ein
+    ausdruecklicher Submit (`type=submit`) des vom Worker markierten Bewerbungsformulars."""
+    text = " ".join(beschriftung.split())
+    if schaerft_nicht(text):
+        return False
+    if re.search(TEXT_MUSTER, text, re.IGNORECASE) or re.search(ECHT_MUSTER, text, re.IGNORECASE):
+        return True
+    return formular_submit
 
 
 ABSENDE_SKRIPT = r"""
@@ -59,23 +90,15 @@ ABSENDE_SKRIPT = r"""
       if (typeof window[name] === "function") { window[name](); }
     } catch (e) { /* nie die Seite stoeren */ }
   };
-  const TEXT = /bewerb|apply|absenden|senden|submit/i;
+  const TEXT = /__TEXT__/i;
   const SCHRITT = /__SCHRITT__/i;
   const UPLOAD = /__UPLOAD__/i;
   const ECHT = /__ECHT__/i;
+  const MARKE = "__MARKE__";
   const knopfVon = (el) => {
     try {
       if (!el || typeof el.closest !== "function") { return null; }
-      const k = el.closest("button, input[type=submit], [role=button]");
-      if (!k) { return null; }
-      const tag = k.tagName.toLowerCase();
-      const typ = (k.getAttribute("type") || "").toLowerCase();
-      if (tag === "input") { return typ === "submit" ? k : null; }
-      if (tag === "button") {
-        if (typ === "submit") { return k; }
-        if (typ === "" && k.closest("form")) { return k; }
-      }
-      return TEXT.test(k.textContent || "") ? k : null;
+      return el.closest("button, input[type=submit], [role=button]");
     } catch (e) { return null; }
   };
   const beschriftung = (k) => {
@@ -85,10 +108,28 @@ ABSENDE_SKRIPT = r"""
       return t.replace(/\s+/g, " ").trim();
     } catch (e) { return ""; }
   };
-  const schaerftNicht = (k) => {
+  // Das Bewerbungsformular, das der Worker nach dem Fuellen markiert hat.
+  const erkannt = (f) => {
+    try { return !!f && f[MARKE] === true; } catch (e) { return false; }
+  };
+  // Ausdruecklicher Submit-Knopf (type=submit) des erkannten Formulars; der typlose <button>
+  // zaehlt nicht (R42).
+  const formularSubmit = (k) => {
+    try {
+      const tag = k.tagName.toLowerCase();
+      const typ = (k.getAttribute("type") || "").toLowerCase();
+      if (!((tag === "input" || tag === "button") && typ === "submit")) { return false; }
+      return erkannt(k.form || k.closest("form"));
+    } catch (e) { return false; }
+  };
+  // Positivliste (R42): starke Beschriftung oder Submit des erkannten Formulars. Schritt- und
+  // Upload-Knoepfe nie, ausser die Beschriftung sagt selbst, dass sie absendet (R24, R27a).
+  const schaerft = (k) => {
     if (!k) { return false; }
     const b = beschriftung(k);
-    return (SCHRITT.test(b) || UPLOAD.test(b)) && !ECHT.test(b);
+    if ((SCHRITT.test(b) || UPLOAD.test(b)) && !ECHT.test(b)) { return false; }
+    if (TEXT.test(b) || ECHT.test(b)) { return true; }
+    return formularSubmit(k);
   };
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
@@ -97,13 +138,14 @@ ABSENDE_SKRIPT = r"""
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
   };
   document.addEventListener("submit", (ev) => {
-    try { if (!schaerftNicht(ev && ev.submitter)) { aufAbsenden(); } } catch (e) {}
+    try {
+      // Ohne Knopf (Enter ohne Submit-Knopf, Absenden per Skript) zaehlt nur das erkannte Formular.
+      const k = ev && ev.submitter;
+      if (k ? schaerft(k) : erkannt(ev && ev.target)) { aufAbsenden(); }
+    } catch (e) {}
   }, true);
   document.addEventListener("click", (ev) => {
-    try {
-      const k = knopfVon(ev.target);
-      if (k && !schaerftNicht(k)) { aufAbsenden(); }
-    } catch (e) {}
+    try { if (schaerft(knopfVon(ev.target))) { aufAbsenden(); } } catch (e) {}
   }, true);
   document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
   document.addEventListener("pointerdown", () => { try { aufEingabe(); } catch (e) {} }, true);
@@ -119,6 +161,22 @@ ABSENDE_SKRIPT = r"""
 })();
 """.replace("__SCHRITT__", SCHRITT_MUSTER).replace("__UPLOAD__", UPLOAD_MUSTER).replace(
     "__ECHT__", ECHT_MUSTER
+).replace("__TEXT__", TEXT_MUSTER).replace("__MARKE__", FORMULAR_MARKE)
+
+# Markiert das Formular (oder die Formulare) mit den gefuellten Feldern als Bewerbungsformular
+# (R42). Argument: die Feld-IDs des Plans (id, sonst name).
+FORMULAR_MARKIEREN = (
+    "(ids) => {\n"
+    "  let n = 0;\n"
+    "  for (const id of ids || []) {\n"
+    "    let el = null;\n"
+    "    try { el = document.getElementById(id) || document.getElementsByName(id)[0] || null; }\n"
+    "    catch (e) { el = null; }\n"
+    "    const f = el && (el.form || (typeof el.closest === 'function' ? el.closest('form') : null));\n"
+    f"    if (f && f['{FORMULAR_MARKE}'] !== true) {{ f['{FORMULAR_MARKE}'] = true; n += 1; }}\n"
+    "  }\n"
+    "  return n;\n"
+    "}"
 )
 
 
@@ -133,8 +191,7 @@ def _json_fehler(daten: object) -> bool:
         return False
     if _nicht_leer(daten.get("errors")) or _nicht_leer(daten.get("validation_errors")):
         return True
-    fehler = daten.get("error")
-    if fehler is not None and fehler is not False and fehler != "" and fehler != [] and fehler != {}:
+    if daten.get("error"):  # Wahrheitswert: 0, False, null, "", [] und {} sind kein Fehler (R48)
         return True
     return daten.get("success") is False
 
@@ -230,13 +287,28 @@ class AbsendeErkennung:
         self._erlaubt = {_zerlege(formular_host)}
         for h in DIENSTE.get(portal, frozenset()):
             self._erlaubt.add(_zerlege(h))
+        self._endpunkt = ENDPUNKTE.get(portal)
         self._scharf_seit: float | None = None
+        self._sammelt = False
+
+    @property
+    def sammelt(self) -> bool:
+        """Eine Absende-Gruppe ist offen: Passende Anfragen gehoeren dazu, bis der Worker sie
+        schliesst (`gruppe_schliessen`)."""
+        return self._sammelt
 
     def scharf(self) -> None:
         self._scharf_seit = self._uhr()
 
     def entschaerfen(self) -> None:
-        """Beendet den scharfen Zustand ohne Ergebnis (der Klick fuehrte zu keiner Anfrage)."""
+        """Beendet den scharfen Zustand ohne Ergebnis (der Klick fuehrte zu keiner Anfrage). Eine
+        offene Gruppe bleibt offen: Sie endet nur mit Ruhe oder Navigation (R42)."""
+        self._scharf_seit = None
+
+    def gruppe_schliessen(self) -> None:
+        """Die Gruppe ist zu (Ruhe oder Navigation); ihre letzte Anfrage entscheidet. Erst ein neuer
+        Absende-Klick schaerft wieder."""
+        self._sammelt = False
         self._scharf_seit = None
 
     def _host_passt(self, url: str) -> bool:
@@ -256,15 +328,28 @@ class AbsendeErkennung:
         """Nicht-GET an den Formular-Host (oder einen Dienst des Portals), ob scharf oder nicht."""
         return methode.upper() not in _LESENDE_METHODEN and self._host_passt(url)
 
+    def _ist_endpunkt(self, url: str) -> bool:
+        if self._endpunkt is None:
+            return True
+        try:
+            pfad = urlsplit(url).path
+        except ValueError:
+            return False
+        return self._endpunkt.fullmatch(pfad) is not None
+
     def ist_absendeanfrage(self, methode: str, url: str) -> bool:
-        if self._scharf_seit is None:
-            return False
-        if self._uhr() - self._scharf_seit > SCHARF_S:
-            self._scharf_seit = None
-            return False
-        if not self.geht_ans_formular(methode, url):
+        """Passende Anfrage nach einem Absende-Klick (binnen SCHARF_S) oder in der offenen
+        Gruppe. Die erste eroeffnet die Gruppe; ab dann zaehlt SCHARF_S nicht mehr (R42)."""
+        if not self._sammelt:
+            if self._scharf_seit is None:
+                return False
+            if self._uhr() - self._scharf_seit > SCHARF_S:
+                self._scharf_seit = None
+                return False
+        if not self.geht_ans_formular(methode, url) or not self._ist_endpunkt(url):
             return False
         self._scharf_seit = None
+        self._sammelt = True
         return True
 
     def ergebnis(

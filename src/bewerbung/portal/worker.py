@@ -12,8 +12,11 @@ hoechstens eine grosse Sache:
 - **Fenster:** Auf den Befehl `oeffnen` laedt er neu, oeffnet die Sperre und fuellt erst
   dann, mit Felix' Antworten. Danach ruehrt er die Seite nicht mehr an (Spec §13 Nr. 9).
   Felix klickt selbst auf Absenden. Ein Init-Skript meldet den Klick (Binding
-  `__bewerbung_absenden`, macht die Erkennung ab der Uebergabe scharf), Ereignisse am Kontext
-  liefern die Antwort. Die Sperre schliesst erst, wenn ein Takt den Erfolg bewertet
+  `__bewerbung_absenden`, macht die Erkennung ab der Uebergabe scharf; nur die Positivliste aus
+  `absenden`, dazu markiert der Worker vor der Uebergabe das Bewerbungsformular), Ereignisse am
+  Kontext liefern die Antwort. Passende Anfragen nach dem Klick bilden eine Gruppe, bis
+  `SAMMEL_S` nach ihrer letzten Ruhe ist oder der Hauptrahmen navigiert; die letzte entscheidet
+  (R42). Die Sperre schliesst erst, wenn ein Takt den Erfolg bewertet
   (`nach_erfolg`), und bleibt danach zu, auch ueber einen Neustart hinweg (`erfolg` im Zustand).
   Ein Klick vor der Uebergabe schaerft nicht: Die Anfragen des Bots (Upload, Autosave) waeren
   vom Absenden nicht zu unterscheiden. Folgt ihm eine Nicht-GET-Anfrage an den Formular-Host,
@@ -40,7 +43,13 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
-from .absenden import _LESENDE_METHODEN, ABSENDE_SKRIPT, AbsendeErkennung
+from .absenden import (
+    _LESENDE_METHODEN,
+    ABSENDE_SKRIPT,
+    FORMULAR_MARKIEREN,
+    SAMMEL_S,
+    AbsendeErkennung,
+)
 from .aufloesen import _ist_formular
 from .browser import BrowserError, fuelle_seite
 from .fuellplan import Plan, plane
@@ -236,6 +245,7 @@ class _Absendung:
     fertig: bool = False
     abgebrochen: bool = False
     seit: float = 0.0
+    klick: int = 0  # der Absende-Klick (Zaehler der Sitzung), zu dem die Anfrage gehoert
 
 
 @dataclass
@@ -251,13 +261,18 @@ class _Sitzung:
     erfolg: bool = False
     schliessen_um: float | None = None
     geschlossen: bool = False
-    absendungen: list[_Absendung] = field(default_factory=list)
+    gruppe: list[_Absendung] = field(default_factory=list)  # offene Absende-Gruppe (R42)
+    gruppe_um: float = 0.0  # letzte Bewegung der Gruppe (Anfrage oder Ende einer Anfrage)
+    entscheidend: list[_Absendung] = field(default_factory=list)  # je geschlossener Gruppe die letzte
     kandidaten: list[_Absendung] = field(default_factory=list)  # Nicht-GET vor dem Klick
+    vor_uebergabe: list[_Absendung] = field(default_factory=list)  # Kandidaten der Fuellzeit (R48)
     zugeordnet_um: float = float("-inf")  # wann zuletzt eine Absende-Anfrage zugeordnet wurde
     scharf_um: float | None = None  # wann der letzte Absende-Klick die Erkennung schaerfte
     uebergeben: bool = False  # `im_fenster` ist geschrieben; erst ab hier schaerft ein Klick
     zweifel: bool = False  # Absende-Klick vor der Uebergabe (R28)
     marke: bool = False  # nach dem Zweifel ging Nicht-GET an den Formular-Host: Absenden unklar
+    klicks: int = 0  # Absende-Klicks nach der Uebergabe
+    fehler_klick: int = 0  # der Klick, dessen Absenden zuletzt fehlschlug (R48)
 
 
 def _jetzt_utc() -> datetime:
@@ -503,7 +518,7 @@ class Worker:
             return "selbst_bewerben", fehler, None
         host = _host(adresse)
         marke = len(self.sperre.gesperrte)  # ab dem ersten Fuellen
-        plan, hind = self._fuellen(seite, auftrag, portalart(adresse), antworten={})
+        plan, hind, _ = self._fuellen(seite, auftrag, portalart(adresse), antworten={})
         seite.wait_for_timeout(_NACH_FUELLEN_MS)
         self._formular_mitte(seite)
         bild = self._bild(seite)
@@ -581,10 +596,11 @@ class Worker:
             self._zustand_aendern(lauf, vorbereitet=True)
             return True
         # Uebergabe: Ab jetzt ruehrt der Worker die Seite nicht mehr an (§13 Nr. 9), und ein
-        # Absende-Klick schaerft (R28). Anfragen aus der Fuellzeit zieht kein Klick mehr nach.
+        # Absende-Klick schaerft (R28). Anfragen aus der Fuellzeit zieht kein Klick mehr nach;
+        # kommt der erste Klick gleich danach, setzen sie aber die Marke (R48).
         sitzung.letzte_eingabe = self._uhr()
         sitzung.uebergeben = True
-        sitzung.kandidaten.clear()
+        sitzung.vor_uebergabe, sitzung.kandidaten = sitzung.kandidaten, []
         self._melden(lauf, "im_fenster", bild=bild)
         self._zustand_aendern(lauf, vorbereitet=True)
         _LOG.info("Worker: Lauf %s im Fenster uebergeben", lauf)
@@ -604,9 +620,10 @@ class Worker:
         self._sitzung = sitzung
         # Erst die Freigabe, dann fuellen: Ein Upload bei der Dateiauswahl darf jetzt raus.
         self.sperre.oeffnen()
-        self._fuellen(seite, auftrag, art, antworten=sitzung.befehl.antworten)
+        _, _, gefuellt = self._fuellen(seite, auftrag, art, antworten=sitzung.befehl.antworten)
         seite.wait_for_timeout(_NACH_FUELLEN_MS)
         self._formular_mitte(seite)
+        self._formular_markieren(seite, gefuellt)
         self._balken_setzen(seite, BALKEN_FELIX)
         return None, self._bild(seite)
 
@@ -626,7 +643,11 @@ class Worker:
             _LOG.info("Worker: Fenster von Lauf %s nach dem Absenden geschlossen (%s)", lauf, grund)
             return
         fehler = s.letzter_fehler or grund
-        if s.marke or s.absendungen or self._zustand(lauf).absendung_offen:
+        offen = s.marke or s.gruppe or s.entscheidend or self._zustand(lauf).absendung_offen
+        # Nach einem Fehlschlag klickte Felix noch einmal Absenden, ohne Ergebnis: Mit dem alten
+        # Fehler ginge der Lauf auf `bereit` und liesse sich neu fuellen (R48).
+        nachgeklickt = s.letzter_fehler is not None and s.klicks > s.fehler_klick
+        if offen or nachgeklickt:
             # Vielleicht ist eine Bewerbung raus, ein Ergebnis fehlt: Die Zentrale macht den Lauf
             # `unklar`, Felix entscheidet; neu gefuellt wird er nie (R28, R30a).
             fehler = "absenden_unklar"
@@ -636,13 +657,17 @@ class Worker:
     # --- Absende-Ergebnis -------------------------------------------------------------------
 
     def _ergebnisse_melden(self, *, beim_beenden: bool = False) -> None:
-        """Bewertet erkannte Absende-Anfragen in der Reihenfolge, in der Felix sie ausloeste.
-        Die Sperre schliesst nur `nach_erfolg`; geoeffnet wird sie hier nie (R23, R26.2)."""
+        """Bewertet die Absende-Gruppen in der Reihenfolge, in der Felix sie ausloeste; je Gruppe
+        entscheidet ihre letzte Anfrage (R42). Beim Ende der Sitzung schliesst eine offene Gruppe
+        sofort (die Sperre ist schon zu, nichts kommt mehr dazu). Die Sperre schliesst nur
+        `nach_erfolg`; geoeffnet wird sie hier nie (R23, R26.2)."""
         s = self._sitzung
         if s is None or s.erkennung is None:
             return
-        while not s.erfolg and s.absendungen and s.absendungen[0].fertig:
-            absendung = s.absendungen.pop(0)
+        if s.gruppe and (beim_beenden or self._gruppe_ruht(s)):
+            self._gruppe_schliessen(s)
+        while not s.erfolg and s.entscheidend and s.entscheidend[0].fertig:
+            absendung = s.entscheidend.pop(0)
             status, art, inhalt = self._antwort_lesen(absendung)
             ausgang, code = s.erkennung.ergebnis(status, art, inhalt)
             lauf = s.auftrag.lauf_id
@@ -650,11 +675,23 @@ class Worker:
                 self._erfolg(s, status, warten=not beim_beenden)
                 return
             s.letzter_fehler = code or "fehlgeschlagen"
-            if not s.absendungen and not s.marke:
+            s.fehler_klick = max(s.fehler_klick, absendung.klick)
+            if not s.entscheidend and not s.gruppe and not s.marke:
                 # Felix darf erneut absenden. Die Marke aus der Fuellzeit bleibt (R28).
                 self._zustand_aendern(lauf, absendung_offen=False)
             self._melden(lauf, "fehlgeschlagen", fehler=s.letzter_fehler, status_code=_status(status))
             _LOG.info("Worker: Absenden von Lauf %s fehlgeschlagen (%s)", lauf, s.letzter_fehler)
+
+    def _gruppe_ruht(self, s: _Sitzung) -> bool:
+        """Alle Anfragen der offenen Gruppe sind fertig, und seit SAMMEL_S kam keine neue (R42)."""
+        return all(a.fertig for a in s.gruppe) and self._uhr() - s.gruppe_um > SAMMEL_S
+
+    def _gruppe_schliessen(self, s: _Sitzung) -> None:
+        """Die letzte Anfrage der offenen Gruppe entscheidet; die Erkennung sammelt nicht mehr."""
+        s.entscheidend.append(s.gruppe[-1])
+        s.gruppe = []
+        if s.erkennung is not None:
+            s.erkennung.gruppe_schliessen()
 
     def _antwort_lesen(self, absendung: _Absendung) -> tuple[int | None, str, bytes]:
         antwort = absendung.antwort
@@ -712,8 +749,15 @@ class Worker:
                 self._zweifeln(s, jetzt)
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
+            if s.vor_uebergabe:
+                # Der Klick fiel vielleicht noch in die Fuellzeit; seine Anfrage kam vor der
+                # Uebergabe. Nie zugeordnet, aber vielleicht raus: Marke (R48).
+                if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.vor_uebergabe):
+                    self._marke_setzen(s)
+                s.vor_uebergabe = []
             if jetzt - s.zugeordnet_um <= _NACHZUEGLER_S:
                 return  # derselbe Klick, zweite Meldung (click, dann submit): nicht neu scharf
+            s.klicks += 1
             s.erkennung.scharf()
             s.scharf_um = jetzt
             self._nachziehen(s, s.erkennung)
@@ -739,9 +783,11 @@ class Worker:
                 return
 
     def _zuordnen(self, s: _Sitzung, absendung: _Absendung, jetzt: float) -> None:
-        """Die Anfrage gilt als Felix' Absenden. Die Marke im Zustand verhindert, dass ein
-        Neustart den Lauf vor dem Ergebnis neu fuellt (R26.4b)."""
-        s.absendungen.append(absendung)
+        """Die Anfrage gehoert zu Felix' Absenden (offene Gruppe, R42). Die Marke im Zustand
+        verhindert, dass ein Neustart den Lauf vor dem Ergebnis neu fuellt (R26.4b)."""
+        absendung.klick = s.klicks
+        s.gruppe.append(absendung)
+        s.gruppe_um = jetzt
         s.zugeordnet_um = jetzt
         self._marke_speichern(s.auftrag.lauf_id)
 
@@ -807,7 +853,7 @@ class Worker:
         if s is None:
             return None
         return next(
-            (a for a in (*s.absendungen, *s.kandidaten) if a.anfrage is anfrage), None
+            (a for a in (*s.gruppe, *s.entscheidend, *s.kandidaten) if a.anfrage is anfrage), None
         )
 
     def _bei_anfrage(self, anfrage: Any) -> None:
@@ -824,12 +870,14 @@ class Worker:
                     s.kandidaten.append(_Absendung(anfrage, seit=self._uhr()))
                     del s.kandidaten[:-_KANDIDATEN_MAX]
                 return
+            if s.gruppe and self._gruppe_ruht(s):
+                self._gruppe_schliessen(s)  # die Ruhe kam vor dieser Anfrage
+            jetzt = self._uhr()
             if s.erkennung.ist_absendeanfrage(anfrage.method, anfrage.url):
-                jetzt = self._uhr()
                 self._zuordnen(s, _Absendung(anfrage, seit=jetzt), jetzt)
                 _LOG.info("Worker: Absende-Anfrage %s an %s", anfrage.method, _host(anfrage.url))
             elif str(anfrage.method).upper() not in _LESENDE_METHODEN:
-                s.kandidaten.append(_Absendung(anfrage, seit=self._uhr()))
+                s.kandidaten.append(_Absendung(anfrage, seit=jetzt))
                 del s.kandidaten[:-_KANDIDATEN_MAX]
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Anfrage nicht bewertet (%s)", type(fehler).__name__)
@@ -845,15 +893,42 @@ class Worker:
             _LOG.warning("Worker: Antwort nicht bewertet (%s)", type(fehler).__name__)
 
     def _bei_fertig(self, anfrage: Any) -> None:
-        absendung = self._absendung(anfrage)
-        if absendung is not None:
-            absendung.fertig = True
+        self._anfrage_zu_ende(anfrage, abgebrochen=False)
 
     def _bei_fehlschlag(self, anfrage: Any) -> None:
-        absendung = self._absendung(anfrage)
-        if absendung is not None:
+        self._anfrage_zu_ende(anfrage, abgebrochen=True)
+
+    def _anfrage_zu_ende(self, anfrage: Any, *, abgebrochen: bool) -> None:
+        """Die Anfrage ist fertig; in der offenen Gruppe zaehlt die Ruhe ab jetzt (R42)."""
+        try:
+            absendung = self._absendung(anfrage)
+            if absendung is None:
+                return
             absendung.fertig = True
-            absendung.abgebrochen = True
+            absendung.abgebrochen = absendung.abgebrochen or abgebrochen
+            s = self._sitzung
+            if s is not None and any(a is absendung for a in s.gruppe):
+                s.gruppe_um = self._uhr()
+        except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
+            _LOG.warning("Worker: Anfrage-Ende nicht bewertet (%s)", type(fehler).__name__)
+
+    def _bei_navigation(self, rahmen: Any) -> None:
+        """Navigiert der Hauptrahmen nach der Uebergabe, endet das Sammelfenster: Die offene Gruppe
+        schliesst (ihre letzte Anfrage entscheidet). Ohne Anfrage war der Klick nur ein Wechsel der
+        Seite und ist entschaerft; ein spaeterer Upload ist kein Absenden (R42)."""
+        try:
+            s = self._sitzung
+            if s is None or s.erfolg or s.erkennung is None or not s.uebergeben:
+                return
+            if getattr(rahmen, "parent_frame", None) is not None:
+                return  # ein Unterrahmen (Werbung, Captcha-Widget)
+            if s.gruppe:
+                self._gruppe_schliessen(s)
+            elif s.scharf_um is not None:
+                s.erkennung.entschaerfen()
+                s.scharf_um = None
+        except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
+            _LOG.warning("Worker: Navigation nicht bewertet (%s)", type(fehler).__name__)
 
     def _bei_absturz(self, *_args: object) -> None:
         self._absturz = True
@@ -889,6 +964,7 @@ class Worker:
     def _neue_seite(self) -> Any:
         seite = self._kontext_holen().new_page()
         seite.on("crash", self._bei_absturz)
+        seite.on("framenavigated", self._bei_navigation)
         return seite
 
     @staticmethod
@@ -950,9 +1026,10 @@ class Worker:
 
     def _fuellen(
         self, seite: Any, auftrag: AuftragV1, art: Portalart, *, antworten: dict[str, str]
-    ) -> tuple[Plan, Hindernis]:
+    ) -> tuple[Plan, Hindernis, list[str]]:
         """Traegt den Plan ein: Text nur in Nicht-Datei-Felder, Dateien nur per
-        `set_input_files` aus `Plan.dateien` (R22). Ein Feld, das nicht will, bleibt leer."""
+        `set_input_files` aus `Plan.dateien` (R22). Ein Feld, das nicht will, bleibt leer.
+        Gibt auch die Feld-IDs zurueck, die gesetzt wurden."""
         eintraege, hind = self._felder(seite)
         felder = felder_aus_seite(eintraege)
         zuordnung = feste_zuordnung(art, felder) or eindeutige_zuordnung(felder)
@@ -974,6 +1051,7 @@ class Worker:
                 eintragen.append((fid, str(pfad)))
             else:
                 _LOG.warning("Worker: Datei fuer Lauf %s fehlt, Feld bleibt leer", auftrag.lauf_id)
+        gefuellt: list[str] = []
         for fid, wert in eintragen:
             try:
                 fuelle_seite(seite, felder, {fid: wert})
@@ -981,7 +1059,9 @@ class Worker:
                 if self._browser_weg(fehler):
                     raise
                 _LOG.info("Worker: Feld (%s) in Lauf %s nicht gesetzt", nach_id[fid].typ, auftrag.lauf_id)
-        return plan, hind
+                continue
+            gefuellt.append(fid)
+        return plan, hind, gefuellt
 
     def _formular_mitte(self, seite: Any) -> None:
         try:
@@ -989,6 +1069,18 @@ class Worker:
         except Exception as fehler:
             if self._browser_weg(fehler):
                 raise
+
+    def _formular_markieren(self, seite: Any, feld_ids: list[str]) -> None:
+        """Markiert das Formular der gefuellten Felder: Sein ausdruecklicher Submit-Knopf schaerft
+        auch ohne Absende-Beschriftung (R42). Scheitert es, schaerft nur die Beschriftung."""
+        if not feld_ids:
+            return
+        try:
+            seite.evaluate(FORMULAR_MARKIEREN, feld_ids)
+        except Exception as fehler:
+            if self._browser_weg(fehler):
+                raise
+            _LOG.info("Worker: Bewerbungsformular nicht markiert (%s)", type(fehler).__name__)
 
     def _balken_setzen(self, seite: Any, text: str) -> None:
         self._balken = text
