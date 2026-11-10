@@ -520,6 +520,10 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
 ) -> None:
     smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
     wurzel = tmp_path / "applications"
+    # Nachgestellt wird die Versand-Freigabe nur beim E-Mail-Weg (Portal: siehe unten).
+    _ziel_ereignis(
+        repository, application_id, EREIGNIS, kanal="email", an="hr@firma.de", quelle="cli"
+    )
     smtp.fehler_beim_login = smtplib.SMTPAuthenticationError(535, b"5.7.8 rejected")
     # Ein Fehlschlag der Unterlagen-Stufe zaehlt nicht fuer die Versand-Stufe.
     assert _zustellen(repository, ergebnis.approvals, benachrichtiger, basis_url=BASIS, artifact_root=wurzel) == 0
@@ -549,6 +553,34 @@ def test_versandfreigabe_traegt_zwei_links_ohne_anhang_und_wird_nachgestellt(
         )
     }
     assert gruende == {"neu_zugestellt"}
+
+
+@pytest.mark.parametrize(
+    "ziel",
+    [None, {"kanal": "fax", "an": None, "quelle": "kaputt"}],
+    ids=["portal_aus_der_aufnahme", "unlesbar"],
+)
+def test_versandfreigabe_einer_portal_bewerbung_wird_nie_nachgestellt(
+    tmp_path: Path, monkeypatch, caplog, ziel
+) -> None:
+    """Portal-Weg: Die Versand-Freigabe geht nie per Mail an Felix, also stellt die
+    Nachzustellung sie auch nicht neu aus — auch nicht bei unlesbarem Versandziel (fail
+    closed; Ruling R11)."""
+    smtp, repository, application_id, ergebnis, benachrichtiger = _bereit(tmp_path, monkeypatch)
+    if ziel is not None:
+        _ziel_ereignis(repository, application_id, EREIGNIS, **ziel)
+    versand = _zur_versandfreigabe(repository, ergebnis)
+
+    for spaeter in (timedelta(minutes=15), timedelta(days=30)):
+        jetzt = max(datetime.fromisoformat(e.created_at) for e in versand) + spaeter
+        assert nachzustellende_freigaben(repository, jetzt=jetzt) == ()
+
+    lebend = repository.connection.execute(
+        "SELECT approval_id FROM approvals WHERE stage = 'send' AND revoked_at IS NULL"
+    ).fetchall()
+    assert {z[0] for z in lebend} == {e.approval_id for e in versand}
+    assert gesendete_nachrichten(smtp) == []
+    assert ("unlesbar" in caplog.text) is (ziel is not None)
 
 
 def _versand_zeilen(text: str) -> list[str]:

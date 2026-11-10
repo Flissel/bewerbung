@@ -12,11 +12,14 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   Mail-Bindung: Die Runtime rechnet sie beim Versand neu, sie muss gleich sein.
   `weichen_bindung` nimmt sie, wo es sie gibt, sonst die bisherige Bindung.
 - **Uebergabe** (`PortalUebergabe.prepare`): nur, wenn Felix die Unterlagen dieser Fassung
-  im Pult freigab. Legt den Portal-Lauf an, legt Anschreiben und Lebenslauf zur
-  Gesamt-PDF zusammen (Anschreiben zuerst), legt sie unter `<artefakte>/portal/<lauf_id>/`
-  ab und schreibt zuletzt den Auftrag (mit `auftrag.json` als letzter Datei sieht der
-  Worker ihn erst, wenn alles da ist). Quittung ist die Lauf-ID. Jeder Fehler blockiert;
-  ein angelegter Lauf wird dann `verworfen`.
+  im Pult freigab und die Anzeige noch zur Bindung passt (Host, Port, Pfad). Der Worker
+  oeffnet die volle Anzeige-Adresse samt Query, ohne Fragment (`formular_url`). Legt den
+  Portal-Lauf an, legt Anschreiben und Lebenslauf zur Gesamt-PDF zusammen (Anschreiben
+  zuerst), legt sie unter `<artefakte>/portal/<lauf_id>/` ab und schreibt zuletzt den
+  Auftrag (mit `auftrag.json` als letzter Datei sieht der Worker ihn erst, wenn alles da
+  ist). Standardwerte liest er wie die Fakten; sind sie ungueltig, fehlen sie (der Worker
+  fragt). Quittung ist die Lauf-ID. Jeder Fehler blockiert; ein angelegter Lauf wird dann
+  `verworfen`.
 - **Versand** (`PortalUebergabe.send_once`): schickt nichts. `sent` mit der Lauf-ID nur,
   wenn der Lauf dieser Fassung `abgeschickt` ist, sonst blockiert.
 - **Weiche** (`Versandweiche`): Mail- und gesperrte Bindungen gehen an den bisherigen Port,
@@ -25,13 +28,18 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   Portal-Bewerbungen gehen nie per Mail an Felix (auch nicht nachgestellt) und werden nie
   aus dem Pult verbucht; verbucht wird nur `abgeschickt_verbuchen`, wenn der Worker das
   Absenden gemeldet hat (oder spaeter Felix "Ist raus" sagt). Im Zweifel (Ziel unlesbar)
-  geht keine Mail.
+  geht keine Mail. Die Nachzustellung stellt sie gar nicht erst neu aus
+  (`zustellung._portal_versand`); die Aussonderung im Tick bleibt als zweite Linie.
 - **Tick-Schritt** (`portal_schritt`): spiegelt den Not-Aus, verwirft Laeufe, deren
   Bewerbung nicht mehr mit dieser Fassung wartet (ein offenes Fenster bekommt vorher den
   Befehl `beenden`), bucht abgeschickte Laeufe nach, deren Verbuchen ausblieb, und
   verarbeitet die neuen Meldungen je aktivem Lauf (Spec §6.4: `sitzung_ende` ergibt
   `bereit`, wenn diese Sitzung einen Fehler hatte, sonst `unklar`). Eine Meldung, die nicht
-  zum Zustand passt, wird geloggt und uebersprungen; `letzte_meldung` zaehlt immer weiter.
+  zum Zustand passt, wird geloggt (ein `abgeschickt` als Warnung) und uebersprungen; eine,
+  die sich nicht lesen oder schreiben laesst, ist Ausschuss. `letzte_meldung` zaehlt immer
+  weiter: Fremddaten des Workers halten einen Lauf nie an. `abgeschickt` im Zustand
+  `fenster_angefragt` (die Meldung `im_fenster` ging verloren) holt den Schritt ins Fenster
+  nach und zaehlt dann wie sonst.
 
 Logs nennen Lauf-IDs, Bewerbungen, Codes und Hosts, nie Feldwerte, Namen oder Adressen.
 Akteure: `portal-worker` fuer Meldungen, `zentrale` fuer den Tick.
@@ -41,15 +49,15 @@ from __future__ import annotations
 
 import io
 import logging
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, get_args
 from urllib.parse import urlsplit, urlunsplit
 
-import yaml
 from pypdf import PdfReader, PdfWriter
 
 from bewerbung import formular, profil
@@ -68,7 +76,7 @@ from bewerbung.zentrale import durchsicht, freigaben, zustellung
 
 # versand importiert betrieb, betrieb importiert dieses Modul: nur als Modul, Namen erst beim Aufruf.
 from bewerbung.zentrale import versand as _versand
-from bewerbung.zentrale.bewerbungsfakten import STANDARDWERTE as _STANDARDWERTE_DATEI
+from bewerbung.zentrale.bewerbungsfakten import standardwerte_lesen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.portal_laeufe import (
@@ -80,6 +88,7 @@ from bewerbung.zentrale.portal_laeufe import (
     befehl_nummer,
     laeufe_im_zustand,
     lauf_anlegen,
+    lauf_lesen,
     uebergang,
 )
 from bewerbung.zentrale.versandziel import versandziel_lesen
@@ -97,11 +106,9 @@ AKTEUR_ZENTRALE = "zentrale"
 _GESPERRT_HOST = "versand-gesperrt.invalid"
 _DATEIEN = {"gesamt": GESAMT, "anschreiben": ANSCHREIBEN, "lebenslauf": LEBENSLAUF}
 _PROFILWERTE = ("vorname", "nachname", "telefon", "land", "letzter_arbeitgeber", "letzte_rolle")
-_STANDARDWERTE = {
-    "gehaltswunsch_brutto_jahr": "gehalt",
-    "fruehester_eintritt": "eintritt",
-    "arbeitserlaubnis": "arbeitserlaubnis",
-}
+# Was beim Schreiben einer einzelnen Meldung scheitern kann, ohne dass ein naechster Versuch
+# etwas aendert (Wert, den SQLite nicht fasst; Feld, das nicht passt): Ausschuss.
+_SCHREIBFEHLER = (sqlite3.Error, ValueError, OverflowError)
 _BLOCKIERT = ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
 _WARTET = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
 # Waehrend der Uebergabe (zwischen Reservierung und Abschluss des Effekts) steht die Bewerbung
@@ -163,6 +170,35 @@ def _portal_adresse(anzeige: object) -> tuple[str, str] | None:
         return None
     netloc = host if port is None else f"{host}:{port}"
     return urlunsplit(("https", netloc, teile.path, "", "")), host
+
+
+def _formular_adresse(anzeige: object, binding: PortalBindingV1) -> str | None:
+    """Was der Worker oeffnet: die volle Anzeige-Adresse ohne Fragment und ohne Zugangsdaten,
+    die Query bleibt (manche Portale erkennen die Stelle nur an ihr; Ruling R10). Nur wenn
+    Schema https, Host, Port und Pfad zur Bindung passen, sonst None. Die Bindung selbst
+    (`portal_url`) bleibt ohne Query."""
+    if not isinstance(anzeige, str):
+        return None
+    try:
+        teile = urlsplit(anzeige.strip())
+        gebunden = urlsplit(binding.portal_url)
+        host = teile.hostname
+        port = teile.port
+    except ValueError:
+        return None
+    netloc = host if port is None else f"{host}:{port}"
+    if (
+        teile.scheme != "https"
+        or not host
+        or host != binding.portal_host
+        or _verboten(host)
+        or teile.username is not None
+        or teile.password is not None
+        or netloc != gebunden.netloc
+        or teile.path != gebunden.path
+    ):
+        return None
+    return urlunsplit(("https", netloc, teile.path, teile.query, ""))
 
 
 def ist_portal_bewerbung(repository: ZentraleRepository, application_id: str) -> bool:
@@ -247,34 +283,26 @@ def _zusammenlegen(anschreiben: bytes, lebenslauf: bytes) -> bytes:
     return puffer.getvalue()
 
 
-def _standardtext(wert: object) -> str | None:
-    if isinstance(wert, bool):
-        return None
-    if isinstance(wert, int):
-        return str(wert) if wert > 0 else None
-    if isinstance(wert, date):  # auch datetime; YAML liest JJJJ-MM-TT als Datum
-        return f"{wert:%Y-%m-%d}"
-    if isinstance(wert, str):
-        return wert.strip() or None
-    return None
-
-
-def _standardwerte(profil_dir: Path) -> dict[str, str]:
-    """`gehalt`, `eintritt` und `arbeitserlaubnis` aus `standardwerte.yaml`; eine fehlende Datei
-    und ein fehlender oder leerer Wert fehlen auch hier (der Worker fragt dann im Pult)."""
-    datei = Path(profil_dir) / _STANDARDWERTE_DATEI
-    if not datei.is_file():
+def _standardwerte(profil_dir: Path, lauf_id: str) -> dict[str, str]:
+    """`gehalt`, `eintritt` (JJJJ-MM-TT) und `arbeitserlaubnis` aus `standardwerte.yaml`, gelesen
+    wie fuer die Fakten (`bewerbungsfakten.standardwerte_lesen`). Ein fehlender oder leerer Wert
+    fehlt auch hier. Ist die Datei ungueltig (ProfileError), fehlen alle: Der Worker fragt dann
+    im Pult, statt dass die Bewerbung blockiert; das Log nennt nur den Code, nie Werte."""
+    try:
+        gelesen = standardwerte_lesen(profil_dir)
+    except profil.ProfileError:
+        _LOG.warning(
+            "Portal: Lauf %s ohne Standardwerte (standardwerte_ungueltig); der Worker fragt",
+            lauf_id,
+        )
         return {}
-    daten = yaml.safe_load(datei.read_text(encoding="utf-8-sig"))
-    if daten is None:
-        return {}
-    if not isinstance(daten, dict):
-        raise ValueError("standardwerte.yaml ist keine Zuordnung")
     werte: dict[str, str] = {}
-    for quelle, ziel in _STANDARDWERTE.items():
-        text = _standardtext(daten.get(quelle))
-        if text:
-            werte[ziel] = text
+    if gelesen.gehaltswunsch_brutto_jahr is not None:
+        werte["gehalt"] = str(gelesen.gehaltswunsch_brutto_jahr)
+    if gelesen.fruehester_eintritt is not None:
+        werte["eintritt"] = f"{gelesen.fruehester_eintritt:%Y-%m-%d}"
+    if gelesen.arbeitserlaubnis is not None:
+        werte["arbeitserlaubnis"] = gelesen.arbeitserlaubnis.strip()
     return werte
 
 
@@ -329,12 +357,21 @@ class PortalUebergabe:
                 binding.artifact_version,
             )
             return _BLOCKIERT
+        formular_url = _formular_adresse(_anzeige(self._repository, application_id), binding)
+        if formular_url is None:
+            _LOG.warning(
+                "Portal: Anzeige von %s passt nicht zur Bindung (Host %s, anzeige_abweichend); "
+                "kein Auftrag",
+                application_id,
+                binding.portal_host,
+            )
+            return _BLOCKIERT
         try:
             lauf = lauf_anlegen(
                 self._repository,
                 application_id=application_id,
                 artifact_version=binding.artifact_version,
-                formular_url=binding.portal_url,
+                formular_url=formular_url,
                 jetzt=self._clock(),
             )
         except Exception as fehler:  # noqa: BLE001 - nur der Typname; blockiert heisst Handarbeit
@@ -382,7 +419,7 @@ class PortalUebergabe:
             rolle=bewerbung.role,
             formular_url=lauf.formular_url,
             werte=self._werte(ablage / GESAMT),
-            standardwerte=_standardwerte(self._profil_dir),  # type: ignore[arg-type]
+            standardwerte=_standardwerte(self._profil_dir, lauf.lauf_id),  # type: ignore[arg-type]
             dateien=dict(_DATEIEN),  # type: ignore[arg-type]
         )
         # Zuletzt: Sobald auftrag.json liegt, arbeitet der Worker.
@@ -747,6 +784,94 @@ def _bild_ablegen(artefakte: Path, lauf_id: str, nr: int, bild: bytes) -> None:
     (ordner / f"bild-{nr}.png").write_bytes(bild)
 
 
+def _weiterzaehlen(
+    repository: ZentraleRepository, lauf: PortalLauf, nr: int, jetzt: datetime, art: str
+) -> PortalLauf:
+    """Nur `letzte_meldung` weiter: Die Meldung `nr` ist gelesen, bewirkt aber nichts."""
+    return aktualisieren(
+        repository,
+        lauf.lauf_id,
+        zustand=lauf.zustand,
+        akteur=AKTEUR_WORKER,
+        jetzt=jetzt,
+        art=art,
+        letzte_meldung=nr,
+    )
+
+
+def _meldung_wirken(
+    repository: ZentraleRepository,
+    lauf: PortalLauf,
+    meldung: MeldungV1,
+    nr: int,
+    bild: bytes | None,
+    *,
+    artefakte: Path,
+    jetzt: datetime,
+    zaehler: _Zaehler,
+) -> PortalLauf:
+    """Schreibt, was eine gueltige Meldung bewirkt (oder dass sie nicht passt), samt
+    `letzte_meldung`."""
+    if meldung.art == "abgeschickt" and lauf.zustand == "fenster_angefragt":
+        # Die Meldung `im_fenster` ging verloren (etwa als Ausschuss): Das Absenden zaehlt
+        # trotzdem; erst ins Fenster, dann wie sonst (Ruling R12c).
+        lauf = uebergang(
+            repository,
+            lauf.lauf_id,
+            von="fenster_angefragt",
+            nach="im_fenster",
+            akteur=AKTEUR_WORKER,
+            jetzt=jetzt,
+            art="im_fenster_nachgeholt",
+            fehler=None,
+            status_code=None,
+        )
+        zaehler.uebergaenge += 1
+    wirkung = _wirkung(lauf, meldung)
+    if wirkung is None:
+        # Ein uebergangenes Absenden ist ernst: Felix hat vielleicht abgeschickt.
+        _LOG.log(
+            logging.WARNING if meldung.art == "abgeschickt" else logging.INFO,
+            "Portal: Meldung %d (%s) passt nicht zu Lauf %s im Zustand %s; uebersprungen",
+            nr,
+            meldung.art,
+            lauf.lauf_id,
+            lauf.zustand,
+        )
+        lauf = _weiterzaehlen(repository, lauf, nr, jetzt, f"uebersprungen:{meldung.art}")
+        zaehler.meldungen += 1
+        return lauf
+    ziel, art, felder = wirkung
+    felder["letzte_meldung"] = nr
+    if bild is not None:
+        _bild_ablegen(artefakte, lauf.lauf_id, nr, bild)
+        felder["bild_version"] = nr
+    if ziel == lauf.zustand:
+        lauf = aktualisieren(
+            repository,
+            lauf.lauf_id,
+            zustand=ziel,
+            akteur=AKTEUR_WORKER,
+            jetzt=jetzt,
+            art=art,
+            **felder,
+        )
+    else:
+        lauf = uebergang(
+            repository,
+            lauf.lauf_id,
+            von=lauf.zustand,
+            nach=ziel,
+            akteur=AKTEUR_WORKER,
+            jetzt=jetzt,
+            art=art,
+            **felder,
+        )
+        zaehler.uebergaenge += 1
+    zaehler.meldungen += 1
+    return lauf
+
+
 def _meldungen_verarbeiten(
     repository: ZentraleRepository,
     lauf: PortalLauf,
@@ -756,70 +881,41 @@ def _meldungen_verarbeiten(
     jetzt: datetime,
     zaehler: _Zaehler,
 ) -> None:
+    """Die neuen Meldungen eines Laufs der Reihe nach. Eine Meldung, die sich nicht lesen oder
+    nicht schreiben laesst, ist Ausschuss: `letzte_meldung` zaehlt trotzdem weiter, damit eine
+    kaputte Meldung die folgenden nie aufhaelt (Ruling R12a)."""
     for meldung, nr, bild in meldungen_lesen(meldungen, lauf.lauf_id, lauf.letzte_meldung + 1):
         if meldung is None:
             zaehler.ausschuss += 1
-            lauf = aktualisieren(
-                repository,
-                lauf.lauf_id,
-                zustand=lauf.zustand,
-                akteur=AKTEUR_WORKER,
-                jetzt=jetzt,
-                art="meldung_ausschuss",
-                letzte_meldung=nr,
-            )
+            lauf = _weiterzaehlen(repository, lauf, nr, jetzt, "meldung_ausschuss")
             continue
-        zaehler.meldungen += 1
-        wirkung = _wirkung(lauf, meldung)
-        if wirkung is None:
-            _LOG.info(
-                "Portal: Meldung %d (%s) passt nicht zu Lauf %s im Zustand %s; uebersprungen",
+        try:
+            lauf = _meldung_wirken(
+                repository, lauf, meldung, nr, bild, artefakte=artefakte, jetzt=jetzt, zaehler=zaehler
+            )
+        except _SCHREIBFEHLER as fehler:
+            _LOG.warning(
+                "Portal: Meldung %d von Lauf %s nicht verarbeitet (%s); Ausschuss",
                 nr,
-                meldung.art,
                 lauf.lauf_id,
-                lauf.zustand,
+                type(fehler).__name__,
             )
-            lauf = aktualisieren(
-                repository,
-                lauf.lauf_id,
-                zustand=lauf.zustand,
-                akteur=AKTEUR_WORKER,
-                jetzt=jetzt,
-                art=f"uebersprungen:{meldung.art}",
-                letzte_meldung=nr,
-            )
-            continue
-        ziel, art, felder = wirkung
-        felder["letzte_meldung"] = nr
-        if bild is not None:
-            _bild_ablegen(artefakte, lauf.lauf_id, nr, bild)
-            felder["bild_version"] = nr
-        if ziel == lauf.zustand:
-            lauf = aktualisieren(
-                repository,
-                lauf.lauf_id,
-                zustand=ziel,
-                akteur=AKTEUR_WORKER,
-                jetzt=jetzt,
-                art=art,
-                **felder,
-            )
-        else:
-            lauf = uebergang(
-                repository,
-                lauf.lauf_id,
-                von=lauf.zustand,
-                nach=ziel,
-                akteur=AKTEUR_WORKER,
-                jetzt=jetzt,
-                art=art,
-                **felder,
-            )
-            zaehler.uebergaenge += 1
-        if ziel == "abgeschickt":
-            if _versand_verbuchen(repository, lauf):
-                zaehler.verbucht += 1
-            return  # Endzustand: weitere Meldungen dieses Laufs zaehlen nicht mehr
+            zaehler.ausschuss += 1
+            # Neu lesen: Ein Teil (der nachgeholte Uebergang ins Fenster) kann schon stehen.
+            lauf = lauf_lesen(repository, lauf.lauf_id) or lauf
+            lauf = _weiterzaehlen(repository, lauf, nr, jetzt, "meldung_fehler")
+        if lauf.zustand == "abgeschickt":
+            try:
+                if _versand_verbuchen(repository, lauf):
+                    zaehler.verbucht += 1
+            except Exception as fehler:  # noqa: BLE001 - `_nachbuchen` holt es im naechsten Tick nach
+                _LOG.warning(
+                    "Portal: Lauf %s abgeschickt, Verbuchen gescheitert (%s)",
+                    lauf.lauf_id,
+                    type(fehler).__name__,
+                )
+        if lauf.zustand in ENDZUSTAENDE:
+            return  # weitere Meldungen dieses Laufs zaehlen nicht mehr
 
 
 def portal_schritt(

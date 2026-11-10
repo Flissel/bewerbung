@@ -90,6 +90,8 @@ from bewerbung.zentrale.versandziel import versandziel_setzen
 
 ANZEIGE = "https://www.arbeitnow.com/jobs/companies/beispiel-gmbh/automation-engineer-4711?utm_source=feed#bewerben"
 PORTAL_URL = "https://www.arbeitnow.com/jobs/companies/beispiel-gmbh/automation-engineer-4711"
+# Was der Worker oeffnet: die Anzeige ohne Fragment, die Query bleibt (Ruling R10).
+FORMULAR_URL = PORTAL_URL + "?utm_source=feed"
 PORTAL_HOST = "www.arbeitnow.com"
 PORTAL_EMAIL = "bewerbung@example.org"
 PULT = "sales-ui:felix"
@@ -536,13 +538,13 @@ def test_prepare_schreibt_auftrag_und_gesamt_pdf(portal, caplog) -> None:
     lauf = p.vorbereitet()
 
     assert lauf.zustand == "wartet_auf_worker"
-    assert lauf.formular_url == PORTAL_URL
+    assert lauf.formular_url == FORMULAR_URL
     assert p.beleg("portal_prepare") == lauf.lauf_id
     (auftrag,) = auftraege_lesen(p.auftraege)
     assert auftrag.lauf_id == lauf.lauf_id
     assert (auftrag.application_id, auftrag.artifact_version) == (p.application_id, p.fassung())
     assert (auftrag.firma, auftrag.rolle) == ("Beispiel GmbH", "Automation Engineer (m/w/d)")
-    assert auftrag.formular_url == PORTAL_URL
+    assert auftrag.formular_url == FORMULAR_URL
     assert auftrag.dateien == {
         "gesamt": "Felix_Baumann_Bewerbung.pdf",
         "anschreiben": "Anschreiben.pdf",
@@ -575,11 +577,81 @@ def test_prepare_schreibt_auftrag_und_gesamt_pdf(portal, caplog) -> None:
         assert wert not in caplog.text
 
 
-def test_prepare_ohne_standardwerte_laesst_sie_weg(portal) -> None:
-    p = portal(standardwerte=None)
-    p.vorbereitet()
+def test_formular_url_behaelt_die_query_der_anzeige(portal) -> None:
+    """Manche Portale erkennen die Stelle nur an der Query: Der Worker bekommt sie (R10)."""
+    p = portal(anzeige="https://ats.example/job?id=123#x")
+    lauf = p.vorbereitet()
+
+    assert lauf.formular_url == "https://ats.example/job?id=123"
     (auftrag,) = auftraege_lesen(p.auftraege)
-    assert auftrag.standardwerte == {}
+    assert auftrag.formular_url == "https://ats.example/job?id=123"
+    # Die Bindung selbst bleibt ohne Query (Vertrag von PortalBindingV1).
+    bewerbung = p.repository.get_application(p.application_id)
+    assert bewerbung is not None
+    gebunden = portal_bindung(p.repository)(
+        p.application_id, bewerbung.run_id, p.fassung(), VERARBEITUNG
+    )
+    assert gebunden is not None
+    assert (gebunden.portal_url, gebunden.portal_host) == ("https://ats.example/job", "ats.example")
+
+
+@pytest.mark.parametrize(
+    ("portal_url", "portal_host"),
+    [
+        (PORTAL_URL + "-andere-stelle", PORTAL_HOST),
+        ("https://jobs.arbeitnow.com/jobs/companies/beispiel-gmbh/automation-engineer-4711", "jobs.arbeitnow.com"),
+        ("https://www.arbeitnow.com:8443/jobs/companies/beispiel-gmbh/automation-engineer-4711", PORTAL_HOST),
+    ],
+    ids=["pfad", "host", "port"],
+)
+def test_prepare_blockiert_wenn_die_anzeige_nicht_zur_bindung_passt(
+    portal, caplog, portal_url: str, portal_host: str
+) -> None:
+    caplog.set_level(logging.INFO)
+    p = portal()
+    p.bis_zur_karte()
+    p.im_pult_freigeben()
+    bewerbung = p.repository.get_application(p.application_id)
+    assert bewerbung is not None
+    gebunden = portal_bindung(p.repository)(
+        p.application_id, bewerbung.run_id, p.fassung(), VERARBEITUNG
+    )
+    assert gebunden is not None
+    fremd = replace_bindung(gebunden, portal_url=portal_url, portal_host=portal_host)
+    uebergabe = p.umgebung.portal_uebergabe(p.repository, p.uhr)
+
+    assert uebergabe.prepare(fremd) == ExecutionReceiptV1(
+        outcome="blocked_before_effect", receipt_ref=None
+    )
+    assert aktiver_lauf(p.repository, p.application_id) is None
+    assert auftraege_lesen(p.auftraege) == []
+    assert "anzeige_abweichend" in caplog.text and "utm_source" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("datei", "erwartet", "warnung"),
+    [
+        (None, {}, False),
+        ("gehaltswunsch_brutto_jahr: 70000\nfruehester_eintritt:\narbeitserlaubnis: ''\n", {"gehalt": "70000"}, False),
+        ('fruehester_eintritt: "2027-03-01"\n', {"eintritt": "2027-03-01"}, False),
+        # Falsche Form: wie bei den Fakten ein Fehler, hier ohne Standardwerte und mit Warnung.
+        ("gehaltswunsch_brutto_jahr: viel\narbeitserlaubnis: EU\n", {}, True),
+        ('fruehester_eintritt: "bald"\n', {}, True),
+        ("gehaltswunsch_brutto_jahr: [\n", {}, True),
+    ],
+    ids=["ohne_datei", "nur_gehalt", "eintritt_als_text", "gehalt_kein_betrag", "eintritt_kein_datum", "kaputtes_yaml"],
+)
+def test_prepare_nimmt_nur_gueltige_standardwerte(portal, caplog, datei, erwartet, warnung) -> None:
+    caplog.set_level(logging.INFO)
+    p = portal(standardwerte=datei)
+    lauf = p.vorbereitet()  # ungueltige Standardwerte blockieren nie: der Worker fragt dann
+    (auftrag,) = auftraege_lesen(p.auftraege)
+    assert auftrag.standardwerte == erwartet
+    meldungen = [r for r in caplog.records if "standardwerte_ungueltig" in r.getMessage()]
+    assert bool(meldungen) is warnung
+    assert all(r.levelno == logging.WARNING and lauf.lauf_id in r.getMessage() for r in meldungen)
+    for wert in ("viel", "bald", "EU\n"):
+        assert wert not in caplog.text
 
 
 def test_prepare_ohne_pult_freigabe_blockiert(portal) -> None:
@@ -624,27 +696,32 @@ def test_prepare_scheitert_verwirft_den_lauf(portal, monkeypatch) -> None:
 # --- Versand-Freigaben von Portal-Bewerbungen -----------------------------------------------
 
 
+def _versand_freigaben(p: Portal) -> list[tuple[str, str, bool]]:
+    return [
+        (z["approval_id"], z["approved_decision"], z["revoked_at"] is not None)
+        for z in p.repository.connection.execute(
+            "SELECT approval_id, approved_decision, revoked_at FROM approvals "
+            "WHERE application_id = ? AND stage = 'send' ORDER BY rowid",
+            (p.application_id,),
+        )
+    ]
+
+
 def test_portal_freigabe_wird_weder_gemailt_noch_verbucht(portal) -> None:
     p = portal()
     p.vorbereitet()
-    offene = p.repository.connection.execute(
-        "SELECT COUNT(*) FROM approvals WHERE application_id = ? AND stage = 'send' "
-        "AND consumed_at IS NULL AND revoked_at IS NULL",
-        (p.application_id,),
-    ).fetchone()[0]
-    assert offene == 2  # Freigeben und Ablehnen stehen bereit, nur nicht per Mail
+    ausgestellt = _versand_freigaben(p)
+    # Freigeben und Ablehnen stehen bereit, nur nicht per Mail.
+    assert sorted((e, w) for _id, e, w in ausgestellt) == [("approve", False), ("reject", False)]
 
     berichte = []
     for tage in (1, 30):
-        p.uhr.vorstellen(days=tage)  # die Nachzustellung stellt die Versand-Freigaben neu aus
+        # Ohne Zustellung waere das sonst alle 15 Minuten faellig fuer die Nachzustellung.
+        p.uhr.vorstellen(days=tage)
         berichte.append(p.tick())
 
-    neu_ausgestellt = p.repository.connection.execute(
-        "SELECT COUNT(*) FROM approvals WHERE application_id = ? AND stage = 'send' "
-        "AND revoked_at IS NOT NULL",
-        (p.application_id,),
-    ).fetchone()[0]
-    assert neu_ausgestellt >= 2
+    # Nicht neu ausgestellt: dieselben zwei Freigaben, keine widerrufen.
+    assert _versand_freigaben(p) == ausgestellt
     assert [(b.zugestellt, b.nachgestellt, b.versand_selbst, b.versand_rueckfall) for b in berichte] == [
         (0, 0, 0, 0),
         (0, 0, 0, 0),
@@ -654,6 +731,33 @@ def test_portal_freigabe_wird_weder_gemailt_noch_verbucht(portal) -> None:
     assert "send" not in p.zustellstufen()
     assert "send.approve" not in p.kommandos()
     assert p.status() is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+
+
+def test_unlesbares_versandziel_stellt_nicht_neu_aus_und_mailt_nicht(portal, caplog) -> None:
+    """Fail closed: Laesst sich das Versandziel nicht lesen, stellt die Nachzustellung die
+    Versand-Freigabe nicht neu aus, und es geht keine Mail."""
+    p = portal()
+    p.vorbereitet()
+    ausgestellt = _versand_freigaben(p)
+    bewerbung = p.repository.get_application(p.application_id)
+    assert bewerbung is not None
+    p.repository._insert_event(
+        p.application_id,
+        bewerbung.run_id,
+        "versand.ziel_gesetzt",
+        "operator",
+        {"kanal": "brieftaube"},
+        "2026-11-09T10:00:00+00:00",
+    )
+    p.repository.connection.commit()
+    p.uhr.vorstellen(days=1)
+
+    bericht = p.tick()
+
+    assert _versand_freigaben(p) == ausgestellt
+    assert (bericht.zugestellt, bericht.nachgestellt) == (0, 0)
+    assert p.mails("Versand") == []
+    assert "unlesbar" in caplog.text
 
 
 def test_aussondern_trifft_nur_den_versand_von_portal_bewerbungen(repo: ZentraleRepository) -> None:
@@ -794,6 +898,87 @@ def test_abgeschickt_wird_nachgebucht_wenn_das_verbuchen_ausblieb(portal) -> Non
     assert p.kommandos().count("send.approve") == 1
     p.tick()
     assert p.status() is ApplicationStatus.VERSENDET
+
+
+def test_abgeschickt_nach_verlorenem_im_fenster_wird_verbucht(portal) -> None:
+    """Ist die Meldung `im_fenster` Ausschuss, zaehlt `abgeschickt` trotzdem (R12c)."""
+    p = portal()
+    p.vorbereitet()
+    p.melden("vorbereitet", feldtabelle=ZEILEN)
+    p.tick()
+    p.pult_setzt("fenster_angefragt")
+    kaputt = p.meldungen / p.lauf_id / "meldung-2.json"
+    kaputt.write_bytes(b"{im_fenster, aber kaputt")
+    p._nummern[p.lauf_id] = 2
+    p.melden("abgeschickt")
+
+    bericht = p.tick()
+
+    assert bericht.portal == PortalBericht(
+        meldungen=1, uebergaenge=2, verbucht=1, verworfen=0, ausschuss=1
+    )
+    assert p.lauf().zustand == "abgeschickt"
+    arten = [
+        z[0]
+        for z in p.repository.connection.execute(
+            "SELECT art FROM portal_ereignisse WHERE lauf_id = ? ORDER BY id", (p.lauf_id,)
+        )
+    ]
+    assert arten[-2:] == ["im_fenster_nachgeholt", "abgeschickt"]
+    assert p.kommandos().count("send.approve") == 1
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
+@pytest.mark.parametrize("vorher", ["wartet_auf_worker", "bereit"])
+def test_unpassendes_abgeschickt_ist_eine_warnung(portal, caplog, vorher: str) -> None:
+    caplog.set_level(logging.INFO)
+    p = portal()
+    p.vorbereitet()
+    if vorher == "bereit":
+        p.melden("vorbereitet", feldtabelle=ZEILEN)
+        p.tick()
+    caplog.clear()
+    nr = p.melden("abgeschickt")
+
+    p.tick()
+
+    assert (p.lauf().zustand, p.lauf().letzte_meldung) == (vorher, nr)
+    (warnung,) = [r for r in caplog.records if "abgeschickt" in r.getMessage()]
+    assert warnung.levelno == logging.WARNING and p.lauf_id in warnung.getMessage()
+    assert "send.approve" not in p.kommandos()
+
+
+def test_kaputte_meldung_haelt_die_folgenden_nicht_auf(portal, monkeypatch, caplog) -> None:
+    """Scheitert das Schreiben einer Meldung (hier: ein Wert, den SQLite nicht fasst), ist sie
+    Ausschuss; `letzte_meldung` zaehlt weiter, die naechste Meldung wirkt (R12a)."""
+    from bewerbung.zentrale import portal_weg
+
+    p = portal()
+    p.vorbereitet()
+    echt = portal_weg.uebergang
+    aufrufe: list[str] = []
+
+    def zu_gross(*werte: object, **felder: object) -> PortalLauf:
+        aufrufe.append(str(felder.get("art")))
+        if len(aufrufe) == 1:
+            felder["status_code"] = 2**63  # OverflowError in SQLite
+        return echt(*werte, **felder)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(portal_weg, "uebergang", zu_gross)
+    p.melden("vorbereitet", feldtabelle=ZEILEN)
+    p.melden("vorbereitet", feldtabelle=ZEILEN)
+
+    bericht = p.tick()
+
+    assert bericht.portal == PortalBericht(
+        meldungen=1, uebergaenge=1, verbucht=0, verworfen=0, ausschuss=1
+    )
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.letzte_meldung, lauf.status_code) == ("bereit", 2, None)
+    assert "OverflowError" in caplog.text and lauf.lauf_id in caplog.text
+    assert "Erika" not in caplog.text
+    assert p.tick().portal == PortalBericht(0, 0, 0, 0, 0)
 
 
 def test_sitzung_ende_ohne_absenden_ist_unklar_nach_fehler_bereit(portal) -> None:

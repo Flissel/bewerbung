@@ -159,6 +159,35 @@ def test_meldungen_lesen_ueberspringt_kaputte_und_fremde(tmp_path, caplog):
     assert "kein json" not in caplog.text
 
 
+@pytest.mark.parametrize("status_code", [99, 600, 2**63, -1])
+def test_status_code_ausserhalb_von_http_ist_ausschuss(tmp_path, status_code):
+    ordner = tmp_path / LAUF
+    ordner.mkdir()
+    daten = json.loads(_meldung(1, art="fehlgeschlagen", status_code=503).model_dump_json())
+    daten["status_code"] = status_code
+    (ordner / "meldung-1.json").write_text(json.dumps(daten), encoding="utf-8")
+    meldung_schreiben(tmp_path, _meldung(2, art="fehlgeschlagen", status_code=599), None)
+
+    ergebnis = meldungen_lesen(tmp_path, LAUF, 1)
+
+    assert [(m is None, nr) for m, nr, _b in ergebnis] == [(True, 1), (False, 2)]
+    assert ergebnis[1][0].status_code == 599
+    with pytest.raises(ValidationError):
+        _meldung(1, status_code=status_code)
+
+
+def test_grosse_gueltige_meldung_passt(tmp_path):
+    from bewerbung.portal.protokoll import FeldZeileV1
+
+    zeilen = tuple(
+        FeldZeileV1(feld=f"Feld {i}", wert="w" * 2000, quelle="profil") for i in range(200)
+    )
+    meldung = _meldung(1, feldtabelle=zeilen)
+    assert len(meldung.model_dump_json()) > 64 * 1024
+    meldung_schreiben(tmp_path, meldung, None)
+    assert meldungen_lesen(tmp_path, LAUF, 1) == [(meldung, 1, None)]
+
+
 def test_meldungen_lesen_ignoriert_symlink_ordner(tmp_path):
     echt = tmp_path / "echt"
     echt.mkdir()

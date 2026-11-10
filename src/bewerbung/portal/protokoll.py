@@ -34,7 +34,7 @@ Hindernis = Literal["keins", "captcha", "anmeldung", "bot_falle", "unbekannt"]
 Quelle = Literal["profil", "standardwert", "keine_angabe", "antwort", "datei", "leer"]
 FrageArt = Literal["gehalt", "eintritt", "arbeitserlaubnis", "sensibel"]
 
-MELDUNG_MAX = 64 * 1024
+MELDUNG_MAX = 1024 * 1024  # eine gueltige Meldung mit 200 Zeilen passt; Befehle nutzen sie mit
 AUFTRAG_MAX = 64 * 1024
 BILD_MAX = 5 * 1024 * 1024
 LAUF_ID = re.compile(r"pl-[A-Za-z0-9_-]{16,64}")
@@ -132,7 +132,7 @@ class MeldungV1(_Basis):
     feldtabelle: tuple[FeldZeileV1, ...] = Field(default=(), max_length=200)
     fragen: tuple[FrageV1, ...] = Field(default=(), max_length=20)
     fehler: str | None = Field(default=None, pattern=r"^[a-z0-9_]{1,40}$")
-    status_code: int | None = None
+    status_code: int | None = Field(default=None, ge=100, le=599)  # HTTP-Status
     rest_nach_freigabe: bool = False
     bild: bool = False
     am: datetime

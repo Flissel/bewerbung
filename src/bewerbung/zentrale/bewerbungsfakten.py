@@ -23,7 +23,7 @@ import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import yaml
@@ -87,25 +87,36 @@ def _leer(wert: object) -> bool:
     return wert is None or (isinstance(wert, str) and not wert.strip())
 
 
-def _eintritt(wert: object) -> str:
-    """"JJJJ-MM-TT" (oder ein von YAML gelesenes Datum) als "TT.MM.JJJJ"."""
-    if isinstance(wert, date):  # auch datetime
-        return f"{wert:%d.%m.%Y}"
+def _eintritt(wert: object) -> date:
+    """"JJJJ-MM-TT" (oder ein von YAML gelesenes Datum) als Datum."""
+    if isinstance(wert, datetime):
+        return wert.date()
+    if isinstance(wert, date):
+        return wert
     if isinstance(wert, str) and _ISO_DATUM.fullmatch(wert.strip()):
         try:
-            return f"{date.fromisoformat(wert.strip()):%d.%m.%Y}"
+            return date.fromisoformat(wert.strip())
         except ValueError:
             pass
     raise _fehler('fruehester_eintritt muss ein Datum der Form "JJJJ-MM-TT" sein')
 
 
-def standardwerte_texte(profil_dir: Path) -> tuple[str, ...]:
-    """Die Werte aus `standardwerte.yaml`, die als belegt gelten, als Texte:
+@dataclass(frozen=True)
+class Standardwerte:
+    """Die geltenden Werte aus `standardwerte.yaml` (`standardwerte_lesen`); None heisst: nicht
+    angegeben (`null`, leerer Text, fehlendes Feld oder fehlende Datei)."""
 
-      - `gehaltswunsch_brutto_jahr` (ganze Zahl n): "n Euro" und, mit
-        Tausenderpunkt, "n.nnn Euro";
-      - `fruehester_eintritt` ("JJJJ-MM-TT"): "TT.MM.JJJJ";
-      - `arbeitserlaubnis` (Text): unveraendert.
+    gehaltswunsch_brutto_jahr: int | None = None
+    fruehester_eintritt: date | None = None
+    arbeitserlaubnis: str | None = None
+
+
+def standardwerte_lesen(profil_dir: Path) -> Standardwerte:
+    """Die eine Lesart von `standardwerte.yaml` (fuer die Fakten und den Portal-Weg):
+
+      - `gehaltswunsch_brutto_jahr`: ganze Zahl ueber 0;
+      - `fruehester_eintritt`: "JJJJ-MM-TT" (oder ein von YAML gelesenes Datum);
+      - `arbeitserlaubnis`: Text, unveraendert.
 
     `null`, ein leerer Text, ein fehlendes Feld und eine fehlende Datei tragen
     nichts bei. Ein Wert in falscher Form ist dagegen ein Fehler, kein stilles
@@ -114,7 +125,7 @@ def standardwerte_texte(profil_dir: Path) -> tuple[str, ...]:
     Wirft profil.ProfileError (unlesbares YAML, falsche Form) oder OSError."""
     datei = Path(profil_dir) / STANDARDWERTE
     if not datei.is_file():
-        return ()
+        return Standardwerte()
     try:
         daten = yaml.safe_load(datei.read_text(encoding="utf-8-sig"))
     except UnicodeDecodeError:
@@ -122,25 +133,49 @@ def standardwerte_texte(profil_dir: Path) -> tuple[str, ...]:
     except yaml.YAMLError as fehler:
         raise _fehler(f"YAML nicht lesbar: {getattr(fehler, 'problem', None) or fehler}") from None
     if daten is None:
-        return ()
+        return Standardwerte()
     if not isinstance(daten, dict):
         raise _fehler("muss eine Zuordnung auf oberster Ebene sein")
 
-    werte: list[str] = []
     gehalt = daten.get("gehaltswunsch_brutto_jahr")
-    if not _leer(gehalt):
-        if type(gehalt) is not int or gehalt <= 0:
-            raise _fehler("gehaltswunsch_brutto_jahr muss eine ganze Zahl über 0 sein")
-        werte += [f"{gehalt} Euro", f"{gehalt:,}".replace(",", ".") + " Euro"]
-    eintritt = daten.get("fruehester_eintritt")
-    if not _leer(eintritt):
-        werte.append(_eintritt(eintritt))
+    if _leer(gehalt):
+        gehalt = None
+    elif type(gehalt) is not int or gehalt <= 0:
+        raise _fehler("gehaltswunsch_brutto_jahr muss eine ganze Zahl über 0 sein")
+    roh_eintritt = daten.get("fruehester_eintritt")
+    eintritt = None if _leer(roh_eintritt) else _eintritt(roh_eintritt)
     erlaubnis = daten.get("arbeitserlaubnis")
-    if not _leer(erlaubnis):
-        if not isinstance(erlaubnis, str):
-            raise _fehler("arbeitserlaubnis muss ein Text sein")
-        werte.append(erlaubnis)
-    return tuple(dict.fromkeys(werte))
+    if _leer(erlaubnis):
+        erlaubnis = None
+    elif not isinstance(erlaubnis, str):
+        raise _fehler("arbeitserlaubnis muss ein Text sein")
+    return Standardwerte(
+        gehaltswunsch_brutto_jahr=gehalt,
+        fruehester_eintritt=eintritt,
+        arbeitserlaubnis=erlaubnis,
+    )
+
+
+def standardwerte_texte(profil_dir: Path) -> tuple[str, ...]:
+    """Die Werte aus `standardwerte.yaml` (`standardwerte_lesen`), die als belegt gelten, als
+    Texte:
+
+      - `gehaltswunsch_brutto_jahr` (ganze Zahl n): "n Euro" und, mit
+        Tausenderpunkt, "n.nnn Euro";
+      - `fruehester_eintritt` ("JJJJ-MM-TT"): "TT.MM.JJJJ";
+      - `arbeitserlaubnis` (Text): unveraendert.
+
+    Wirft profil.ProfileError (unlesbares YAML, falsche Form) oder OSError."""
+    werte = standardwerte_lesen(profil_dir)
+    texte: list[str] = []
+    gehalt = werte.gehaltswunsch_brutto_jahr
+    if gehalt is not None:
+        texte += [f"{gehalt} Euro", f"{gehalt:,}".replace(",", ".") + " Euro"]
+    if werte.fruehester_eintritt is not None:
+        texte.append(f"{werte.fruehester_eintritt:%d.%m.%Y}")
+    if werte.arbeitserlaubnis is not None:
+        texte.append(werte.arbeitserlaubnis)
+    return tuple(dict.fromkeys(texte))
 
 
 # --- Zusammenfassung --------------------------------------------------------------------------
