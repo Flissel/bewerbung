@@ -99,6 +99,8 @@ class Welt:
         self.html = FORMULAR_HTML
         self.eintraege = EINTRAEGE
         self.upload_post = False
+        self.uploads: list = []  # die Upload-Anfragen der Seite (bei upload_post)
+        self.datei_eingabe: str | None = None  # "vor"/"nach" dem Upload: change meldet Eingabe
         self.knoepfe = ["Alle ablehnen", "Alle akzeptieren", "Bewerbung absenden", "Jetzt bewerben"]
         self.weitergeleitet: list[bytes | None] = []  # Inhalt jeder Anfrage, die continue_() bekam
         self.absturz_beim_laden = False  # der Browser stirbt bei jedem goto
@@ -233,8 +235,14 @@ class FakeSeite:
 
     def set_input_files(self, waehler, dateien, **kwargs):
         self._log("dateien", waehler, str(dateien))
+        if self.welt.datei_eingabe == "vor":
+            self.kontext.datei_gewaehlt()
         if self.welt.upload_post:
-            self.kontext.anfrage("POST", f"https://{HOST}/upload", post_data=Path(dateien).read_bytes())
+            self.welt.uploads.append(
+                self.kontext.anfrage("POST", f"https://{HOST}/upload", post_data=Path(dateien).read_bytes())
+            )
+        if self.welt.datei_eingabe == "nach":
+            self.kontext.datei_gewaehlt()  # das Binding kommt als Task nach dem Anfrage-Ereignis
 
     def screenshot(self, **kwargs):
         self._log("bild", bool(kwargs.get("full_page")))
@@ -356,6 +364,21 @@ class FakeFabrik:
         return kontext
 
 
+class StartFehlerFabrik(FakeFabrik):
+    """Der Browser startet nicht (etwa Profil gesperrt oder kein Bildschirm), bis `kaputt` aus ist."""
+
+    def __init__(self, welt):
+        super().__init__(welt)
+        self.kaputt = True
+        self.fehlstarts = 0
+
+    def kontext(self):
+        if self.kaputt:
+            self.fehlstarts += 1
+            raise RuntimeError("Browser startet nicht")
+        return super().kontext()
+
+
 class Uhr:
     def __init__(self) -> None:
         self.t = 10_000.0
@@ -461,6 +484,52 @@ def _felix_schickt_ab(u: Umgebung) -> FakeAnfrage:
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
     assert anfrage.route_ergebnis == "continue"
     return anfrage
+
+
+def _zum_oeffnen(u: Umgebung) -> Worker:
+    """Lauf A ist vorbereitet, der Befehl `oeffnen` liegt bereit, der naechste Takt fuellt."""
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    u.befehl(LAUF_A, 1, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    return w
+
+
+def _klickt_beim_fuellen(u: Umgebung) -> None:
+    """Felix klickt beim Fuellen auf Absenden; die Pruefung im Browser haelt den Klick auf
+    (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter."""
+    geklickt: list[bool] = []
+
+    def klickt():
+        if not geklickt:
+            geklickt.append(True)
+            u.kontext.klick("Bewerbung absenden")
+            u.uhr.t += 1.0
+
+    u.welt.beim_felder_lesen = klickt
+
+
+def _zustand(u: Umgebung, lauf_id: str = LAUF_A) -> dict:
+    pfad = u.meldungen / lauf_id / "zustand.json"
+    return json.loads(pfad.read_text(encoding="utf-8")) if pfad.exists() else {}
+
+
+def _beenden_ist_unklar(u: Umgebung, w: Worker) -> None:
+    """Felix beendet das Fenster im Pult: Die Sitzung endet als `absenden_unklar` (R28)."""
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absenden_unklar")
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["erfolg"] is False
+
+
+def _startet_nicht(u: Umgebung) -> tuple[Worker, StartFehlerFabrik]:
+    """Neuer Prozess, dessen Browser nicht startet."""
+    u.welt = Welt()
+    fabrik = StartFehlerFabrik(u.welt)
+    u.fabrik = fabrik
+    return u.worker(), fabrik
 
 
 # --- Vorbereiten -------------------------------------------------------------------------------
@@ -790,27 +859,152 @@ def test_beantwortete_anfrage_kurz_vor_dem_klick_wird_nicht_nachgezogen(u):
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
-def test_klick_waehrend_des_fuellens_wird_erkannt(u):
-    """Die Sitzung gilt schon vor dem Oeffnen der Sperre: Klickt Felix waehrend der 5 s nach
-    dem Fuellen ab, geht das Ergebnis nicht verloren (R26.1)."""
-    u.auftrag()
-    w = u.worker()
-    w.schritt()  # vorbereiten
-    u.befehl(LAUF_A, 1, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+def test_absenden_waehrend_des_fuellens_macht_den_lauf_unklar(u):
+    """Vor der Uebergabe schaerft kein Klick: Die Anfragen des Bots (Upload, Autosave) sind vom
+    Absenden nicht zu unterscheiden. Der Klick weckt nur Zweifel; die naechste Nicht-GET-Anfrage
+    an den Formular-Host setzt die Marke. Nichts wird als `abgeschickt` bewertet, das
+    Sitzungsende lautet `absenden_unklar` (R28)."""
+    w = _zum_oeffnen(u)
     geschickt = []
 
-    def felix_klickt(ms):
+    def felix_schickt_ab(ms):
         if ms == 5000 and not geschickt:
             geschickt.append(_felix_schickt_ab(u))
             u.kontext.antworten(geschickt[0], 201, "application/json", b'{"ok": true}')
 
-    u.welt.beim_warten = felix_klickt
+    u.welt.beim_warten = felix_schickt_ab
     w.schritt()  # oeffnen
-    assert geschickt and u.arten()[-1] == "im_fenster"
+    assert geschickt and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is True
+
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]  # nichts bewertet
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    _beenden_ist_unklar(u, w)
+
+
+@pytest.mark.parametrize("eingabe", ["vor", "nach"])
+def test_upload_des_bots_nach_blockiertem_klick_ist_kein_absenden(u, eingabe):
+    """Felix' Klick beim Fuellen bleibt ohne Anfrage. Danach setzt der Bot den Lebenslauf, die
+    Seite laedt ihn per POST hoch; das change-Ereignis meldet Eingabe vor oder nach der Anfrage.
+    Das ist kein `abgeschickt` (Reviewer-Repro 1, R28)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    u.welt.upload_post = True
+    u.welt.datei_eingabe = eingabe
+
+    w.schritt()  # oeffnen
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert u.welt.uploads and all(a.route_ergebnis == "continue" for a in u.welt.uploads)
+    for upload in u.welt.uploads:
+        u.kontext.antworten(upload, 200, "application/json", b'{"ok": true}')
+    w.schritt()
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_autosave_nach_blockiertem_klick_ist_kein_absenden(u):
+    """Felix' Klick beim Fuellen bleibt ohne Anfrage; in den 5 s danach speichert die Seite die
+    vom Bot gefuellten Felder per POST (Autosave). Das ist kein `abgeschickt` (Repro 2, R28)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    entwurf = []
+
+    def autosave(ms):
+        if ms == 5000 and not entwurf:
+            u.uhr.t += 2.0
+            entwurf.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+            u.kontext.antworten(entwurf[0], 200, "application/json", b'{"ok": true}')
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+    w.schritt()
+    w.schritt()
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_beim_fuellen_ohne_anfrage_setzt_nichts(u):
+    """Folgt dem Klick beim Fuellen keine Nicht-GET-Anfrage, bleibt die Marke aus und die
+    Uebergabe laeuft normal; ab dann schaerft ein Klick wie bisher (R28)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+
+    w.schritt()  # oeffnen
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    u.uhr.t += 5
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
-    assert w.sperre.offen is False
+
+
+@pytest.mark.parametrize("felix_zuerst", [False, True])
+def test_zweifel_endet_erst_mit_felix_eingabe_nach_der_uebergabe(u, felix_zuerst):
+    """Fiel der Klick in den letzten Playwright-Aufruf vor der Uebergabe, kann sein
+    Anfrage-Ereignis erst danach ankommen. Bis Felix nach der Uebergabe selbst etwas tut, setzt
+    eine Nicht-GET-Anfrage an den Formular-Host darum noch die Marke; danach nicht mehr (R28)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    w.schritt()  # oeffnen
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    k = u.kontext
+    if felix_zuerst:
+        u.uhr.t += 5
+        k.datei_gewaehlt()  # Felix waehlt eine Datei, die Seite laedt sie hoch
+    anfrage = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is not felix_zuerst
+    if not felix_zuerst:
+        _beenden_ist_unklar(u, w)
+        return
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+
+
+def test_marke_aus_dem_fuellen_bleibt_nach_fehlgeschlagenem_absenden(u):
+    """Ein spaeteres gescheitertes Absenden loescht die Marke aus dem Fuellen nicht: Nach einem
+    Absturz wird der Lauf nicht neu gefuellt (R28: nie neu fuellen)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+
+    def autosave(ms):
+        if ms == 5000:
+            u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+    u.uhr.t += 5
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    assert _zustand(u)["absendung_offen"] is True
+    u.kontext.emit("close", u.kontext)
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []
 
 
 def _fuellen_bricht(u: Umgebung, felix_schickt_vorher_ab: bool) -> list:
@@ -828,12 +1022,10 @@ def _fuellen_bricht(u: Umgebung, felix_schickt_vorher_ab: bool) -> list:
 
 
 def test_fuellfehler_nach_felix_absenden_uebergibt_trotzdem(u):
-    """Ist schon eine Absende-Anfrage zugeordnet, lehnt der Worker nicht ab und schliesst die
-    Seite nicht: Er uebergibt, und der Takt bewertet das Absenden (R27b)."""
-    u.auftrag()
-    w = u.worker()
-    w.schritt()  # vorbereiten
-    u.befehl(LAUF_A, 1, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    """Hat Felix beim Fuellen abgeschickt (Marke gesetzt), lehnt der Worker nach einem
+    Fuellfehler nicht ab und schliesst die Seite nicht: Felix sieht, was passiert ist (R27b).
+    Bewertet wird das Absenden aus dem Fuellen nie; das Sitzungsende ist unklar (R28)."""
+    w = _zum_oeffnen(u)
     geschickt = _fuellen_bricht(u, felix_schickt_vorher_ab=True)
     u.welt.aufrufe.clear()
 
@@ -846,9 +1038,8 @@ def test_fuellfehler_nach_felix_absenden_uebergibt_trotzdem(u):
     assert w.sperre.offen is True
     u.kontext.antworten(geschickt[0], 201, "application/json", b'{"ok": true}')
     w.schritt()
-    meldung, _, _ = u.letzte()
-    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
-    assert "abgelehnt" not in u.arten()
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    _beenden_ist_unklar(u, w)
 
 
 def test_fuellfehler_ohne_absenden_lehnt_ab(u):
@@ -942,6 +1133,14 @@ def test_fruehere_anfrage_vor_dem_klick_zaehlt_nicht_als_absenden(u):
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_sitzungsende_mit_offenem_absenden_ist_unklar(u):
+    """Endet die Sitzung, waehrend Felix' Absende-Anfrage noch keine Antwort hat, steht die Marke:
+    `absenden_unklar`, nicht der Grund des Endes (R28)."""
+    w = _im_fenster(u)
+    _felix_schickt_ab(u)  # noch keine Antwort
+    _beenden_ist_unklar(u, w)
 
 
 def test_ruhe_nach_15_minuten_beendet_sitzung(u):
@@ -1182,6 +1381,119 @@ def test_absturz_nach_fehlgeschlagenem_absenden_fuellt_neu(u):
 
     assert u.arten()[-1] == "im_fenster"
     assert neu.sperre.offen is True
+
+
+@pytest.mark.parametrize("danach", ["oeffnen", "beenden"])
+def test_marke_verhindert_neues_fuellen_nach_absturz_vor_der_uebergabe(u, danach):
+    """Felix schickt beim Fuellen ab (Marke), dann stirbt der Browser vor `im_fenster`. Der
+    Befehl `oeffnen` ist noch offen (oder Felix beendet im Pult); der neue Prozess fuellt nicht,
+    meldet `sitzung_ende` mit `absturz_beim_absenden` und erledigt den Befehl (R30b)."""
+    w = _zum_oeffnen(u)
+
+    def absenden_dann_absturz(ms):
+        if ms == 5000:
+            _felix_schickt_ab(u)
+            raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_warten = absenden_dann_absturz
+    with pytest.raises(TargetClosedError):
+        w.schritt()
+    assert u.arten() == ["vorbereitet"]
+    assert _zustand(u)["absendung_offen"] is True
+    if danach == "beenden":
+        u.befehl(LAUF_A, 2, "beenden")
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []  # kein Browser, kein Fuellen
+    assert _zustand(u)["absendung_offen"] is True  # die Marke bleibt
+    neu.schritt()
+    assert u.arten() == ["vorbereitet", "sitzung_ende"]  # der Befehl ist erledigt
+
+
+def test_kaputter_zustand_ohne_erfolg_fuellt_nicht_neu(u):
+    """Ist zustand.json unlesbar und kein `abgeschickt` da, laesst sich ein offenes Absenden nicht
+    ausschliessen: Der abgeleitete Zustand setzt die Marke, nichts wird neu gefuellt (R30c)."""
+    _im_fenster(u)
+    (u.meldungen / LAUF_A / "zustand.json").write_bytes(b"{kaputt")
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []
+    assert _zustand(u)["absendung_offen"] is True
+
+
+def test_browser_start_scheitert_beim_vorbereiten_zaehlt_nicht(u):
+    """Startet der Browser nicht, aendert sich am Lauf nichts: keine Meldung, kein Anlauf
+    gezaehlt; der naechste Takt versucht es wieder (R29)."""
+    u.auftrag()
+    w, fabrik = _startet_nicht(u)
+
+    for _ in range(5):
+        w.schritt()
+
+    assert fabrik.fehlstarts == 5
+    assert u.arten() == []
+    assert _zustand(u).get("versuche", 0) == 0
+    assert _zustand(u).get("vorbereitet", False) is False
+    fabrik.kaputt = False
+    w.schritt()
+    assert u.arten() == ["vorbereitet"]
+
+
+def test_halb_eingerichteter_kontext_wird_geschlossen_und_nie_benutzt(u, monkeypatch):
+    """Scheitert das Einrichten (Sperre, Skripte, Bindings), wird der Kontext geschlossen, damit
+    das Profil frei wird, und nie ohne Sperre benutzt; der naechste Takt startet neu (R29)."""
+    u.auftrag()
+    w = u.worker()
+    einrichten = FakeKontext.expose_binding
+
+    def scheitert_beim_ersten(self, name, callback):
+        if len(u.fabrik.kontexte) == 1:
+            raise RuntimeError("Binding nicht angelegt")
+        return einrichten(self, name, callback)
+
+    monkeypatch.setattr(FakeKontext, "expose_binding", scheitert_beim_ersten)
+    w.schritt()
+    erster = u.fabrik.kontexte[0]
+    assert u.arten() == [] and _zustand(u).get("versuche", 0) == 0
+    assert erster.geschlossen and erster.seiten == []
+
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet"]
+    assert len(u.fabrik.kontexte) == 2
+
+
+@pytest.mark.parametrize("phase", ["oeffnen", "neu_fuellen"])
+def test_browser_start_scheitert_beim_oeffnen_laesst_den_befehl_offen(u, phase):
+    """Auch im Fenster zaehlt ein gescheiterter Start nicht, und der Befehl bleibt offen (R29)."""
+    if phase == "oeffnen":
+        _zum_oeffnen(u)
+        vorher = ["vorbereitet"]
+    else:
+        _im_fenster(u)  # dann stirbt der Prozess; der neue fuellt den Lauf neu
+        vorher = ["vorbereitet", "im_fenster"]
+    versuche = _zustand(u)["versuche"]
+    w, fabrik = _startet_nicht(u)
+
+    for _ in range(5):
+        w.schritt()
+
+    assert fabrik.fehlstarts == 5
+    assert u.arten() == vorher
+    assert _zustand(u)["versuche"] == versuche
+    assert _zustand(u)["letzter_befehl"] == (0 if phase == "oeffnen" else 1)
+    fabrik.kaputt = False
+    w.schritt()
+    assert u.arten() == [*vorher, "im_fenster"]
+    assert ("fill", "[id='gehalt']", "60000") in u.welt.aufrufe
 
 
 def test_not_aus_verhindert_vorbereiten_und_beendet_sitzung(u):

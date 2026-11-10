@@ -1075,6 +1075,37 @@ def test_sitzung_ende_ohne_absenden_ist_unklar_nach_fehler_bereit(portal) -> Non
     assert "send.approve" not in p.kommandos()
 
 
+@pytest.mark.parametrize("code", ["absturz_beim_absenden", "absenden_unklar"])
+def test_sitzung_ende_bei_unklarem_absenden_ist_immer_unklar(portal, code: str) -> None:
+    """Ging vielleicht eine Bewerbung raus, ist der Lauf unklar: auch nach einem frueheren
+    Fehler der Sitzung und auch, wenn das Fenster gar nicht mehr kam (Ruling R30a)."""
+    p = portal()
+    p.bis_im_fenster()
+    p.melden("fehlgeschlagen", fehler="absenden_4xx", status_code=422)
+    p.tick()
+    assert (p.lauf().zustand, p.lauf().fehler) == ("im_fenster", "absenden_4xx")
+
+    p.melden("sitzung_ende", fehler=code)
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+
+    # Neues Fenster angefragt; der Worker fuellt wegen der Marke nicht mehr und meldet gleich.
+    p.pult_setzt("bereit")
+    p.pult_setzt("fenster_angefragt")
+    p.melden("sitzung_ende", fehler=code)
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+
+    arten = [
+        z[0]
+        for z in p.repository.connection.execute(
+            "SELECT art FROM portal_ereignisse WHERE lauf_id = ? ORDER BY id", (p.lauf_id,)
+        )
+    ]
+    assert arten.count(f"sitzung_ende:{code}") == 2
+    assert "send.approve" not in p.kommandos()
+
+
 def test_abgelehnt_bringt_den_lauf_mit_fehler_zurueck(portal) -> None:
     p = portal()
     p.vorbereitet()

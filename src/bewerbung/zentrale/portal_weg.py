@@ -34,7 +34,8 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   Bewerbung nicht mehr mit dieser Fassung wartet (ein offenes Fenster bekommt vorher den
   Befehl `beenden`), bucht abgeschickte Laeufe nach, deren Verbuchen ausblieb, und
   verarbeitet die neuen Meldungen je aktivem Lauf (Spec §6.4: `sitzung_ende` ergibt
-  `bereit`, wenn diese Sitzung einen Fehler hatte, sonst `unklar`). Eine Meldung, die nicht
+  `bereit`, wenn diese Sitzung einen Fehler hatte, sonst `unklar`; mit `absturz_beim_absenden`
+  oder `absenden_unklar` immer `unklar`, R30a). Eine Meldung, die nicht
   zum Zustand passt, wird geloggt (ein `abgeschickt` als Warnung) und uebersprungen; eine,
   die sich nicht lesen oder wegen ihres Inhalts nicht schreiben laesst, ist Ausschuss.
   `letzte_meldung` zaehlt dann weiter: Fremddaten des Workers halten einen Lauf nie an. Eine
@@ -131,6 +132,9 @@ _QUELLEN: Mapping[str, frozenset[Zustand]] = {
     "abgeschickt": frozenset({"im_fenster"}),
     "sitzung_ende": frozenset({"fenster_angefragt", "im_fenster"}),
 }
+# `sitzung_ende` mit diesen Codes heisst: Ein Absenden ist vielleicht raus, der Worker fuellt den
+# Lauf nie neu. Der Lauf wird immer `unklar`, auch nach einem Fehler oder vor dem Fenster (R30a).
+_ABSENDEN_UNKLAR: frozenset[str] = frozenset({"absturz_beim_absenden", "absenden_unklar"})
 _LOG = logging.getLogger(__name__)
 
 Bindungsanbieter = Callable[[str, str, int, str], PortalBindingV1]
@@ -770,7 +774,9 @@ def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[s
         ziel = "abgeschickt"
         felder = {}
     else:  # sitzung_ende; der Grund steht nur im Ereignis, nie im Lauf (Ruling R1)
-        if zustand == "fenster_angefragt":
+        if meldung.fehler in _ABSENDEN_UNKLAR:
+            ziel = "unklar"  # vielleicht ging eine Bewerbung raus (Ruling R30a)
+        elif zustand == "fenster_angefragt":
             ziel = "bereit"  # das Fenster kam nie
         else:
             ziel = "bereit" if lauf.fehler else "unklar"

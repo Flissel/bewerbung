@@ -252,15 +252,17 @@ class AbsendeErkennung:
                     return True
         return False
 
+    def geht_ans_formular(self, methode: str, url: str) -> bool:
+        """Nicht-GET an den Formular-Host (oder einen Dienst des Portals), ob scharf oder nicht."""
+        return methode.upper() not in _LESENDE_METHODEN and self._host_passt(url)
+
     def ist_absendeanfrage(self, methode: str, url: str) -> bool:
         if self._scharf_seit is None:
             return False
         if self._uhr() - self._scharf_seit > SCHARF_S:
             self._scharf_seit = None
             return False
-        if methode.upper() in _LESENDE_METHODEN:
-            return False
-        if not self._host_passt(url):
+        if not self.geht_ans_formular(methode, url):
             return False
         self._scharf_seit = None
         return True

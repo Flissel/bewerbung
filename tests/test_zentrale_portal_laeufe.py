@@ -128,6 +128,8 @@ def test_tabelle_und_endzustaende() -> None:
     assert ENDZUSTAENDE == {"abgeschickt", "verworfen"}
     assert UEBERGAENGE["abgeschickt"] == frozenset() == UEBERGAENGE["verworfen"]
     assert set(UEBERGAENGE) == set(ZUSTAENDE)
+    # Der Worker fuellt einen Lauf mit unklarem Absenden nie neu und meldet gleich (R30a).
+    assert "unklar" in UEBERGAENGE["fenster_angefragt"]
 
 
 def test_uebergang_mit_veraltetem_zustand(repo: ZentraleRepository) -> None:

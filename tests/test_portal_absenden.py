@@ -142,6 +142,17 @@ def test_formular_host_vergleich() -> None:
     assert e.ist_absendeanfrage("POST", "https://jobs.example.org:8443/apply")
 
 
+def test_geht_ans_formular_ohne_scharf() -> None:
+    """Fuer den Zweifel vor der Uebergabe (R28): dieselbe Host-Regel, ohne Klick-Fenster."""
+    e = _erkennung([0.0])
+    assert e.geht_ans_formular("POST", "https://JOBS.example.org:443/apply?x=1")
+    assert e.geht_ans_formular("PUT", "https://www.arbeitnow.com/api/abc/send_application")
+    for methode in ("GET", "head", "OPTIONS"):
+        assert not e.geht_ans_formular(methode, "https://jobs.example.org/apply")
+    assert not e.geht_ans_formular("POST", "https://fremd.example.com/x")
+    assert not e.ist_absendeanfrage("POST", "https://jobs.example.org/apply")  # schaerft nicht
+
+
 def test_ergebnis_delegiert() -> None:
     e = _erkennung([0.0])
     assert e.ergebnis(500, "", b"") == ("fehlgeschlagen", "http_500")

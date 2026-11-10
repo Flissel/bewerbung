@@ -12,9 +12,13 @@ hoechstens eine grosse Sache:
 - **Fenster:** Auf den Befehl `oeffnen` laedt er neu, oeffnet die Sperre und fuellt erst
   dann, mit Felix' Antworten. Danach ruehrt er die Seite nicht mehr an (Spec §13 Nr. 9).
   Felix klickt selbst auf Absenden. Ein Init-Skript meldet den Klick (Binding
-  `__bewerbung_absenden`, macht die Erkennung scharf), Ereignisse am Kontext liefern die
-  Antwort. Die Sperre schliesst erst, wenn ein Takt den Erfolg bewertet (`nach_erfolg`),
-  und bleibt danach zu, auch ueber einen Neustart hinweg (`erfolg` im Zustand).
+  `__bewerbung_absenden`, macht die Erkennung ab der Uebergabe scharf), Ereignisse am Kontext
+  liefern die Antwort. Die Sperre schliesst erst, wenn ein Takt den Erfolg bewertet
+  (`nach_erfolg`), und bleibt danach zu, auch ueber einen Neustart hinweg (`erfolg` im Zustand).
+  Ein Klick vor der Uebergabe schaerft nicht: Die Anfragen des Bots (Upload, Autosave) waeren
+  vom Absenden nicht zu unterscheiden. Folgt ihm eine Nicht-GET-Anfrage an den Formular-Host,
+  setzt der Worker die Marke `absendung_offen`: Der Lauf wird nie neu gefuellt, und die Sitzung
+  endet ohne Erfolg als `absenden_unklar` (nach einem Absturz `absturz_beim_absenden`).
 
 Der Worker klickt nie auf Absenden, setzt nie das AGB-Haekchen und umgeht keine Bot-Falle
 und kein CAPTCHA. Die Sperre ist der einzige route-Handler am Kontext; Service Worker sind
@@ -207,8 +211,9 @@ class _Zustand:
     letzter_befehl: int = 0
     erfolg: bool = False
     naechste_meldung: int = 1
-    versuche: int = 0  # Anlaeufe seit der letzten Meldung; Absturz-Grenze (R25)
-    absendung_offen: bool = False  # Absende-Anfrage zugeordnet, Ergebnis noch offen (R26.4b)
+    versuche: int = 0  # gestartete Anlaeufe seit der letzten Meldung; Absturz-Grenze (R25, R29)
+    # Vielleicht ist eine Bewerbung raus und ihr Ergebnis offen: nie neu fuellen (R26.4b, R28).
+    absendung_offen: bool = False
 
     @classmethod
     def aus_json(cls, daten: object) -> _Zustand:
@@ -235,7 +240,7 @@ class _Absendung:
 
 @dataclass
 class _Sitzung:
-    """Ein Lauf im Fenster. Existiert erst ab der Uebergabe an Felix."""
+    """Ein Lauf im Fenster. Gilt ab dem Fuellen (R26.1); Felix ist ab `uebergeben` dran."""
 
     auftrag: AuftragV1
     befehl: BefehlV1
@@ -250,6 +255,9 @@ class _Sitzung:
     kandidaten: list[_Absendung] = field(default_factory=list)  # Nicht-GET vor dem Klick
     zugeordnet_um: float = float("-inf")  # wann zuletzt eine Absende-Anfrage zugeordnet wurde
     scharf_um: float | None = None  # wann der letzte Absende-Klick die Erkennung schaerfte
+    uebergeben: bool = False  # `im_fenster` ist geschrieben; erst ab hier schaerft ein Klick
+    zweifel: bool = False  # Absende-Klick vor der Uebergabe (R28)
+    marke: bool = False  # nach dem Zweifel ging Nicht-GET an den Formular-Host: Absenden unklar
 
 
 def _jetzt_utc() -> datetime:
@@ -377,8 +385,10 @@ class Worker:
             if befehl is None:
                 continue
             if befehl.art == "beenden":
-                # Der hoechste Befehl gilt (R2): ein noch offenes `oeffnen` ist aufgehoben.
-                self._melden(lauf, "sitzung_ende", fehler="beendet")
+                # Der hoechste Befehl gilt (R2): ein noch offenes `oeffnen` ist aufgehoben. Steht
+                # die Marke, endete die letzte Sitzung im Absturz beim Absenden (R28, R30a).
+                offen = self._zustand(lauf).absendung_offen
+                self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden" if offen else "beendet")
                 self._befehl_erledigt(lauf, befehl.nr)
                 if self._wieder is not None and self._wieder[0].lauf_id == lauf:
                     self._wieder = None
@@ -390,16 +400,18 @@ class Worker:
             auftrag, befehl = self._wieder
             self._wieder = None
             befehl = next((b for _, lauf, _, b in oeffnen if lauf == auftrag.lauf_id), befehl)
-            self._oeffnen(auftrag, befehl, wieder=True)
-            self._befehl_erledigt(auftrag.lauf_id, befehl.nr)
+            if self._oeffnen(auftrag, befehl, wieder=True):
+                self._befehl_erledigt(auftrag.lauf_id, befehl.nr)
+            else:
+                self._wieder = (auftrag, befehl)  # der Browser startete nicht: naechster Takt (R29)
             return
         if oeffnen:
             _, lauf, auftrag, befehl = min(oeffnen, key=lambda e: (e[0], e[1]))
             if self._zustand(lauf).erfolg:
                 _LOG.warning("Worker: Lauf %s ist schon abgeschickt, kein Fenster", lauf)
                 self._melden(lauf, "abgelehnt", fehler="schon_abgeschickt")
-            else:
-                self.oeffnen(auftrag, befehl)
+            elif not self.oeffnen(auftrag, befehl):
+                return  # der Browser startete nicht: Der Befehl bleibt offen (R29)
             self._befehl_erledigt(lauf, befehl.nr)
             return
         for auftrag in sorted(
@@ -415,9 +427,10 @@ class Worker:
 
         - `erfolg` gespeichert, aber die Meldung `abgeschickt` fehlt: wird nachgeholt (ohne Bild
           und Statuscode).
-        - War eine Absende-Anfrage zugeordnet und ihr Ergebnis offen, wird nicht neu gefuellt
-          (sonst droht eine zweite Bewerbung): `sitzung_ende` mit `absturz_beim_absenden`.
-          Das weicht bewusst von §8 "Lauf neu fuellen" ab.
+        - Steht die Marke (Absende-Anfrage zugeordnet und Ergebnis offen, oder unklares
+          Absenden aus der Fuellzeit), wird nicht neu gefuellt (sonst droht eine zweite
+          Bewerbung): `sitzung_ende` mit `absturz_beim_absenden`. Das weicht bewusst von §8
+          "Lauf neu fuellen" ab. Kam der Absturz vor `im_fenster`, sperrt `_oeffnen` (R30b).
         """
         wieder: tuple[AuftragV1, BefehlV1] | None = None
         for auftrag in auftraege:
@@ -455,14 +468,16 @@ class Worker:
     def vorbereiten(self, auftrag: AuftragV1) -> None:
         """Bereitet einen Lauf bei geschlossener Sperre vor; schreibt genau eine Meldung."""
         lauf = auftrag.lauf_id
-        if self._neuer_versuch(lauf):
+        if self._grenze_erreicht(lauf):
             _LOG.warning("Worker: Vorbereiten von Lauf %s nach Abstuerzen aufgegeben", lauf)
             self._melden(lauf, "selbst_bewerben", fehler="browser_absturz")
             self._zustand_aendern(lauf, vorbereitet=True)
             return
         self.sperre.neuer_lauf()
         self._balken = BALKEN_BOT
-        seite = self._neue_seite()
+        seite = self._seite_starten(lauf)
+        if seite is None:
+            return  # der naechste Takt versucht es wieder (R29)
         try:
             try:
                 art, felder, bild = self._vorbereiten_auf(seite, auftrag)
@@ -508,23 +523,31 @@ class Worker:
 
     # --- Fenster ----------------------------------------------------------------------------
 
-    def oeffnen(self, auftrag: AuftragV1, befehl: BefehlV1) -> None:
-        """Laedt neu, oeffnet die Sperre, fuellt mit Felix' Antworten und uebergibt."""
-        self._oeffnen(auftrag, befehl, wieder=False)
+    def oeffnen(self, auftrag: AuftragV1, befehl: BefehlV1) -> bool:
+        """Laedt neu, oeffnet die Sperre, fuellt mit Felix' Antworten und uebergibt. False
+        heisst: Der Browser startete nicht, nichts ist geschehen, der Befehl bleibt offen."""
+        return self._oeffnen(auftrag, befehl, wieder=False)
 
-    def _oeffnen(self, auftrag: AuftragV1, befehl: BefehlV1, *, wieder: bool) -> None:
+    def _oeffnen(self, auftrag: AuftragV1, befehl: BefehlV1, *, wieder: bool) -> bool:
         """`wieder`: Der Lauf war vor einem Absturz schon im Fenster. Scheitert das neue
-        Fuellen, endet die Sitzung (`sitzung_ende`), denn `abgelehnt` gilt nur vor dem Fenster."""
+        Fuellen, endet die Sitzung (`sitzung_ende`), denn `abgelehnt` gilt nur vor dem Fenster.
+        Steht die Marke, wird nie gefuellt (R30b). False: Der Browser startete nicht (R29)."""
         lauf = auftrag.lauf_id
-        if self._neuer_versuch(lauf):
+        if self._zustand(lauf).absendung_offen:
+            # Vielleicht ist schon eine Bewerbung raus; neu fuellen droht eine zweite (R30b).
+            _LOG.warning("Worker: Lauf %s hat ein unklares Absenden, kein neues Fuellen", lauf)
+            self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
+            return True
+        if self._grenze_erreicht(lauf):
             _LOG.warning("Worker: Fenster fuer Lauf %s nach Abstuerzen aufgegeben", lauf)
             self._melden(lauf, "sitzung_ende" if wieder else "abgelehnt", fehler="browser_absturz")
             self._zustand_aendern(lauf, vorbereitet=True)
-            return
-        self._zustand_aendern(lauf, absendung_offen=False)  # neues Fenster, noch nichts zugeordnet
+            return True
         self.sperre.neuer_lauf()
         self._balken = BALKEN_BOT
-        seite = self._neue_seite()
+        seite = self._seite_starten(lauf)
+        if seite is None:
+            return False
         sitzung = _Sitzung(auftrag=auftrag, befehl=befehl, seite=seite)
         seite.on("close", lambda *_: setattr(sitzung, "geschlossen", True))
         try:
@@ -534,11 +557,12 @@ class Worker:
                 self._sitzung = None
                 self.sperre.schliessen()
                 raise  # Neustart; der Befehl ist noch nicht erledigt
-            if sitzung.absendungen:
-                # Felix hat waehrend des Fuellens schon abgeschickt (Marke gesetzt): nicht
-                # ablehnen, die Seite bleibt offen, der Takt bewertet das Absenden (R27b).
+            if sitzung.marke:
+                # Felix hat beim Fuellen vielleicht abgeschickt (Marke gesetzt): nicht ablehnen,
+                # die Seite bleibt offen, damit er sieht, was passiert ist (R27b). Bewertet wird
+                # das nie; ohne Erfolg endet die Sitzung als `absenden_unklar` (R28).
                 _LOG.warning("Worker: Fuellen von Lauf %s gescheitert (oeffnen_fehlgeschlagen, %s), "
-                             "Absenden laeuft schon; Fenster bleibt", lauf, type(fehler).__name__)
+                             "Absenden unklar; Fenster bleibt", lauf, type(fehler).__name__)
                 self._balken_setzen(seite, BALKEN_FELIX)
                 ablehnung, bild = None, self._bild(seite)
             else:
@@ -555,12 +579,16 @@ class Worker:
             else:
                 self._melden(lauf, "abgelehnt", **ablehnung)
             self._zustand_aendern(lauf, vorbereitet=True)
-            return
-        # Uebergabe: Ab jetzt ruehrt der Worker die Seite nicht mehr an (§13 Nr. 9).
+            return True
+        # Uebergabe: Ab jetzt ruehrt der Worker die Seite nicht mehr an (§13 Nr. 9), und ein
+        # Absende-Klick schaerft (R28). Anfragen aus der Fuellzeit zieht kein Klick mehr nach.
         sitzung.letzte_eingabe = self._uhr()
+        sitzung.uebergeben = True
+        sitzung.kandidaten.clear()
         self._melden(lauf, "im_fenster", bild=bild)
         self._zustand_aendern(lauf, vorbereitet=True)
         _LOG.info("Worker: Lauf %s im Fenster uebergeben", lauf)
+        return True
 
     def _oeffnen_auf(self, seite: Any, sitzung: _Sitzung) -> tuple[dict[str, Any] | None, bytes | None]:
         auftrag = sitzung.auftrag
@@ -568,8 +596,9 @@ class Worker:
         if adresse is None:
             return fehler, None
         art = portalart(adresse)
-        # Scharf macht erst Felix' Absende-Klick (Binding), nie das Oeffnen (R3). Die Sitzung gilt
-        # ab hier, vor der Freigabe: Ein Klick waehrend des Fuellens geht nicht verloren (R26.1).
+        # Scharf macht erst Felix' Absende-Klick nach der Uebergabe (R3, R28). Die Sitzung gilt
+        # ab hier, vor der Freigabe: Ein Klick waehrend des Fuellens geht nicht verloren, er
+        # weckt Zweifel und kann die Marke setzen (R26.1, R28).
         sitzung.erkennung = AbsendeErkennung(formular_host=_host(adresse), portal=art, uhr=self._uhr)
         sitzung.letzte_eingabe = self._uhr()
         self._sitzung = sitzung
@@ -596,8 +625,13 @@ class Worker:
         if s.erfolg:
             _LOG.info("Worker: Fenster von Lauf %s nach dem Absenden geschlossen (%s)", lauf, grund)
             return
-        self._melden(lauf, "sitzung_ende", fehler=s.letzter_fehler or grund)
-        _LOG.info("Worker: Sitzung von Lauf %s beendet (%s)", lauf, grund)
+        fehler = s.letzter_fehler or grund
+        if s.marke or s.absendungen or self._zustand(lauf).absendung_offen:
+            # Vielleicht ist eine Bewerbung raus, ein Ergebnis fehlt: Die Zentrale macht den Lauf
+            # `unklar`, Felix entscheidet; neu gefuellt wird er nie (R28, R30a).
+            fehler = "absenden_unklar"
+        self._melden(lauf, "sitzung_ende", fehler=fehler)
+        _LOG.info("Worker: Sitzung von Lauf %s beendet (%s, %s)", lauf, grund, fehler)
 
     # --- Absende-Ergebnis -------------------------------------------------------------------
 
@@ -616,8 +650,9 @@ class Worker:
                 self._erfolg(s, status, warten=not beim_beenden)
                 return
             s.letzter_fehler = code or "fehlgeschlagen"
-            if not s.absendungen:
-                self._zustand_aendern(lauf, absendung_offen=False)  # Felix darf erneut absenden
+            if not s.absendungen and not s.marke:
+                # Felix darf erneut absenden. Die Marke aus der Fuellzeit bleibt (R28).
+                self._zustand_aendern(lauf, absendung_offen=False)
             self._melden(lauf, "fehlgeschlagen", fehler=s.letzter_fehler, status_code=_status(status))
             _LOG.info("Worker: Absenden von Lauf %s fehlgeschlagen (%s)", lauf, s.letzter_fehler)
 
@@ -673,6 +708,10 @@ class Worker:
                 return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
+            if not s.uebergeben:
+                self._zweifeln(s, jetzt)
+                return
+            s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
             if jetzt - s.zugeordnet_um <= _NACHZUEGLER_S:
                 return  # derselbe Klick, zweite Meldung (click, dann submit): nicht neu scharf
             s.erkennung.scharf()
@@ -704,11 +743,35 @@ class Worker:
         Neustart den Lauf vor dem Ergebnis neu fuellt (R26.4b)."""
         s.absendungen.append(absendung)
         s.zugeordnet_um = jetzt
+        self._marke_speichern(s.auftrag.lauf_id)
+
+    def _marke_speichern(self, lauf_id: str) -> None:
         try:
-            self._zustand_aendern(s.auftrag.lauf_id, absendung_offen=True)
+            self._zustand_aendern(lauf_id, absendung_offen=True)
         except OSError as fehler:
             _LOG.warning("Worker: Absende-Marke fuer Lauf %s nicht gespeichert (%s)",
-                         s.auftrag.lauf_id, type(fehler).__name__)
+                         lauf_id, type(fehler).__name__)
+
+    def _zweifeln(self, s: _Sitzung, jetzt: float) -> None:
+        """Absende-Klick vor der Uebergabe: Der Bot fuellt noch, seine Anfragen (Upload,
+        Autosave) sind vom Absenden nicht zu unterscheiden. Darum nicht scharf, nur Zweifel.
+        Eine Nicht-GET-Anfrage an den Formular-Host im selben Paket (davor) oder danach setzt
+        die Marke, bis Felix nach der Uebergabe selbst etwas tut (R28)."""
+        if not s.zweifel:
+            _LOG.warning("Worker: Absende-Klick in Lauf %s vor der Uebergabe", s.auftrag.lauf_id)
+        s.zweifel = True
+        if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.kandidaten):
+            self._marke_setzen(s)
+
+    def _marke_setzen(self, s: _Sitzung) -> None:
+        """Nach dem Zweifel ging Nicht-GET an den Formular-Host: vielleicht Felix' Absenden. Nie
+        als `abgeschickt` bewertet; die Marke verhindert jedes neue Fuellen (R28)."""
+        if s.marke:
+            return
+        s.marke = True
+        _LOG.warning("Worker: Absenden von Lauf %s unklar (Anfrage nach Klick beim Fuellen)",
+                     s.auftrag.lauf_id)
+        self._marke_speichern(s.auftrag.lauf_id)
 
     def _bei_eingabe(self, *_args: object) -> None:
         """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
@@ -721,6 +784,10 @@ class Worker:
                 return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
+            if s.uebergeben:
+                # Vor der Uebergabe kann das change der Dateiauswahl vom Bot kommen; danach ist
+                # es Felix: Der Zweifel aus der Fuellzeit endet (die Marke bleibt, R28).
+                s.zweifel = False
             if (
                 s.erkennung is not None
                 and s.scharf_um is not None
@@ -747,6 +814,15 @@ class Worker:
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
+                return
+            ans_formular = s.erkennung.geht_ans_formular(anfrage.method, anfrage.url)
+            if ans_formular and s.zweifel:
+                self._marke_setzen(s)  # vielleicht das Absenden zum Klick beim Fuellen (R28)
+            if not s.uebergeben:
+                # Der Bot fuellt noch: nie scharf, nur fuer den Blick zurueck beim Zweifel.
+                if ans_formular:
+                    s.kandidaten.append(_Absendung(anfrage, seit=self._uhr()))
+                    del s.kandidaten[:-_KANDIDATEN_MAX]
                 return
             if s.erkennung.ist_absendeanfrage(anfrage.method, anfrage.url):
                 jetzt = self._uhr()
@@ -787,18 +863,26 @@ class Worker:
     def _kontext_holen(self) -> Any:
         if self._kontext is None:
             kontext: Any = self._fabrik.kontext()
-            # Die Sperre ist der einzige route-Handler (R20); beobachtet wird nur per Ereignis.
-            an_kontext_haengen(kontext, self.sperre, bei_sperre=self._bei_sperre)
-            kontext.add_init_script(ABSENDE_SKRIPT)
-            kontext.add_init_script(BALKEN_SKRIPT)
-            kontext.expose_binding("__bewerbung_absenden", self._bei_absenden)
-            kontext.expose_binding("__bewerbung_eingabe", self._bei_eingabe)
-            kontext.expose_binding("__bewerbung_balken_holen", self._balken_holen)
-            kontext.on("request", self._bei_anfrage)
-            kontext.on("response", self._bei_antwort)
-            kontext.on("requestfinished", self._bei_fertig)
-            kontext.on("requestfailed", self._bei_fehlschlag)
-            kontext.on("close", self._bei_absturz)
+            try:
+                # Die Sperre ist der einzige route-Handler (R20); beobachtet wird nur per Ereignis.
+                an_kontext_haengen(kontext, self.sperre, bei_sperre=self._bei_sperre)
+                kontext.add_init_script(ABSENDE_SKRIPT)
+                kontext.add_init_script(BALKEN_SKRIPT)
+                kontext.expose_binding("__bewerbung_absenden", self._bei_absenden)
+                kontext.expose_binding("__bewerbung_eingabe", self._bei_eingabe)
+                kontext.expose_binding("__bewerbung_balken_holen", self._balken_holen)
+                kontext.on("request", self._bei_anfrage)
+                kontext.on("response", self._bei_antwort)
+                kontext.on("requestfinished", self._bei_fertig)
+                kontext.on("requestfailed", self._bei_fehlschlag)
+                kontext.on("close", self._bei_absturz)
+            except Exception:
+                # Ohne Sperre und Beobachter nie benutzen; zu, damit das Profil frei wird.
+                try:
+                    kontext.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
             self._kontext = kontext
         return self._kontext
 
@@ -944,15 +1028,18 @@ class Worker:
         except (OSError, ValueError, TypeError):
             pass
         # Unlesbar: aus den eigenen Dateien ableiten, im Zweifel gesperrt (abgeschickt bleibt
-        # abgeschickt; vorhandene Befehle gelten als erledigt), und gleich neu schreiben.
+        # abgeschickt; vorhandene Befehle gelten als erledigt; ohne `abgeschickt` ist ein offenes
+        # Absenden nicht auszuschliessen: Marke, nie neu fuellen, R30c), und gleich neu schreiben.
         _LOG.warning("Worker: zustand.json von Lauf %s unlesbar, aus den Dateien abgeleitet", lauf_id)
         meldungen = [m for m, _, _ in meldungen_lesen(self._meldungen, lauf_id, 1) if m is not None]
         befehle = befehle_lesen(self._auftraege, lauf_id, 1)
+        erfolg = any(m.art == "abgeschickt" for m in meldungen)
         z = _Zustand(
             vorbereitet=bool(meldungen),
             letzter_befehl=befehle[-1].nr if befehle else 0,
-            erfolg=any(m.art == "abgeschickt" for m in meldungen),
+            erfolg=erfolg,
             naechste_meldung=1,
+            absendung_offen=not erfolg,
         )
         self._zustand_schreiben(lauf_id, z)
         return z
@@ -973,13 +1060,26 @@ class Worker:
         befehle = befehle_lesen(self._auftraege, lauf_id, self._zustand(lauf_id).letzter_befehl + 1)
         return befehle[-1] if befehle else None
 
-    def _neuer_versuch(self, lauf_id: str) -> bool:
-        """Zaehlt einen Anlauf und speichert ihn vor dem Versuch (ein Absturz kommt nicht mehr
-        dazu). True heisst: Grenze erreicht, Meldung statt neuem Versuch (R25)."""
+    def _grenze_erreicht(self, lauf_id: str) -> bool:
+        """True: Dies waere der dritte Anlauf nach Abstuerzen; Meldung statt Browser (R25).
+        Geprueft wird vor dem Start, gezaehlt erst nach dem Start (R29)."""
+        return self._zustand(lauf_id).versuche + 1 >= _VERSUCHE_MAX
+
+    def _seite_starten(self, lauf_id: str) -> Any | None:
+        """Neue Seite fuer einen Anlauf; None, wenn der Browser nicht startet. Dann aendert sich
+        am Lauf nichts (keine Meldung, kein Anlauf), der naechste Takt versucht es wieder (R29).
+        Der Anlauf zaehlt, sobald die Seite da ist, und ist gespeichert, bevor sie laedt: Ein
+        Absturz danach kommt nicht mehr dazu (R25)."""
+        try:
+            seite = self._neue_seite()
+        except Exception as fehler:  # noqa: BLE001 - jeder Startfehler: nur der Typname
+            _LOG.warning("Worker: Browser fuer Lauf %s nicht gestartet (%s)", lauf_id, type(fehler).__name__)
+            self.schliessen()  # ein halber Kontext wird nicht wiederverwendet
+            return None
         z = self._zustand(lauf_id)
         z.versuche += 1
         self._zustand_schreiben(lauf_id, z)
-        return z.versuche >= _VERSUCHE_MAX
+        return seite
 
     def _befehl_erledigt(self, lauf_id: str, nr: int) -> None:
         z = self._zustand(lauf_id)
