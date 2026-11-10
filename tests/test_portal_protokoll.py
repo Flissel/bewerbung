@@ -122,6 +122,20 @@ def test_befehle_ab_nr(tmp_path):
     assert [b.nr for b in befehle_lesen(tmp_path, LAUF, 2)] == [2, 3]
 
 
+def test_befehl_hash_hat_das_format_des_laufs():
+    def befehl(hash_):
+        return BefehlV1(
+            schema_version="1", lauf_id=LAUF, nr=1, art="oeffnen",
+            feldtabelle_sha256=hash_, antworten={},
+        )
+
+    assert befehl("sha256:" + "ab" * 32).feldtabelle_sha256 == "sha256:" + "ab" * 32
+    assert befehl(None).feldtabelle_sha256 is None
+    for falsch in ("ab" * 32, "sha256:" + "AB" * 32, "sha256:abc"):
+        with pytest.raises(ValidationError):
+            befehl(falsch)
+
+
 def test_befehle_hinter_einer_luecke_werden_gelesen(tmp_path):
     for nr in (1, 3):
         befehl_schreiben(

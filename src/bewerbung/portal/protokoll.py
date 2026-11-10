@@ -108,7 +108,7 @@ class BefehlV1(_Basis):
     lauf_id: str
     nr: int = Field(ge=1)
     art: Literal["oeffnen", "beenden"]
-    feldtabelle_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    feldtabelle_sha256: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     antworten: dict[Annotated[str, Field(max_length=40)], _Text2000]
 
     _lauf = field_validator("lauf_id")(_lauf_id_pruefen)

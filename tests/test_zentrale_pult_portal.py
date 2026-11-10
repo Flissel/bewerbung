@@ -24,7 +24,10 @@ from test_zentrale_portal_weg import (  # noqa: F401  (Fixture `portal` und Hilf
 
 from bewerbung.portal.protokoll import FrageV1, befehle_lesen
 from bewerbung.zentrale.not_aus import not_aus_setzen
+from bewerbung.zentrale import pult as pult_modul
+from bewerbung.zentrale import pult_daten
 from bewerbung.zentrale.portal_laeufe import (
+    aktualisieren,
     feldtabelle_sha256,
     lauf_anlegen,
     uebergang,
@@ -174,7 +177,7 @@ def test_fenster_schreibt_befehl_und_bindet_feldtabelle(portal) -> None:
     (befehl,) = _befehle(p)
     assert (befehl.nr, befehl.art) == (1, "oeffnen")
     assert befehl.antworten == {"gehalt-1": "65000"}
-    assert "sha256:" + befehl.feldtabelle_sha256 == body["feldtabelle_sha256"]
+    assert befehl.feldtabelle_sha256 == body["feldtabelle_sha256"]
     ereignis = p.repository.connection.execute(
         "SELECT von, nach, akteur FROM portal_ereignisse WHERE lauf_id = ? AND art = 'fenster_freigabe'",
         (p.lauf_id,),
@@ -265,8 +268,6 @@ def test_fenster_belegt_nennt_den_anderen_lauf_auf_der_karte(portal) -> None:
 
 
 def test_fenster_befehl_nicht_geschrieben_geht_zurueck_auf_bereit(portal, monkeypatch) -> None:
-    from bewerbung.zentrale import pult as pult_modul
-
     p = portal()
     _bereit(p)
 
@@ -523,3 +524,107 @@ def test_unbekannte_bewerbung_und_fremder_lauf_sind_404(portal) -> None:
     assert (ungueltig.status_code, ungueltig.json()) == (422, {"detail": "eingabe_ungueltig"})
     assert p.lauf().zustand == "bereit"
 
+
+
+def test_fenster_rennen_um_das_fenster_geht_zurueck_auf_bereit(portal, monkeypatch) -> None:
+    """Ein zweiter Lauf belegt das Fenster zwischen Pruefung und Uebergang (§13 Nr. 6)."""
+    p = portal()
+    _bereit(p)
+    echt = pult_modul.uebergang
+
+    def mit_rennen(*args: object, **kwargs: object):
+        if kwargs.get("nach") == "fenster_angefragt":
+            _zweites_fenster_belegen(p)
+        return echt(*args, **kwargs)
+
+    monkeypatch.setattr(pult_modul, "uebergang", mit_rennen)
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "fenster_belegt"})
+    assert p.lauf().zustand == "bereit"
+    assert _befehle(p) == []
+    assert not (p.auftraege / p.lauf_id / "befehl-1.json").exists()
+
+
+def test_fenster_nur_solange_die_bewerbung_auf_den_versand_wartet(portal) -> None:
+    p = portal()
+    _bereit(p)
+    p.repository.connection.execute(
+        "UPDATE applications SET status = 'archiviert' WHERE application_id = ?",
+        (p.application_id,),
+    )
+    p.repository.connection.commit()
+
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert _befehle(p) == []
+    assert p.lauf().zustand == "bereit"
+
+
+def test_fenster_jede_ausnahme_beim_befehl_setzt_zurueck(portal, monkeypatch, caplog) -> None:
+    p = portal()
+    _bereit(p)
+
+    def kaputt(*_args: object, **_kwargs: object) -> int:
+        raise RuntimeError("geheimer Text")
+
+    monkeypatch.setattr(pult_modul, "befehl_nummer", kaputt)
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (503, {"detail": "befehl_nicht_geschrieben"})
+    assert p.lauf().zustand == "bereit"
+    assert p.lauf().fehler == "befehl_nicht_geschrieben"
+    assert "RuntimeError" in caplog.text and p.lauf_id in caplog.text
+    assert "geheimer Text" not in caplog.text and "geheimer Text" not in antwort.text
+
+
+def test_fenster_loescht_alten_fehler_und_status(portal) -> None:
+    p = portal()
+    _bereit(p)
+    aktualisieren(
+        p.repository,
+        p.lauf_id,
+        zustand="bereit",
+        akteur="zentrale",
+        jetzt=JETZT,
+        art="test",
+        fehler="alt",
+        status_code=500,
+    )
+    assert (p.lauf().fehler, p.lauf().status_code) == ("alt", 500)
+
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert antwort.status_code == 200
+    assert (p.lauf().fehler, p.lauf().status_code) == (None, None)
+
+
+def test_eine_kaputte_karte_haelt_die_anderen_nicht_auf(portal, monkeypatch, caplog) -> None:
+    p = portal()
+    _bereit(p)
+    anderer = _zweites_fenster_belegen(p)
+    p.repository.connection.execute(
+        "UPDATE applications SET status = 'wartet_auf_absendefreigabe', artifact_version = 1 "
+        "WHERE application_id = ?",
+        (anderer,),
+    )
+    p.repository.connection.execute(
+        "INSERT INTO artifacts(application_id, kind, version, path, sha256, created_at) "
+        "VALUES (?, 'approval-binding', 1, 'x', 'sha256:x', ?)",
+        (anderer, JETZT.isoformat()),
+    )
+    p.repository.connection.commit()
+    echt = pult_daten._entwurf
+
+    def entwurf(repository, application_id, fassung):
+        if application_id == p.application_id:
+            raise RuntimeError("kaputt")
+        return echt(repository, application_id, fassung)
+
+    monkeypatch.setattr(pult_daten, "_entwurf", entwurf)
+    karten = portal_karten(p.repository, artifact_root=p.umgebung.artefakte, jetzt=JETZT)
+
+    assert [k.application_id for k in karten] == [anderer]
+    assert "RuntimeError" in caplog.text and p.lauf_id in caplog.text
+    assert "kaputt" not in caplog.text

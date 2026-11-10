@@ -322,8 +322,8 @@ def cmd_zentrale_start(args) -> int:
     from .zentrale.betrieb import (
         PORTAL_AUFTRAEGE_VARIABLE,
         PORTAL_VARIABLE,
-        _portal_schalter,
         autonom_schalter,
+        portal_schalter,
     )
     from .zentrale.not_aus import umgebung_not_aus
     from .zentrale.web import create_app
@@ -354,7 +354,7 @@ def cmd_zentrale_start(args) -> int:
     try:
         autonom = autonom_schalter(os.environ.get("BEWERBUNG_AUTONOM"))
         not_aus_umgebung = umgebung_not_aus(os.environ.get("BEWERBUNG_NOT_AUS"))
-        portal_an = _portal_schalter(os.environ.get(PORTAL_VARIABLE))
+        portal_an = portal_schalter(os.environ.get(PORTAL_VARIABLE))
     except ValueError as fehler:
         print(f"FEHLER  {fehler}; der Dienst startet nicht.", file=sys.stderr)
         return 2

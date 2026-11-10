@@ -637,6 +637,10 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         # A2: der Not-Aus (lesen, setzen/loesen). Er haelt Versand an und veraendert
         # keine Bewerbung.
         "/api/pult/not-aus",
+        # Portal-Abgabe: Anders als H1/A2 aendern diese Routen den Zustand eines Portal-Laufs
+        # und loesen den Worker aus (`fenster`, `beenden` schreiben Befehle; `ausgang` verbucht
+        # das Absenden; `nicht-bewerben` archiviert). Sie senden nie selbst: Felix sendet im
+        # Fenster. Gebunden an Fassung, Lauf und Feldtabelle (§13 Nr. 9).
         "/api/pult/bewerbungen/{application_id}/portal/fenster",
         "/api/pult/bewerbungen/{application_id}/portal/beenden",
         "/api/pult/bewerbungen/{application_id}/portal/antworten",
@@ -661,6 +665,12 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
     assert set(schema["paths"]["/api/pult/laeufe"]) == {"post"}
     assert set(schema["paths"]["/api/pult/laeufe/{lauf_id}/abbrechen"]) == {"post"}
     assert set(schema["paths"]["/api/pult/not-aus"]) == {"get", "post"}
+    portal = f"{pult}/{{application_id}}/portal"
+    for aktion in ("fenster", "beenden", "antworten", "ausgang", "selbst", "am-pc", "nicht-bewerben"):
+        assert set(schema["paths"][f"{portal}/{aktion}"]) == {"post"}
+    assert set(schema["paths"][f"{portal}/bild.png"]) == {"get"}
+    assert set(schema["paths"][f"{portal}/bewerbung.pdf"]) == {"get"}
+    assert set(schema["paths"]["/api/pult/portal/fenster"]) == {"get"}
     assert set(schema["paths"]["/api/eingang/warteliste"]) == {"get"}
     assert set(schema["paths"]["/api/eingang/mails"]) == {"post"}
     assert set(schema["paths"]["/freigabe/{approval_id}"]) == {"get", "post"}

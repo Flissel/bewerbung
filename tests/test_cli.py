@@ -878,6 +878,47 @@ def test_zentrale_start_autonom_und_not_aus_aus_der_umgebung(
     assert (aufrufe[0]["autonom"], aufrufe[0]["not_aus_umgebung"]) == erwartet
 
 
+@pytest.mark.parametrize("schalter", [None, "", "aus"])
+def test_zentrale_start_portal_aus_laesst_auftraege_leer(monkeypatch, tmp_path, schalter):
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.setenv("BEWERBUNG_PORTAL_AUFTRAEGE", str(tmp_path / "auftraege"))
+    if schalter is None:
+        monkeypatch.delenv("BEWERBUNG_PORTAL", raising=False)
+    else:
+        monkeypatch.setenv("BEWERBUNG_PORTAL", schalter)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert aufrufe[0]["portal_auftraege"] is None
+
+
+def test_zentrale_start_portal_an_setzt_das_auftragsverzeichnis(monkeypatch, tmp_path):
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.setenv("BEWERBUNG_PORTAL", "an")
+    monkeypatch.setenv("BEWERBUNG_PORTAL_AUFTRAEGE", str(tmp_path / "auftraege"))
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
+
+    assert aufrufe[0]["portal_auftraege"] == tmp_path / "auftraege"
+
+
+@pytest.mark.parametrize("auftraege", [None, "", "  "])
+def test_zentrale_start_portal_an_ohne_auftragsverzeichnis_endet_mit_exit_2(
+    monkeypatch, tmp_path, capsys, auftraege
+):
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.setenv("BEWERBUNG_PORTAL", "an")
+    if auftraege is None:
+        monkeypatch.delenv("BEWERBUNG_PORTAL_AUFTRAEGE", raising=False)
+    else:
+        monkeypatch.setenv("BEWERBUNG_PORTAL_AUFTRAEGE", auftraege)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 2
+
+    assert aufrufe == []
+    assert "BEWERBUNG_PORTAL_AUFTRAEGE" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("variable", "andere", "wert"),
     [

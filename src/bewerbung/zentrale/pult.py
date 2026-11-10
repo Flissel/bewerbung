@@ -88,7 +88,9 @@ from .laeufe import LaufFehler, lauf_abbrechen, lauf_anfordern
 from .modelle import CommandRecord
 from .not_aus import not_aus_lesen, not_aus_setzen
 from .pruefnotiz import MAX_FRAGEN, AntwortFehler, antworten_erfassen
+from .modelle import ApplicationStatus
 from .portal_laeufe import (
+    ENDZUSTAENDE,
     PortalLauf,
     PortalLaufFehler,
     aktualisieren,
@@ -550,6 +552,8 @@ def pult_router(
         lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
         if anfrage.fassung != bewerbung.artifact_version or lauf.artifact_version != anfrage.fassung:
             raise _Verweigert(409, "fassung_veraltet")
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
+            raise _Verweigert(409, "zustand_veraltet")
         if lauf.zustand != "bereit":
             raise _Verweigert(409, "zustand_veraltet")
         if fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id) is not None:
@@ -567,6 +571,8 @@ def pult_router(
             jetzt=datetime.now(timezone.utc),
             art="fenster_freigabe",
             freigabe_von=akteur,
+            fehler=None,
+            status_code=None,
         )
         gebunden = feldtabelle_sha256(lauf.feldtabelle, lauf.antworten)
 
@@ -586,17 +592,24 @@ def pult_router(
             # Zwischen Pruefung und Uebergang wurde geantwortet: die Freigabe galt der alten Tabelle.
             zurueck("feldtabelle_veraltet")
             raise _Verweigert(409, "feldtabelle_veraltet")
+        if fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id) is not None:
+            # Ein zweiter Lauf hat das Fenster zwischen Pruefung und Uebergang belegt (§13 Nr. 6).
+            zurueck("fenster_belegt")
+            raise _Verweigert(409, "fenster_belegt")
         try:
-            # Im Befehl steht der Hash ohne das Praefix `sha256:` (Schema BefehlV1).
             befehl_ablegen(
                 repository,
                 lauf,
                 art="oeffnen",
-                hash_hex=gebunden.removeprefix("sha256:"),
+                hash_hex=gebunden,
                 antworten_=dict(lauf.antworten),
             )
-        except OSError:
-            _LOG.warning("Pult: Befehl oeffnen fuer Lauf %s nicht geschrieben", lauf.lauf_id)
+        except Exception as fehler:  # noqa: BLE001 - jede Ursache heisst: kein Befehl, Lauf zurueck
+            _LOG.warning(
+                "Pult: Befehl oeffnen fuer Lauf %s nicht geschrieben (%s)",
+                lauf.lauf_id,
+                type(fehler).__name__,
+            )
             zurueck("befehl_nicht_geschrieben")
             raise _Verweigert(503, "befehl_nicht_geschrieben") from None
         _LOG.info("Pult: Fenster fuer Lauf %s angefragt", lauf.lauf_id)
@@ -707,7 +720,7 @@ def pult_router(
         application_id: str, anfrage: _PortalAmPc, repository: Repository
     ) -> dict[str, str]:
         lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
-        if lauf.zustand in ("abgeschickt", "verworfen"):
+        if lauf.zustand in ENDZUSTAENDE:
             raise _Verweigert(409, "zustand_veraltet")
         aktualisieren(
             repository,

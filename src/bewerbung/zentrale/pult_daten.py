@@ -522,41 +522,49 @@ def portal_karten(
     zeilen = repository.connection.execute(_PORTAL_KARTEN_SQL, (_WARTET_VERSAND,)).fetchall()
     karten: list[PultKarte] = []
     for zeile in zeilen:
-        application_id = zeile["application_id"]
-        lauf = portal_laeufe.aktiver_lauf(repository, application_id)
-        fassung = zeile["artifact_version"]
-        if lauf is None or lauf.artifact_version != fassung:
-            continue
-        belegt = fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id)
-        entwurf = _entwurf(repository, application_id, fassung)
-        karten.append(
-            PultKarte(
-                application_id=application_id,
-                firma=_einzeilig(zeile["company"]),
-                rolle=_einzeilig(zeile["role"]),
-                fassung=fassung,
-                bindung=zeile["bindung"],
-                score=None if zeile["fit"] is None else round(zeile["fit"] / 20, 1),
-                luecke=_luecke(zeile["reason"]),
-                anzeige_url=_anzeige_url(zeile["url"]),
-                ort=_einzeilig(zeile["location"]) or None,
-                kanal=zeile["channel"],
-                versand=_versand(repository, application_id, zeile["channel"]),
-                pruefhinweise=_pruefhinweise(repository, application_id, fassung, wurzel),
-                was_neu=_was_neu(repository, application_id, fassung, entwurf),
-                anschreiben=durchsicht._mehrzeilig(entwurf.brieftext()) if entwurf else "",
-                wartet_auf_durchsicht=False,
-                seit=lauf.erstellt,
-                feedback_offen_seit=None,
-                pruefnotiz=_pruefnotiz(repository, application_id, fassung),
-                autonom=None,
-                portal=portal_darstellung(
-                    lauf,
-                    briefdatum_alter_tage=_alter_tage(zeile["fassung_seit"], jetzt),
-                    fenster_belegt_von=None if belegt is None else belegt.application_id,
-                ),
+        lauf = None
+        try:
+            application_id = zeile["application_id"]
+            lauf = portal_laeufe.aktiver_lauf(repository, application_id)
+            fassung = zeile["artifact_version"]
+            if lauf is None or lauf.artifact_version != fassung:
+                continue
+            belegt = fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id)
+            entwurf = _entwurf(repository, application_id, fassung)
+            karten.append(
+                PultKarte(
+                    application_id=application_id,
+                    firma=_einzeilig(zeile["company"]),
+                    rolle=_einzeilig(zeile["role"]),
+                    fassung=fassung,
+                    bindung=zeile["bindung"],
+                    score=None if zeile["fit"] is None else round(zeile["fit"] / 20, 1),
+                    luecke=_luecke(zeile["reason"]),
+                    anzeige_url=_anzeige_url(zeile["url"]),
+                    ort=_einzeilig(zeile["location"]) or None,
+                    kanal=zeile["channel"],
+                    versand=_versand(repository, application_id, zeile["channel"]),
+                    pruefhinweise=_pruefhinweise(repository, application_id, fassung, wurzel),
+                    was_neu=_was_neu(repository, application_id, fassung, entwurf),
+                    anschreiben=durchsicht._mehrzeilig(entwurf.brieftext()) if entwurf else "",
+                    wartet_auf_durchsicht=False,
+                    seit=lauf.erstellt,
+                    feedback_offen_seit=None,
+                    pruefnotiz=_pruefnotiz(repository, application_id, fassung),
+                    autonom=None,
+                    portal=portal_darstellung(
+                        lauf,
+                        briefdatum_alter_tage=_alter_tage(zeile["fassung_seit"], jetzt),
+                        fenster_belegt_von=None if belegt is None else belegt.application_id,
+                    ),
+                )
             )
-        )
+        except Exception as fehler:  # noqa: BLE001 - eine kaputte Karte haelt die Liste nicht auf
+            _LOG.warning(
+                "Portal-Karte zu Lauf %s nicht lesbar (%s)",
+                "-" if lauf is None else lauf.lauf_id,
+                type(fehler).__name__,
+            )
     karten.sort(key=lambda karte: karte.seit)
     return karten
 

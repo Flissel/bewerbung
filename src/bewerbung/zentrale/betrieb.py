@@ -238,7 +238,7 @@ class Betriebsumgebung:
             # Prueft Form von URL und Schluessel schon beim Start; die Meldung
             # nennt keinen Wert (wie bei `bewerbung versand-probe`).
             _versand.DienstClient(dienst_url, dienst_schluessel)
-        portal = _portal_schalter(environ.get(PORTAL_VARIABLE))
+        portal = portal_schalter(environ.get(PORTAL_VARIABLE))
         portal_auftraege: Path | None = None
         portal_meldungen: Path | None = None
         portal_email: str | None = None
@@ -414,7 +414,7 @@ def autonom_schalter(wert: object) -> bool:
     raise ValueError(f"{AUTONOM_VARIABLE} muss aus oder an sein")
 
 
-def _portal_schalter(wert: object) -> bool:
+def portal_schalter(wert: object) -> bool:
     """BEWERBUNG_PORTAL: fehlend, leer oder `aus` heisst aus, `an` heisst an. Jeder andere Wert
     ist ein ValueError, der nur den Namen und die erlaubten Werte nennt (Tick-Start endet mit
     Exit 2)."""
