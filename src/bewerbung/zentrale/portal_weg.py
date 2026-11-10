@@ -36,8 +36,10 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   verarbeitet die neuen Meldungen je aktivem Lauf (Spec §6.4: `sitzung_ende` ergibt
   `bereit`, wenn diese Sitzung einen Fehler hatte, sonst `unklar`). Eine Meldung, die nicht
   zum Zustand passt, wird geloggt (ein `abgeschickt` als Warnung) und uebersprungen; eine,
-  die sich nicht lesen oder schreiben laesst, ist Ausschuss. `letzte_meldung` zaehlt immer
-  weiter: Fremddaten des Workers halten einen Lauf nie an. `abgeschickt` im Zustand
+  die sich nicht lesen oder wegen ihres Inhalts nicht schreiben laesst, ist Ausschuss.
+  `letzte_meldung` zaehlt dann weiter: Fremddaten des Workers halten einen Lauf nie an. Eine
+  Sperre der Datenbank ist kein Ausschuss: Der naechste Tick versucht dieselbe Meldung
+  noch einmal. `abgeschickt` im Zustand
   `fenster_angefragt` (die Meldung `im_fenster` ging verloren) holt den Schritt ins Fenster
   nach und zaehlt dann wie sonst.
 
@@ -106,9 +108,10 @@ AKTEUR_ZENTRALE = "zentrale"
 _GESPERRT_HOST = "versand-gesperrt.invalid"
 _DATEIEN = {"gesamt": GESAMT, "anschreiben": ANSCHREIBEN, "lebenslauf": LEBENSLAUF}
 _PROFILWERTE = ("vorname", "nachname", "telefon", "land", "letzter_arbeitgeber", "letzte_rolle")
-# Was beim Schreiben einer einzelnen Meldung scheitern kann, ohne dass ein naechster Versuch
-# etwas aendert (Wert, den SQLite nicht fasst; Feld, das nicht passt): Ausschuss.
-_SCHREIBFEHLER = (sqlite3.Error, ValueError, OverflowError)
+# Was beim Schreiben einer einzelnen Meldung an ihrem Inhalt scheitert, sodass ein naechster
+# Versuch nichts aendert (Wert, den SQLite nicht fasst; Feld, das nicht passt): Ausschuss. Eine
+# Sperre der Datenbank (sqlite3.OperationalError) gehoert nicht dazu (Ruling R12b).
+_SCHREIBFEHLER = (ValueError, OverflowError, sqlite3.IntegrityError, sqlite3.DataError)
 _BLOCKIERT = ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
 _WARTET = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
 # Waehrend der Uebergabe (zwischen Reservierung und Abschluss des Effekts) steht die Bewerbung
@@ -882,8 +885,10 @@ def _meldungen_verarbeiten(
     zaehler: _Zaehler,
 ) -> None:
     """Die neuen Meldungen eines Laufs der Reihe nach. Eine Meldung, die sich nicht lesen oder
-    nicht schreiben laesst, ist Ausschuss: `letzte_meldung` zaehlt trotzdem weiter, damit eine
-    kaputte Meldung die folgenden nie aufhaelt (Ruling R12a)."""
+    wegen ihres Inhalts nicht schreiben laesst, ist Ausschuss: `letzte_meldung` zaehlt trotzdem
+    weiter, damit eine kaputte Meldung die folgenden nie aufhaelt (Ruling R12a). Eine Sperre der
+    Datenbank (sqlite3.OperationalError) ist kein Ausschuss: Der Lauf ruht bis zum naechsten
+    Tick, der dieselbe Meldung noch einmal versucht (Ruling R12b)."""
     for meldung, nr, bild in meldungen_lesen(meldungen, lauf.lauf_id, lauf.letzte_meldung + 1):
         if meldung is None:
             zaehler.ausschuss += 1
@@ -893,6 +898,14 @@ def _meldungen_verarbeiten(
             lauf = _meldung_wirken(
                 repository, lauf, meldung, nr, bild, artefakte=artefakte, jetzt=jetzt, zaehler=zaehler
             )
+        except sqlite3.OperationalError as fehler:
+            _LOG.warning(
+                "Portal: Meldung %d von Lauf %s nicht gespeichert (%s); naechster Tick versucht sie",
+                nr,
+                lauf.lauf_id,
+                type(fehler).__name__,
+            )
+            return  # letzte_meldung bleibt; die anderen Laeufe und der Tick laufen weiter
         except _SCHREIBFEHLER as fehler:
             _LOG.warning(
                 "Portal: Meldung %d von Lauf %s nicht verarbeitet (%s); Ausschuss",

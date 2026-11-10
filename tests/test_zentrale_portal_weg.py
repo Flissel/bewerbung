@@ -981,6 +981,50 @@ def test_kaputte_meldung_haelt_die_folgenden_nicht_auf(portal, monkeypatch, capl
     assert p.tick().portal == PortalBericht(0, 0, 0, 0, 0)
 
 
+def test_kurze_db_sperre_verwirft_keine_meldung(portal, monkeypatch, caplog) -> None:
+    """Eine Sperre der Datenbank beim Schreiben ist kein Ausschuss: Der Lauf bleibt, wie er
+    ist, `letzte_meldung` zaehlt nicht weiter, und der naechste Tick versucht dieselbe Meldung
+    noch einmal (Ruling R12b)."""
+    import sqlite3
+
+    from bewerbung.zentrale import portal_weg
+
+    p = portal()
+    vorher = p.bis_im_fenster()
+    echt = portal_weg.uebergang
+    gesperrt: list[int] = []
+
+    def einmal_gesperrt(*werte: object, **felder: object) -> PortalLauf:
+        if felder.get("art") == "abgeschickt" and not gesperrt:
+            gesperrt.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return echt(*werte, **felder)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(portal_weg, "uebergang", einmal_gesperrt)
+    nr = p.melden("abgeschickt")
+
+    erster = p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.letzte_meldung) == ("im_fenster", vorher.letzte_meldung)
+    assert erster.portal == PortalBericht(0, 0, 0, 0, 0)
+    assert "send.approve" not in p.kommandos()
+    (warnung,) = [r for r in caplog.records if "OperationalError" in r.getMessage()]
+    assert warnung.levelno == logging.WARNING
+    assert p.lauf_id in warnung.getMessage() and f"Meldung {nr} " in warnung.getMessage()
+    assert "locked" not in caplog.text
+
+    zweiter = p.tick()
+
+    assert (p.lauf().zustand, p.lauf().letzte_meldung) == ("abgeschickt", nr)
+    assert zweiter.portal == PortalBericht(
+        meldungen=1, uebergaenge=1, verbucht=1, verworfen=0, ausschuss=0
+    )
+    assert p.kommandos().count("send.approve") == 1
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
 def test_sitzung_ende_ohne_absenden_ist_unklar_nach_fehler_bereit(portal) -> None:
     p = portal()
     p.bis_im_fenster()
