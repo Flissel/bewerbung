@@ -25,6 +25,7 @@ class Feld:
     typ: str
     pflicht: bool
     optionen: tuple[str, ...]
+    autocomplete: str = ""
 
 
 class _FormularLeser(HTMLParser):
@@ -111,6 +112,7 @@ class _FormularLeser(HTMLParser):
                 typ=typ,
                 pflicht="required" in werte,
                 optionen=optionen,
+                autocomplete=(werte.get("autocomplete") or "").strip().casefold(),
             )
         )
 
@@ -136,6 +138,7 @@ def felder_aus_html(raw: str, *, nur_in_form: bool = False) -> list[Feld]:
             typ=f.typ,
             pflicht=f.pflicht,
             optionen=f.optionen,
+            autocomplete=f.autocomplete,
         )
         for f in leser.felder
     ]
