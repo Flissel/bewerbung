@@ -42,7 +42,12 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   Sperre der Datenbank ist kein Ausschuss: Der naechste Tick versucht dieselbe Meldung
   noch einmal. `abgeschickt` im Zustand
   `fenster_angefragt` (die Meldung `im_fenster` ging verloren) holt den Schritt ins Fenster
-  nach und zaehlt dann wie sonst.
+  nach und zaehlt dann wie sonst; in `unklar` wird es verbucht (R49 M1).
+- **Zeitgrenze** (`FENSTER_ZEITGRENZE`, R45): `fenster_angefragt` ohne Meldung des Workers seit
+  10 min bekommt den Befehl `beenden` und geht zurueck auf `bereit` (Fehler
+  `fenster_zeitueberschreitung`); dasselbe tut `beenden` im Pult sofort. Spaete Meldungen
+  danach: `abgeschickt` wird verbucht, `sitzung_ende` mit unklarem Absenden macht den Lauf
+  `unklar`, alles andere ist nur ein Ereignis.
 
 Logs nennen Lauf-IDs, Bewerbungen, Codes und Hosts, nie Feldwerte, Namen oder Adressen.
 Akteure: `portal-worker` fuer Meldungen, `zentrale` fuer den Tick.
@@ -55,7 +60,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, get_args
@@ -129,9 +134,14 @@ _QUELLEN: Mapping[str, frozenset[Zustand]] = {
     "abgelehnt": frozenset({"fenster_angefragt"}),
     "im_fenster": frozenset({"fenster_angefragt", "im_fenster"}),
     "fehlgeschlagen": frozenset({"im_fenster"}),
-    "abgeschickt": frozenset({"im_fenster"}),
-    "sitzung_ende": frozenset({"fenster_angefragt", "im_fenster"}),
+    # bereit: spaet nach dem Rueckfall des Fensters (R45); unklar: das Ergebnis kam doch (R49 M1).
+    "abgeschickt": frozenset({"im_fenster", "bereit", "unklar"}),
+    # bereit: nur ein unklares Absenden wirkt, sonst nur Ereignis (R45, `_wirkung`).
+    "sitzung_ende": frozenset({"fenster_angefragt", "im_fenster", "bereit"}),
 }
+# `fenster_angefragt` ohne Meldung des Workers so lange: `beenden`, dann zurueck auf `bereit`
+# (R45). Gemessen ab der letzten Aenderung des Laufs (`geaendert`).
+FENSTER_ZEITGRENZE = timedelta(minutes=10)
 # `sitzung_ende` mit diesen Codes heisst: Ein Absenden ist vielleicht raus, der Worker fuellt den
 # Lauf nie neu. Der Lauf wird immer `unklar`, auch nach einem Fehler oder vor dem Fenster (R30a).
 _ABSENDEN_UNKLAR: frozenset[str] = frozenset({"absturz_beim_absenden", "absenden_unklar"})
@@ -727,6 +737,50 @@ def _nachbuchen(repository: ZentraleRepository) -> int:
     return verbucht
 
 
+def _fenster_zeitgrenze(repository: ZentraleRepository, auftraege: Path, jetzt: datetime) -> int:
+    """`fenster_angefragt` ohne Meldung des Workers seit FENSTER_ZEITGRENZE (Worker weg, oder das
+    Zuruecksetzen im Pult scheiterte): erst der Befehl `beenden`, dann zurueck auf `bereit` mit
+    Fehler `fenster_zeitueberschreitung` (R45). Kommt der Worker spaeter doch, wirken seine
+    Meldungen nach `_wirkung` (abgeschickt verbucht, unklares Absenden wird `unklar`)."""
+    zurueck = 0
+    for lauf in laeufe_im_zustand(repository, "fenster_angefragt"):
+        try:
+            if jetzt - datetime.fromisoformat(lauf.geaendert) <= FENSTER_ZEITGRENZE:
+                continue
+            befehl_schreiben(
+                auftraege,
+                BefehlV1(
+                    schema_version="1",
+                    lauf_id=lauf.lauf_id,
+                    nr=befehl_nummer(repository, lauf.lauf_id),
+                    art="beenden",
+                    antworten={},
+                ),
+            )
+            uebergang(
+                repository,
+                lauf.lauf_id,
+                von="fenster_angefragt",
+                nach="bereit",
+                akteur=AKTEUR_ZENTRALE,
+                jetzt=jetzt,
+                art="fenster_zeitueberschreitung",
+                fehler="fenster_zeitueberschreitung",
+            )
+        except Exception as fehler:  # noqa: BLE001 - ein Lauf haelt die anderen nicht auf
+            _LOG.warning(
+                "Portal: Lauf %s nicht zurueckgesetzt (%s)", lauf.lauf_id, type(fehler).__name__
+            )
+            continue
+        zurueck += 1
+        _LOG.warning(
+            "Portal: Fenster fuer Lauf %s kam nicht binnen %d min, zurueck auf bereit",
+            lauf.lauf_id,
+            int(FENSTER_ZEITGRENZE.total_seconds() // 60),
+        )
+    return zurueck
+
+
 def _nur_wenn(**werte: object) -> dict[str, object]:
     """Nur die Felder, die die Meldung wirklich traegt (nicht None, nicht leer)."""
     return {name: wert for name, wert in werte.items() if wert is not None and wert != ()}
@@ -776,6 +830,8 @@ def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[s
     else:  # sitzung_ende; der Grund steht nur im Ereignis, nie im Lauf (Ruling R1)
         if meldung.fehler in _ABSENDEN_UNKLAR:
             ziel = "unklar"  # vielleicht ging eine Bewerbung raus (Ruling R30a)
+        elif zustand == "bereit":
+            return None  # spaet nach dem Rueckfall des Fensters: nur Ereignis (R45)
         elif zustand == "fenster_angefragt":
             ziel = "bereit"  # das Fenster kam nie
         else:
@@ -947,9 +1003,10 @@ def portal_schritt(
     jetzt: datetime,
 ) -> PortalBericht:
     """Der Portal-Teil eines Ticks, in dieser Reihenfolge: Not-Aus spiegeln, Laeufe aufraeumen
-    (und abgeschickte nachbuchen), dann je aktivem Lauf die neuen Meldungen. Ein Fehler bei
-    einem Lauf haelt die anderen nicht auf (nur der Typname im Log; die Meldung kommt im
-    naechsten Tick wieder dran)."""
+    (und abgeschickte nachbuchen), je aktivem Lauf die neuen Meldungen, zuletzt die Zeitgrenze
+    fuer angefragte Fenster (nach den Meldungen: eine gerade angekommene zaehlt noch). Ein
+    Fehler bei einem Lauf haelt die anderen nicht auf (nur der Typname im Log; die Meldung
+    kommt im naechsten Tick wieder dran)."""
     not_aus_spiegeln(Path(auftraege), not_aus)
     verworfen = _aufraeumen(repository, Path(auftraege), jetzt)
     zaehler = _Zaehler(verbucht=_nachbuchen(repository))
@@ -969,6 +1026,7 @@ def portal_schritt(
                 lauf.lauf_id,
                 type(fehler).__name__,
             )
+    zaehler.uebergaenge += _fenster_zeitgrenze(repository, Path(auftraege), jetzt)
     return PortalBericht(
         meldungen=zaehler.meldungen,
         uebergaenge=zaehler.uebergaenge,

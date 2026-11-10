@@ -52,7 +52,9 @@ Pfad, ein Token oder der Schluessel.
 Portal-Routen (Portal-Abgabe Teil 1): Felix sendet im Fenster selbst; `fenster` ist die
 Freigabe dafuer, gebunden an Fassung, Lauf und Feldtabelle (Hash), und schreibt den Befehl
 `oeffnen` ins Auftragsverzeichnis des Workers (`portal_auftraege`; None heisst Portal aus,
-`fenster` und `beenden` antworten 409 `portal_aus`). Zusaetzliche Codes: 409 `portal_aus` |
+`fenster` und `beenden` antworten 409 `portal_aus`). `beenden` schreibt den Befehl `beenden`; kam
+das Fenster noch nicht (`fenster_angefragt`), geht der Lauf gleich zurueck auf `bereit` (R45).
+Zusaetzliche Codes: 409 `portal_aus` |
 `not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet`, 503
 `befehl_nicht_geschrieben`.
 
@@ -629,6 +631,21 @@ def pult_router(
         except OSError:
             _LOG.warning("Pult: Befehl beenden fuer Lauf %s nicht geschrieben", lauf.lauf_id)
             raise _Verweigert(503, "befehl_nicht_geschrieben") from None
+        if lauf.zustand == "fenster_angefragt":
+            # Das Fenster kam (noch) nicht: gleich zurueck auf `bereit`, sonst hinge der Lauf, wenn
+            # der Worker nie antwortet. Spaete Meldungen wirkt der Tick (R45).
+            try:
+                uebergang(
+                    repository,
+                    lauf.lauf_id,
+                    von="fenster_angefragt",
+                    nach="bereit",
+                    akteur=f"{AKTEUR_PRAEFIX}{anfrage.von}",
+                    jetzt=datetime.now(timezone.utc),
+                    art="fenster_beendet",
+                )
+            except PortalLaufFehler:
+                pass  # inzwischen meldete der Worker (etwa `im_fenster`): der Befehl genuegt
         return {"status": "beendet"}
 
     @router.post("/bewerbungen/{application_id}/portal/antworten")

@@ -283,6 +283,48 @@ def test_fenster_befehl_nicht_geschrieben_geht_zurueck_auf_bereit(portal, monkey
     assert "Platte" not in antwort.text
 
 
+def test_fenster_zuruecksetzen_scheitert_dann_holt_die_zeitgrenze_den_lauf(portal, monkeypatch) -> None:
+    """Scheitern Befehl und Zuruecksetzen, steht der Lauf ohne Befehl in `fenster_angefragt`.
+    Die Zeitgrenze der Zentrale holt ihn zurueck auf `bereit` (R45)."""
+    import sqlite3
+
+    from bewerbung.zentrale.portal_weg import FENSTER_ZEITGRENZE
+
+    p = portal()
+    _bereit(p)
+    echt = pult_modul.uebergang
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Platte voll")
+
+    def zurueck_scheitert(*werte: object, **felder: object):
+        if felder.get("art") == "fenster_zurueck":
+            raise sqlite3.OperationalError("database is locked")
+        return echt(*werte, **felder)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pult_modul, "befehl_schreiben", kaputt)
+    monkeypatch.setattr(pult_modul, "uebergang", zurueck_scheitert)
+    client = TestClient(
+        create_app(
+            p.umgebung.datenbank,
+            artifact_root=p.umgebung.artefakte,
+            pult_schluessel=SCHLUESSEL,
+            portal_auftraege=p.auftraege,
+        ),
+        raise_server_exceptions=False,
+    )
+    antwort = _post(client, _route(p, "fenster"), _fenster_body(p))
+    assert antwort.status_code == 500
+    assert p.lauf().zustand == "fenster_angefragt" and _befehle(p) == []
+
+    p.uhr.vorstellen(seconds=FENSTER_ZEITGRENZE.total_seconds() + 60)
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler) == ("bereit", "fenster_zeitueberschreitung")
+    assert [b.art for b in _befehle(p)] == ["beenden"]
+
+
 def test_antworten_machen_bereit_und_aendern_hash(portal) -> None:
     p = portal()
     _bereit(p, fragen=(FRAGE, FRAGE_OPTIONEN))
@@ -384,10 +426,24 @@ def test_selbst_beenden_und_am_pc(portal) -> None:
     p.pult_setzt("fenster_angefragt")
     beendet = _post(client, _route(p, "beenden"), body)
     assert (beendet.status_code, beendet.json()) == (200, {"status": "beendet"})
-    # Nur der Befehl; der Zustand wechselt erst mit der Meldung des Workers.
-    assert p.lauf().zustand == "fenster_angefragt"
+    # Das Fenster kam nie: erst der Befehl, dann sofort zurueck auf `bereit` (R45). Sonst hinge
+    # der Lauf, wenn der Worker nie antwortet.
+    assert p.lauf().zustand == "bereit"
     (befehl,) = _befehle(p)
     assert (befehl.nr, befehl.art, befehl.antworten) == (1, "beenden", {})
+    ereignis = p.repository.connection.execute(
+        "SELECT von, nach, akteur FROM portal_ereignisse WHERE lauf_id = ? AND art = 'fenster_beendet'",
+        (p.lauf_id,),
+    ).fetchone()
+    assert tuple(ereignis) == ("fenster_angefragt", "bereit", "sales-ui:felix")
+
+    # Im Fenster nur der Befehl; der Zustand wechselt erst mit der Meldung des Workers.
+    p.pult_setzt("fenster_angefragt")
+    p.pult_setzt("im_fenster")
+    beendet = _post(client, _route(p, "beenden"), body)
+    assert (beendet.status_code, beendet.json()) == (200, {"status": "beendet"})
+    assert p.lauf().zustand == "im_fenster"
+    assert [b.art for b in _befehle(p)] == ["beenden", "beenden"]
 
     p.pult_setzt("bereit")
     selbst = _post(client, _route(p, "selbst"), body)

@@ -43,7 +43,10 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
         {"frage_offen", "bereit", "selbst_bewerben", "offline", "verworfen"}
     ),
     "frage_offen": frozenset({"bereit", "selbst_bewerben", "verworfen"}),
-    "bereit": frozenset({"fenster_angefragt", "selbst_bewerben", "verworfen"}),
+    # -> abgeschickt, unklar: spaete Meldung, nachdem das Fenster zurueckfiel (Ruling R45).
+    "bereit": frozenset(
+        {"fenster_angefragt", "selbst_bewerben", "verworfen", "abgeschickt", "unklar"}
+    ),
     # -> unklar: Der Worker fuellt einen Lauf mit unklarem Absenden nie neu (Ruling R30a).
     "fenster_angefragt": frozenset({"im_fenster", "bereit", "unklar", "verworfen"}),
     "im_fenster": frozenset({"abgeschickt", "bereit", "unklar", "verworfen"}),

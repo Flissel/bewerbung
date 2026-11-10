@@ -930,13 +930,13 @@ def test_abgeschickt_nach_verlorenem_im_fenster_wird_verbucht(portal) -> None:
     assert p.status() is ApplicationStatus.VERSENDET
 
 
-@pytest.mark.parametrize("vorher", ["wartet_auf_worker", "bereit"])
+@pytest.mark.parametrize("vorher", ["wartet_auf_worker", "frage_offen"])
 def test_unpassendes_abgeschickt_ist_eine_warnung(portal, caplog, vorher: str) -> None:
     caplog.set_level(logging.INFO)
     p = portal()
     p.vorbereitet()
-    if vorher == "bereit":
-        p.melden("vorbereitet", feldtabelle=ZEILEN)
+    if vorher == "frage_offen":
+        p.melden("vorbereitet", feldtabelle=ZEILEN, fragen=(FRAGE,))
         p.tick()
     caplog.clear()
     nr = p.melden("abgeschickt")
@@ -947,6 +947,143 @@ def test_unpassendes_abgeschickt_ist_eine_warnung(portal, caplog, vorher: str) -
     (warnung,) = [r for r in caplog.records if "abgeschickt" in r.getMessage()]
     assert warnung.levelno == logging.WARNING and p.lauf_id in warnung.getMessage()
     assert "send.approve" not in p.kommandos()
+
+
+def _ereignisse(p: Portal) -> list[tuple[str, str | None, str, str]]:
+    return [
+        tuple(z)
+        for z in p.repository.connection.execute(
+            "SELECT art, von, nach, akteur FROM portal_ereignisse WHERE lauf_id = ? ORDER BY id",
+            (p.lauf_id,),
+        )
+    ]
+
+
+def _angefragt(p: Portal) -> None:
+    p.vorbereitet()
+    p.melden("vorbereitet", feldtabelle=ZEILEN)
+    p.tick()
+    p.pult_setzt("fenster_angefragt")
+
+
+def test_fenster_angefragt_faellt_nach_der_zeitgrenze_zurueck(portal, caplog) -> None:
+    """Meldet der Worker nach der Anfrage 10 min lang nichts, schreibt die Zentrale `beenden` und
+    setzt den Lauf auf `bereit` zurueck (Fehler `fenster_zeitueberschreitung`, R45)."""
+    from bewerbung.zentrale.portal_weg import FENSTER_ZEITGRENZE
+
+    p = portal()
+    _angefragt(p)
+    p.uhr.vorstellen(seconds=FENSTER_ZEITGRENZE.total_seconds() - 1)
+    p.tick()
+    assert p.lauf().zustand == "fenster_angefragt"
+    assert befehle_lesen(p.auftraege, p.lauf_id, 1) == []
+
+    p.uhr.vorstellen(seconds=2)
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler) == ("bereit", "fenster_zeitueberschreitung")
+    (befehl,) = befehle_lesen(p.auftraege, p.lauf_id, 1)
+    assert (befehl.nr, befehl.art) == (1, "beenden")
+    assert _ereignisse(p)[-1] == (
+        "fenster_zeitueberschreitung", "fenster_angefragt", "bereit", "zentrale"
+    )
+    assert p.lauf_id in caplog.text
+    p.uhr.vorstellen(minutes=30)
+    p.tick()
+    assert len(befehle_lesen(p.auftraege, p.lauf_id, 1)) == 1  # nur einmal
+
+
+def test_meldung_des_workers_haelt_die_zeitgrenze_auf(portal) -> None:
+    """Die Zeitgrenze zaehlt ab der letzten Aenderung des Laufs; eine Meldung (auch eine, die nur
+    gelesen wird) setzt sie zurueck."""
+    p = portal()
+    _angefragt(p)
+    p.uhr.vorstellen(minutes=9)
+    p.melden("fehlgeschlagen", fehler="http_500")  # passt nicht, wird aber gelesen
+    p.tick()
+    p.uhr.vorstellen(minutes=9)
+    p.tick()
+    assert p.lauf().zustand == "fenster_angefragt"
+
+
+def _zurueckgefallen(p: Portal) -> None:
+    """Das Fenster kam nicht binnen der Zeitgrenze; der Lauf steht wieder auf `bereit`."""
+    from bewerbung.zentrale.portal_weg import FENSTER_ZEITGRENZE
+
+    _angefragt(p)
+    p.uhr.vorstellen(seconds=FENSTER_ZEITGRENZE.total_seconds() + 1)
+    p.tick()
+    assert p.lauf().zustand == "bereit"
+
+
+def test_spaetes_abgeschickt_nach_rueckfall_wird_verbucht(portal) -> None:
+    """Der Worker kam doch noch, Felix schickte im Fenster ab: Das Absenden zaehlt (R45)."""
+    p = portal()
+    _zurueckgefallen(p)
+    p.melden("im_fenster", bild=PNG)  # spaet: nur Ereignis
+    p.tick()
+    assert p.lauf().zustand == "bereit"
+    p.melden("abgeschickt")
+
+    bericht = p.tick()
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert bericht.portal is not None and bericht.portal.verbucht == 1
+    assert p.kommandos().count("send.approve") == 1
+    assert ("abgeschickt", "bereit", "abgeschickt", "portal-worker") in _ereignisse(p)
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
+@pytest.mark.parametrize("code", ["absturz_beim_absenden", "absenden_unklar"])
+def test_spaetes_unklares_sitzungsende_nach_rueckfall_macht_unklar(portal, code: str) -> None:
+    p = portal()
+    _zurueckgefallen(p)
+    p.melden("sitzung_ende", fehler=code)
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+    assert (f"sitzung_ende:{code}", "bereit", "unklar", "portal-worker") in _ereignisse(p)
+
+
+@pytest.mark.parametrize(
+    ("art", "felder"),
+    [
+        ("sitzung_ende", {"fehler": "beendet"}),
+        ("sitzung_ende", {}),
+        ("fehlgeschlagen", {"fehler": "http_422", "status_code": 422}),
+        ("abgelehnt", {"fehler": "browser_absturz"}),
+        ("im_fenster", {}),
+    ],
+)
+def test_andere_spaete_meldung_nach_rueckfall_ist_nur_ereignis(portal, art: str, felder) -> None:
+    p = portal()
+    _zurueckgefallen(p)
+    nr = p.melden(art, **felder)
+    p.tick()
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler, lauf.letzte_meldung) == (
+        "bereit", "fenster_zeitueberschreitung", nr
+    )
+    assert _ereignisse(p)[-1][0] == f"uebersprungen:{art}"
+
+
+def test_abgeschickt_in_unklar_wird_verbucht(portal) -> None:
+    """Nach einem unklaren Sitzungsende kommt das Absenden doch noch an (etwa die Meldung nach
+    einem Neustart, R26.4a): Es wird verbucht (R49 M1)."""
+    p = portal()
+    p.bis_im_fenster()
+    p.melden("sitzung_ende", fehler="absenden_unklar")
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+    p.melden("abgeschickt")
+
+    p.tick()
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert p.kommandos().count("send.approve") == 1
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
 
 
 def test_kaputte_meldung_haelt_die_folgenden_nicht_auf(portal, monkeypatch, caplog) -> None:
