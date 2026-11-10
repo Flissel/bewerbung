@@ -38,6 +38,7 @@ MELDUNG_MAX = 1024 * 1024  # eine gueltige Meldung mit 200 Zeilen passt; Befehle
 AUFTRAG_MAX = 64 * 1024
 BILD_MAX = 5 * 1024 * 1024
 LAUF_ID = re.compile(r"pl-[A-Za-z0-9_-]{16,64}")
+_BEFEHL_DATEI = re.compile(r"befehl-([1-9][0-9]{0,8})\.json")
 _PNG_KOPF = b"\x89PNG\r\n\x1a\n"
 _ERLAUBTE_WERTE = SCHLUESSEL - {"lebenslauf", "anschreiben", "unbekannt"}
 _NOT_AUS = "NOT_AUS"
@@ -285,19 +286,29 @@ def befehle_lesen(wurzel: Path, lauf_id: str, ab_nr: int) -> list[BefehlV1]:
     ordner = _lauf_ordner(wurzel, lauf_id)
     if ordner is None:
         return []
+    # Befehlsnummern vergibt die Datenbank; ein fehlgeschlagenes Schreiben laesst eine Luecke,
+    # und spaetere Befehle duerfen dem Worker deshalb nicht verborgen bleiben.
+    nummern: list[int] = []
+    try:
+        namen = [eintrag.name for eintrag in ordner.iterdir()]
+    except OSError:
+        _verworfen(lauf_id, "lesefehler")
+        return []
+    for name in namen:
+        treffer = _BEFEHL_DATEI.fullmatch(name)
+        if treffer is not None and int(treffer.group(1)) >= max(ab_nr, 1):
+            nummern.append(int(treffer.group(1)))
     ergebnis: list[BefehlV1] = []
-    nr = max(ab_nr, 1)
-    while True:
+    for nr in sorted(nummern):
         roh = _lies(ordner / f"befehl-{nr}.json", MELDUNG_MAX)
-        if roh == "fehlt":
-            return ergebnis
         if isinstance(roh, str):
-            _verworfen(lauf_id, roh)
-        else:
-            befehl = _parse(BefehlV1, roh, lauf_id)
-            if befehl is not None and befehl.nr == nr:
-                ergebnis.append(befehl)
-        nr += 1
+            if roh != "fehlt":
+                _verworfen(lauf_id, roh)
+            continue
+        befehl = _parse(BefehlV1, roh, lauf_id)
+        if befehl is not None and befehl.nr == nr:
+            ergebnis.append(befehl)
+    return ergebnis
 
 
 def meldungen_lesen(

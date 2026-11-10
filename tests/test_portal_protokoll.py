@@ -122,6 +122,19 @@ def test_befehle_ab_nr(tmp_path):
     assert [b.nr for b in befehle_lesen(tmp_path, LAUF, 2)] == [2, 3]
 
 
+def test_befehle_hinter_einer_luecke_werden_gelesen(tmp_path):
+    for nr in (1, 3):
+        befehl_schreiben(
+            tmp_path,
+            BefehlV1(
+                schema_version="1", lauf_id=LAUF, nr=nr, art="oeffnen",
+                feldtabelle_sha256=None, antworten={},
+            ),
+        )
+    assert [b.nr for b in befehle_lesen(tmp_path, LAUF, 1)] == [1, 3]
+    assert [b.nr for b in befehle_lesen(tmp_path, LAUF, 2)] == [3]
+
+
 def test_not_aus_spiegel(tmp_path):
     assert not_aus_gesetzt(tmp_path) is False
     not_aus_spiegeln(tmp_path, True)
