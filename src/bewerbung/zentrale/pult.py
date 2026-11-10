@@ -16,6 +16,10 @@ Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
   POST /laeufe/{lauf_id}/abbrechen                {von}: 200 {"lauf": ...}
   GET  /not-aus                                   der Not-Aus (A2): {an, quelle, von, seit, grund}
   POST /not-aus                                   {an, von, grund?}: setzt oder loest ihn, 200 wie GET
+  POST /bewerbungen/{id}/portal/fenster|beenden|antworten|ausgang|selbst|am-pc|nicht-bewerben
+  GET  /bewerbungen/{id}/portal/bild.png?lauf=&v=  das Bild des Fensters (Portal-Abgabe)
+  GET  /bewerbungen/{id}/portal/bewerbung.pdf?lauf=  die Unterlagen, die der Worker hochlaedt
+  GET  /portal/fenster                            {lauf_id, application_id, zustand}: wer das Fenster belegt
 
 `versand_an` ist das Versandziel, das die Karte zeigte (`versand.an`; beim Portal
 `""`): Es wird mit der Freigabe bestaetigt und muss zum aktuellen Ziel passen,
@@ -45,12 +49,20 @@ dessen Client die sales-ui weiterverwendet): 401 `unauthorized`, 503
 `frage_unbekannt` | `antwort_ungueltig`, 500 `fehler`. Nie steht darin ein Ausnahmetext, ein
 Pfad, ein Token oder der Schluessel.
 
+Portal-Routen (Portal-Abgabe Teil 1): Felix sendet im Fenster selbst; `fenster` ist die
+Freigabe dafuer, gebunden an Fassung, Lauf und Feldtabelle (Hash), und schreibt den Befehl
+`oeffnen` ins Auftragsverzeichnis des Workers (`portal_auftraege`; None heisst Portal aus,
+`fenster` und `beenden` antworten 409 `portal_aus`). Zusaetzliche Codes: 409 `portal_aus` |
+`not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet`, 503
+`befehl_nicht_geschrieben`.
+
 Der Router enthaelt nur Schluessel, Abbildung der Ausnahmen und Eingabemodelle;
 die Daten kommen aus `pult_daten`, das Entscheiden aus `freigaben`.
 """
 
 import logging
 from collections.abc import Callable, Coroutine, Iterator, Mapping
+from datetime import datetime, timezone
 from hmac import compare_digest
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -62,12 +74,30 @@ from fastapi.routing import APIRoute
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from bewerbung.portal.protokoll import BILD_MAX, LAUF_ID, BefehlV1, befehl_schreiben
+
 from .datenbank import ZentraleRepository
-from .freigaben import ApprovalError, PultAblehnung, entscheiden_ohne_token
+from .freigaben import (
+    ApprovalError,
+    PultAblehnung,
+    _lebendige_freigabe,
+    entscheiden_ohne_token,
+    versand_ablehnen_ohne_token,
+)
 from .laeufe import LaufFehler, lauf_abbrechen, lauf_anfordern
 from .modelle import CommandRecord
 from .not_aus import not_aus_lesen, not_aus_setzen
 from .pruefnotiz import MAX_FRAGEN, AntwortFehler, antworten_erfassen
+from .portal_laeufe import (
+    PortalLauf,
+    PortalLaufFehler,
+    aktualisieren,
+    befehl_nummer,
+    feldtabelle_sha256,
+    lauf_lesen,
+    uebergang,
+)
+from .portal_weg import abgeschickt_verbuchen
 from .pult_daten import (
     _VON,
     AKTEUR_PRAEFIX,
@@ -75,9 +105,11 @@ from .pult_daten import (
     _optionaler_text,
     entschiedene_bewerbungen,
     feedback_erfassen,
+    fenster_belegt_von,
     lauf_darstellung,
     lauf_uebersicht_darstellung,
     offene_bewerbungen,
+    portal_karten,
     versand_darstellung,
     versandziel_im_pult_setzen,
 )
@@ -93,6 +125,8 @@ _MAX_FASSUNG = 2**31 - 1
 _SCHLUESSEL_KOPF = "x-pult-key"
 # Welche Antwort zu welchem Fehler gehoert; ein anderer Code ist ein Fehler im Code (500).
 _LAUF_STATUS = {"lauf_laeuft": 409, "lauf_unbekannt": 404, "lauf_nicht_offen": 409}
+_MAX_ANTWORT = 500
+_PORTAL_PDF = "Felix_Baumann_Bewerbung.pdf"
 _LOG = logging.getLogger(__name__)
 
 
@@ -110,6 +144,13 @@ def _grund_pruefen(wert: str | None) -> str | None:
     return _optionaler_text(wert, "grund", MAX_GRUND)
 
 
+def _lauf_id_pruefen(wert: str) -> str:
+    if LAUF_ID.fullmatch(wert) is None:
+        raise ValueError("lauf_id")
+    return wert
+
+
+_LaufId = Annotated[str, AfterValidator(_lauf_id_pruefen)]
 _Fassung = Annotated[int, Field(strict=True, ge=0, le=_MAX_FASSUNG)]
 _Von = Annotated[str, AfterValidator(_von_pruefen)]
 
@@ -200,6 +241,53 @@ class _Antworten(BaseModel):
     von: _Von
 
 
+class _PortalLauf(BaseModel):
+    """Portal-Routen ohne weitere Angaben: welcher Lauf, wer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lauf_id: _LaufId
+    von: _Von
+
+
+class _PortalFenster(_PortalLauf):
+    fassung: _Fassung
+    feldtabelle_sha256: str = Field(max_length=128)
+
+
+class _PortalAntwort(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    frage_id: str = Field(min_length=1, max_length=40)
+    antwort: str = Field(min_length=1, max_length=_MAX_ANTWORT)
+
+
+class _PortalAntworten(_PortalLauf):
+    antworten: Annotated[list[_PortalAntwort], Field(min_length=1, max_length=20)]
+
+
+class _PortalAusgang(_PortalLauf):
+    ausgang: Literal["raus", "nicht_raus"]
+
+
+class _PortalAmPc(_PortalLauf):
+    am_pc: StrictBool
+
+
+class _PortalAblehnung(_PortalLauf):
+    fassung: _Fassung
+    grund: Annotated[str | None, AfterValidator(_grund_pruefen)] = None
+
+
+class _Verweigert(Exception):
+    """Eine Portal-Route lehnt mit einem festen Code und Status ab."""
+
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
 def pult_router(
     open_repository: Callable[[], Iterator[ZentraleRepository]],
     *,
@@ -209,13 +297,16 @@ def pult_router(
     pdf_kopfzeilen: Mapping[str, str],
     autonom: bool = False,
     not_aus_umgebung: bool = False,
+    portal_auftraege: Path | None = None,
 ) -> APIRouter:
     """Der Router fuer `/api/pult`. `schluessel` leer heisst: jede Route 503.
     `durchsicht_aktiv` geht an die Karten und an die Entscheidung, damit beide
     dieselbe Sperre zeigen. `pdf_kopfzeilen` sind die Kopfzeilen des PDFs.
     `autonom` (BEWERBUNG_AUTONOM=an) zeigt den Autonomie-Stand auf den Karten,
     `not_aus_umgebung` (BEWERBUNG_NOT_AUS=1 in bot.env) haelt den Not-Aus an, den das
-    Pult nicht loesen kann; beide kommen aus denselben Funktionen wie beim Tick."""
+    Pult nicht loesen kann; beide kommen aus denselben Funktionen wie beim Tick.
+    `portal_auftraege` (BEWERBUNG_PORTAL=an) ist das Verzeichnis, in das das Pult Befehle fuer
+    den Portal-Worker schreibt; None heisst Portal aus."""
     erwartet = schluessel.encode("utf-8")
 
     class _PultRoute(APIRoute):
@@ -251,6 +342,12 @@ def pult_router(
                     raise
                 except PultAblehnung as ablehnung:
                     return _antwort(409, ablehnung.grund)
+                except _Verweigert as verweigert:
+                    return _antwort(verweigert.status, verweigert.code)
+                except PortalLaufFehler as ausnahme:
+                    if ausnahme.grund == "unbekannt":
+                        return _antwort(404, "unbekannt")
+                    return _antwort(409, "zustand_veraltet")
                 # Vor ValueError: AntwortFehler ist ein ValueError, hat aber einen eigenen Code.
                 except AntwortFehler as ausnahme:
                     veraltet = ausnahme.code == "fassung_veraltet"
@@ -280,15 +377,19 @@ def pult_router(
         art: Annotated[Literal["offen", "entschieden"], Query(alias="status")] = "offen",
     ) -> dict[str, list[dict[str, object]]]:
         if art == "offen":
-            eintraege = [
-                karte.als_dict()
-                for karte in offene_bewerbungen(
+            karten = [
+                *offene_bewerbungen(
                     repository,
                     artifact_root=artifact_root,
                     durchsicht_aktiv=durchsicht_aktiv,
                     autonom=autonom,
-                )
+                ),
+                *portal_karten(
+                    repository, artifact_root=artifact_root, jetzt=datetime.now(timezone.utc)
+                ),
             ]
+            karten.sort(key=lambda karte: karte.seit)
+            eintraege = [karte.als_dict() for karte in karten]
         else:
             eintraege = [
                 verlauf.als_dict()
@@ -400,6 +501,307 @@ def pult_router(
             # Wie bei den anderen Routen mit Kennung, aber mit dem Code, den die Seite kennt.
             return _antwort(404, "bewerbung_unbekannt")
         return JSONResponse({"status": "erfasst", "anzahl": anzahl})
+
+    # --- Portal-Abgabe ---------------------------------------------------------------
+
+    def lauf_der_bewerbung(
+        repository: ZentraleRepository, application_id: str, lauf_id: str
+    ) -> PortalLauf:
+        """Der Lauf, wenn er zu dieser Bewerbung gehoert; sonst KeyError (404 `unbekannt`)."""
+        lauf = lauf_lesen(repository, lauf_id)
+        if lauf is None or lauf.application_id != application_id:
+            raise KeyError(lauf_id)
+        return lauf
+
+    def befehl_ablegen(
+        repository: ZentraleRepository,
+        lauf: PortalLauf,
+        *,
+        art: Literal["oeffnen", "beenden"],
+        hash_hex: str | None,
+        antworten_: dict[str, str],
+    ) -> None:
+        """Nummer aus der Datenbank, dann die Datei. OSError heisst: nicht geschrieben."""
+        assert portal_auftraege is not None
+        nummer = befehl_nummer(repository, lauf.lauf_id)
+        befehl_schreiben(
+            portal_auftraege,
+            BefehlV1(
+                schema_version="1",
+                lauf_id=lauf.lauf_id,
+                nr=nummer,
+                art=art,
+                feldtabelle_sha256=hash_hex,
+                antworten=antworten_,
+            ),
+        )
+
+    @router.post("/bewerbungen/{application_id}/portal/fenster")
+    def portal_fenster(
+        application_id: str, anfrage: _PortalFenster, repository: Repository
+    ) -> dict[str, str]:
+        if portal_auftraege is None:
+            raise _Verweigert(409, "portal_aus")
+        if not_aus_lesen(repository, umgebung=not_aus_umgebung).an:
+            raise _Verweigert(409, "not_aus")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if anfrage.fassung != bewerbung.artifact_version or lauf.artifact_version != anfrage.fassung:
+            raise _Verweigert(409, "fassung_veraltet")
+        if lauf.zustand != "bereit":
+            raise _Verweigert(409, "zustand_veraltet")
+        if fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id) is not None:
+            raise _Verweigert(409, "fenster_belegt")
+        aktuell = feldtabelle_sha256(lauf.feldtabelle, lauf.antworten)
+        if not compare_digest(anfrage.feldtabelle_sha256.encode(), aktuell.encode()):
+            raise _Verweigert(409, "feldtabelle_veraltet")
+        akteur = f"{AKTEUR_PRAEFIX}{anfrage.von}"
+        lauf = uebergang(
+            repository,
+            lauf.lauf_id,
+            von="bereit",
+            nach="fenster_angefragt",
+            akteur=akteur,
+            jetzt=datetime.now(timezone.utc),
+            art="fenster_freigabe",
+            freigabe_von=akteur,
+        )
+        gebunden = feldtabelle_sha256(lauf.feldtabelle, lauf.antworten)
+
+        def zurueck(fehler: str) -> None:
+            uebergang(
+                repository,
+                lauf.lauf_id,
+                von="fenster_angefragt",
+                nach="bereit",
+                akteur=akteur,
+                jetzt=datetime.now(timezone.utc),
+                art="fenster_zurueck",
+                fehler=fehler,
+            )
+
+        if gebunden != aktuell:
+            # Zwischen Pruefung und Uebergang wurde geantwortet: die Freigabe galt der alten Tabelle.
+            zurueck("feldtabelle_veraltet")
+            raise _Verweigert(409, "feldtabelle_veraltet")
+        try:
+            # Im Befehl steht der Hash ohne das Praefix `sha256:` (Schema BefehlV1).
+            befehl_ablegen(
+                repository,
+                lauf,
+                art="oeffnen",
+                hash_hex=gebunden.removeprefix("sha256:"),
+                antworten_=dict(lauf.antworten),
+            )
+        except OSError:
+            _LOG.warning("Pult: Befehl oeffnen fuer Lauf %s nicht geschrieben", lauf.lauf_id)
+            zurueck("befehl_nicht_geschrieben")
+            raise _Verweigert(503, "befehl_nicht_geschrieben") from None
+        _LOG.info("Pult: Fenster fuer Lauf %s angefragt", lauf.lauf_id)
+        return {"status": "angefragt"}
+
+    @router.post("/bewerbungen/{application_id}/portal/beenden")
+    def portal_beenden(
+        application_id: str, anfrage: _PortalLauf, repository: Repository
+    ) -> dict[str, str]:
+        if portal_auftraege is None:
+            raise _Verweigert(409, "portal_aus")
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if lauf.zustand not in ("fenster_angefragt", "im_fenster"):
+            raise _Verweigert(409, "zustand_veraltet")
+        try:
+            befehl_ablegen(repository, lauf, art="beenden", hash_hex=None, antworten_={})
+        except OSError:
+            _LOG.warning("Pult: Befehl beenden fuer Lauf %s nicht geschrieben", lauf.lauf_id)
+            raise _Verweigert(503, "befehl_nicht_geschrieben") from None
+        return {"status": "beendet"}
+
+    @router.post("/bewerbungen/{application_id}/portal/antworten")
+    def portal_antworten(
+        application_id: str, anfrage: _PortalAntworten, repository: Repository
+    ) -> dict[str, object]:
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if lauf.zustand not in ("frage_offen", "bereit"):
+            raise _Verweigert(409, "zustand_veraltet")
+        fragen = {frage.frage_id: frage for frage in lauf.fragen}
+        neu: dict[str, str] = {}
+        for eintrag in anfrage.antworten:
+            frage = fragen.get(eintrag.frage_id)
+            if frage is None:
+                raise _Verweigert(422, "frage_unbekannt")
+            if frage.optionen and eintrag.antwort not in frage.optionen:
+                raise _Verweigert(422, "antwort_ungueltig")
+            neu[eintrag.frage_id] = eintrag.antwort
+        gesamt = {**lauf.antworten, **neu}
+        offen = sum(1 for frage_id in fragen if frage_id not in gesamt)
+        akteur = f"{AKTEUR_PRAEFIX}{anfrage.von}"
+        jetzt = datetime.now(timezone.utc)
+        if offen == 0 and lauf.zustand == "frage_offen":
+            uebergang(
+                repository,
+                lauf.lauf_id,
+                von="frage_offen",
+                nach="bereit",
+                akteur=akteur,
+                jetzt=jetzt,
+                art="antworten",
+                antworten=gesamt,
+            )
+        else:
+            aktualisieren(
+                repository,
+                lauf.lauf_id,
+                zustand=lauf.zustand,
+                akteur=akteur,
+                jetzt=jetzt,
+                art="antworten",
+                antworten=gesamt,
+            )
+        return {"status": "erfasst", "offen": offen}
+
+    @router.post("/bewerbungen/{application_id}/portal/ausgang")
+    def portal_ausgang(
+        application_id: str, anfrage: _PortalAusgang, repository: Repository
+    ) -> dict[str, str]:
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        akteur = f"{AKTEUR_PRAEFIX}{anfrage.von}"
+        jetzt = datetime.now(timezone.utc)
+        if anfrage.ausgang == "raus":
+            if lauf.zustand not in ("unklar", "selbst_bewerben"):
+                raise _Verweigert(409, "zustand_veraltet")
+            abgeschickt_verbuchen(repository, lauf, akteur=akteur, jetzt=jetzt)
+            return {"status": "abgeschickt"}
+        if lauf.zustand != "unklar":
+            raise _Verweigert(409, "zustand_veraltet")
+        uebergang(
+            repository,
+            lauf.lauf_id,
+            von="unklar",
+            nach="bereit",
+            akteur=akteur,
+            jetzt=jetzt,
+            art="nicht_raus",
+        )
+        return {"status": "bereit"}
+
+    @router.post("/bewerbungen/{application_id}/portal/selbst")
+    def portal_selbst(
+        application_id: str, anfrage: _PortalLauf, repository: Repository
+    ) -> dict[str, str]:
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        uebergang(
+            repository,
+            lauf.lauf_id,
+            von=frozenset({"wartet_auf_worker", "frage_offen", "bereit"}),
+            nach="selbst_bewerben",
+            akteur=f"{AKTEUR_PRAEFIX}{anfrage.von}",
+            jetzt=datetime.now(timezone.utc),
+            art="selbst_bewerben",
+        )
+        return {"status": "selbst_bewerben"}
+
+    @router.post("/bewerbungen/{application_id}/portal/am-pc")
+    def portal_am_pc(
+        application_id: str, anfrage: _PortalAmPc, repository: Repository
+    ) -> dict[str, str]:
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if lauf.zustand in ("abgeschickt", "verworfen"):
+            raise _Verweigert(409, "zustand_veraltet")
+        aktualisieren(
+            repository,
+            lauf.lauf_id,
+            zustand=lauf.zustand,
+            akteur=f"{AKTEUR_PRAEFIX}{anfrage.von}",
+            jetzt=datetime.now(timezone.utc),
+            art="am_pc",
+            am_pc=anfrage.am_pc,
+        )
+        return {"status": "gesetzt"}
+
+    @router.post("/bewerbungen/{application_id}/portal/nicht-bewerben")
+    def portal_nicht_bewerben(
+        application_id: str, anfrage: _PortalAblehnung, repository: Repository
+    ) -> dict[str, str]:
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if anfrage.fassung != bewerbung.artifact_version:
+            raise PultAblehnung("fassung_veraltet")
+        zeile = _lebendige_freigabe(repository, application_id, "reject", stage="send")
+        if zeile is None:
+            raise PultAblehnung("nicht_offen")
+        befehl = versand_ablehnen_ohne_token(
+            repository,
+            application_id,
+            artifact_version=anfrage.fassung,
+            binding_sha256=zeile["binding_sha256"],
+            actor=f"{AKTEUR_PRAEFIX}{anfrage.von}",
+            grund=anfrage.grund,
+        )
+        return {"status": "abgelehnt", "kommando": befehl.command_id}
+
+    def portal_datei(
+        repository: ZentraleRepository, application_id: str, lauf_id: str, *, bild: bool
+    ) -> bytes | None:
+        """Inhalt einer festen Datei im Ordner des Laufs, nie ein Pfad aus der Eingabe."""
+        if LAUF_ID.fullmatch(lauf_id) is None or artifact_root is None:
+            return None
+        lauf = lauf_lesen(repository, lauf_id)
+        if lauf is None or lauf.application_id != application_id:
+            return None
+        if bild and lauf.bild_version < 1:
+            return None
+        name = f"bild-{lauf.bild_version}.png" if bild else _PORTAL_PDF
+        try:
+            ordner = Path(artifact_root).resolve(strict=True) / "portal" / lauf.lauf_id
+            pfad = ordner / name
+            if ordner.is_symlink() or pfad.is_symlink() or not pfad.is_file():
+                return None
+            if pfad.stat().st_size > BILD_MAX:
+                return None
+            return pfad.read_bytes()
+        except OSError:
+            return None
+
+    @router.get("/bewerbungen/{application_id}/portal/bild.png")
+    def portal_bild(
+        application_id: str,
+        lauf: Annotated[str, Query(max_length=100)],
+        repository: Repository,
+        v: Annotated[str | None, Query(max_length=20)] = None,
+    ) -> Response:
+        # `v` ist nur ein Cache-Brecher der Seite und wird nicht gelesen.
+        inhalt = portal_datei(repository, application_id, lauf, bild=True)
+        if inhalt is None:
+            return _antwort(404, "unbekannt")
+        kopf = {k: w for k, w in pdf_kopfzeilen.items() if k.lower() != "content-disposition"}
+        kopf["Cache-Control"] = "private, no-store"
+        return Response(content=inhalt, media_type="image/png", headers=kopf)
+
+    @router.get("/bewerbungen/{application_id}/portal/bewerbung.pdf")
+    def portal_pdf(
+        application_id: str, lauf: Annotated[str, Query(max_length=100)], repository: Repository
+    ) -> Response:
+        inhalt = portal_datei(repository, application_id, lauf, bild=False)
+        if inhalt is None:
+            return _antwort(404, "unbekannt")
+        kopf = dict(pdf_kopfzeilen)
+        kopf["Content-Disposition"] = f'inline; filename="{_PORTAL_PDF}"'
+        return Response(content=inhalt, media_type="application/pdf", headers=kopf)
+
+    @router.get("/portal/fenster")
+    def portal_fenster_status(repository: Repository) -> dict[str, str | None]:
+        belegt = fenster_belegt_von(repository)
+        if belegt is None:
+            return {"lauf_id": None, "application_id": None, "zustand": None}
+        return {
+            "lauf_id": belegt.lauf_id,
+            "application_id": belegt.application_id,
+            "zustand": belegt.zustand,
+        }
 
     @router.get("/laeufe/aktuell")
     def lauf_aktuell(repository: Repository) -> dict[str, Any]:

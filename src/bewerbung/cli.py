@@ -319,7 +319,12 @@ def cmd_zentrale_start(args) -> int:
 
     import uvicorn
 
-    from .zentrale.betrieb import autonom_schalter
+    from .zentrale.betrieb import (
+        PORTAL_AUFTRAEGE_VARIABLE,
+        PORTAL_VARIABLE,
+        _portal_schalter,
+        autonom_schalter,
+    )
     from .zentrale.not_aus import umgebung_not_aus
     from .zentrale.web import create_app
 
@@ -349,9 +354,22 @@ def cmd_zentrale_start(args) -> int:
     try:
         autonom = autonom_schalter(os.environ.get("BEWERBUNG_AUTONOM"))
         not_aus_umgebung = umgebung_not_aus(os.environ.get("BEWERBUNG_NOT_AUS"))
+        portal_an = _portal_schalter(os.environ.get(PORTAL_VARIABLE))
     except ValueError as fehler:
         print(f"FEHLER  {fehler}; der Dienst startet nicht.", file=sys.stderr)
         return 2
+    # Portal-Abgabe: Das Pult schreibt Befehle nur mit BEWERBUNG_PORTAL=an ins Auftragsverzeichnis.
+    portal_auftraege: Path | None = None
+    if portal_an:
+        auftraege_text = os.environ.get(PORTAL_AUFTRAEGE_VARIABLE, "").strip()
+        if not auftraege_text:
+            print(
+                f"FEHLER  {PORTAL_VARIABLE}=an braucht {PORTAL_AUFTRAEGE_VARIABLE}; "
+                "der Dienst startet nicht.",
+                file=sys.stderr,
+            )
+            return 2
+        portal_auftraege = Path(auftraege_text)
 
     uvicorn.run(
         create_app(
@@ -362,6 +380,7 @@ def cmd_zentrale_start(args) -> int:
             eingang_schluessel=eingang_schluessel,
             autonom=autonom,
             not_aus_umgebung=not_aus_umgebung,
+            portal_auftraege=portal_auftraege,
         ),
         host=args.host,
         port=args.port,

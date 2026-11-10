@@ -637,6 +637,16 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         # A2: der Not-Aus (lesen, setzen/loesen). Er haelt Versand an und veraendert
         # keine Bewerbung.
         "/api/pult/not-aus",
+        "/api/pult/bewerbungen/{application_id}/portal/fenster",
+        "/api/pult/bewerbungen/{application_id}/portal/beenden",
+        "/api/pult/bewerbungen/{application_id}/portal/antworten",
+        "/api/pult/bewerbungen/{application_id}/portal/ausgang",
+        "/api/pult/bewerbungen/{application_id}/portal/selbst",
+        "/api/pult/bewerbungen/{application_id}/portal/am-pc",
+        "/api/pult/bewerbungen/{application_id}/portal/nicht-bewerben",
+        "/api/pult/bewerbungen/{application_id}/portal/bild.png",
+        "/api/pult/bewerbungen/{application_id}/portal/bewerbung.pdf",
+        "/api/pult/portal/fenster",
         # Eingangs-API (A1): die Warteliste lesen, eine Mail melden. Eigener Schluessel,
         # keine Entscheidung, keine Aktion nach aussen.
         "/api/eingang/warteliste",
