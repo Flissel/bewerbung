@@ -22,7 +22,11 @@ RUN pip install --no-cache-dir ".[portal]" websockify==0.12.0 \
 COPY container/entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh \
  && useradd --uid 1000 --create-home portal \
- && chown portal:portal /app
+ && chown portal:portal /app \
+ && mkdir -p /auftraege /meldungen /profil \
+ && chown portal:portal /auftraege /meldungen /profil
+# Die Mountpunkte gehoeren dem Portal-Nutzer: Docker uebernimmt den Eigentuemer beim
+# ersten Einbinden eines neuen benannten Volumes, sonst waeren sie root-eigen.
 
 USER portal
 ENV DISPLAY=:99

@@ -14,6 +14,8 @@ Das Netz `bewerbung-fenster` ist extern und muss vorher existieren
 (`docker network create bewerbung-fenster`). Ohne `--profile portal` bleibt der
 Dienst aus; die uebrigen Dienste des Bot-Stacks sind davon unberuehrt.
 
+Die Mountpunkte `/auftraege`, `/meldungen` und `/profil` gehoeren im Image dem Nutzer `portal` (UID 1000). Volumes, die vorher als root angelegt wurden, brauchen einmalig ein `chown 1000:1000` (z. B. `docker run --rm -v <volume>:/v alpine chown -R 1000:1000 /v`).
+
 ## Das Fenster
 
 x11vnc lauscht nur auf dem Unix-Socket `/tmp/vnc.sock` (kein TCP-Port).

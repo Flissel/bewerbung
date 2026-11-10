@@ -1306,3 +1306,32 @@ def test_entrypoint_syntax_und_leerer_schluessel_schlaegt_zu(tmp_path: Path) -> 
         assert lauf.returncode == 1
         assert "PORTAL_FENSTER_SCHLUESSEL" in lauf.stderr
         assert not marke.exists()
+
+
+def test_dockerfile_portal_legt_mountpunkte_fuer_den_portal_nutzer_an() -> None:
+    zeilen = (_REPO / "container" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    befehle = [z for z in zeilen if not z.lstrip().startswith("#")]
+    text = "\n".join(befehle)
+    vor_user = text.split("USER portal")[0]
+    # Docker legt fehlende Mountpunkte als root an; mit cap_drop ALL koennte der Worker
+    # (UID 1000) dann weder Meldungen noch Browserprofil schreiben.
+    assert "mkdir -p /auftraege /meldungen /profil" in vor_user
+    assert "chown portal:portal /auftraege /meldungen /profil" in vor_user
+    assert "useradd" in vor_user
+
+
+def test_portal_build_kontext_ist_eine_erlaubnisliste() -> None:
+    kontext = _regeln(_REPO / "container" / "Dockerfile.dockerignore")
+    assert kontext[0] == "*"
+    erlaubt = {r for r in kontext if r.startswith("!")}
+    # Genau die COPY-Quellen des Dockerfiles.
+    copy = [
+        z.split()[1]
+        for z in (_REPO / "container" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        if z.startswith("COPY ")
+    ]
+    assert erlaubt == {"!" + quelle.removeprefix("./") for quelle in copy}
+    assert not (_REPO / ".dockerignore").exists()
+    # Kein README/Lizenzfeld im Paket, das der Bau braeuchte.
+    daten = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "readme" not in daten["project"] and "license-files" not in daten["project"]

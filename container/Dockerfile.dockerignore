@@ -1,0 +1,13 @@
+# Build-Kontext des Portal-Images (deploy/bot/docker-compose.yml, Dienst `portal`,
+# context: ../..). BuildKit liest diese Datei, weil sie <Dockerfile>.dockerignore
+# heisst und neben dem Dockerfile liegt. Eine .dockerignore im Repo-Wurzelverzeichnis
+# gibt es bewusst nicht.
+#
+# Erlaubnisliste: nur die COPY-Quellen des Dockerfiles. profil/, state/, .env-Dateien
+# und die Git-Historie gelangen nie in den Kontext.
+*
+!pyproject.toml
+!src
+!container/entrypoint.sh
+**/__pycache__
+**/*.pyc

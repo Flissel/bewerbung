@@ -1,7 +1,7 @@
 # Build-Kontext des Zentrale-Images (deploy/bot/docker-compose.yml, context: ../..).
 # BuildKit liest diese Datei, weil sie <Dockerfile>.dockerignore heisst und
 # neben dem Dockerfile liegt. Eine .dockerignore im Repo-Wurzelverzeichnis
-# gibt es bewusst nicht: ein "*" dort braeche den Bau von container/compose.yml.
+# gibt es bewusst nicht: ein "*" dort braeche den Bau des Portal-Images (container/).
 #
 # Alles ist ausgeschlossen ausser dem, was das Image braucht. So gelangen
 # profil/, state/, templates/lebenslauf_*.docx, .env-Dateien und die
