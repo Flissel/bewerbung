@@ -200,17 +200,42 @@ def test_entschaerfen_beendet_scharf_ohne_ergebnis() -> None:
         ("Speichern und Bewerbung abschicken", False),
         ("Weiter: Bewerbung senden", False),
         ("Continue to submit application", False),
+        # Upload-Knoepfe (R27a): Die Beschriftung enthaelt das Muster irgendwo.
+        ("Bewerbungsunterlagen hochladen", True),
+        ("Lebenslauf HOCHLADEN", True),
+        ("Upload CV", True),
+        ("Anhang hinzufügen", True),
+        ("Zeugnisse anhängen", True),
+        ("Attach resume", True),
+        ("Datei auswählen", True),
+        ("Durchsuchen…", True),
+        ("Browse files", True),
+        ("Choose file", True),
+        ("Dokumente auswählen", True),
+        ("Hochladen und Bewerbung absenden", False),
+        ("Anhänge prüfen und abschicken", False),
+        ("Mit Lebenslauf bewerben", False),
     ],
 )
-def test_schritt_knoepfe_machen_nicht_scharf(beschriftung: str, schritt: bool) -> None:
-    from bewerbung.portal.absenden import ist_schritt_knopf
+def test_schritt_und_upload_knoepfe_machen_nicht_scharf(beschriftung: str, schritt: bool) -> None:
+    from bewerbung.portal.absenden import schaerft_nicht
 
-    assert ist_schritt_knopf(beschriftung) is schritt
+    assert schaerft_nicht(beschriftung) is schritt
 
 
 def test_absende_skript_prueft_die_schrittregel_bei_klick_und_submit() -> None:
-    from bewerbung.portal.absenden import ECHT_MUSTER, SCHRITT_MUSTER
+    from bewerbung.portal.absenden import ECHT_MUSTER, SCHRITT_MUSTER, UPLOAD_MUSTER
 
     assert f"/{SCHRITT_MUSTER}/i" in ABSENDE_SKRIPT
+    assert f"/{UPLOAD_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{ECHT_MUSTER}/i" in ABSENDE_SKRIPT
     assert "ev.submitter" in ABSENDE_SKRIPT  # submit ueber einen Weiter-Knopf zaehlt nicht
+
+
+def test_absende_skript_meldet_dateiauswahl_als_eingabe() -> None:
+    """Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
+    (change an input[type=file]) meldet Eingabe und entschaerft so einen offenen Klick (R27a)."""
+    assert 'document.addEventListener("change"' in ABSENDE_SKRIPT
+    teil = ABSENDE_SKRIPT.split('document.addEventListener("change"', 1)[1].split("}, true);", 1)[0]
+    assert '"file"' in teil and "aufEingabe()" in teil and "try" in teil and "catch" in teil
+    assert "aufAbsenden" not in teil

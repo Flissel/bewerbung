@@ -31,21 +31,25 @@ DIENSTE: Mapping[str, frozenset[str]] = {
     "arbeitnow": frozenset({"www.arbeitnow.com", "arbeitnow.com"}),
 }
 
-# Schritt-Knoepfe mehrseitiger Formulare ("Weiter", "Zurueck", "Speichern") machen die
-# Erkennung nicht scharf, ausser die Beschriftung sagt selbst, dass sie absendet (R24).
+# Schritt-Knoepfe mehrseitiger Formulare ("Weiter", "Zurueck", "Speichern"; Anfang der
+# Beschriftung, R24) und Upload-Knoepfe ("hochladen", "Datei auswaehlen"; irgendwo in der
+# Beschriftung, R27a) machen die Erkennung nicht scharf, ausser die Beschriftung sagt selbst,
+# dass sie absendet (ECHT_MUSTER).
 SCHRITT_MUSTER = (
     r"^(weiter|nächste|next|continue|fortfahren|zurück|back|vorherige|previous|speichern|save)"
 )
+UPLOAD_MUSTER = r"hochlad|upload|anhang|anhäng|attach|datei|durchsuchen|browse|auswählen|choose"
 ECHT_MUSTER = r"absend|abschick|bewerbung (ab)?senden|submit application"
 
 
-def ist_schritt_knopf(beschriftung: str) -> bool:
+def schaerft_nicht(beschriftung: str) -> bool:
     """Die Regel aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
     auf einen Knopf mit dieser Beschriftung macht die Erkennung nicht scharf."""
     text = " ".join(beschriftung.split())
-    return bool(re.search(SCHRITT_MUSTER, text, re.IGNORECASE)) and not re.search(
-        ECHT_MUSTER, text, re.IGNORECASE
+    ausgenommen = re.search(SCHRITT_MUSTER, text, re.IGNORECASE) or re.search(
+        UPLOAD_MUSTER, text, re.IGNORECASE
     )
+    return bool(ausgenommen) and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
 
 
 ABSENDE_SKRIPT = r"""
@@ -57,6 +61,7 @@ ABSENDE_SKRIPT = r"""
   };
   const TEXT = /bewerb|apply|absenden|senden|submit/i;
   const SCHRITT = /__SCHRITT__/i;
+  const UPLOAD = /__UPLOAD__/i;
   const ECHT = /__ECHT__/i;
   const knopfVon = (el) => {
     try {
@@ -80,10 +85,10 @@ ABSENDE_SKRIPT = r"""
       return t.replace(/\s+/g, " ").trim();
     } catch (e) { return ""; }
   };
-  const istSchritt = (k) => {
+  const schaerftNicht = (k) => {
     if (!k) { return false; }
     const b = beschriftung(k);
-    return SCHRITT.test(b) && !ECHT.test(b);
+    return (SCHRITT.test(b) || UPLOAD.test(b)) && !ECHT.test(b);
   };
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
@@ -92,18 +97,29 @@ ABSENDE_SKRIPT = r"""
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
   };
   document.addEventListener("submit", (ev) => {
-    try { if (!istSchritt(ev && ev.submitter)) { aufAbsenden(); } } catch (e) {}
+    try { if (!schaerftNicht(ev && ev.submitter)) { aufAbsenden(); } } catch (e) {}
   }, true);
   document.addEventListener("click", (ev) => {
     try {
       const k = knopfVon(ev.target);
-      if (k && !istSchritt(k)) { aufAbsenden(); }
+      if (k && !schaerftNicht(k)) { aufAbsenden(); }
     } catch (e) {}
   }, true);
   document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
   document.addEventListener("pointerdown", () => { try { aufEingabe(); } catch (e) {} }, true);
+  // Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
+  // meldet Eingabe und entschaerft so einen offenen Klick ohne Anfrage.
+  document.addEventListener("change", (ev) => {
+    try {
+      const el = ev && ev.target;
+      if (el && el.tagName && el.tagName.toLowerCase() === "input"
+          && String(el.type || "").toLowerCase() === "file") { aufEingabe(); }
+    } catch (e) {}
+  }, true);
 })();
-""".replace("__SCHRITT__", SCHRITT_MUSTER).replace("__ECHT__", ECHT_MUSTER)
+""".replace("__SCHRITT__", SCHRITT_MUSTER).replace("__UPLOAD__", UPLOAD_MUSTER).replace(
+    "__ECHT__", ECHT_MUSTER
+)
 
 
 def _nicht_leer(wert: object) -> bool:

@@ -103,6 +103,7 @@ class Welt:
         self.weitergeleitet: list[bytes | None] = []  # Inhalt jeder Anfrage, die continue_() bekam
         self.absturz_beim_laden = False  # der Browser stirbt bei jedem goto
         self.beim_warten = None  # Rueckruf(ms) waehrend wait_for_timeout: Felix handelt
+        self.beim_felder_lesen = None  # Rueckruf beim Lesen der Felder (darf werfen)
 
 
 class TargetClosedError(Exception):
@@ -205,6 +206,8 @@ class FakeSeite:
 
     def evaluate(self, skript, arg=None):
         if skript == FELDER_SKRIPT:
+            if self.welt.beim_felder_lesen is not None:
+                self.welt.beim_felder_lesen()
             return [dict(e) for e in self.welt.eintraege]
         if skript == worker_modul._BALKEN_SETZEN:
             self._log("balken", arg)
@@ -327,12 +330,16 @@ class FakeKontext:
 
     def klick(self, beschriftung):
         """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden,
-        ausser die Schrittregel aus ABSENDE_SKRIPT nimmt den Knopf aus (R24)."""
-        from bewerbung.portal.absenden import ist_schritt_knopf
+        ausser die Regel aus ABSENDE_SKRIPT nimmt den Knopf aus (Schritt, Upload: R24, R27a)."""
+        from bewerbung.portal.absenden import schaerft_nicht
 
         self.binding("__bewerbung_eingabe")
-        if not ist_schritt_knopf(beschriftung):
+        if not schaerft_nicht(beschriftung):
             self.binding("__bewerbung_absenden")
+
+    def datei_gewaehlt(self):
+        """Felix waehlt im nativen Dialog eine Datei: change an input[type=file] meldet Eingabe."""
+        self.binding("__bewerbung_eingabe")
 
     def offene_seiten(self):
         return [s for s in self.seiten if not s.geschlossen]
@@ -744,6 +751,29 @@ def test_weiter_knopf_im_mehrschritt_formular_ist_kein_absenden(u):
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
+def test_upload_knopf_ist_kein_absenden(u):
+    """"Bewerbungsunterlagen hochladen" trifft das alte Absende-Muster (bewerb), oeffnet aber nur
+    den Dateidialog. Die Auswahl kommt sofort, der Upload danach: kein Absenden (R27a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbungsunterlagen hochladen")
+    k.datei_gewaehlt()
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    assert upload.route_ergebnis == "continue"
+    k.antworten(upload, 200, "application/json", b'{"ok": true}')
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+    u.uhr.t += 5
+    k.klick("Bewerbung absenden")  # schaerft weiterhin
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
 def test_beantwortete_anfrage_kurz_vor_dem_klick_wird_nicht_nachgezogen(u):
     """Ein Autosave ist 30 ms vor dem Klick schon beantwortet: Er lag nicht im selben Paket wie
     der Klick. Bewertet wird die echte Absende-Anfrage danach (R26.3)."""
@@ -781,6 +811,59 @@ def test_klick_waehrend_des_fuellens_wird_erkannt(u):
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
     assert w.sperre.offen is False
+
+
+def _fuellen_bricht(u: Umgebung, felix_schickt_vorher_ab: bool) -> list:
+    """Beim Fuellen im Fenster bricht das Lesen der Felder ab (etwa "Execution context was
+    destroyed", weil die Seite navigiert). Auf Wunsch hat Felix kurz davor abgeschickt."""
+    geschickt: list = []
+
+    def bricht():
+        if felix_schickt_vorher_ab and not geschickt:
+            geschickt.append(_felix_schickt_ab(u))
+        raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+
+    u.welt.beim_felder_lesen = bricht
+    return geschickt
+
+
+def test_fuellfehler_nach_felix_absenden_uebergibt_trotzdem(u):
+    """Ist schon eine Absende-Anfrage zugeordnet, lehnt der Worker nicht ab und schliesst die
+    Seite nicht: Er uebergibt, und der Takt bewertet das Absenden (R27b)."""
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    u.befehl(LAUF_A, 1, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    geschickt = _fuellen_bricht(u, felix_schickt_vorher_ab=True)
+    u.welt.aufrufe.clear()
+
+    w.schritt()  # oeffnen
+
+    assert geschickt
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert ("balken", BALKEN_FELIX) in u.welt.aufrufe
+    assert len(u.kontext.offene_seiten()) == 1
+    assert w.sperre.offen is True
+    u.kontext.antworten(geschickt[0], 201, "application/json", b'{"ok": true}')
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+    assert "abgelehnt" not in u.arten()
+
+
+def test_fuellfehler_ohne_absenden_lehnt_ab(u):
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    u.befehl(LAUF_A, 1, "oeffnen")
+    _fuellen_bricht(u, felix_schickt_vorher_ab=False)
+
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("abgelehnt", "oeffnen_fehlgeschlagen")
+    assert w.sperre.offen is False
+    assert u.kontext.offene_seiten() == []
 
 
 def test_not_aus_bewertet_ergebnisse_bei_geschlossener_sperre_ohne_warten(u):
@@ -1007,8 +1090,14 @@ def test_absturz_beim_oeffnen_gibt_nach_drei_versuchen_auf(u):
 
 
 def test_absturz_beim_neu_fuellen_gibt_nach_drei_versuchen_auf(u):
+    """Die Fensterphase zaehlt das erste Oeffnen mit (`im_fenster` setzt nicht zurueck, R27c):
+    Oeffnen (1), neues Fuellen stuerzt ab (2), der dritte Anlauf meldet statt zu fuellen."""
     _im_fenster(u)
-    w = _stuerzt_zweimal_ab(u, u.neustart())
+    w = u.neustart()
+    u.welt.absturz_beim_laden = True
+    with pytest.raises(TargetClosedError):
+        w.schritt()
+    w = u.neustart()
 
     w.schritt()
 
@@ -1017,6 +1106,28 @@ def test_absturz_beim_neu_fuellen_gibt_nach_drei_versuchen_auf(u):
     assert u.fabrik.kontexte == []
     w.schritt()
     assert u.arten() == ["vorbereitet", "im_fenster", "sitzung_ende"]
+
+
+def test_absturz_im_fenster_beendet_die_sitzung_nach_drei_versuchen(u):
+    """Die Seite laedt, stuerzt aber jedes Mal nach `im_fenster` ab. Ohne Grenze fuellte der
+    Worker endlos neu, weil jede `im_fenster`-Meldung den Zaehler zuruecksetzte (R27c)."""
+    w = _im_fenster(u)  # Anlauf 1
+    for _ in range(2):
+        u.kontext.emit("close", u.kontext)  # Absturz im Fenster
+        with pytest.raises(BrowserAbsturz):
+            w.schritt()
+        w = u.neustart()
+        w.schritt()  # Anlauf 2 fuellt neu; Anlauf 3 meldet statt zu fuellen
+        if u.arten()[-1] == "sitzung_ende":
+            break
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "browser_absturz")
+    assert u.arten() == ["vorbereitet", "im_fenster", "im_fenster", "sitzung_ende"]
+    assert u.fabrik.kontexte == []  # kein Browser fuer den aufgegebenen Anlauf
+    w.schritt()
+    assert u.arten()[-1] == "sitzung_ende"  # kein weiteres Fuellen
+    assert u.fabrik.kontexte == []
 
 
 def test_erfolg_ohne_meldung_wird_nach_dem_start_nachgemeldet(u):

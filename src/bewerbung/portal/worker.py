@@ -530,12 +530,22 @@ class Worker:
         try:
             ablehnung, bild = self._oeffnen_auf(seite, sitzung)
         except Exception as fehler:
-            self._sitzung = None
-            self.sperre.schliessen()
             if self._browser_weg(fehler):
+                self._sitzung = None
+                self.sperre.schliessen()
                 raise  # Neustart; der Befehl ist noch nicht erledigt
-            _LOG.warning("Worker: Fenster fuer Lauf %s gescheitert (%s)", lauf, type(fehler).__name__)
-            ablehnung, bild = {"fehler": "oeffnen_fehlgeschlagen"}, None
+            if sitzung.absendungen:
+                # Felix hat waehrend des Fuellens schon abgeschickt (Marke gesetzt): nicht
+                # ablehnen, die Seite bleibt offen, der Takt bewertet das Absenden (R27b).
+                _LOG.warning("Worker: Fuellen von Lauf %s gescheitert (oeffnen_fehlgeschlagen, %s), "
+                             "Absenden laeuft schon; Fenster bleibt", lauf, type(fehler).__name__)
+                self._balken_setzen(seite, BALKEN_FELIX)
+                ablehnung, bild = None, self._bild(seite)
+            else:
+                self._sitzung = None
+                self.sperre.schliessen()
+                _LOG.warning("Worker: Fenster fuer Lauf %s gescheitert (%s)", lauf, type(fehler).__name__)
+                ablehnung, bild = {"fehler": "oeffnen_fehlgeschlagen"}, None
         if ablehnung is not None:
             self._sitzung = None
             self.sperre.schliessen()
@@ -994,7 +1004,10 @@ class Worker:
         )
         meldung_schreiben(self._meldungen, meldung, bild)
         z.naechste_meldung = nr + 1
-        z.versuche = 0  # der Schritt hat seine Meldung geschrieben (R25)
+        if art not in _IM_FENSTER:
+            # Der Schritt ist abgeschlossen (R25). In der Fensterphase erst mit dem Ende der
+            # Sitzung (`sitzung_ende`, `abgeschickt`): `im_fenster` setzt nie zurueck (R27c).
+            z.versuche = 0
         self._zustand_schreiben(lauf_id, z)
         _LOG.info("Worker: Meldung %d (%s) fuer Lauf %s", nr, art, lauf_id)
         return nr
