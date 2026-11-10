@@ -1,6 +1,39 @@
 import pytest
 
+from bewerbung.portal import sperre as sperre_modul
 from bewerbung.portal.sperre import GesperrteAnfrage, Sperre, an_kontext_haengen
+
+OEFFENTLICH = "93.184.216.34"
+
+
+@pytest.fixture(autouse=True)
+def _kein_echtes_dns(monkeypatch):
+    """Kein Test loest echt auf: Der System-Aufloeser wirft, jeder Test reicht einen Fake."""
+
+    def verboten(host):
+        raise AssertionError(f"echtes DNS im Test: {host}")
+
+    monkeypatch.setattr(sperre_modul, "_system_aufloeser", verboten)
+
+
+class _Aufloeser:
+    """Fake-DNS: Host -> Adressen; ein fehlender Host wirft wie getaddrinfo."""
+
+    def __init__(self, eintraege=None, standard=(OEFFENTLICH,)):
+        self.eintraege = dict(eintraege or {})
+        self.standard = standard
+        self.gefragt: list[str] = []
+
+    def __call__(self, host):
+        self.gefragt.append(host)
+        if host in self.eintraege:
+            wert = self.eintraege[host]
+            if isinstance(wert, Exception):
+                raise wert
+            return list(wert)
+        if self.standard is None:
+            raise OSError("Name or service not known")
+        return list(self.standard)
 
 
 def test_vor_freigabe_nur_lesende_anfragen():
@@ -103,6 +136,31 @@ def test_externe_ziele_nicht_intern(url):
     assert not Sperre().ist_intern(url)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://10.0.0.1\\@example.com/",  # Browser lesen \ als Pfadtrenner: Host 10.0.0.1
+        "http://example.com\\@sales-ui/",
+        "https://exämple.com/",  # Nicht-ASCII: Chromium liefert Punycode, sonst stimmt etwas nicht
+        "https://ex ample.com/",
+        "https://example.com%2e/",
+        "https://nas.tail1234.ts.net/",  # Tailscale MagicDNS
+        "https://ts.net/",
+        "file:///etc/passwd",
+        "ftp://10.0.0.1/",
+        "gopher://localhost/",
+        "chrome://settings/",
+    ],
+)
+def test_weitere_interne_formen(url):
+    """R46: `\\` im netloc, unparsebare oder Nicht-ASCII-Hosts, `.ts.net` und unbekannte Schemata
+    ohne oeffentlichen Host gelten als intern."""
+    s = Sperre()
+    assert s.ist_intern(url)
+    s.oeffnen()
+    assert s.entscheide("GET", url) == "abbrechen"
+
+
 @pytest.mark.parametrize("url", ["data:text/html,hi", "blob:https://example.com/uuid", "about:blank"])
 def test_nicht_netz_schemata(url):
     s = Sperre()
@@ -135,9 +193,11 @@ class _Route:
     def __init__(self, methode, url):
         self.request = _Req(methode, url)
         self.aufruf = None
+        self.code = None
 
-    def abort(self):
+    def abort(self, code=None):
         self.aufruf = "abort"
+        self.code = code
 
     def continue_(self):
         self.aufruf = "continue"
@@ -169,7 +229,7 @@ class _Kontext:
 
 def test_an_kontext_haengen_mit_fake():
     k = _Kontext()
-    s = Sperre()
+    s = Sperre(aufloeser=_Aufloeser())
     gemeldet = []
     an_kontext_haengen(k, s, bei_sperre=gemeldet.append)
     assert [m for m, _ in k.routen] == ["**/*"]
@@ -206,7 +266,113 @@ def test_an_kontext_haengen_mit_fake():
 
 def test_an_kontext_haengen_ohne_callback():
     k = _Kontext()
-    an_kontext_haengen(k, Sperre())
+    an_kontext_haengen(k, Sperre(aufloeser=_Aufloeser()))
     r = _Route("DELETE", "https://example.com/x")
     k.routen[0][1](r)
     assert r.aufruf == "abort"
+
+
+def _haengen(aufloeser, uhr=lambda: 0.0):
+    k = _Kontext()
+    s = Sperre(aufloeser=aufloeser, uhr=uhr)
+    an_kontext_haengen(k, s)
+    s.oeffnen()
+    return s, k.routen[0][1], k.ws_routen[0][1]
+
+
+@pytest.mark.parametrize(
+    ("adressen", "ergebnis"),
+    [
+        (["10.0.0.1"], "abort"),
+        ([OEFFENTLICH, "10.0.0.1"], "abort"),  # eine nicht-globale Adresse genuegt
+        (["100.101.102.103"], "abort"),  # CGNAT / Tailscale
+        (["169.254.169.254"], "abort"),  # Link-Local, Cloud-Metadaten
+        (["fd12:3456::1"], "abort"),  # ULA
+        (["::ffff:127.0.0.1"], "abort"),
+        (["kein-ip"], "abort"),  # unlesbare Antwort: fail closed
+        ([OEFFENTLICH], "continue"),
+        ([OEFFENTLICH, "2606:4700::1111"], "continue"),
+    ],
+)
+def test_routen_handler_prueft_die_aufgeloesten_adressen(adressen, ergebnis):
+    """R46: `10.0.0.1.nip.io` ist ein oeffentlicher Name fuer eine interne Adresse. Der Handler
+    loest auf und bricht ab, wenn irgendeine Adresse nicht global ist."""
+    aufloeser = _Aufloeser({"10.0.0.1.nip.io": adressen})
+    s, route_h, ws_h = _haengen(aufloeser)
+    r = _Route("GET", "https://10.0.0.1.nip.io/x?a=1")
+    route_h(r)
+    assert r.aufruf == ergebnis
+    assert aufloeser.gefragt == ["10.0.0.1.nip.io"]  # nur der Host, nie Pfad oder Query
+    w = _WS("wss://10.0.0.1.nip.io/live")
+    ws_h(w)
+    assert w.aufruf == ("close" if ergebnis == "abort" else "connect")
+    assert s.gesperrte == []  # interne Ziele zaehlen nicht als Sperre-Abbruch
+
+
+def test_aufloesefehler_bricht_ab_wie_ein_unbekannter_name():
+    """Laesst sich der Host nicht aufloesen (Fehler, Zeitueberschreitung), geht nichts raus. Der
+    Abbruch lautet `namenotresolved`: Der Worker erkennt so weiter `dns_fehler` (offline)."""
+    s, route_h, ws_h = _haengen(_Aufloeser({"weg.example.com": TimeoutError()}, standard=None))
+    r = _Route("GET", "https://weg.example.com/")
+    route_h(r)
+    assert (r.aufruf, r.code) == ("abort", "namenotresolved")
+    r = _Route("GET", "https://gibtsnicht.example.org/")
+    route_h(r)
+    assert (r.aufruf, r.code) == ("abort", "namenotresolved")
+    w = _WS("wss://weg.example.com/live")
+    ws_h(w)
+    assert w.aufruf == "close"
+
+
+def test_interne_namen_werden_nicht_erst_aufgeloest():
+    aufloeser = _Aufloeser()
+    _, route_h, _ = _haengen(aufloeser)
+    for url in ("https://nas.tail1234.ts.net/", "http://10.0.0.1/", "http://sales-ui:8791/",
+                "https://93.184.216.34/"):
+        route_h(_Route("GET", url))
+    assert aufloeser.gefragt == []  # IP-Literale und interne Namen entscheidet die Form
+
+
+def test_aufloesung_wird_kurz_gemerkt():
+    zeit = [0.0]
+    aufloeser = _Aufloeser()
+    _, route_h, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
+    for _ in range(3):
+        route_h(_Route("GET", "https://example.com/a"))
+    assert aufloeser.gefragt == ["example.com"]
+    zeit[0] += 61
+    route_h(_Route("GET", "https://EXAMPLE.com./b"))
+    assert aufloeser.gefragt == ["example.com", "example.com"]
+
+
+def test_aufloesefehler_wird_nur_kurz_gemerkt():
+    zeit = [0.0]
+    aufloeser = _Aufloeser(standard=None)
+    _, route_h, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
+    route_h(_Route("GET", "https://example.com/a"))
+    route_h(_Route("GET", "https://example.com/a"))
+    assert aufloeser.gefragt == ["example.com"]
+    zeit[0] += 6
+    route_h(_Route("GET", "https://example.com/a"))
+    assert aufloeser.gefragt == ["example.com", "example.com"]
+
+
+def test_system_aufloeser_bricht_nach_der_frist_ab(monkeypatch):
+    """Der echte Aufloeser laeuft im Thread mit Frist; haengt getaddrinfo, wirft er (fail closed).
+    Hier mit einem haengenden Fake statt echtem DNS."""
+    import threading
+
+    frei = threading.Event()
+
+    def haengt(*_args, **_kwargs):
+        frei.wait(5)
+        return []
+
+    monkeypatch.undo()  # den Schutz vor echtem DNS fuer diesen Test aufheben ...
+    monkeypatch.setattr(sperre_modul.socket, "getaddrinfo", haengt)  # ... ohne echtes DNS
+    monkeypatch.setattr(sperre_modul, "_AUFLOESEN_S", 0.05)
+    try:
+        with pytest.raises(TimeoutError):
+            sperre_modul._system_aufloeser("example.com")
+    finally:
+        frei.set()

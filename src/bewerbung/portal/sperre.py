@@ -7,21 +7,29 @@ Zwei voneinander unabhaengige Regeln, beide am Playwright-BrowserContext:
    Cloudflare-Pruefung (Pfad-Praefix /cdn-cgi/challenge-platform/ auf jedem
    Host, und https://challenges.cloudflare.com/).
 2. Interne Ziele (sales-ui, der Container selbst, private Netze,
-   Cloud-Metadaten) sind immer gesperrt - auch fuer GET, auch nach der
-   Freigabe.
+   Cloud-Metadaten, Tailscale) sind immer gesperrt - auch fuer GET, auch nach
+   der Freigabe. Die Form der URL entscheidet zuerst (IP-Literal, interne Namen,
+   `\\` im netloc, Nicht-ASCII-Host); der Routen-Handler loest danach jeden
+   anderen Namen auf (`ziel_pruefen`, im Thread mit Frist, kurz gemerkt) und
+   bricht ab, sobald eine Adresse nicht global ist (etwa `10.0.0.1.nip.io`).
+   Laesst sich der Name nicht aufloesen, geht nichts raus (R46). DNS-Rebinding
+   zwischen dieser Pruefung und Chromiums eigener Aufloesung schliesst erst die
+   Netzregel (T13).
 
 Das Modul veraendert weder Header noch User-Agent noch Fingerabdruecke und
 importiert Playwright nicht. Logs nennen nur Hosts und Methoden, nie
-Query-Strings oder Koerper.
+Query-Strings, Koerper oder aufgeloeste Adressen.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlsplit
@@ -29,14 +37,30 @@ from urllib.parse import urlsplit
 _LOG = logging.getLogger(__name__)
 
 Entscheidung = Literal["weiter", "abbrechen"]
+Ziel = Literal["extern", "intern", "unaufloesbar"]
+Aufloeser = Callable[[str], Sequence[str]]
 
 _LESEND = frozenset({"GET", "HEAD", "OPTIONS"})
 _NETZ_SCHEMATA = frozenset({"http", "https", "ws", "wss"})
 _LOKALE_SCHEMATA = frozenset({"data", "blob", "about"})
-_INTERNE_ENDUNGEN = (".localhost", ".internal", ".local", ".lan", ".home.arpa")
+_INTERNE_ENDUNGEN = (".localhost", ".internal", ".local", ".lan", ".home.arpa", ".ts.net")
+_HOST_ZEICHEN = re.compile(r"[a-z0-9._-]+")
 _CLOUDFLARE_PFAD = "/cdn-cgi/challenge-platform/"
 _CLOUDFLARE_HOST = "challenges.cloudflare.com"
 _PFAD_GRENZE = 120
+_AUFLOESEN_S = 5.0  # Frist fuer eine Aufloesung; danach gilt der Name als unaufloesbar
+_MERKEN_S = 60.0  # aufgeloeste Namen
+_MERKEN_FEHLER_S = 5.0  # Namen, deren Aufloesung scheiterte
+_MERKEN_MAX = 512
+_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sperre-dns")
+
+
+def _system_aufloeser(host: str) -> list[str]:
+    """getaddrinfo im Thread mit Frist (`_AUFLOESEN_S`). Wirft bei Fehler oder Zeitueberschreitung
+    (TimeoutError); der Thread laeuft dann im Hintergrund zu Ende."""
+    zukunft = _POOL.submit(socket.getaddrinfo, host, None, 0, socket.SOCK_STREAM)
+    infos = zukunft.result(timeout=_AUFLOESEN_S)
+    return [str(info[4][0]) for info in infos]
 
 
 @dataclass(frozen=True)
@@ -70,15 +94,38 @@ def _host_von(url: str) -> tuple[str, str, str]:
     return teile.scheme.lower(), host, teile.path
 
 
+def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Die Adresse, wenn der Host eine ist, auch in den Zahlenformen, die Browser als IPv4 lesen
+    (2130706433, 0x7f.1, 127.1, 0177.0.0.1)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
+def _adresse_intern(adresse: str) -> bool:
+    try:
+        return _ip_intern(ipaddress.ip_address(adresse))
+    except ValueError:
+        return True  # unlesbare Antwort des Aufloesers: fail closed
+
+
 class Sperre:
     def __init__(
         self,
         *,
         interne_namen: frozenset[str] = frozenset(),
         uhr: Callable[[], float] = time.monotonic,
+        aufloeser: Aufloeser | None = None,
     ) -> None:
         self._interne_namen = frozenset(n.lower().rstrip(".") for n in interne_namen)
         self._uhr = uhr
+        self._aufloeser: Aufloeser = aufloeser if aufloeser is not None else _system_aufloeser
+        self._gemerkt: dict[str, tuple[Ziel, float]] = {}
         self.offen: bool = False
         self.erfolg: bool = False
         self.gesperrte: list[GesperrteAnfrage] = []
@@ -101,31 +148,59 @@ class Sperre:
         self.gesperrte.clear()
 
     def ist_intern(self, url: str) -> bool:
+        """Intern nach der Form der URL, ohne Aufloesung. Nur data:, blob: und about: haben
+        keinen Host; jedes andere Schema wird wie ein Netzziel geprueft (R46)."""
         try:
             schema, host, _ = _host_von(url)
+            netloc = urlsplit(url).netloc
         except ValueError:
             return True  # nicht zerlegbar: fail closed
-        if schema not in _NETZ_SCHEMATA:
+        if schema in _LOKALE_SCHEMATA:
             return False
-        if not host:
-            return True
-        try:
-            return _ip_intern(ipaddress.ip_address(host))
-        except ValueError:
-            pass
-        # Zahlenformen, die Browser als IPv4 lesen (2130706433, 0x7f.1, 127.1, 0177.0.0.1).
-        try:
-            gepackt = socket.inet_aton(host)
-        except (OSError, ValueError):
-            gepackt = None
-        if gepackt is not None:
-            return _ip_intern(ipaddress.IPv4Address(gepackt))
+        if not host or "\\" in netloc:
+            return True  # Browser lesen `\` als Pfadtrenner: Der Host waere ein anderer
+        ip = _ip_literal(host)
+        if ip is not None:
+            return _ip_intern(ip)
+        if not _HOST_ZEICHEN.fullmatch(host):
+            return True  # Nicht-ASCII oder unlesbar: Chromium liefert Punycode, also fail closed
         return (
             host == "localhost"
             or "." not in host
-            or host.endswith(_INTERNE_ENDUNGEN)
+            or any(host == endung[1:] or host.endswith(endung) for endung in _INTERNE_ENDUNGEN)
             or host in self._interne_namen
         )
+
+    def ziel_pruefen(self, url: str) -> Ziel:
+        """Wie `ist_intern`, dazu fuer Namen die Aufloesung: `intern`, sobald eine Adresse nicht
+        global ist; `unaufloesbar`, wenn sie scheitert. Je Name kurz gemerkt (R46)."""
+        if self.ist_intern(url):
+            return "intern"
+        schema, host, _ = _host_von(url)  # zerlegbar, sonst waere sie intern
+        if schema not in _NETZ_SCHEMATA or _ip_literal(host) is not None:
+            return "extern"  # data/blob/about, ein globales IP-Literal, unbekanntes Schema (entscheide)
+        jetzt = self._uhr()
+        gemerkt = self._gemerkt.get(host)
+        if gemerkt is not None and jetzt < gemerkt[1]:
+            return gemerkt[0]
+        ziel: Ziel
+        try:
+            adressen = list(self._aufloeser(host))
+        except Exception as fehler:  # noqa: BLE001 - jeder Fehler heisst: nichts geht raus
+            _LOG.info("Sperre: Host %s nicht aufgeloest (%s)", host, type(fehler).__name__)
+            ziel = "unaufloesbar"
+        else:
+            if not adressen:
+                ziel = "unaufloesbar"
+            elif any(_adresse_intern(a) for a in adressen):
+                ziel = "intern"
+            else:
+                ziel = "extern"
+        if len(self._gemerkt) >= _MERKEN_MAX:
+            self._gemerkt.clear()
+        dauer = _MERKEN_FEHLER_S if ziel == "unaufloesbar" else _MERKEN_S
+        self._gemerkt[host] = (ziel, jetzt + dauer)
+        return ziel
 
     def entscheide(self, methode: str, url: str) -> Entscheidung:
         methode = methode.upper()
@@ -183,9 +258,14 @@ def an_kontext_haengen(
     def _route(route) -> None:  # noqa: ANN001 - Playwright-Route, hier ohne Import
         methode = route.request.method
         url = route.request.url
-        if sperre.ist_intern(url):
+        ziel = sperre.ziel_pruefen(url)
+        if ziel == "intern":
             _LOG.warning("Interner Zugriffsversuch abgebrochen: Host %s", _host_fuer_log(url))
             route.abort()
+            return
+        if ziel == "unaufloesbar":
+            # Wie ein unbekannter Name: Der Worker erkennt daran `dns_fehler` (offline).
+            route.abort("namenotresolved")
             return
         bisher = len(sperre.gesperrte)
         if sperre.entscheide(methode, url) == "weiter":
@@ -197,8 +277,10 @@ def an_kontext_haengen(
 
     def _websocket(ws) -> None:  # noqa: ANN001
         url = ws.url
-        if sperre.ist_intern(url):
-            _LOG.warning("Interner WebSocket abgebrochen: Host %s", _host_fuer_log(url))
+        ziel = sperre.ziel_pruefen(url)
+        if ziel != "extern":
+            if ziel == "intern":
+                _LOG.warning("Interner WebSocket abgebrochen: Host %s", _host_fuer_log(url))
             ws.close()
             return
         if sperre.entscheide("GET", url) == "weiter":

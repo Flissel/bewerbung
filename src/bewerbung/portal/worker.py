@@ -81,7 +81,7 @@ from .protokoll import (
     meldungen_lesen,
     not_aus_gesetzt,
 )
-from .sperre import GesperrteAnfrage, Sperre, an_kontext_haengen
+from .sperre import Aufloeser, GesperrteAnfrage, Sperre, an_kontext_haengen
 
 _LOG = logging.getLogger(__name__)
 
@@ -318,13 +318,15 @@ class Worker:
         interne_namen: frozenset[str],
         uhr: Callable[[], float] = time.monotonic,
         jetzt: Callable[[], datetime] = _jetzt_utc,
+        aufloeser: Aufloeser | None = None,
     ) -> None:
         self._auftraege = Path(auftraege)
         self._meldungen = Path(meldungen)
         self._fabrik = fabrik
         self._uhr = uhr
         self._jetzt = jetzt
-        self.sperre = Sperre(interne_namen=interne_namen, uhr=uhr)
+        # aufloeser=None: getaddrinfo im Thread (sperre._system_aufloeser); Tests geben einen Fake.
+        self.sperre = Sperre(interne_namen=interne_namen, uhr=uhr, aufloeser=aufloeser)
         self._kontext: Any = None
         self._sitzung: _Sitzung | None = None
         self._balken = BALKEN_BOT

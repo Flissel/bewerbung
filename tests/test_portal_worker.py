@@ -409,6 +409,11 @@ class Umgebung:
         self.uhr = Uhr()
         self.welt = Welt()
         self.fabrik = FakeFabrik(self.welt)
+        # Fake-DNS fuer die Sperre (R46): jeder Name oeffentlich, ausser hier eingetragen.
+        self.dns: dict[str, list[str]] = {}
+
+    def aufloesen(self, host: str) -> list[str]:
+        return self.dns.get(host, ["93.184.216.34"])
 
     def worker(self) -> Worker:
         return Worker(
@@ -418,6 +423,7 @@ class Umgebung:
             interne_namen=frozenset({"sales-ui"}),
             uhr=self.uhr,
             jetzt=lambda: datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc),
+            aufloeser=self.aufloesen,
         )
 
     def neustart(self) -> Worker:
@@ -473,7 +479,13 @@ class Umgebung:
 
 
 @pytest.fixture
-def u(tmp_path: Path) -> Umgebung:
+def u(tmp_path: Path, monkeypatch) -> Umgebung:
+    from bewerbung.portal import sperre
+
+    def verboten(host):
+        raise AssertionError(f"echtes DNS im Test: {host}")
+
+    monkeypatch.setattr(sperre, "_system_aufloeser", verboten)
     return Umgebung(tmp_path)
 
 
@@ -697,6 +709,18 @@ def test_oeffnen_oeffnet_sperre_vor_dem_fuellen(u):
     meldung, nr, bild = u.letzte()
     assert (meldung.art, nr, bild) == ("im_fenster", 2, PNG)
     assert len(u.kontext.offene_seiten()) == 1  # die Seite bleibt fuer Felix offen
+
+
+def test_name_mit_interner_adresse_bleibt_im_fenster_gesperrt(u):
+    """Die Sperre des Workers loest Namen auf (R46): Ein oeffentlicher Name fuer eine interne
+    Adresse bleibt gesperrt, auch fuer GET und nach der Freigabe."""
+    u.dns["10.0.0.1.nip.io"] = ["10.0.0.1"]
+    w = _im_fenster(u)
+    assert w.sperre.offen is True
+    k = u.kontext
+    assert k.anfrage("GET", "https://10.0.0.1.nip.io/admin").route_ergebnis == "abort"
+    assert k.anfrage("POST", "https://10.0.0.1.nip.io/x", post_data=b"x").route_ergebnis == "abort"
+    assert k.anfrage("GET", f"https://{HOST}/stelle/42").route_ergebnis == "continue"
 
 
 def test_oeffnen_ohne_formular_lehnt_ab_und_bleibt_gesperrt(u):
