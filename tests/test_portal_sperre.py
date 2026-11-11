@@ -391,9 +391,9 @@ def test_warnung_intern_hoechstens_einmal_je_minute_und_host(caplog):
 
 
 def test_festgehaltener_host_gilt_bis_zum_neuen_lauf():
-    """Bei der Uebergabe haelt die Sperre die Aufloesung des Formular-Hosts fest (R62): kein
-    erneutes Aufloesen nach 60 s, kein Abbruch bei einem spaeteren DNS-Ausfall. Ein neuer Lauf
-    vergisst sie."""
+    """Bei der Uebergabe haelt die Sperre die Aufloesung des Formular-Hosts fest (R62): Scheitert
+    nach Ablauf des Merkens eine neue Aufloesung, bleibt er `extern`, kein Abbruch bei einem
+    spaeteren DNS-Ausfall (R69). Ein neuer Lauf vergisst ihn."""
     zeit = [0.0]
     aufloeser = _Aufloeser()
     s, route_h, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
@@ -403,9 +403,43 @@ def test_festgehaltener_host_gilt_bis_zum_neuen_lauf():
     r = _Route("POST", "https://jobs.example.org/bewerbung")
     route_h(r)
     assert r.aufruf == "continue"
-    assert aufloeser.gefragt == ["jobs.example.org"]
+    assert aufloeser.gefragt == ["jobs.example.org", "jobs.example.org"]
     s.neuer_lauf()
+    zeit[0] += 6  # der gemerkte Fehlschlag ist abgelaufen
     assert s.ziel_pruefen("https://jobs.example.org/") == "unaufloesbar"
+
+
+@pytest.mark.parametrize("fehler", [OSError("weg"), TimeoutError(), []])
+def test_festgehaltener_host_ersetzt_nur_eine_gescheiterte_aufloesung(fehler):
+    """Zeitueberschreitung, Fehler oder leere Antwort: Der festgehaltene Formular-Host bleibt
+    `extern`, auch solange der Fehlschlag gemerkt ist (R69)."""
+    zeit = [0.0]
+    aufloeser = _Aufloeser()
+    s, _, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
+    assert s.festhalten("https://jobs.example.org/") == "extern"
+    aufloeser.eintraege["jobs.example.org"] = fehler
+    zeit[0] += 61
+    assert s.ziel_pruefen("https://jobs.example.org/") == "extern"
+    zeit[0] += 1  # gemerkter Fehlschlag
+    assert s.ziel_pruefen("https://jobs.example.org/") == "extern"
+    assert aufloeser.gefragt == ["jobs.example.org", "jobs.example.org"]
+
+
+def test_frisches_intern_schlaegt_den_festgehaltenen_host():
+    """Laeuft das Merken des festgehaltenen Formular-Hosts ab und sagt die neue Aufloesung
+    `intern` (DNS-Rebinding), gilt `intern`: Abbruch (R69). Bis dahin bleibt es beim Gemerkten."""
+    zeit = [0.0]
+    aufloeser = _Aufloeser()
+    s, route_h, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
+    assert s.festhalten("https://jobs.example.org/") == "extern"
+    aufloeser.eintraege["jobs.example.org"] = ["10.0.0.1"]
+    zeit[0] += 30
+    assert s.ziel_pruefen("https://jobs.example.org/") == "extern"  # noch gemerkt
+    zeit[0] += 31
+    r = _Route("POST", "https://jobs.example.org/bewerbung")
+    route_h(r)
+    assert r.aufruf == "abort"
+    assert s.ziel_pruefen("https://jobs.example.org/") == "intern"
 
 
 def test_unaufloesbarer_host_wird_nicht_festgehalten():

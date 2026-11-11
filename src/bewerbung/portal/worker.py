@@ -683,7 +683,8 @@ class Worker:
         seite.wait_for_timeout(_NACH_FUELLEN_MS)
         self._formular_mitte(seite)
         self._formular_markieren(seite, gefuellt)
-        # Fuer die ganze Sitzung aufgeloest: Felix' Absenden wartet nicht auf DNS (R62).
+        # Fuer die ganze Sitzung festgehalten: Felix' Absenden scheitert nicht an einem
+        # DNS-Ausfall (R62); ein frisches `intern` sperrt trotzdem (R69).
         self.sperre.festhalten(adresse)
         self._balken_setzen(seite, BALKEN_FELIX)
         return None, self._bild(seite)

@@ -1387,8 +1387,8 @@ def test_ruhe_zaehlt_erst_ab_dem_ende_der_dns_pruefung(u):
 
 def test_formular_host_bleibt_fuer_die_sitzung_aufgeloest(u):
     """Bei der Uebergabe haelt die Sperre die Aufloesung des Formular-Hosts fuer die ganze Sitzung
-    fest: Eine Stunde spaeter wartet Felix' Absenden nicht auf DNS und scheitert nicht an einem
-    DNS-Ausfall (R62)."""
+    fest: Eine Stunde spaeter scheitert Felix' Absenden nicht an einem DNS-Ausfall (R62). Neu
+    aufgeloest wird trotzdem, nur der Fehlschlag faellt auf das Festgehaltene zurueck (R69)."""
     w = _im_fenster(u)
     k = u.kontext
     gefragt = []
@@ -1396,12 +1396,30 @@ def test_formular_host_bleibt_fuer_die_sitzung_aufgeloest(u):
     u.dns[HOST] = []  # der Name loest sich nicht mehr auf
     u.uhr.t += 3600
     anfrage = _felix_schickt_ab(u)
-    assert HOST not in gefragt
+    assert HOST in gefragt
     k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
     _ruhe(u)
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_formular_host_der_spaeter_intern_aufloest_wird_gesperrt(u):
+    """Loest der festgehaltene Formular-Host nach Ablauf des Merkens intern auf (DNS-Rebinding),
+    bricht die Sperre ab: kein `abgeschickt`, die Marke bleibt (R69, R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    u.dns[HOST] = ["10.0.0.1"]
+    u.uhr.t += 3600
+    k.binding("__bewerbung_eingabe")
+    k.binding("__bewerbung_absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    assert anfrage.route_ergebnis == "abort"
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
 
 
 def test_navigation_ohne_anfrage_entschaerft_den_klick(u):

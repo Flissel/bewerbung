@@ -158,7 +158,8 @@ class Sperre:
     def festhalten(self, url: str) -> Ziel:
         """Prueft das Ziel jetzt (gemerkt oder neu aufgeloest) und haelt das Ergebnis bis zum
         naechsten `neuer_lauf` fest. Fuer den Formular-Host bei der Uebergabe: Felix' Absenden
-        wartet dann nie auf DNS und scheitert nicht an einem kurzen DNS-Ausfall (R62).
+        scheitert nicht an einem DNS-Ausfall (R62). Nach Ablauf des Merkens wird weiter neu
+        aufgeloest; ein frisches `intern` schlaegt das Festgehaltene (R69).
         `unaufloesbar` wird nicht festgehalten."""
         ziel = self.ziel_pruefen(url)
         if ziel != "unaufloesbar":
@@ -196,16 +197,22 @@ class Sperre:
 
     def ziel_pruefen(self, url: str) -> Ziel:
         """Wie `ist_intern`, dazu fuer Namen die Aufloesung: `intern`, sobald eine Adresse nicht
-        global ist; `unaufloesbar`, wenn sie scheitert. Je Name kurz gemerkt (R46), der
-        festgehaltene Formular-Host fuer die ganze Sitzung (R62)."""
+        global ist; `unaufloesbar`, wenn sie scheitert. Je Name kurz gemerkt (R46). Der
+        festgehaltene Formular-Host (R62) ersetzt nur eine gescheiterte Aufloesung
+        (Zeitueberschreitung, Fehler, leere Antwort); ein frisches `intern` gilt immer, ein
+        festgehaltenes `intern` bleibt (R69)."""
         if self.ist_intern(url):
             return "intern"
         schema, host, _ = _host_von(url)  # zerlegbar, sonst waere sie intern
         if schema not in _NETZ_SCHEMATA or _ip_literal(host) is not None:
             return "extern"  # data/blob/about, ein globales IP-Literal, unbekanntes Schema (entscheide)
+        ziel = self._gemerkt_oder_aufgeloest(host)
         fest = self._fest.get(host)
-        if fest is not None:
+        if fest == "intern" or (fest is not None and ziel == "unaufloesbar"):
             return fest
+        return ziel
+
+    def _gemerkt_oder_aufgeloest(self, host: str) -> Ziel:
         jetzt = self._uhr()
         gemerkt = self._gemerkt.get(host)
         if gemerkt is not None and jetzt < gemerkt[1]:
