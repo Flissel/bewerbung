@@ -55,6 +55,13 @@ SCHRITT_MUSTER = (
     r"^(weiter|nächste|next|continue|fortfahren|zurück|back|vorherige|previous|speichern|save)"
 )
 UPLOAD_MUSTER = r"hochlad|upload|anhang|anhäng|attach|datei|durchsuchen|browse|auswählen|choose"
+# Nebenknoepfe servergerenderter Formulare (Umantis): "Hinzufügen", "Entfernen", "Entwurf
+# speichern" sind dort Submit-Knoepfe mit Navigation und 200-HTML. Irgendwo in der Beschriftung;
+# sie schaerfen nie, auch als Submit des markierten Formulars (R59).
+NEBEN_MUSTER = (
+    r"hinzufüg|hinzufueg|add\b|entfern|remove|lösch|loesch|delete|speicher|save|entwurf|"
+    r"draft|zurück|zurueck|back\b|vorschau|preview|abbrech|cancel"
+)
 ECHT_MUSTER = r"absend|abschick|bewerbung (ab)?senden|submit application"
 # Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
 # Bewerbungsformulars schaerft.
@@ -63,12 +70,13 @@ TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
 
 def schaerft_nicht(beschriftung: str) -> bool:
     """Die Ausnahme aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
-    auf einen Knopf mit dieser Beschriftung macht die Erkennung nie scharf (R24, R27a)."""
+    auf einen Knopf mit dieser Beschriftung macht die Erkennung nie scharf (R24, R27a, R59)."""
     text = " ".join(beschriftung.split())
-    ausgenommen = re.search(SCHRITT_MUSTER, text, re.IGNORECASE) or re.search(
-        UPLOAD_MUSTER, text, re.IGNORECASE
+    ausgenommen = any(
+        re.search(muster, text, re.IGNORECASE)
+        for muster in (SCHRITT_MUSTER, UPLOAD_MUSTER, NEBEN_MUSTER)
     )
-    return bool(ausgenommen) and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
+    return ausgenommen and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
 
 
 def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
@@ -93,6 +101,7 @@ ABSENDE_SKRIPT = r"""
   const TEXT = /__TEXT__/i;
   const SCHRITT = /__SCHRITT__/i;
   const UPLOAD = /__UPLOAD__/i;
+  const NEBEN = /__NEBEN__/i;
   const ECHT = /__ECHT__/i;
   const MARKE = "__MARKE__";
   const knopfVon = (el) => {
@@ -122,12 +131,13 @@ ABSENDE_SKRIPT = r"""
       return erkannt(k.form || k.closest("form"));
     } catch (e) { return false; }
   };
-  // Positivliste (R42): starke Beschriftung oder Submit des erkannten Formulars. Schritt- und
-  // Upload-Knoepfe nie, ausser die Beschriftung sagt selbst, dass sie absendet (R24, R27a).
+  // Positivliste (R42): starke Beschriftung oder Submit des erkannten Formulars. Schritt-,
+  // Upload- und Nebenknoepfe nie, ausser die Beschriftung sagt selbst, dass sie absendet
+  // (R24, R27a, R59).
   const schaerft = (k) => {
     if (!k) { return false; }
     const b = beschriftung(k);
-    if ((SCHRITT.test(b) || UPLOAD.test(b)) && !ECHT.test(b)) { return false; }
+    if ((SCHRITT.test(b) || UPLOAD.test(b) || NEBEN.test(b)) && !ECHT.test(b)) { return false; }
     if (TEXT.test(b) || ECHT.test(b)) { return true; }
     return formularSubmit(k);
   };
@@ -160,8 +170,10 @@ ABSENDE_SKRIPT = r"""
   }, true);
 })();
 """.replace("__SCHRITT__", SCHRITT_MUSTER).replace("__UPLOAD__", UPLOAD_MUSTER).replace(
-    "__ECHT__", ECHT_MUSTER
-).replace("__TEXT__", TEXT_MUSTER).replace("__MARKE__", FORMULAR_MARKE)
+    "__NEBEN__", NEBEN_MUSTER
+).replace("__ECHT__", ECHT_MUSTER).replace("__TEXT__", TEXT_MUSTER).replace(
+    "__MARKE__", FORMULAR_MARKE
+)
 
 # Markiert das Formular (oder die Formulare) mit den gefuellten Feldern als Bewerbungsformular
 # (R42). Argument: die Feld-IDs des Plans (id, sonst name).

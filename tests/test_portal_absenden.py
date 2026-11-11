@@ -265,6 +265,30 @@ def test_entschaerfen_beendet_scharf_ohne_ergebnis() -> None:
         ("Hochladen und Bewerbung absenden", False),
         ("Anhänge prüfen und abschicken", False),
         ("Mit Lebenslauf bewerben", False),
+        # Nebenknoepfe servergerenderter Formulare (R59): irgendwo in der Beschriftung.
+        ("Hinzufügen", True),
+        ("Weitere Sprache hinzufuegen", True),
+        ("Add", True),
+        ("Add language", True),
+        ("Eintrag entfernen", True),
+        ("Remove", True),
+        ("Löschen", True),
+        ("Zeile loeschen", True),
+        ("Delete", True),
+        ("Entwurf speichern", True),
+        ("Bewerbung speichern", True),
+        ("Save", True),
+        ("Als Entwurf ablegen", True),
+        ("Draft", True),
+        ("Eine Seite zurück", True),
+        ("Go back", True),
+        ("Vorschau", True),
+        ("Preview", True),
+        ("Abbrechen", True),
+        ("Cancel", True),
+        ("Bewerbung speichern und absenden", False),
+        ("Entwurf verwerfen und Bewerbung absenden", False),
+        ("Address", False),
     ],
 )
 def test_schritt_und_upload_knoepfe_machen_nicht_scharf(beschriftung: str, schritt: bool) -> None:
@@ -295,6 +319,17 @@ def test_schritt_und_upload_knoepfe_machen_nicht_scharf(beschriftung: str, schri
         ("Weiter", True, False),
         ("Lebenslauf hochladen", True, False),
         ("Weiter und absenden", False, True),
+        # Nebenknoepfe mit type=submit im markierten Formular schaerfen nicht (R59) ...
+        ("Hinzufügen", True, False),
+        ("Entfernen", True, False),
+        ("Entwurf speichern", True, False),
+        ("Vorschau", True, False),
+        ("Abbrechen", True, False),
+        ("Bewerbung speichern", False, False),
+        # ... ausser die Beschriftung sagt selbst, dass sie absendet (ECHT_MUSTER).
+        ("Bewerbung speichern und absenden", True, True),
+        ("Bewerbung speichern und absenden", False, True),
+        ("Address", True, True),
     ],
 )
 def test_nur_die_positivliste_schaerft(beschriftung: str, formular_submit: bool, scharf: bool) -> None:
@@ -304,13 +339,32 @@ def test_nur_die_positivliste_schaerft(beschriftung: str, formular_submit: bool,
 
 
 def test_absende_skript_prueft_die_schrittregel_bei_klick_und_submit() -> None:
-    from bewerbung.portal.absenden import ECHT_MUSTER, SCHRITT_MUSTER, TEXT_MUSTER, UPLOAD_MUSTER
+    from bewerbung.portal.absenden import (
+        ECHT_MUSTER,
+        NEBEN_MUSTER,
+        SCHRITT_MUSTER,
+        TEXT_MUSTER,
+        UPLOAD_MUSTER,
+    )
 
     assert f"/{SCHRITT_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{UPLOAD_MUSTER}/i" in ABSENDE_SKRIPT
+    assert f"/{NEBEN_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{ECHT_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{TEXT_MUSTER}/i" in ABSENDE_SKRIPT
     assert "ev.submitter" in ABSENDE_SKRIPT  # submit ueber einen Weiter-Knopf zaehlt nicht
+
+
+def test_nebenknopf_muster_wie_im_brief() -> None:
+    """R59: die Liste aus dem Brief, woertlich; im Seitenskript dieselbe Ausnahme wie in Python
+    (Schritt, Upload, Nebenknopf nie, ausser ECHT trifft)."""
+    from bewerbung.portal.absenden import NEBEN_MUSTER
+
+    assert NEBEN_MUSTER == (
+        r"hinzufüg|hinzufueg|add\b|entfern|remove|lösch|loesch|delete|speicher|save|entwurf|"
+        r"draft|zurück|zurueck|back\b|vorschau|preview|abbrech|cancel"
+    )
+    assert "(SCHRITT.test(b) || UPLOAD.test(b) || NEBEN.test(b)) && !ECHT.test(b)" in ABSENDE_SKRIPT
 
 
 def test_absende_skript_schaerft_typlose_knoepfe_nicht_mehr() -> None:

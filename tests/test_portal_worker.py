@@ -936,6 +936,32 @@ def test_hinzufuegen_knopf_im_formular_ist_kein_absenden(u):
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
+@pytest.mark.parametrize("beschriftung", ["Hinzufügen", "Entwurf speichern"])
+def test_nebenknopf_mit_type_submit_im_formular_ist_kein_absenden(u, beschriftung):
+    """Servergerenderte Formulare (Umantis): "Hinzufügen" oder "Entwurf speichern" sind Submit-
+    Knoepfe des markierten Formulars, der POST danach antwortet 200 mit HTML. Das ist kein
+    Absenden (R59)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung, formular_submit=True)
+    zeile = k.anfrage("POST", f"https://{HOST}/bewerbung/formular", post_data=b"x=1")
+    k.antworten(zeile, 200, "text/html", b"<form><p>Neue Zeile</p></form>")
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    assert _zustand(u)["absendung_offen"] is False
+
+    # Ein Submit, dessen Beschriftung selbst absendet, schaerft trotzdem (ECHT_MUSTER).
+    k.klick("Bewerbung speichern und absenden", formular_submit=True)
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/formular", post_data=b"x=2")
+    k.antworten(anfrage, 200, "text/html", b"<h1>Danke</h1>")
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+
+
 def test_upload_erfolg_dann_bewerbung_fehlschlag_ist_fehlgeschlagen(u):
     """Nach dem Absende-Klick laedt die Seite erst den Lebenslauf hoch (200), dann scheitert die
     Bewerbung selbst (422): Die letzte Anfrage entscheidet, nicht die erste (R42)."""
