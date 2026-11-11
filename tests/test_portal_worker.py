@@ -1849,6 +1849,54 @@ def test_anfrage_kurz_vor_der_uebergabe_mit_klick_danach_setzt_die_marke(u):
     _beenden_ist_unklar(u, w)
 
 
+def test_anfrage_kurz_vor_der_uebergabe_mit_nachlauf_klick_danach_setzt_die_marke(u):
+    """Wie beim Absende-Klick (R48): Die Anfrage kam noch in der Fuellzeit, das Nachlauf-Binding
+    (etwa ein unbekannter Knopf) erst nach der Uebergabe, binnen _NACHZUEGLER_S. Vielleicht war
+    es Felix' Absenden: Marke, das Ende ist unklar (R74b b)."""
+    w = _zum_oeffnen(u)
+    gesendet = []
+
+    def sendet(ms):
+        if ms == 5000 and not gesendet:
+            gesendet.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1"))
+
+    u.welt.beim_warten = sendet
+    w.schritt()  # oeffnen
+    assert gesendet and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    u.kontext.binding("__bewerbung_nachlauf")  # gleich nach der Uebergabe
+    u.kontext.antworten(gesendet[0], 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_alte_anfrage_vor_der_uebergabe_mit_nachlauf_klick_setzt_keine_marke(u):
+    """Liegt die Anfrage aus der Fuellzeit laenger als _NACHZUEGLER_S vor dem Nachlauf-Klick,
+    zaehlt sie nicht: keine Marke, normales Ende (R48, R74b b)."""
+    w = _zum_oeffnen(u)
+
+    def autosave(ms):
+        if ms == 5000:
+            u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+    u.uhr.t += 1
+    u.kontext.binding("__bewerbung_nachlauf")
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert _zustand(u)["absendung_offen"] is False
+
+
 def test_alte_anfrage_vor_der_uebergabe_setzt_keine_marke(u):
     """Liegt die Anfrage aus der Fuellzeit laenger als _NACHZUEGLER_S vor dem Klick, zaehlt sie
     nicht: keine Marke, der Klick schaerft wie sonst (R48)."""

@@ -872,12 +872,7 @@ class Worker:
                 self._zweifeln(s, jetzt)
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
-            if s.vor_uebergabe:
-                # Der Klick fiel vielleicht noch in die Fuellzeit; seine Anfrage kam vor der
-                # Uebergabe. Nie zugeordnet, aber vielleicht raus: Marke (R48).
-                if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.vor_uebergabe):
-                    self._marke_setzen(s)
-                s.vor_uebergabe = []
+            self._nachzuegler_der_fuellzeit(s, jetzt)
             if jetzt - s.zugeordnet_um <= _NACHZUEGLER_S:
                 return  # derselbe Klick, zweite Meldung (click, dann submit): nicht neu scharf
             s.klicks += 1
@@ -909,6 +904,7 @@ class Worker:
             if not s.uebergeben:
                 self._zweifeln(s, jetzt)
                 return
+            self._nachzuegler_der_fuellzeit(s, jetzt)  # wie beim Absende-Klick (R48, R74b b)
             s.klicks += 1  # wie ein Absende-Klick: danach ohne Ergebnis ist das Ende unklar (R48)
             s.nachlauf_klick = jetzt
             erkennung = s.erkennung
@@ -921,6 +917,15 @@ class Worker:
                 self._marke_setzen(s, "Anfrage zum Klick ohne Schaerfen")
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Nachlauf-Klick nicht bewertet (%s)", type(fehler).__name__)
+
+    def _nachzuegler_der_fuellzeit(self, s: _Sitzung, jetzt: float) -> None:
+        """Erster Klick nach der Uebergabe (Absenden oder Nachlauf): Er fiel vielleicht noch in die
+        Fuellzeit, seine Anfrage kam vor der Uebergabe. Nie zugeordnet, aber vielleicht raus:
+        Marke (R48, R74b b). Danach zaehlen die Anfragen der Fuellzeit nicht mehr."""
+        if s.vor_uebergabe:
+            if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.vor_uebergabe):
+                self._marke_setzen(s)
+            s.vor_uebergabe = []
 
     def _nachziehen(self, s: _Sitzung, erkennung: AbsendeErkennung) -> None:
         """Zieht die juengste noch unbeantwortete Nicht-GET-Anfrage nach, die hoechstens
