@@ -716,6 +716,37 @@ def test_seitenskript_klassen_im_dom(tmp_path: Path, fall: dict, gemeldet: list[
     assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
 
 
+_DATEI = {"tag": "input", "attrs": {"type": "file"}}
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # click, pointerdown, keydown, change zaehlen nur mit isTrusted (R74b f) ...
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Fertig"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("OK", type="submit"), "formular": "markiert", "echt": False}, []),
+        ({"art": "pointerdown", "ziel": _knopf("Fertig")}, ["eingabe"]),
+        ({"art": "pointerdown", "ziel": _knopf("Fertig"), "echt": False}, []),
+        ({"art": "keydown", "ziel": {"tag": "input", "attrs": {"type": "text"}}}, ["eingabe"]),
+        ({"art": "keydown", "ziel": {"tag": "input", "attrs": {"type": "text"}}, "echt": False}, []),
+        ({"art": "change", "ziel": _DATEI}, ["eingabe"]),
+        ({"art": "change", "ziel": _DATEI, "echt": False}, []),
+        # ... ein submit ohne isTrusted (das Portal sendet per Skript) schaerft nie, startet aber
+        # den Nachlauf, mit oder ohne Knopf, auch im markierten Formular.
+        ({"art": "submit", "formular": "markiert", "echt": False}, ["nachlauf"]),
+        ({"art": "submit", "formular": "anders", "echt": False}, ["nachlauf"]),
+        ({"art": "submit", "ziel": _knopf("Bewerbung absenden", type="submit"), "formular": "markiert",
+          "echt": False}, ["nachlauf"]),
+        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "markiert",
+          "echt": False}, ["nachlauf"]),
+    ],
+)
+def test_seitenskript_zaehlt_nur_echte_ereignisse(tmp_path: Path, fall: dict, gemeldet: list[str]) -> None:
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
 @pytest.mark.parametrize(
     ("beschriftung", "nie"),
     [

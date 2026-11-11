@@ -232,30 +232,37 @@ ABSENDE_SKRIPT = r"""
     if (schaerft(k)) { aufAbsenden(); }
     else if (startetNachlauf(k)) { aufNachlauf(); }
   };
+  // Nur echte Ereignisse (isTrusted) zaehlen als Felix: Klick, Eingabe und Dateiauswahl, die das
+  // Portal selbst ausloest, schaerfen nicht, entschaerfen nicht und beenden keinen Nachlauf
+  // (R74b f).
+  const echt = (ev) => !!ev && ev.isTrusted === true;
   document.addEventListener("submit", (ev) => {
     try {
       if (!ev) { return; }
+      // Das Portal sendet per Skript (kein echtes Ereignis): nie scharf, aber Nachlauf (R74b f).
+      if (!echt(ev)) { aufNachlauf(); return; }
       const k = ev.submitter;
       if (k) { knopfMelden(k); }
-      // Ohne Knopf (Enter im Feld, Absenden per Skript) schaerft nur das erkannte Formular; jedes
-      // andere startet den Nachlauf (R74a).
+      // Ohne Knopf (Enter im Feld) schaerft nur das erkannte Formular; jedes andere startet den
+      // Nachlauf (R74a).
       else if (erkannt(ev.target)) { aufAbsenden(); }
       else { aufNachlauf(); }
     } catch (e) {}
   }, true);
   document.addEventListener("click", (ev) => {
     try {
-      const k = knopfVon(ev && ev.target);
+      if (!echt(ev)) { return; }
+      const k = knopfVon(ev.target);
       if (k) { knopfMelden(k); }
     } catch (e) {}
   }, true);
-  document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
-  document.addEventListener("pointerdown", () => { try { aufEingabe(); } catch (e) {} }, true);
+  document.addEventListener("keydown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
+  document.addEventListener("pointerdown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
   // Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
   // meldet Eingabe und entschaerft so einen offenen Klick ohne Anfrage.
   document.addEventListener("change", (ev) => {
     try {
-      const el = ev && ev.target;
+      const el = echt(ev) ? ev.target : null;
       if (el && el.tagName && el.tagName.toLowerCase() === "input"
           && String(el.type || "").toLowerCase() === "file") { aufEingabe(); }
     } catch (e) {}

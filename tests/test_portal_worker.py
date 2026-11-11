@@ -1768,6 +1768,44 @@ def test_klick_ohne_ergebnis_nach_fehlschlag_endet_unklar(u):
     _beenden_ist_unklar(u, w)
 
 
+def test_nachlauf_klick_ohne_ergebnis_nach_fehlschlag_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix einen Knopf, der den Nachlauf startet ("Fertig"), und
+    keine Anfrage folgt. Er zaehlt wie ein Absende-Klick: Die Sitzung endet `absenden_unklar`,
+    nicht mit dem alten Fehler (R48, R74b f)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    u.uhr.t += 5
+    k.klick("Fertig")
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def test_nachlauf_ohne_eingabe_beendet_den_zweifel_nicht(u):
+    """Felix klickte beim Fuellen auf Absenden (Zweifel). Nach der Uebergabe sendet das Portal
+    selbst per Skript (submit ohne isTrusted: nur das Nachlauf-Binding, keine Eingabe). Das ist
+    nicht Felix: Der Zweifel bleibt, auch nach dem Nachlauf setzt Nicht-GET an den Formular-Host
+    die Marke (R28, R74b f)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    w.schritt()  # oeffnen
+    assert _zustand(u)["absendung_offen"] is False
+    k = u.kontext
+    k.binding("__bewerbung_nachlauf")
+    u.uhr.t += SCHARF_S + 1
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
 def test_klick_mit_neuem_fehlschlag_endet_mit_dem_fehler(u):
     """Endet auch der zweite Klick erkannt mit einem Fehler, ist nichts offen: Der Fehler steht
     im Sitzungsende (R1, R48)."""

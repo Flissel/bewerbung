@@ -298,7 +298,7 @@ class _Sitzung:
     uebergeben: bool = False  # `im_fenster` ist geschrieben; erst ab hier schaerft ein Klick
     zweifel: bool = False  # Absende-Klick vor der Uebergabe (R28)
     marke: bool = False  # nach dem Zweifel ging Nicht-GET an den Formular-Host: Absenden unklar
-    klicks: int = 0  # Absende-Klicks nach der Uebergabe
+    klicks: int = 0  # Absende- und Nachlauf-Klicks nach der Uebergabe (R48, R74b f)
     fehler_klick: int = 0  # der Klick, dessen Absenden zuletzt fehlschlug (R48)
 
 
@@ -717,8 +717,9 @@ class Worker:
             s.marke or s.gemischt or s.gruppe or s.zu_bewerten
             or self._zustand(lauf).absendung_offen
         )
-        # Nach einem Fehlschlag klickte Felix noch einmal Absenden, ohne Ergebnis: Mit dem alten
-        # Fehler ginge der Lauf auf `bereit` und liesse sich neu fuellen (R48).
+        # Nach einem Fehlschlag klickte Felix noch einmal Absenden (oder einen Knopf, der den
+        # Nachlauf startet, R74b f), ohne Ergebnis: Mit dem alten Fehler ginge der Lauf auf
+        # `bereit` und liesse sich neu fuellen (R48).
         nachgeklickt = s.letzter_fehler is not None and s.klicks > s.fehler_klick
         if offen or nachgeklickt:
             # Vielleicht ist eine Bewerbung raus, ein Ergebnis fehlt: Die Zentrale macht den Lauf
@@ -890,9 +891,15 @@ class Worker:
     def _bei_nachlauf(self, *_args: object) -> None:
         """Klick auf einen Knopf, der nicht schaerft, aber absenden koennte (`startet_nachlauf`:
         NIE mit ECHT oder TEXT, unbekannter Knopf wie "Fertig" oder "Bestätigen"; R72, R74a), oder
-        Submit eines nicht markierten Formulars ohne Knopf: nie scharf, aber wie ein entschaerfter
-        Klick startet er den Nachlauf (R70). Kam die Anfrage im selben Paket davor, zaehlt sie
-        gleich mit. Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28)."""
+        Submit eines nicht markierten Formulars ohne Knopf, oder ein Submit, den das Portal selbst
+        ausloest (kein echtes Ereignis): nie scharf, aber wie ein entschaerfter Klick startet er
+        den Nachlauf (R70, R74b f). Kam die Anfrage im selben Paket davor, zaehlt sie gleich mit.
+        Er zaehlt wie ein Absende-Klick fuer `nachgeklickt` (R48). Beim Fuellen ist er Zweifel
+        wie jeder Absende-Klick (R28).
+
+        Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
+        Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
+        den Zweifel (`_bei_eingabe`)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
@@ -902,7 +909,7 @@ class Worker:
             if not s.uebergeben:
                 self._zweifeln(s, jetzt)
                 return
-            s.zweifel = False
+            s.klicks += 1  # wie ein Absende-Klick: danach ohne Ergebnis ist das Ende unklar (R48)
             s.nachlauf_klick = jetzt
             erkennung = s.erkennung
             if any(
