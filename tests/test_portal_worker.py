@@ -452,7 +452,7 @@ class Umgebung:
     def kontext(self) -> FakeKontext:
         return self.fabrik.kontexte[-1]
 
-    def auftrag(self, lauf_id: str = LAUF_A) -> AuftragV1:
+    def auftrag(self, lauf_id: str = LAUF_A, formular_url: str = URL) -> AuftragV1:
         auftrag = AuftragV1(
             schema_version="1",
             lauf_id=lauf_id,
@@ -460,7 +460,7 @@ class Umgebung:
             artifact_version=1,
             firma="Beispiel GmbH",
             rolle="Entwickler",
-            formular_url=URL,
+            formular_url=formular_url,
             werte={"vorname": "Felix", "nachname": "Baumann", "email": "felix@example.org"},
             standardwerte={},
             dateien={
@@ -509,9 +509,9 @@ def _index(aufrufe, art):
     return next(i for i, a in enumerate(aufrufe) if a[0] == art)
 
 
-def _im_fenster(u: Umgebung, antworten=None) -> Worker:
+def _im_fenster(u: Umgebung, antworten=None, formular_url: str = URL) -> Worker:
     """Lauf A ist vorbereitet und im Fenster, Felix ist dran."""
-    u.auftrag()
+    u.auftrag(formular_url=formular_url)
     w = u.worker()
     w.schritt()  # vorbereiten
     u.befehl(LAUF_A, 1, "oeffnen", antworten=antworten or {GEHALT_FRAGE: "60000"})
@@ -1442,6 +1442,83 @@ def test_nachlauf_klick_beim_fuellen_ist_zweifel(u):
 
     assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
     _beenden_ist_unklar(u, w)
+
+
+ARBEITNOW_URL = "https://www.arbeitnow.com/jobs/companies/beispiel/entwickler-42"
+ARBEITNOW_SENDEN = "https://www.arbeitnow.com/api/entwickler-42/send_application"
+
+
+def test_arbeitnow_endpunkt_ohne_klick_setzt_die_marke(u):
+    """arbeitnow: Felix sendet ueber einen Knopf, dessen Beschriftung kein Muster trifft; kein
+    Klick ist scharf. Der POST an den bekannten Endpunkt `send_application` setzt die Marke:
+    nie `abgeschickt`, das Ende ist `absenden_unklar` (R72)."""
+    w = _im_fenster(u, formular_url=ARBEITNOW_URL)
+    k = u.kontext
+    k.klick("OK")  # schaerft nicht, startet keinen Nachlauf
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", ARBEITNOW_SENDEN, post_data=b"x=1")
+    assert anfrage.route_ergebnis == "continue"
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_arbeitnow_endpunkt_mit_scharfem_klick_wie_bisher(u):
+    """Mit scharfem Klick bleibt alles wie bisher: Gruppe, reiner Erfolg, `abgeschickt` (R42)."""
+    w = _im_fenster(u, formular_url=ARBEITNOW_URL)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    anfrage = k.anfrage("POST", ARBEITNOW_SENDEN, post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+
+
+def test_arbeitnow_endpunkt_im_selben_paket_vor_dem_klick_wie_bisher(u):
+    """Der POST an den Endpunkt kommt im selben Paket kurz vor dem Klick-Binding: Er wird wie
+    bisher nachgezogen (R26.3) und entscheidet als reiner Erfolg `abgeschickt` (R42, R72)."""
+    w = _im_fenster(u, formular_url=ARBEITNOW_URL)
+    k = u.kontext
+    anfrage = k.anfrage("POST", ARBEITNOW_SENDEN, post_data=b"x=1")
+    k.klick("Bewerbung absenden")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_arbeitnow_andere_anfrage_ohne_klick_setzt_keine_marke(u):
+    """Nur der Endpunkt zaehlt: Ein Upload an arbeitnow ohne Klick setzt keine Marke (R72)."""
+    w = _im_fenster(u, formular_url=ARBEITNOW_URL)
+    k = u.kontext
+    anfrage = k.anfrage("POST", "https://www.arbeitnow.com/api/entwickler-42/upload", post_data=b"pdf")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    _normales_ende(u, w)
+
+
+def test_endpunkt_pfad_bei_anderen_portalen_setzt_keine_marke(u):
+    """Fuer andere Portale gibt es den Endpunkt-Weg nicht (V7 im Plan, T13): ohne Klick keine
+    Marke, auch wenn der Pfad wie bei arbeitnow aussieht (R72)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = k.anfrage("POST", f"https://{HOST}/api/entwickler-42/send_application", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    _normales_ende(u, w)
 
 
 def test_neuer_klick_beendet_den_nachlauf_und_schaerft(u):

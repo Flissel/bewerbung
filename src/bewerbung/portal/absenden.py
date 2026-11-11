@@ -391,6 +391,14 @@ class AbsendeErkennung:
         """Nicht-GET an den Formular-Host (oder einen Dienst des Portals), ob scharf oder nicht."""
         return methode.upper() not in _LESENDE_METHODEN and self._host_passt(url)
 
+    def geht_an_den_endpunkt(self, methode: str, url: str, art: str = "") -> bool:
+        """Nicht-GET an den bekannten Absende-Endpunkt des Portals, ob scharf oder nicht; nur
+        Portale mit Endpunkt (arbeitnow), nie Beacons. Fuer den Worker: Das ist Absenden ueber
+        einen Knopf, den die Positivliste nicht kennt, also Marke statt Kandidat (R72)."""
+        if self._endpunkt is None or ist_beacon(art):
+            return False
+        return self.geht_ans_formular(methode, url) and self._ist_endpunkt(url)
+
     def _ist_endpunkt(self, url: str) -> bool:
         if self._endpunkt is None:
             return True

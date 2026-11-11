@@ -1070,6 +1070,12 @@ class Worker:
                     # Vielleicht das Absenden zum entschaerften Klick: keine Gruppe, keine
                     # Meldung, nur die Marke; die Sitzung endet `absenden_unklar` (R70).
                     self._marke_setzen(s, "Anfrage nach entschaerftem Klick")
+                elif s.erkennung.geht_an_den_endpunkt(
+                    anfrage.method, anfrage.url, _ressource(anfrage)
+                ):
+                    # Bekannter Absende-Endpunkt (arbeitnow) ohne scharfen Klick: Absenden ueber
+                    # einen unbekannten Knopf. Marke, nie `abgeschickt` (R72).
+                    self._marke_setzen(s, "Absende-Endpunkt ohne scharfen Klick")
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Anfrage nicht bewertet (%s)", type(fehler).__name__)
 

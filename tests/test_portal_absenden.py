@@ -160,6 +160,24 @@ def test_arbeitnow_zaehlt_nur_den_absende_endpunkt() -> None:
     assert e.geht_ans_formular("POST", "https://www.arbeitnow.com/api/abc/upload")
 
 
+def test_endpunkt_ohne_klick_nur_bei_portalen_mit_endpunkt() -> None:
+    """R72: Nicht-GET an den bekannten Absende-Endpunkt, ob scharf oder nicht, nur fuer Portale
+    mit Endpunkt (arbeitnow); derselbe Pfad wie beim Schaerfen, keine Beacons, kein GET."""
+    e = AbsendeErkennung(formular_host="www.arbeitnow.com", portal="arbeitnow", uhr=lambda: 0.0)
+    assert e.geht_an_den_endpunkt("POST", "https://www.arbeitnow.com/api/abc/send_application")
+    assert e.geht_an_den_endpunkt("PUT", "https://arbeitnow.com/api/abc-123/send_application?x=1")
+    assert not e.geht_an_den_endpunkt("GET", "https://www.arbeitnow.com/api/abc/send_application")
+    assert not e.geht_an_den_endpunkt("POST", "https://www.arbeitnow.com/api/abc/upload")
+    assert not e.geht_an_den_endpunkt("POST", "https://www.arbeitnow.com/send_application")
+    assert not e.geht_an_den_endpunkt("POST", "https://evil.example/api/abc/send_application")
+    assert not e.geht_an_den_endpunkt(
+        "POST", "https://www.arbeitnow.com/api/abc/send_application", "ping"
+    )
+    assert not e.sammelt  # oeffnet keine Gruppe
+    allgemein = AbsendeErkennung(formular_host="jobs.beispiel.de", portal="unbekannt")
+    assert not allgemein.geht_an_den_endpunkt("POST", "https://jobs.beispiel.de/api/x/send_application")
+
+
 @pytest.mark.parametrize("art", ["ping", "beacon", " PING "])
 def test_beacons_gehoeren_nie_zur_gruppe(art: str) -> None:
     """sendBeacon (Playwright-Ressourcentyp `ping`) eroeffnet keine Gruppe und tritt keiner

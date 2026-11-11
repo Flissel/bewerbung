@@ -1023,6 +1023,7 @@ Bis dahin gilt §6.5 „Kein Ersatzmodell“: Unbekannte Formulare gehen ins Fen
 - V4: Die Zentrale hat für `im_fenster` eine Zeitgrenze, falls der Worker dauerhaft tot ist.
 - V5: `fenster` wird verweigert, solange für den Lauf unverarbeitete Meldungen liegen (Marken-Rennen).
 - V6: Der DNS-Check blockiert den Dispatcher-Thread nicht; nur neue Dokument-Navigationen schließen die Gruppe.
+- V7: Ein unerkannter Absende-Knopf (Beschriftung trifft kein Muster) lässt den POST nur Kandidat sein → die Sitzung endet `bereit`. Für arbeitnow geschlossen (R72); für andere Portale nach der Live-Beobachtung in T13 entscheiden (z. B. 2xx-Kandidat an den Formular-Host gefolgt von neuem Dokument → `unklar`).
 - sales-claw: `03_RUNBOOK.md:3467/3477/3514/3626` und `:133` auf `deploy/sales-ui-neu.sh` umstellen; `trennen()` nur bei passendem Benutzer; SC-M9-Test schärfen.
 
 **Notizen für die Ausführung:**
