@@ -55,8 +55,8 @@ Freigabe dafuer, gebunden an Fassung, Lauf und Feldtabelle (Hash), und schreibt 
 `fenster` und `beenden` antworten 409 `portal_aus`). `beenden` schreibt den Befehl `beenden`; kam
 das Fenster noch nicht (`fenster_angefragt`), geht der Lauf gleich zurueck auf `bereit` (R45).
 Liegt fuer den Lauf eine Meldung des Workers, die der Tick noch nicht verarbeitet hat, antwortet
-`fenster` 409 `zustand_veraltet` (R61; das Pult liest dafuer nur die Dateinamen in
-`portal_meldungen`).
+`fenster` 409 `zustand_veraltet`, geprueft vor und nach dem Uebergang (R61, R69; das Pult liest
+dafuer nur die Dateinamen in `portal_meldungen`, ihre Unsichtbarkeit warnt einmal je Ursache).
 Zusaetzliche Codes: 409 `portal_aus` |
 `not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet`, 503
 `befehl_nicht_geschrieben`.
@@ -84,7 +84,7 @@ from bewerbung.portal.protokoll import (
     LAUF_ID,
     BefehlV1,
     befehl_schreiben,
-    meldung_ueber,
+    meldungen_stand,
 )
 
 from .datenbank import ZentraleRepository
@@ -326,6 +326,7 @@ def pult_router(
     if portal_auftraege is not None and portal_meldungen is None:
         raise ValueError("portal_meldungen fehlt: ohne sie gibt das Pult kein Fenster frei (R61)")
     erwartet = schluessel.encode("utf-8")
+    meldungen_gewarnt: set[str] = set()  # Ursachen, die schon einmal gewarnt haben (R69)
 
     class _PultRoute(APIRoute):
         """Schluessel und Abbildung der Ausnahmen fuer jede Pult-Route. Der
@@ -558,16 +559,27 @@ def pult_router(
         """Liegt eine Meldung des Workers, die der Tick noch nicht verarbeitet hat (R61)? Etwa
         das unklare Ende einer Sitzung mit gemeldeter Marke: Ein neues `oeffnen` liesse den
         Worker die Marke loeschen und neu fuellen, bevor der Lauf `unklar` wird. Nur Dateinamen;
-        im Zweifel ja (`meldung_ueber`, fail closed)."""
+        im Zweifel ja (`meldungen_stand`, fail closed). Sieht das Pult die Meldungen nicht, warnt
+        es einmal je Ursache, danach nur Debug (R69)."""
         assert portal_meldungen is not None
+        stand: str
         try:
-            offen = meldung_ueber(portal_meldungen, lauf.lauf_id, lauf.letzte_meldung)
+            stand = meldungen_stand(portal_meldungen, lauf.lauf_id, lauf.letzte_meldung)
         except ValueError:
-            offen = True
-        if offen:
+            stand = "lauf_id_ungueltig"
+        if stand == "keine":
+            return False
+        if stand == "neue":
             _LOG.info("Pult: Fenster fuer Lauf %s verweigert, Meldungen des Workers liegen noch "
                       "unverarbeitet", lauf.lauf_id)
-        return offen
+        elif stand not in meldungen_gewarnt:
+            meldungen_gewarnt.add(stand)
+            _LOG.warning("Pult: Meldungen des Workers nicht sichtbar (%s), kein Fenster bis das "
+                         "Meldungsverzeichnis stimmt", stand)
+        else:
+            _LOG.debug("Pult: Meldungen des Workers nicht sichtbar (%s), Lauf %s", stand,
+                       lauf.lauf_id)
+        return True
 
     @router.post("/bewerbungen/{application_id}/portal/fenster")
     def portal_fenster(
@@ -629,6 +641,10 @@ def pult_router(
             # Ein zweiter Lauf hat das Fenster zwischen Pruefung und Uebergang belegt (§13 Nr. 6).
             zurueck("fenster_belegt")
             raise _Verweigert(409, "fenster_belegt")
+        if meldungen_unverarbeitet(lauf):
+            # Der Worker hat zwischen Pruefung und Uebergang gemeldet (R69): kein `oeffnen`.
+            zurueck("zustand_veraltet")
+            raise _Verweigert(409, "zustand_veraltet")
         try:
             befehl_ablegen(
                 repository,

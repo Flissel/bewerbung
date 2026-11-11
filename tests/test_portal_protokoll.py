@@ -310,28 +310,38 @@ def test_lebenszeichen_als_symlink_ist_keins(tmp_path):
 # --- Unverarbeitete Meldungen fuer das Pult (R61) -------------------------------
 
 
-def test_meldung_ueber_sieht_nur_meldungsdateien_ueber_der_nummer(tmp_path):
+def test_meldungen_stand_sieht_nur_meldungsdateien_ueber_der_nummer(tmp_path):
     meldung_schreiben(tmp_path, _meldung(1), None)
     meldung_schreiben(tmp_path, _meldung(2), None)
     (tmp_path / LAUF / "meldung-9.json.tmp").write_bytes(b"x")  # Temp-Datei, keine Meldung
     (tmp_path / LAUF / "zustand.json").write_bytes(b"{}")
-    assert protokoll.meldung_ueber(tmp_path, LAUF, 2) is False
-    assert protokoll.meldung_ueber(tmp_path, LAUF, 1) is True
+    assert protokoll.meldungen_stand(tmp_path, LAUF, 2) == "keine"
+    assert protokoll.meldungen_stand(tmp_path, LAUF, 1) == "neue"
     (tmp_path / LAUF / "meldung-7.json").write_bytes(b"{}")  # hinter einer Luecke
-    assert protokoll.meldung_ueber(tmp_path, LAUF, 2) is True
+    assert protokoll.meldungen_stand(tmp_path, LAUF, 2) == "neue"
 
 
-def test_meldung_ueber_ohne_ordner(tmp_path):
+def test_meldungen_stand_ohne_ordner_nennt_die_ursache(tmp_path):
     """Kein Ordner: Vor der ersten verarbeiteten Meldung heisst das "nichts da"; danach sieht das
-    Pult offenbar nicht das Volume des Workers (fail closed)."""
-    assert protokoll.meldung_ueber(tmp_path, LAUF, 0) is False
-    assert protokoll.meldung_ueber(tmp_path, LAUF, 1) is True
-    assert protokoll.meldung_ueber(tmp_path / "fehlt", LAUF, 1) is True
+    Pult offenbar nicht das Volume des Workers. Fail closed, mit Ursache (R61, R69)."""
+    assert protokoll.meldungen_stand(tmp_path, LAUF, 0) == "keine"
+    assert protokoll.meldungen_stand(tmp_path, LAUF, 1) == "ordner_fehlt"
+    assert protokoll.meldungen_stand(tmp_path / "fehlt", LAUF, 1) == "wurzel_fehlt"
     datei = tmp_path / "datei"
     datei.write_bytes(b"x")
-    assert protokoll.meldung_ueber(datei, LAUF, 0) is True
+    assert protokoll.meldungen_stand(datei, LAUF, 0) == "wurzel_fehlt"
 
 
-def test_meldung_ueber_ungueltige_lauf_id(tmp_path):
+def test_meldungen_stand_unlesbar(tmp_path, monkeypatch):
+    (tmp_path / LAUF).mkdir()
+
+    def verweigert(_pfad):
+        raise PermissionError("nein")
+
+    monkeypatch.setattr(protokoll.os, "scandir", verweigert)
+    assert protokoll.meldungen_stand(tmp_path, LAUF, 0) == "unlesbar"
+
+
+def test_meldungen_stand_ungueltige_lauf_id(tmp_path):
     with pytest.raises(ValueError):
-        protokoll.meldung_ueber(tmp_path, "../x", 0)
+        protokoll.meldungen_stand(tmp_path, "../x", 0)

@@ -356,27 +356,31 @@ def meldungen_lesen(
         nr += 1
 
 
-def meldung_ueber(wurzel: Path, lauf_id: str, nr: int) -> bool:
+MeldungsStand = Literal["keine", "neue", "wurzel_fehlt", "ordner_fehlt", "unlesbar"]
+
+
+def meldungen_stand(wurzel: Path, lauf_id: str, nr: int) -> MeldungsStand:
     """Liegt fuer den Lauf eine Meldungsdatei mit einer Nummer ueber `nr` (R61)? Fuer das Pult:
     `nr` ist die zuletzt verarbeitete Meldung, eine hoehere hat der Tick noch nicht gewirkt.
-    Liest nur Dateinamen, nie Inhalte. Fail closed: Fehlt das Meldungsverzeichnis, ist es
-    unlesbar, oder fehlt der Ordner des Laufs, obwohl schon eine Meldung verarbeitet ist (nicht
-    das Volume des Workers), heisst es ja. Wirft ValueError nur bei einer ungueltigen Lauf-ID."""
+    Liest nur Dateinamen, nie Inhalte. `keine` heisst sicher nichts; `neue` heisst eine liegt.
+    Fail closed mit Ursache (R69): `wurzel_fehlt` (kein Meldungsverzeichnis), `ordner_fehlt`
+    (der Ordner des Laufs fehlt, obwohl schon eine Meldung verarbeitet ist: nicht das Volume des
+    Workers), `unlesbar` (anderer OSError). Wirft ValueError nur bei einer ungueltigen Lauf-ID."""
     if not LAUF_ID.fullmatch(lauf_id):
         raise ValueError("Lauf-ID ungueltig")
     try:
         if not wurzel.is_dir():
-            return True  # kein Meldungsverzeichnis: nichts auszuschliessen
+            return "wurzel_fehlt"
         with os.scandir(wurzel / lauf_id) as eintraege:
             for eintrag in eintraege:
                 treffer = _MELDUNG_DATEI.fullmatch(eintrag.name)
                 if treffer is not None and int(treffer.group(1)) > nr:
-                    return True
+                    return "neue"
     except FileNotFoundError:
-        return nr > 0
+        return "ordner_fehlt" if nr > 0 else "keine"
     except OSError:
-        return True
-    return False
+        return "unlesbar"
+    return "keine"
 
 
 def lebenszeichen_lesen(wurzel: Path) -> datetime | None:

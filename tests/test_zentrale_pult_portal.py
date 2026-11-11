@@ -310,6 +310,62 @@ def test_fenster_ohne_sicht_auf_die_meldungen_ist_zu(portal, tmp_path, wie: str)
     assert _befehle(p) == [] and p.lauf().zustand == "bereit"
 
 
+def test_fenster_ohne_sicht_warnt_einmal_je_ursache(portal, tmp_path, caplog) -> None:
+    """Fail closed bleibt (409), aber die Ursache steht genau einmal als Warnung im Log, nicht je
+    Anfrage (R69)."""
+    p = portal()
+    _bereit(p)
+    meldungen = tmp_path / "anderes-volume"
+    client = _client(p, meldungen=meldungen)
+
+    def warnungen() -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records
+            if r.levelname == "WARNING" and "Meldungen" in r.getMessage()
+        ]
+
+    with caplog.at_level("DEBUG"):
+        for _ in range(3):
+            antwort = _post(client, _route(p, "fenster"), _fenster_body(p))
+            assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+        assert len(warnungen()) == 1 and "wurzel_fehlt" in warnungen()[0]
+        meldungen.mkdir()  # jetzt fehlt nur der Ordner des Laufs
+        for _ in range(3):
+            antwort = _post(client, _route(p, "fenster"), _fenster_body(p))
+            assert antwort.status_code == 409
+    assert len(warnungen()) == 2 and "ordner_fehlt" in warnungen()[1]
+    assert _befehle(p) == [] and p.lauf().zustand == "bereit"
+
+
+def test_fenster_meldung_zwischen_pruefung_und_uebergang_geht_zurueck(portal, monkeypatch) -> None:
+    """Der Worker schreibt seine Meldung, waehrend das Pult schon geprueft hat und den Lauf auf
+    `fenster_angefragt` setzt. Die Pruefung nach dem Uebergang sieht sie: zurueck auf `bereit`,
+    409 `zustand_veraltet`, kein Befehl (R69)."""
+    p = portal()
+    _bereit(p)
+    echt = pult_modul.uebergang
+
+    def mit_rennen(*args: object, **kwargs: object):
+        if kwargs.get("nach") == "fenster_angefragt":
+            p.melden("sitzung_ende", fehler="absenden_unklar")
+        return echt(*args, **kwargs)
+
+    monkeypatch.setattr(pult_modul, "uebergang", mit_rennen)
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert (p.lauf().zustand, p.lauf().fehler) == ("bereit", "zustand_veraltet")
+    assert _befehle(p) == []
+    assert not (p.auftraege / p.lauf_id / "befehl-1.json").exists()
+    (art,) = p.repository.connection.execute(
+        "SELECT art FROM portal_ereignisse WHERE lauf_id = ? ORDER BY id DESC LIMIT 1",
+        (p.lauf_id,),
+    ).fetchone()
+    assert art == "fenster_zurueck"
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+
+
 def test_portal_ohne_meldungsverzeichnis_startet_nicht(portal) -> None:
     """Portal an (Auftragsverzeichnis) ohne Meldungsverzeichnis waere eine Pruefung, die nichts
     sieht: Die App startet so nicht (R61)."""
