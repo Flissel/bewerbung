@@ -14,6 +14,12 @@ schliesst (``SAMMEL_S`` Ruhe, neues Dokument im Hauptrahmen, Felix' Eingabe nach
 Fehlschlag); Beacons gehoeren nie dazu. `abgeschickt` ist eine Gruppe nur, wenn alle Mitglieder
 Erfolg hatten (R58, im Worker). Bei arbeitnow zaehlt nur der Absende-Endpunkt aus Spec §9
 (``ENDPUNKTE``).
+
+Knoepfe, die nicht schaerfen, aber absenden koennten, starten den Nachlauf (``startet_nachlauf``,
+Binding ``__bewerbung_nachlauf``): NIE mit ECHT oder TEXT und jeder unbekannte Knopf, der keiner
+bekannten Nicht-Absende-Klasse angehoert (R72, R74). Nicht-GET an den Formular-Host setzt dann
+die Marke, nie `abgeschickt`. Offen bleibt Absenden ueber Elemente, die nicht knopf-artig sind
+(``<a>``, ``<div>`` mit Skript), ohne Seitenwechsel (T13).
 """
 
 from __future__ import annotations
@@ -81,6 +87,9 @@ NIE_MUSTER = r"entw(u|ü|ue)rf|draft|später|spaeter|\blater"
 # Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
 # Bewerbungsformulars schaerft.
 TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
+# Anmelde-Knoepfe (Login, Registrierung, Passwort): nur Ausschluss fuer "unbekannt", sie starten
+# keinen Nachlauf. Schaerfen nie ueber dieses Muster und aendern `schaerft` nicht (R74a).
+ANMELDE_MUSTER = r"anmeld|einlogg|login|log in|sign in|sign up|registrier|passwort|password"
 
 
 def ist_beacon(art: str) -> bool:
@@ -103,14 +112,30 @@ def schaerft_nicht(beschriftung: str) -> bool:
     return ausgenommen and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
 
 
-def nur_nachlauf(beschriftung: str) -> bool:
-    """`nurNachlauf` aus ``ABSENDE_SKRIPT`` in Python: NIE und ECHT treffen zugleich ("Entwurf
-    verwerfen und Bewerbung absenden"). Der Klick schaerft nie, startet aber den Nachlauf wie ein
-    entschaerfter Klick (R72): Nicht-GET an den Formular-Host setzt dann die Marke."""
+def startet_nachlauf(beschriftung: str) -> bool:
+    """`startetNachlauf` aus ``ABSENDE_SKRIPT`` in Python: Der Klick auf einen Knopf mit dieser
+    Beschriftung schaerft nie, startet aber den Nachlauf wie ein entschaerfter Klick (R70):
+    Nicht-GET an den Formular-Host setzt dann die Marke, das Ende ist `absenden_unklar`.
+
+    - NIE und (ECHT oder TEXT): "Entwurf verwerfen und Bewerbung absenden", "Jetzt bewerben,
+      Unterlagen später nachreichen" (R72, R74b a). NIE allein nie ("Entwurf speichern").
+    - Unbekannter Knopf (R74a): kein Absende-Muster und keine bekannte Nicht-Absende-Klasse
+      (Schritt, Upload, Nebenknopf, Anmeldung), etwa "Fertig", "Los", "Bestätigen", auch ohne
+      Beschriftung.
+
+    Schaerft der Knopf als Submit des markierten Formulars (`schaerft(..., formular_submit=True)`),
+    gilt das zuerst; das Skript fragt `schaerft` vor dieser Regel."""
     text = " ".join(beschriftung.split())
-    return bool(re.search(NIE_MUSTER, text, re.IGNORECASE)) and bool(
-        re.search(ECHT_MUSTER, text, re.IGNORECASE)
-    )
+
+    def trifft(muster: str) -> bool:
+        return re.search(muster, text, re.IGNORECASE) is not None
+
+    if trifft(NIE_MUSTER):
+        return trifft(ECHT_MUSTER) or trifft(TEXT_MUSTER)
+    # TEXT oder ECHT schaerft (oder ist mit Schritt/Upload/Neben ausgenommen); die anderen sind
+    # die bekannten Nicht-Absende-Klassen. Trifft nichts davon, ist der Knopf unbekannt.
+    klassen = (TEXT_MUSTER, ECHT_MUSTER, SCHRITT_MUSTER, UPLOAD_MUSTER, NEBEN_MUSTER, ANMELDE_MUSTER)
+    return not any(trifft(muster) for muster in klassen)
 
 
 def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
@@ -138,16 +163,22 @@ ABSENDE_SKRIPT = r"""
   const NEBEN = /__NEBEN__/i;
   const ECHT = /__ECHT__/i;
   const NIE = /__NIE__/i;
+  const ANMELDE = /__ANMELDE__/i;
   const MARKE = "__MARKE__";
+  // Knopf-artig: auch input[type=button] und input[type=image] (R74a). Andere Elemente (<a>,
+  // <div> mit Skript) zaehlen nicht; das bleibt offen (V7, T13).
   const knopfVon = (el) => {
     try {
       if (!el || typeof el.closest !== "function") { return null; }
-      return el.closest("button, input[type=submit], [role=button]");
+      return el.closest("button, input[type=submit], input[type=button], input[type=image], [role=button]");
     } catch (e) { return null; }
   };
+  // Beschriftung: Text des Knopfs, bei input value, sonst alt; zuletzt aria-label.
   const beschriftung = (k) => {
     try {
-      let t = k.tagName.toLowerCase() === "input" ? (k.value || "") : (k.textContent || "");
+      const eingabe = k.tagName.toLowerCase() === "input";
+      let t = eingabe ? (k.value || "") : (k.textContent || "");
+      if (eingabe && !t.trim()) { t = k.getAttribute("alt") || ""; }
       if (!t.trim()) { t = k.getAttribute("aria-label") || ""; }
       return t.replace(/\s+/g, " ").trim();
     } catch (e) { return ""; }
@@ -177,11 +208,15 @@ ABSENDE_SKRIPT = r"""
     if (TEXT.test(b) || ECHT.test(b)) { return true; }
     return formularSubmit(k);
   };
-  // NIE und ECHT zugleich: schaerft nie, startet aber den Nachlauf im Worker (R72).
-  const nurNachlauf = (k) => {
+  // Schaerft nie, startet aber den Nachlauf im Worker: NIE und (ECHT oder TEXT) (R72, R74b a)
+  // oder ein unbekannter Knopf, der weder schaerft noch einer bekannten Nicht-Absende-Klasse
+  // angehoert (Schritt, Upload, Nebenknopf, Anmeldung; R74a).
+  const startetNachlauf = (k) => {
     if (!k) { return false; }
     const b = beschriftung(k);
-    return NIE.test(b) && ECHT.test(b);
+    if (NIE.test(b)) { return ECHT.test(b) || TEXT.test(b); }
+    return !(TEXT.test(b) || ECHT.test(b) || SCHRITT.test(b) || UPLOAD.test(b) || NEBEN.test(b)
+             || ANMELDE.test(b));
   };
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
@@ -192,19 +227,26 @@ ABSENDE_SKRIPT = r"""
   const aufEingabe = () => {
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
   };
+  // Klick oder Submit ueber einen Knopf: schaerft, startet den Nachlauf oder nichts.
+  const knopfMelden = (k) => {
+    if (schaerft(k)) { aufAbsenden(); }
+    else if (startetNachlauf(k)) { aufNachlauf(); }
+  };
   document.addEventListener("submit", (ev) => {
     try {
-      // Ohne Knopf (Enter ohne Submit-Knopf, Absenden per Skript) zaehlt nur das erkannte Formular.
-      const k = ev && ev.submitter;
-      if (k ? schaerft(k) : erkannt(ev && ev.target)) { aufAbsenden(); }
-      else if (nurNachlauf(k)) { aufNachlauf(); }
+      if (!ev) { return; }
+      const k = ev.submitter;
+      if (k) { knopfMelden(k); }
+      // Ohne Knopf (Enter im Feld, Absenden per Skript) schaerft nur das erkannte Formular; jedes
+      // andere startet den Nachlauf (R74a).
+      else if (erkannt(ev.target)) { aufAbsenden(); }
+      else { aufNachlauf(); }
     } catch (e) {}
   }, true);
   document.addEventListener("click", (ev) => {
     try {
-      const k = knopfVon(ev.target);
-      if (schaerft(k)) { aufAbsenden(); }
-      else if (nurNachlauf(k)) { aufNachlauf(); }
+      const k = knopfVon(ev && ev.target);
+      if (k) { knopfMelden(k); }
     } catch (e) {}
   }, true);
   document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
@@ -223,7 +265,7 @@ ABSENDE_SKRIPT = r"""
     "__NEBEN__", NEBEN_MUSTER
 ).replace("__ECHT__", ECHT_MUSTER).replace("__NIE__", NIE_MUSTER).replace(
     "__TEXT__", TEXT_MUSTER
-).replace(
+).replace("__ANMELDE__", ANMELDE_MUSTER).replace(
     "__MARKE__", FORMULAR_MARKE
 )
 

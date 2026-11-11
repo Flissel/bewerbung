@@ -363,14 +363,15 @@ class FakeKontext:
     def klick(self, beschriftung, formular_submit=False):
         """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden, wenn
         die Positivliste aus ABSENDE_SKRIPT ihn nimmt (R42; Schritt, Upload nie: R24, R27a).
-        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars. Treffen NIE
-        und ECHT zugleich, meldet das Skript den Nachlauf, falls das Binding da ist (R72)."""
-        from bewerbung.portal.absenden import nur_nachlauf, schaerft
+        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars. Startet der
+        Knopf den Nachlauf (NIE mit ECHT oder TEXT, unbekannter Knopf), meldet das Skript ihn,
+        falls das Binding da ist (R72, R74)."""
+        from bewerbung.portal.absenden import schaerft, startet_nachlauf
 
         self.binding("__bewerbung_eingabe")
         if schaerft(beschriftung, formular_submit=formular_submit):
             self.binding("__bewerbung_absenden")
-        elif nur_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
+        elif startet_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
             self.binding("__bewerbung_nachlauf")
 
     def datei_gewaehlt(self):
@@ -1423,11 +1424,70 @@ def test_nachlauf_klick_im_selben_paket_wie_die_anfrage_setzt_die_marke(u):
     _beenden_ist_unklar(u, w)
 
 
-def test_nachlauf_klick_beim_fuellen_ist_zweifel(u):
-    """Ein NIE+ECHT-Klick beim Fuellen zaehlt wie ein Absende-Klick beim Fuellen: Zweifel, die
-    Autosave-Anfrage danach setzt die Marke (R28, R72)."""
+@pytest.mark.parametrize(
+    "beschriftung", ["Fertig", "Bestätigen", "Jetzt bewerben, Unterlagen später nachreichen"]
+)
+def test_unbekannter_knopf_startet_den_nachlauf(u, beschriftung):
+    """Felix sendet ueber einen Knopf, dessen Beschriftung kein Muster trifft ("Fertig",
+    "Bestätigen" im eigenen Dialog des Portals), oder ueber NIE mit TEXT: nie scharf, aber der
+    Klick startet den Nachlauf. Der POST 200 an den Formular-Host danach setzt die Marke: kein
+    `abgeschickt`, das Ende ist `absenden_unklar` statt `bereit` (R74a, R74b a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_nach_unbekanntem_knopf_beendet_den_nachlauf(u):
+    """Nach dem unbekannten Knopf gibt Felix etwas ein: Er bearbeitet wieder, der POST danach
+    setzt keine Marke (Nachlauf endet wie R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Fertig")
+    u.uhr.t += 1.0
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+@pytest.mark.parametrize("beschriftung", ["Anmelden", "Weiter", "Datei hochladen", "Entwürfe"])
+def test_bekannte_nicht_absende_knoepfe_starten_keinen_nachlauf(u, beschriftung):
+    """Anmelde-, Schritt-, Upload- und Entwurfsknoepfe sind keine unbekannten Knoepfe: Der POST
+    danach setzt keine Marke (R74a, R74b d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/schritt", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+@pytest.mark.parametrize("beschriftung", ["Entwurf verwerfen und Bewerbung absenden", "Fertig"])
+def test_nachlauf_klick_beim_fuellen_ist_zweifel(u, beschriftung):
+    """Ein Nachlauf-Klick beim Fuellen (NIE+ECHT oder unbekannter Knopf) zaehlt wie ein
+    Absende-Klick beim Fuellen: Zweifel, die Autosave-Anfrage danach setzt die Marke (R28, R72,
+    R74a)."""
     w = _zum_oeffnen(u)
-    _klickt_beim_fuellen(u, "Entwurf verwerfen und Bewerbung absenden")
+    _klickt_beim_fuellen(u, beschriftung)
     entwurf = []
 
     def autosave(ms):
@@ -1449,12 +1509,13 @@ ARBEITNOW_SENDEN = "https://www.arbeitnow.com/api/entwickler-42/send_application
 
 
 def test_arbeitnow_endpunkt_ohne_klick_setzt_die_marke(u):
-    """arbeitnow: Felix sendet ueber einen Knopf, dessen Beschriftung kein Muster trifft; kein
-    Klick ist scharf. Der POST an den bekannten Endpunkt `send_application` setzt die Marke:
-    nie `abgeschickt`, das Ende ist `absenden_unklar` (R72)."""
+    """arbeitnow: Felix sendet ueber ein Element, das kein Knopf ist (<a> oder <div> mit Skript,
+    die offene V7-Restluecke); kein Klick ist scharf, keiner startet den Nachlauf. Der POST an den
+    bekannten Endpunkt `send_application` setzt die Marke: nie `abgeschickt`, das Ende ist
+    `absenden_unklar` (R72)."""
     w = _im_fenster(u, formular_url=ARBEITNOW_URL)
     k = u.kontext
-    k.klick("OK")  # schaerft nicht, startet keinen Nachlauf
+    k.binding("__bewerbung_eingabe")  # pointerdown; der Klick selbst meldet nichts
     u.uhr.t += 1.0
     anfrage = k.anfrage("POST", ARBEITNOW_SENDEN, post_data=b"x=1")
     assert anfrage.route_ergebnis == "continue"

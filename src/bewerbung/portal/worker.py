@@ -19,7 +19,9 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   Hauptrahmen ein neues Dokument laedt (R42, R62). Wechselt der Hauptrahmen vor der ersten
   passenden Anfrage die Seite oder nur die Adresse (auch pushState, Hash), ist der Klick
   entschaerft (R68); bis SCHARF_S nach dem Klick setzt dann Nicht-GET an den Formular-Host ohne
-  Eingabe dazwischen die Marke (Nachlauf, R70). `abgeschickt` ist
+  Eingabe dazwischen die Marke (Nachlauf, R70). Denselben Nachlauf startet ein Knopf, der nicht
+  schaerft, aber absenden koennte (Binding `__bewerbung_nachlauf`: unbekannter Knopf, NIE mit
+  ECHT oder TEXT; R72, R74a). `abgeschickt` ist
   sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
   die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
   wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
@@ -886,10 +888,11 @@ class Worker:
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
 
     def _bei_nachlauf(self, *_args: object) -> None:
-        """Klick auf einen Knopf, dessen Beschriftung NIE und ECHT zugleich trifft ("Entwurf
-        verwerfen und Bewerbung absenden"): nie scharf, aber wie ein entschaerfter Klick startet
-        er den Nachlauf (R72, R70). Kam die Anfrage im selben Paket davor, zaehlt sie gleich mit.
-        Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28)."""
+        """Klick auf einen Knopf, der nicht schaerft, aber absenden koennte (`startet_nachlauf`:
+        NIE mit ECHT oder TEXT, unbekannter Knopf wie "Fertig" oder "Bestätigen"; R72, R74a), oder
+        Submit eines nicht markierten Formulars ohne Knopf: nie scharf, aber wie ein entschaerfter
+        Klick startet er den Nachlauf (R70). Kam die Anfrage im selben Paket davor, zaehlt sie
+        gleich mit. Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
