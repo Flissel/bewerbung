@@ -1268,6 +1268,66 @@ def test_adresswechsel_ohne_neues_dokument_schliesst_die_gruppe_nicht(u):
     assert _zustand(u)["absendung_offen"] is True
 
 
+def test_adresswechsel_nach_scharfem_klick_ohne_anfrage_entschaerft(u):
+    """Der Klick schaerft, fuehrt aber nur zu einem Routenwechsel der Einzelseiten-App (pushState,
+    kein neues Dokument, keine Anfrage). Der naechste Schritt laedt per POST 200 an den
+    Formular-Host: Das ist kein Absenden, der Klick ist mit dem Adresswechsel entschaerft (R68)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(neues_dokument=False)  # framenavigated des Hauptrahmens, kein domcontentloaded
+    u.uhr.t += 1.0
+    schritt = k.anfrage("POST", f"https://{HOST}/graphql", post_data=b"q=schritt2")
+    k.antworten(schritt, 200, "application/json", b'{"data": {}}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is False
+
+
+def test_adresswechsel_im_unterrahmen_entschaerft_nicht(u):
+    """Nur der Hauptrahmen entschaerft: Ein iframe (Captcha, Werbung) wechselt seine Adresse, die
+    Absende-Anfrage danach zaehlt (R68)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(hauptrahmen=False, neues_dokument=False)
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_adresswechsel_bei_offener_gruppe_schliesst_sie_nicht(u):
+    """Die Gruppe ist offen (die Anfrage laeuft noch), die App wechselt per Hash/pushState die
+    Adresse. Das schliesst die Gruppe nicht und entschaerft nichts: Der Fehlschlag danach gehoert
+    dazu, die Gruppe ist gemischt, nie `abgeschickt`, die Marke bleibt (R68, R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    anlegen = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    seite.navigiert(neues_dokument=False)  # waehrend die Anfrage laeuft
+    k.antworten(anlegen, 201, "application/json", b'{"id": 7}')
+    seite.navigiert(neues_dokument=False)  # nach der Antwort
+    abschluss = k.anfrage("POST", f"https://{HOST}/bewerbung/7/abschliessen", post_data=b"x=1")
+    k.antworten(abschluss, 409, "application/json", b'{"errors": ["doppelt"]}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_409")
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+
+
 def test_waehrend_einer_dns_pruefung_schliesst_keine_gruppe(u):
     """Die Sperre loest einen neuen Namen auf, der Routen-Handler wartet (R46). Ein Takt in dieser
     Zeit sieht keine Ruhe, auch wenn die Uhr weiterlaeuft; die Anfrage, die waehrenddessen auflief,

@@ -16,7 +16,9 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   `absenden`, dazu markiert der Worker vor der Uebergabe das Bewerbungsformular), Ereignisse am
   Kontext liefern die Antwort. Passende Anfragen nach dem Klick bilden eine Gruppe, bis
   `SAMMEL_S` nach ihrer letzten Ruhe ist (nie waehrend einer DNS-Pruefung der Sperre) oder der
-  Hauptrahmen ein neues Dokument laedt (R42, R62). `abgeschickt` ist
+  Hauptrahmen ein neues Dokument laedt (R42, R62). Wechselt der Hauptrahmen vor der ersten
+  passenden Anfrage nur die Adresse (auch pushState, Hash), ist der Klick entschaerft (R68).
+  `abgeschickt` ist
   sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
   die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
   wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
@@ -1036,13 +1038,35 @@ class Worker:
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Anfrage-Ende nicht bewertet (%s)", type(fehler).__name__)
 
+    def _bei_navigation(self, seite: Any, rahmen: Any) -> None:
+        """Der Hauptrahmen der Seite navigiert (`framenavigated`, auch pushState, replaceState
+        und Hash-Wechsel). Ist noch keine Gruppe offen, war ein scharfer Klick nur ein Wechsel
+        der Seite oder Route und ist entschaerft: Sonst oeffnete der naechste Schritt (Laden per
+        POST, GraphQL) mit 2xx eine Gruppe, ein falsches `abgeschickt`. Entschaerfen verfehlt
+        hoechstens ein Absenden, und das endet `unklar` (R68). Eine offene Gruppe schliesst hier
+        nie, nur ein neues Dokument (`_bei_dokument`, R62)."""
+        try:
+            s = self._sitzung
+            if s is None or s.erfolg or s.erkennung is None or not s.uebergeben:
+                return
+            if seite is not s.seite:
+                return  # eine andere Seite (die des Vorbereitens)
+            if getattr(rahmen, "parent_frame", None) is not None:
+                return  # ein Unterrahmen (Werbung, Captcha-Widget)
+            if not s.gruppe and s.scharf_um is not None:
+                s.erkennung.entschaerfen()
+                s.scharf_um = None
+        except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
+            _LOG.warning("Worker: Adresswechsel nicht bewertet (%s)", type(fehler).__name__)
+
     def _bei_dokument(self, seite: Any) -> None:
         """Laedt der Hauptrahmen nach der Uebergabe ein neues Dokument (`domcontentloaded` der
         Seite, nur Hauptrahmen), endet das Sammelfenster: Die offene Gruppe schliesst und wird
         bewertet (R58). Ohne Anfrage war der Klick nur ein Wechsel der Seite und ist
         entschaerft; ein spaeterer Upload ist kein Absenden (R42). pushState, replaceState und
-        Hash-Wechsel laden kein Dokument und schliessen nichts: Eine Einzelseiten-App wechselt
-        so mitten in der Abgabe die Adresse (R62)."""
+        Hash-Wechsel laden kein Dokument und schliessen keine Gruppe: Eine Einzelseiten-App
+        wechselt so mitten in der Abgabe die Adresse (R62); einen Klick ohne Gruppe entschaerfen
+        sie (`_bei_navigation`, R68)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None or not s.uebergeben:
@@ -1092,6 +1116,8 @@ class Worker:
         seite = self._kontext_holen().new_page()
         seite.on("crash", self._bei_absturz)
         seite.on("domcontentloaded", self._bei_dokument)  # nur neue Dokumente im Hauptrahmen (R62)
+        # Jeder Adresswechsel, auch im selben Dokument: entschaerft nur ohne offene Gruppe (R68).
+        seite.on("framenavigated", lambda rahmen: self._bei_navigation(seite, rahmen))
         return seite
 
     @staticmethod
