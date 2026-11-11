@@ -245,3 +245,63 @@ def test_auftraege_lesen_ueberspringt_kaputtes(tmp_path):
     )
     assert [a.lauf_id for a in auftraege_lesen(tmp_path)] == [LAUF]
     assert json.loads((tmp_path / LAUF / "auftrag.json").read_text("utf-8"))["firma"] == "Acme"
+
+
+# --- Lebenszeichen des Workers (R60) ------------------------------------------
+
+
+def test_lebenszeichen_hin_und_zurueck(tmp_path):
+    from datetime import timedelta
+
+    wurzel = tmp_path / "meldungen"
+    um = datetime(2026, 11, 11, 13, 0, tzinfo=timezone(timedelta(hours=1)))
+    protokoll.lebenszeichen_schreiben(wurzel, um)
+    assert json.loads((wurzel / "lebenszeichen.json").read_bytes()) == {
+        "um": "2026-11-11T12:00:00+00:00"
+    }
+    gelesen = protokoll.lebenszeichen_lesen(wurzel)
+    assert gelesen == um and gelesen.tzinfo == timezone.utc
+    assert [p.name for p in wurzel.iterdir()] == ["lebenszeichen.json"]  # keine Temp-Reste
+
+
+def test_lebenszeichen_ohne_zeitzone_wird_nicht_geschrieben(tmp_path):
+    with pytest.raises(ValueError):
+        protokoll.lebenszeichen_schreiben(tmp_path, datetime(2026, 11, 11, 12, 0))
+
+
+@pytest.mark.parametrize(
+    "inhalt",
+    [
+        b"",
+        b"{kaputt",
+        b"[]",
+        b'"2026-11-11T12:00:00+00:00"',
+        b'{"um": 5}',
+        b'{"um": "gestern"}',
+        b'{"um": "2026-11-11T12:00:00"}',  # ohne Zeitzone
+        b'{"um": "0001-01-01T00:00:00+01:00"}',  # nicht in UTC darstellbar
+        b"\xff\xfe",
+        b'{"um": "2026-11-11T12:00:00+00:00", "x": "' + b"a" * 2000 + b'"}',  # zu gross
+    ],
+)
+def test_unlesbares_lebenszeichen_ist_keins(tmp_path, caplog, inhalt):
+    """Unlesbar heisst alt (R60): None, nie eine Ausnahme, kein Log je Takt."""
+    (tmp_path / "lebenszeichen.json").write_bytes(inhalt)
+    assert protokoll.lebenszeichen_lesen(tmp_path) is None
+    assert caplog.records == []
+
+
+def test_fehlendes_lebenszeichen_ist_keins(tmp_path):
+    assert protokoll.lebenszeichen_lesen(tmp_path / "gibts-nicht") is None
+    (tmp_path / "lebenszeichen.json").mkdir()
+    assert protokoll.lebenszeichen_lesen(tmp_path) is None
+
+
+def test_lebenszeichen_als_symlink_ist_keins(tmp_path):
+    echt = tmp_path / "echt.json"
+    echt.write_bytes(b'{"um": "2026-11-11T12:00:00+00:00"}')
+    try:
+        os.symlink(echt, tmp_path / "lebenszeichen.json")
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks hier nicht erlaubt")
+    assert protokoll.lebenszeichen_lesen(tmp_path) is None

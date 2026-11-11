@@ -20,7 +20,7 @@ import os
 import re
 import tempfile
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal, TypeVar
 
@@ -42,6 +42,9 @@ _BEFEHL_DATEI = re.compile(r"befehl-([1-9][0-9]{0,8})\.json")
 _PNG_KOPF = b"\x89PNG\r\n\x1a\n"
 _ERLAUBTE_WERTE = SCHLUESSEL - {"lebenslauf", "anschreiben", "unbekannt"}
 _NOT_AUS = "NOT_AUS"
+# Im Meldungs-Verzeichnis (Wurzel): Der Worker lebt (R60). Die Zentrale liest es, unlesbar = alt.
+LEBENSZEICHEN = "lebenszeichen.json"
+_LEBENSZEICHEN_MAX = 1024
 
 _Text200 = Annotated[str, Field(max_length=200)]
 _Text2000 = Annotated[str, Field(max_length=2000)]
@@ -204,6 +207,15 @@ def not_aus_gesetzt(wurzel: Path) -> bool:
     return pfad.is_file() and not pfad.is_symlink()
 
 
+def lebenszeichen_schreiben(wurzel: Path, um: datetime) -> None:
+    """`<meldungen>/lebenszeichen.json` mit `{"um": <ISO-Zeit UTC>}`, atomar (R60)."""
+    if um.tzinfo is None or um.utcoffset() is None:
+        raise ValueError("Lebenszeichen braucht eine Zeitzone")
+    wurzel.mkdir(parents=True, exist_ok=True)  # die Wurzel ist das Volume: Rechte bleiben, wie sie sind
+    daten = {"um": um.astimezone(timezone.utc).isoformat()}
+    _atomar_schreiben(wurzel / LEBENSZEICHEN, json.dumps(daten).encode("utf-8"))
+
+
 def meldung_schreiben(wurzel: Path, meldung: MeldungV1, bild: bytes | None) -> None:
     if bild is not None and not meldung.bild:
         raise ValueError("Bild uebergeben, aber meldung.bild ist False")
@@ -341,6 +353,23 @@ def meldungen_lesen(
                 bild = _bild_lesen(ordner / f"bild-{nr}.png", lauf_id)
         ergebnis.append((meldung, nr, bild))
         nr += 1
+
+
+def lebenszeichen_lesen(wurzel: Path) -> datetime | None:
+    """Zeit des letzten Lebenszeichens (UTC) oder None: fehlt, Symlink, zu gross, kein JSON,
+    keine Zeit mit Zeitzone. Wirft nie und loggt nichts; die Zentrale liest es je Takt (R60)."""
+    roh = _lies(wurzel / LEBENSZEICHEN, _LEBENSZEICHEN_MAX)
+    if isinstance(roh, str):
+        return None
+    try:
+        daten = json.loads(roh)
+        wert = daten.get("um") if isinstance(daten, dict) else None
+        um = datetime.fromisoformat(wert) if isinstance(wert, str) else None
+        if um is None or um.tzinfo is None or um.utcoffset() is None:
+            return None
+        return um.astimezone(timezone.utc)
+    except (ValueError, OverflowError, RecursionError):  # auch UnicodeDecodeError
+        return None
 
 
 def _bild_lesen(pfad: Path, lauf_id: str) -> bytes | None:

@@ -2303,6 +2303,56 @@ def test_meldungsnummern_lueckenlos_ohne_ueberschreiben(u):
     assert [(m.art, nr) for m, nr, _ in u.meldungen_von()] == [("vorbereitet", 1), ("im_fenster", 2)]
 
 
+def test_worker_schreibt_lebenszeichen_hoechstens_alle_30_s(u):
+    """Jeder Takt schreibt `lebenszeichen.json` ins Meldungs-Verzeichnis, hoechstens alle 30 s,
+    auch ohne Auftrag (R60)."""
+    w = u.worker()
+    pfad = u.meldungen / "lebenszeichen.json"
+    w.schritt()
+    assert json.loads(pfad.read_bytes()) == {"um": "2026-11-10T12:00:00+00:00"}
+    pfad.unlink()
+    u.uhr.t += 29
+    w.schritt()
+    assert not pfad.exists()
+    u.uhr.t += 1
+    w.schritt()
+    assert pfad.exists()
+
+
+def test_lebenszeichen_auch_im_fenster_und_beim_not_aus(u):
+    w = _im_fenster(u)
+    pfad = u.meldungen / "lebenszeichen.json"
+    pfad.unlink()
+    u.uhr.t += 30
+    w.schritt()
+    assert pfad.exists()
+    pfad.unlink()
+    not_aus_spiegeln(u.auftraege, True)
+    u.uhr.t += 30
+    w.schritt()
+    assert pfad.exists()
+
+
+def test_lebenszeichen_fehler_haelt_den_takt_nicht_an(u, monkeypatch, caplog):
+    """Laesst sich das Lebenszeichen nicht schreiben, laeuft der Takt weiter; gewarnt wird einmal,
+    ohne Stacktrace (R60)."""
+
+    def kaputt(*_werte):
+        raise PermissionError("nein")
+
+    monkeypatch.setattr(worker_modul, "lebenszeichen_schreiben", kaputt)
+    u.auftrag()
+    w = u.worker()
+    w.schritt()
+    assert u.arten() == ["vorbereitet"]
+    for _ in range(3):
+        u.uhr.t += 31
+        w.schritt()
+    warnungen = [r for r in caplog.records if "Lebenszeichen" in r.getMessage()]
+    assert len(warnungen) == 1
+    assert warnungen[0].exc_info is None and "PermissionError" in warnungen[0].getMessage()
+
+
 def test_logs_ohne_werte_und_query(u, caplog):
     caplog.set_level(logging.DEBUG)
     w = _im_fenster(u)

@@ -1,8 +1,8 @@
 """Portal-Worker im Container `bewerbung-portal`: vorbereiten und das Fenster uebergeben.
 
 Der Worker sieht keine Datenbank. Er liest Auftraege und Befehle aus dem Auftrags-
-Verzeichnis und schreibt Meldungen (`portal.protokoll`). Je Takt (`schritt`) tut er
-hoechstens eine grosse Sache:
+Verzeichnis und schreibt Meldungen (`portal.protokoll`), dazu hoechstens alle 30 s ein
+Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
 
 - **Vorbereiten:** Formular laden, Cookie-Abfrage sparsam beantworten, Felder zuordnen,
   den Plan eintragen und ein Bild machen. Die Sperre ist dabei zu: Sie bricht jede Anfrage
@@ -80,6 +80,7 @@ from .protokoll import (
     _ordner_anlegen,
     auftraege_lesen,
     befehle_lesen,
+    lebenszeichen_schreiben,
     meldung_schreiben,
     meldungen_lesen,
     not_aus_gesetzt,
@@ -104,6 +105,7 @@ CHROMIUM_ARGS = (
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE *.*",
 )
 NEUSTART_S = 5.0
+LEBENSZEICHEN_S = 30.0  # hoechstens so oft `lebenszeichen.json` (R60)
 _NACH_FUELLEN_MS = 5_000  # Werbung und Uploads laden nach, erst dann ins Bild holen
 _VOR_ERFOLGSBILD_MS = 2_000
 # Playwright-Python ruft Bindings als Task auf, Anfrage-Ereignisse sofort. Kommen Klick und
@@ -346,10 +348,13 @@ class Worker:
         self._absturz = False
         self._wieder: tuple[AuftragV1, BefehlV1] | None = None
         self._wieder_geprueft = False
+        self._lebenszeichen_um: float | None = None
+        self._lebenszeichen_fehlt = False  # zuletzt nicht geschrieben: gewarnt wird nur der Wechsel
 
     # --- Takt -----------------------------------------------------------------------------
 
     def schritt(self) -> None:
+        self._lebenszeichen()
         if self._absturz:
             raise BrowserAbsturz("Browser oder Seite abgestuerzt")
         if not_aus_gesetzt(self._auftraege):
@@ -360,6 +365,25 @@ class Worker:
             self._sitzung_pflegen()
         else:
             self._ohne_sitzung()
+
+    def _lebenszeichen(self) -> None:
+        """Hoechstens alle LEBENSZEICHEN_S: `lebenszeichen.json` fuer die Zentrale. Bleibt es
+        10 min aus, waehrend ein Lauf `im_fenster` ist, macht sie ihn `unklar` (R60). Ein Fehler
+        haelt den Takt nie an; gewarnt wird einmal, nicht je Takt."""
+        jetzt = self._uhr()
+        if self._lebenszeichen_um is not None and jetzt - self._lebenszeichen_um < LEBENSZEICHEN_S:
+            return
+        self._lebenszeichen_um = jetzt
+        try:
+            lebenszeichen_schreiben(self._meldungen, self._jetzt())
+        except (OSError, ValueError) as fehler:
+            if not self._lebenszeichen_fehlt:
+                self._lebenszeichen_fehlt = True
+                _LOG.warning("Worker: Lebenszeichen nicht geschrieben (%s)", type(fehler).__name__)
+            return
+        if self._lebenszeichen_fehlt:
+            self._lebenszeichen_fehlt = False
+            _LOG.info("Worker: Lebenszeichen wieder geschrieben")
 
     def warten(self, sekunden: float) -> None:
         """Wartet einen Takt. Mit offenem Fenster ueber Playwright, damit Sperre, Bindings und
