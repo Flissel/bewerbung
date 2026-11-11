@@ -496,11 +496,36 @@ def test_absende_skript_meldet_den_nachlauf_klick() -> None:
     assert "else if (nurNachlauf(k)) { aufNachlauf(); }" in ABSENDE_SKRIPT
 
 
+@pytest.mark.parametrize(
+    ("beschriftung", "nie"),
+    [
+        # Entwurf auch im Plural und umschrieben (R74b d) ...
+        ("Entwürfe", True),
+        ("ENTWÜRFE", True),
+        ("Entwuerfe anzeigen", True),
+        ("Entwürfe verwerfen und Bewerbung absenden", True),
+        ("Bewerbungsentwurf absenden", True),
+        # ... "later" nur am Wortanfang: "collateral", "bilateral" sind kein "spaeter".
+        ("Collateral absenden", False),
+        ("Bilateral bewerben", False),
+        ("Apply later", True),
+        ("Save and submit LATER", True),
+        ("Später bewerben", True),
+    ],
+)
+def test_nie_trifft_entwuerfe_und_later_nur_am_wortanfang(beschriftung: str, nie: bool) -> None:
+    from bewerbung.portal.absenden import schaerft, schaerft_nicht
+
+    assert schaerft_nicht(beschriftung) is nie
+    # NIE schaerft nie; die Faelle ohne NIE treffen alle TEXT oder ECHT und schaerfen.
+    assert schaerft(beschriftung) is (not nie)
+
+
 def test_nie_muster_wie_im_ruling_auch_im_seitenskript() -> None:
-    """R71: dieselbe Zeichenkette in Python und im Seitenskript; sie gilt vor ECHT."""
+    """R71, R74b d: dieselbe Zeichenkette in Python und im Seitenskript; sie gilt vor ECHT."""
     from bewerbung.portal.absenden import ECHT_MUSTER, NIE_MUSTER
 
-    assert NIE_MUSTER == r"entwurf|draft|später|spaeter|later"
+    assert NIE_MUSTER == r"entw(u|ü|ue)rf|draft|später|spaeter|\blater"
     assert f"/{NIE_MUSTER}/i" in ABSENDE_SKRIPT
     assert "if (NIE.test(b)) { return false; }" in ABSENDE_SKRIPT
     assert ECHT_MUSTER.endswith(r"(ab)?(senden|send|submit|bewerben|apply)\b")

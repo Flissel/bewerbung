@@ -75,8 +75,9 @@ ECHT_MUSTER = (
     r"(speicher\w*|save|preview|vorschau)\s+(und|and|&)\s+(ab)?(senden|send|submit|bewerben|apply)\b"
 )
 # Entwurf, spaeter: Diese Knoepfe senden nicht ab, auch wenn ECHT trifft ("Save & send draft",
-# "Save and submit later"). Irgendwo in der Beschriftung, vor jeder anderen Regel (R71).
-NIE_MUSTER = r"entwurf|draft|später|spaeter|later"
+# "Save and submit later"). Irgendwo in der Beschriftung, vor jeder anderen Regel (R71); auch
+# "Entwürfe", "later" nur am Wortanfang ("collateral" ist kein spaeter, R74b d).
+NIE_MUSTER = r"entw(u|ü|ue)rf|draft|später|spaeter|\blater"
 # Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
 # Bewerbungsformulars schaerft.
 TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
