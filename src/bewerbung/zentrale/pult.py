@@ -54,6 +54,9 @@ Freigabe dafuer, gebunden an Fassung, Lauf und Feldtabelle (Hash), und schreibt 
 `oeffnen` ins Auftragsverzeichnis des Workers (`portal_auftraege`; None heisst Portal aus,
 `fenster` und `beenden` antworten 409 `portal_aus`). `beenden` schreibt den Befehl `beenden`; kam
 das Fenster noch nicht (`fenster_angefragt`), geht der Lauf gleich zurueck auf `bereit` (R45).
+Liegt fuer den Lauf eine Meldung des Workers, die der Tick noch nicht verarbeitet hat, antwortet
+`fenster` 409 `zustand_veraltet` (R61; das Pult liest dafuer nur die Dateinamen in
+`portal_meldungen`).
 Zusaetzliche Codes: 409 `portal_aus` |
 `not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet`, 503
 `befehl_nicht_geschrieben`.
@@ -76,7 +79,13 @@ from fastapi.routing import APIRoute
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from bewerbung.portal.protokoll import BILD_MAX, LAUF_ID, BefehlV1, befehl_schreiben
+from bewerbung.portal.protokoll import (
+    BILD_MAX,
+    LAUF_ID,
+    BefehlV1,
+    befehl_schreiben,
+    meldung_ueber,
+)
 
 from .datenbank import ZentraleRepository
 from .freigaben import (
@@ -302,6 +311,7 @@ def pult_router(
     autonom: bool = False,
     not_aus_umgebung: bool = False,
     portal_auftraege: Path | None = None,
+    portal_meldungen: Path | None = None,
 ) -> APIRouter:
     """Der Router fuer `/api/pult`. `schluessel` leer heisst: jede Route 503.
     `durchsicht_aktiv` geht an die Karten und an die Entscheidung, damit beide
@@ -310,7 +320,11 @@ def pult_router(
     `not_aus_umgebung` (BEWERBUNG_NOT_AUS=1 in bot.env) haelt den Not-Aus an, den das
     Pult nicht loesen kann; beide kommen aus denselben Funktionen wie beim Tick.
     `portal_auftraege` (BEWERBUNG_PORTAL=an) ist das Verzeichnis, in das das Pult Befehle fuer
-    den Portal-Worker schreibt; None heisst Portal aus."""
+    den Portal-Worker schreibt; None heisst Portal aus. Mit ihm ist `portal_meldungen` Pflicht
+    (nur gelesen, nur Dateinamen): `fenster` antwortet 409 `zustand_veraltet`, solange eine
+    Meldung des Laufs unverarbeitet liegt (R61)."""
+    if portal_auftraege is not None and portal_meldungen is None:
+        raise ValueError("portal_meldungen fehlt: ohne sie gibt das Pult kein Fenster frei (R61)")
     erwartet = schluessel.encode("utf-8")
 
     class _PultRoute(APIRoute):
@@ -540,6 +554,21 @@ def pult_router(
             ),
         )
 
+    def meldungen_unverarbeitet(lauf: PortalLauf) -> bool:
+        """Liegt eine Meldung des Workers, die der Tick noch nicht verarbeitet hat (R61)? Etwa
+        das unklare Ende einer Sitzung mit gemeldeter Marke: Ein neues `oeffnen` liesse den
+        Worker die Marke loeschen und neu fuellen, bevor der Lauf `unklar` wird. Nur Dateinamen;
+        im Zweifel ja (`meldung_ueber`, fail closed)."""
+        assert portal_meldungen is not None
+        try:
+            offen = meldung_ueber(portal_meldungen, lauf.lauf_id, lauf.letzte_meldung)
+        except ValueError:
+            offen = True
+        if offen:
+            _LOG.info("Pult: Fenster fuer Lauf %s verweigert, Meldungen des Workers liegen noch "
+                      "unverarbeitet", lauf.lauf_id)
+        return offen
+
     @router.post("/bewerbungen/{application_id}/portal/fenster")
     def portal_fenster(
         application_id: str, anfrage: _PortalFenster, repository: Repository
@@ -557,6 +586,8 @@ def pult_router(
         if bewerbung.status is not ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
             raise _Verweigert(409, "zustand_veraltet")
         if lauf.zustand != "bereit":
+            raise _Verweigert(409, "zustand_veraltet")
+        if meldungen_unverarbeitet(lauf):
             raise _Verweigert(409, "zustand_veraltet")
         if fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id) is not None:
             raise _Verweigert(409, "fenster_belegt")

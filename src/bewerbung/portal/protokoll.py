@@ -39,6 +39,7 @@ AUFTRAG_MAX = 64 * 1024
 BILD_MAX = 5 * 1024 * 1024
 LAUF_ID = re.compile(r"pl-[A-Za-z0-9_-]{16,64}")
 _BEFEHL_DATEI = re.compile(r"befehl-([1-9][0-9]{0,8})\.json")
+_MELDUNG_DATEI = re.compile(r"meldung-([1-9][0-9]{0,8})\.json")
 _PNG_KOPF = b"\x89PNG\r\n\x1a\n"
 _ERLAUBTE_WERTE = SCHLUESSEL - {"lebenslauf", "anschreiben", "unbekannt"}
 _NOT_AUS = "NOT_AUS"
@@ -353,6 +354,29 @@ def meldungen_lesen(
                 bild = _bild_lesen(ordner / f"bild-{nr}.png", lauf_id)
         ergebnis.append((meldung, nr, bild))
         nr += 1
+
+
+def meldung_ueber(wurzel: Path, lauf_id: str, nr: int) -> bool:
+    """Liegt fuer den Lauf eine Meldungsdatei mit einer Nummer ueber `nr` (R61)? Fuer das Pult:
+    `nr` ist die zuletzt verarbeitete Meldung, eine hoehere hat der Tick noch nicht gewirkt.
+    Liest nur Dateinamen, nie Inhalte. Fail closed: Fehlt das Meldungsverzeichnis, ist es
+    unlesbar, oder fehlt der Ordner des Laufs, obwohl schon eine Meldung verarbeitet ist (nicht
+    das Volume des Workers), heisst es ja. Wirft ValueError nur bei einer ungueltigen Lauf-ID."""
+    if not LAUF_ID.fullmatch(lauf_id):
+        raise ValueError("Lauf-ID ungueltig")
+    try:
+        if not wurzel.is_dir():
+            return True  # kein Meldungsverzeichnis: nichts auszuschliessen
+        with os.scandir(wurzel / lauf_id) as eintraege:
+            for eintrag in eintraege:
+                treffer = _MELDUNG_DATEI.fullmatch(eintrag.name)
+                if treffer is not None and int(treffer.group(1)) > nr:
+                    return True
+    except FileNotFoundError:
+        return nr > 0
+    except OSError:
+        return True
+    return False
 
 
 def lebenszeichen_lesen(wurzel: Path) -> datetime | None:

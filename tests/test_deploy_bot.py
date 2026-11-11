@@ -132,7 +132,12 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
             "bind": {"create_host_path": False},
         },
     ]
-    assert ui["volumes"] == ["zentrale-daten:/daten", "portal-auftraege:/portal/auftraege"]
+    # Die Meldungen nur lesend (R61: das Pult prueft auf unverarbeitete Meldungen).
+    assert ui["volumes"] == [
+        "zentrale-daten:/daten",
+        "portal-auftraege:/portal/auftraege",
+        "portal-meldungen:/portal/meldungen:ro",
+    ]
     for name in (
         "BEWERBUNG_BASIS_URL",
         "BENACHRICHTIGUNG_SMTP_USER",
@@ -166,9 +171,11 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         # A2: dieselben zwei Schalter wie beim Tick (das Pult zeigt Autonomie und Not-Aus).
         "BEWERBUNG_AUTONOM": "${BEWERBUNG_AUTONOM:-aus}",
         "BEWERBUNG_NOT_AUS": "${BEWERBUNG_NOT_AUS:-}",
-        # Portal-Abgabe: Schalter und Auftragsordner (die UI legt nur Auftraege ab).
+        # Portal-Abgabe: Schalter und Auftragsordner (die UI legt nur Auftraege ab), dazu der
+        # Meldungsordner nur lesend (R61: kein Fenster bei unverarbeiteten Meldungen).
         "BEWERBUNG_PORTAL": "${BEWERBUNG_PORTAL:-aus}",
         "BEWERBUNG_PORTAL_AUFTRAEGE": "/portal/auftraege",
+        "BEWERBUNG_PORTAL_MELDUNGEN": "/portal/meldungen",
     }
     assert "env_file" not in ui and "env_file" not in tick
     assert ui["command"] == [
@@ -1167,7 +1174,10 @@ def test_portal_volumes_gerichtet() -> None:
     assert "portal-meldungen:/portal/meldungen:ro" in tick
     ui = _volumes(dienste["zentrale-ui"])
     assert "portal-auftraege:/portal/auftraege" in ui
-    assert not any("portal-meldungen" in v or "portal-profil" in v for v in ui)
+    # Das Pult liest die Meldungen nur (Dateinamen, R61): kein Fenster, solange der Tick eine
+    # Meldung des Laufs noch nicht verarbeitet hat. Das Profil des Workers sieht es nie.
+    assert [v for v in ui if "portal-meldungen" in v] == ["portal-meldungen:/portal/meldungen:ro"]
+    assert not any("portal-profil" in v for v in ui)
     namen = compose["volumes"]
     assert namen["portal-auftraege"]["name"] == "bewerbung-portal-auftraege"
     assert namen["portal-meldungen"]["name"] == "bewerbung-portal-meldungen"
@@ -1203,7 +1213,8 @@ def test_portal_tick_und_ui_umgebung() -> None:
     ui = dienste["zentrale-ui"]["environment"]
     assert ui["BEWERBUNG_PORTAL"] == "${BEWERBUNG_PORTAL:-aus}"
     assert ui["BEWERBUNG_PORTAL_AUFTRAEGE"] == "/portal/auftraege"
-    assert "BEWERBUNG_PORTAL_MELDUNGEN" not in ui
+    assert ui["BEWERBUNG_PORTAL_MELDUNGEN"] == "/portal/meldungen"  # nur lesend (R61)
+    assert "BEWERBUNG_PORTAL_EMAIL" not in ui
 
 
 def test_fenster_netz_ist_extern() -> None:

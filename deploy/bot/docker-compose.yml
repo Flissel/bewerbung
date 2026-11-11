@@ -141,14 +141,18 @@ services:
       # zeigt das Pult einen veralteten Not-Aus. Ein unbekannter Wert beendet auch diesen Dienst.
       BEWERBUNG_AUTONOM: ${BEWERBUNG_AUTONOM:-aus}
       BEWERBUNG_NOT_AUS: ${BEWERBUNG_NOT_AUS:-}
-      # Portal-Abgabe: "aus" (Vorgabe) oder "an". Die UI schreibt nur Auftraege.
+      # Portal-Abgabe: "aus" (Vorgabe) oder "an". Die UI schreibt nur Auftraege. Die Meldungen
+      # liest sie nur (Dateinamen): Liegt fuer einen Lauf eine, die der Tick noch nicht
+      # verarbeitet hat, gibt das Pult kein Fenster frei (R61). Mit "an" sind beide Pflicht.
       BEWERBUNG_PORTAL: ${BEWERBUNG_PORTAL:-aus}
       BEWERBUNG_PORTAL_AUFTRAEGE: /portal/auftraege
+      BEWERBUNG_PORTAL_MELDUNGEN: /portal/meldungen
     ports:
       - "127.0.0.1:18765:8765"
     volumes:
       - zentrale-daten:/daten
       - portal-auftraege:/portal/auftraege
+      - portal-meldungen:/portal/meldungen:ro
     networks: [bewerbung-ui]
     read_only: true
     tmpfs: ["/tmp"]

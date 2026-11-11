@@ -12,7 +12,7 @@ from bewerbung import cli
 from bewerbung.models import Job
 from bewerbung.portal.lauf import append_lauf, neuer_lauf
 from bewerbung.sources import FetchResult, SourceError
-from bewerbung.store import append_errors, read_applications, read_errors
+from bewerbung.store import append_errors, read_errors
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import JobRecord
 
@@ -890,16 +890,38 @@ def test_zentrale_start_portal_aus_laesst_auftraege_leer(monkeypatch, tmp_path, 
     assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
 
     assert aufrufe[0]["portal_auftraege"] is None
+    assert aufrufe[0]["portal_meldungen"] is None
 
 
-def test_zentrale_start_portal_an_setzt_das_auftragsverzeichnis(monkeypatch, tmp_path):
+def test_zentrale_start_portal_an_setzt_auftrags_und_meldungsverzeichnis(monkeypatch, tmp_path):
     aufrufe = _create_app_aufzeichnen(monkeypatch)
     monkeypatch.setenv("BEWERBUNG_PORTAL", "an")
     monkeypatch.setenv("BEWERBUNG_PORTAL_AUFTRAEGE", str(tmp_path / "auftraege"))
+    monkeypatch.setenv("BEWERBUNG_PORTAL_MELDUNGEN", str(tmp_path / "meldungen"))
 
     assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 0
 
     assert aufrufe[0]["portal_auftraege"] == tmp_path / "auftraege"
+    assert aufrufe[0]["portal_meldungen"] == tmp_path / "meldungen"
+
+
+@pytest.mark.parametrize("meldungen", [None, "", "  "])
+def test_zentrale_start_portal_an_ohne_meldungsverzeichnis_endet_mit_exit_2(
+    monkeypatch, tmp_path, capsys, meldungen
+):
+    """Das Pult gibt ein Fenster nur frei, wenn es die Meldungen des Laufs sieht (R61)."""
+    aufrufe = _create_app_aufzeichnen(monkeypatch)
+    monkeypatch.setenv("BEWERBUNG_PORTAL", "an")
+    monkeypatch.setenv("BEWERBUNG_PORTAL_AUFTRAEGE", str(tmp_path / "auftraege"))
+    if meldungen is None:
+        monkeypatch.delenv("BEWERBUNG_PORTAL_MELDUNGEN", raising=False)
+    else:
+        monkeypatch.setenv("BEWERBUNG_PORTAL_MELDUNGEN", meldungen)
+
+    assert cli.main(["zentrale-start", "--database", str(tmp_path / "z.sqlite3")]) == 2
+
+    assert aufrufe == []
+    assert "BEWERBUNG_PORTAL_MELDUNGEN" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("auftraege", [None, "", "  "])
@@ -908,6 +930,7 @@ def test_zentrale_start_portal_an_ohne_auftragsverzeichnis_endet_mit_exit_2(
 ):
     aufrufe = _create_app_aufzeichnen(monkeypatch)
     monkeypatch.setenv("BEWERBUNG_PORTAL", "an")
+    monkeypatch.setenv("BEWERBUNG_PORTAL_MELDUNGEN", str(tmp_path / "meldungen"))
     if auftraege is None:
         monkeypatch.delenv("BEWERBUNG_PORTAL_AUFTRAEGE", raising=False)
     else:

@@ -9,6 +9,7 @@ Alle Personendaten sind erfunden; der Schluessel ist ein Testwert.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -61,13 +62,14 @@ KARTEN_SCHLUESSEL = {
 }
 
 
-def _client(p: Portal, *, mit_portal: bool = True) -> TestClient:
+def _client(p: Portal, *, mit_portal: bool = True, meldungen: Path | None = None) -> TestClient:
     return TestClient(
         create_app(
             p.umgebung.datenbank,
             artifact_root=p.umgebung.artefakte,
             pult_schluessel=SCHLUESSEL,
             portal_auftraege=p.auftraege if mit_portal else None,
+            portal_meldungen=(meldungen or p.meldungen) if mit_portal else None,
         )
     )
 
@@ -251,6 +253,76 @@ def test_fenster_verweigert(portal, code: str) -> None:
     assert p.lauf().zustand == ("frage_offen" if code == "zustand_veraltet" else "bereit")
 
 
+def _ereignisanzahl(p: Portal) -> int:
+    (anzahl,) = p.repository.connection.execute(
+        "SELECT COUNT(*) FROM portal_ereignisse WHERE lauf_id = ?", (p.lauf_id,)
+    ).fetchone()
+    return int(anzahl)
+
+
+def test_fenster_mit_unverarbeiteter_meldung_ist_veraltet(portal) -> None:
+    """Der Worker hat eine Meldung geschrieben, die der Tick noch nicht verarbeitet hat (hier das
+    unklare Ende einer spaeten Sitzung, Marke gemeldet). Ein neues Fenster liesse den Worker die
+    Marke loeschen und neu fuellen: 409 `zustand_veraltet`, kein Befehl, der Lauf bleibt, wie er
+    ist (R61). Der naechste Tick macht ihn `unklar`."""
+    p = portal()
+    _bereit(p)
+    vorher, ereignisse = p.lauf(), _ereignisanzahl(p)
+    p.melden("sitzung_ende", fehler="absenden_unklar")
+
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert _befehle(p) == []
+    assert (p.lauf(), _ereignisanzahl(p)) == (vorher, ereignisse)
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+
+
+def test_fenster_meldung_hinter_einer_luecke_zaehlt_auch(portal) -> None:
+    """Jede Meldungsdatei ueber der zuletzt verarbeiteten Nummer haelt das Fenster auf (R61)."""
+    p = portal()
+    _bereit(p)
+    (p.meldungen / p.lauf_id / "meldung-3.json").write_bytes(b"{}")
+
+    antwort = _post(_client(p), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert _befehle(p) == [] and p.lauf().zustand == "bereit"
+
+
+@pytest.mark.parametrize("wie", ["ordner_fehlt", "wurzel_fehlt", "wurzel_ist_datei"])
+def test_fenster_ohne_sicht_auf_die_meldungen_ist_zu(portal, tmp_path, wie: str) -> None:
+    """Sieht das Pult die Meldungen des Laufs nicht (falsches oder fehlendes Volume), obwohl der
+    Tick schon welche verarbeitet hat, kann es nichts ausschliessen: 409, fail closed (R61)."""
+    p = portal()
+    _bereit(p)
+    assert p.lauf().letzte_meldung == 1
+    meldungen = tmp_path / "anderes-volume"
+    if wie == "ordner_fehlt":
+        meldungen.mkdir()
+    elif wie == "wurzel_ist_datei":
+        meldungen.write_bytes(b"x")
+
+    antwort = _post(_client(p, meldungen=meldungen), _route(p, "fenster"), _fenster_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert _befehle(p) == [] and p.lauf().zustand == "bereit"
+
+
+def test_portal_ohne_meldungsverzeichnis_startet_nicht(portal) -> None:
+    """Portal an (Auftragsverzeichnis) ohne Meldungsverzeichnis waere eine Pruefung, die nichts
+    sieht: Die App startet so nicht (R61)."""
+    p = portal()
+    with pytest.raises(ValueError, match="portal_meldungen"):
+        create_app(
+            p.umgebung.datenbank,
+            artifact_root=p.umgebung.artefakte,
+            pult_schluessel=SCHLUESSEL,
+            portal_auftraege=p.auftraege,
+        )
+
+
 def test_fenster_belegt_nennt_den_anderen_lauf_auf_der_karte(portal) -> None:
     p = portal()
     _bereit(p)
@@ -310,6 +382,7 @@ def test_fenster_zuruecksetzen_scheitert_dann_holt_die_zeitgrenze_den_lauf(porta
             artifact_root=p.umgebung.artefakte,
             pult_schluessel=SCHLUESSEL,
             portal_auftraege=p.auftraege,
+            portal_meldungen=p.meldungen,
         ),
         raise_server_exceptions=False,
     )
