@@ -906,14 +906,16 @@ class Worker:
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
 
-    def _bei_nachlauf(self, quelle: object = None, *_args: object) -> None:
+    def _bei_nachlauf(self, quelle: object = None, art: object = None, *_args: object) -> None:
         """Klick auf einen Knopf, der nicht schaerft, aber absenden koennte (`startet_nachlauf`:
-        NIE mit ECHT oder TEXT, unbekannter Knopf wie "Fertig" oder "Bestätigen"; R72, R74a), oder
-        Submit eines nicht markierten Formulars ohne Knopf, oder ein Submit, den das Portal selbst
-        ausloest (kein echtes Ereignis): nie scharf, aber wie ein entschaerfter Klick startet er
-        den Nachlauf (R70, R74b f). Kam die Anfrage im selben Paket davor, zaehlt sie gleich mit.
-        Er zaehlt wie ein Absende-Klick fuer `nachgeklickt` (R48). Beim Fuellen ist er Zweifel
-        wie jeder Absende-Klick (R28).
+        NIE mit ECHT oder TEXT, unbekannter Knopf wie "Fertig" oder "Bestätigen"; R72, R74a): nie
+        scharf, aber wie ein entschaerfter Klick startet er den Nachlauf (R70). Kam die Anfrage im
+        selben Paket davor, zaehlt sie gleich mit. Er zaehlt wie ein Absende-Klick fuer
+        `nachgeklickt` (R48). Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28).
+
+        `art` "unecht": Die Seite klickte oder sendete per Skript, ohne Felix' Geste (R76b,
+        R76c). Nach der Uebergabe wie ein Nachlauf-Klick; vor der Uebergabe nichts, denn das ist
+        nicht Felix, also kein Zweifel.
 
         Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
         Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
@@ -921,6 +923,9 @@ class Worker:
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
+                return
+            unecht = art == "unecht"
+            if unecht and not s.uebergeben:
                 return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt

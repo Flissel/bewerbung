@@ -18,8 +18,11 @@ Erfolg hatten (R58, im Worker). Bei arbeitnow zaehlt nur der Absende-Endpunkt au
 Knoepfe, die nicht schaerfen, aber absenden koennten, starten den Nachlauf (``startet_nachlauf``,
 Binding ``__bewerbung_nachlauf``): NIE mit ECHT oder TEXT und jeder unbekannte Knopf, der keiner
 bekannten Nicht-Absende-Klasse angehoert (R72, R74). Nicht-GET an den Formular-Host setzt dann
-die Marke, nie `abgeschickt`. Offen bleibt Absenden ueber Elemente, die nicht knopf-artig sind
-(``<a>``, ``<div>`` mit Skript), ohne Seitenwechsel (T13).
+die Marke, nie `abgeschickt`. Ein Klick, den die Seite per Skript ausloest (``isTrusted`` false),
+schaerft nie; auf einen Knopf, der schaerfen oder den Nachlauf starten wuerde, startet er den
+Nachlauf mit dem Argument ``"unecht"`` (vor der Uebergabe kein Zweifel, R76b). Offen bleibt
+Absenden ueber Elemente, die nicht knopf-artig sind (``<a>``, ``<div>`` mit Skript), ohne
+Seitenwechsel und ohne Skript-Klick auf einen Knopf (T13).
 """
 
 from __future__ import annotations
@@ -152,9 +155,10 @@ def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
 
 ABSENDE_SKRIPT = r"""
 (() => {
-  const melde = (name) => {
+  const melde = (name, art) => {
     try {
-      if (typeof window[name] === "function") { window[name](); }
+      if (typeof window[name] !== "function") { return; }
+      if (art) { window[name](art); } else { window[name](); }
     } catch (e) { /* nie die Seite stoeren */ }
   };
   const TEXT = /__TEXT__/i;
@@ -221,8 +225,10 @@ ABSENDE_SKRIPT = r"""
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
   };
-  const aufNachlauf = () => {
-    if (typeof window.__bewerbung_nachlauf === "function") { melde("__bewerbung_nachlauf"); }
+  // `art` "unecht": nicht Felix, sondern ein Skript der Seite (R76b); vor der Uebergabe kein
+  // Zweifel.
+  const aufNachlauf = (art) => {
+    if (typeof window.__bewerbung_nachlauf === "function") { melde("__bewerbung_nachlauf", art); }
   };
   const aufEingabe = () => {
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
@@ -232,9 +238,16 @@ ABSENDE_SKRIPT = r"""
     if (schaerft(k)) { aufAbsenden(); }
     else if (startetNachlauf(k)) { aufNachlauf(); }
   };
-  // Nur echte Ereignisse (isTrusted) zaehlen als Felix: Klick, Eingabe und Dateiauswahl, die das
-  // Portal selbst ausloest, schaerfen nicht, entschaerfen nicht und beenden keinen Nachlauf
-  // (R74b f).
+  // Dasselbe fuer einen Klick, den die Seite per Skript ausloest (kein echtes Ereignis): Er
+  // schaerft nie.
+  // Wuerde der Knopf schaerfen oder den Nachlauf starten, startet er den Nachlauf als "unecht"
+  // (Felix klickte vielleicht ein <div>, dessen Skript den Knopf klickt); Knoepfe der
+  // Ausschlussklassen melden nichts (R76b).
+  const unechtMelden = (k) => {
+    if (schaerft(k) || startetNachlauf(k)) { aufNachlauf("unecht"); }
+  };
+  // Nur echte Ereignisse (isTrusted) zaehlen als Felix: Eingabe und Dateiauswahl, die das Portal
+  // selbst ausloest, entschaerfen nicht und beenden keinen Nachlauf (R74b f).
   const echt = (ev) => !!ev && ev.isTrusted === true;
   document.addEventListener("submit", (ev) => {
     try {
@@ -251,9 +264,10 @@ ABSENDE_SKRIPT = r"""
   }, true);
   document.addEventListener("click", (ev) => {
     try {
-      if (!echt(ev)) { return; }
+      if (!ev) { return; }
       const k = knopfVon(ev.target);
-      if (k) { knopfMelden(k); }
+      if (!k) { return; }
+      if (echt(ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
   document.addEventListener("keydown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);

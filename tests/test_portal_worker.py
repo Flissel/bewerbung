@@ -357,12 +357,14 @@ class FakeKontext:
         """Die Anfrage bricht ab (etwa beim Seitenwechsel): Playwright meldet `requestfailed`."""
         self.emit("requestfailed", anfrage)
 
-    def binding(self, name, unterrahmen=False):
+    def binding(self, name, *args, unterrahmen=False):
         """Das Seitenskript ruft ein Binding; Playwright gibt als erstes Argument die Quelle mit
-        dem Rahmen. `unterrahmen`: aus einem iframe (Captcha, Zahlung, Anmeldung)."""
+        dem Rahmen, danach die Argumente aus der Seite. `unterrahmen`: aus einem iframe (Captcha,
+        Zahlung, Anmeldung)."""
         offen = self.offene_seiten()
         rahmen = FakeRahmen(FakeRahmen(None)) if unterrahmen else FakeRahmen(None)
-        return self.bindings[name]({"context": self, "page": offen[-1] if offen else None, "frame": rahmen})
+        quelle = {"context": self, "page": offen[-1] if offen else None, "frame": rahmen}
+        return self.bindings[name](quelle, *args)
 
     def klick(self, beschriftung, formular_submit=False, unterrahmen=False):
         """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden, wenn
@@ -372,11 +374,21 @@ class FakeKontext:
         falls das Binding da ist (R72, R74). `unterrahmen`: der Knopf liegt in einem iframe."""
         from bewerbung.portal.absenden import schaerft, startet_nachlauf
 
-        self.binding("__bewerbung_eingabe", unterrahmen)
+        self.binding("__bewerbung_eingabe", unterrahmen=unterrahmen)
         if schaerft(beschriftung, formular_submit=formular_submit):
-            self.binding("__bewerbung_absenden", unterrahmen)
+            self.binding("__bewerbung_absenden", unterrahmen=unterrahmen)
         elif startet_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
-            self.binding("__bewerbung_nachlauf", unterrahmen)
+            self.binding("__bewerbung_nachlauf", unterrahmen=unterrahmen)
+
+    def skript_klick(self, beschriftung, formular_submit=False):
+        """Das Portal klickt per Skript (`el.click()`, kein echtes Ereignis), etwa nach einem
+        Klick auf ein `<div>`: kein pointerdown. Wuerde der Knopf schaerfen oder den Nachlauf
+        starten, meldet das Skript `__bewerbung_nachlauf("unecht")`; Knoepfe der
+        Ausschlussklassen melden nichts (R76b)."""
+        from bewerbung.portal.absenden import schaerft, startet_nachlauf
+
+        if schaerft(beschriftung, formular_submit=formular_submit) or startet_nachlauf(beschriftung):
+            self.binding("__bewerbung_nachlauf", "unecht")
 
     def datei_gewaehlt(self):
         """Felix waehlt im nativen Dialog eine Datei: change an input[type=file] meldet Eingabe."""
@@ -2090,15 +2102,15 @@ def test_nachlauf_klick_ohne_ergebnis_nach_fehlschlag_endet_unklar(u):
 
 def test_nachlauf_ohne_eingabe_beendet_den_zweifel_nicht(u):
     """Felix klickte beim Fuellen auf Absenden (Zweifel). Nach der Uebergabe sendet das Portal
-    selbst per Skript (submit ohne isTrusted: nur das Nachlauf-Binding, keine Eingabe). Das ist
-    nicht Felix: Der Zweifel bleibt, auch nach dem Nachlauf setzt Nicht-GET an den Formular-Host
-    die Marke (R28, R74b f)."""
+    selbst per Skript (Submit ohne Felix' Geste: nur `__bewerbung_nachlauf("unecht")`, keine
+    Eingabe). Das ist nicht Felix: Der Zweifel bleibt, auch nach dem Nachlauf setzt Nicht-GET an
+    den Formular-Host die Marke (R28, R74b f, R76c)."""
     w = _zum_oeffnen(u)
     _klickt_beim_fuellen(u)
     w.schritt()  # oeffnen
     assert _zustand(u)["absendung_offen"] is False
     k = u.kontext
-    k.binding("__bewerbung_nachlauf")
+    k.binding("__bewerbung_nachlauf", "unecht")
     u.uhr.t += SCHARF_S + 1
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
     k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
@@ -2106,6 +2118,56 @@ def test_nachlauf_ohne_eingabe_beendet_den_zweifel_nicht(u):
 
     assert u.arten() == ["vorbereitet", "im_fenster"]
     assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_skript_klick_nach_der_uebergabe_startet_den_nachlauf(u):
+    """Felix klickt auf ein `<div>` "Absenden", das Portal klickt per Skript den versteckten
+    `<button type=button>Bewerbung absenden</button>` (kein echtes Ereignis). Das schaerft nie,
+    startet aber den Nachlauf: Der POST setzt die Marke, nie `bereit` (R76b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.binding("__bewerbung_eingabe")  # pointerdown auf das <div>
+    k.skript_klick("Bewerbung absenden")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_skript_klick_beim_fuellen_ist_kein_zweifel(u):
+    """Ein Skript-Klick des Portals waehrend der Bot fuellt ist nicht Felix: kein Zweifel, der
+    Autosave danach setzt keine Marke (R76b)."""
+    w = _zum_oeffnen(u)
+    entwurf = []
+
+    def skript_und_autosave():
+        if not entwurf:
+            u.kontext.skript_klick("Bewerbung absenden")
+            entwurf.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+
+    u.welt.beim_felder_lesen = skript_und_autosave
+    w.schritt()  # oeffnen
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    _normales_ende(u, w)
+
+
+def test_skript_klick_nach_fehlschlag_ohne_ergebnis_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt das Portal per Skript einen Absende-Knopf, keine Anfrage folgt:
+    Er zaehlt wie ein Nachlauf-Klick fuer `nachgeklickt`, Ende `absenden_unklar` (R48, R76b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.skript_klick("Bewerbung absenden")
+    u.uhr.t += 1
     _beenden_ist_unklar(u, w)
 
 

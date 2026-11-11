@@ -539,10 +539,12 @@ def test_anmelde_muster_wie_im_brief_auch_im_seitenskript() -> None:
 
 def test_absende_skript_meldet_den_nachlauf_klick() -> None:
     """Das Seitenskript meldet einen Klick (oder Submit ueber einen Knopf), der nur den Nachlauf
-    startet, ueber ein eigenes Binding; dieselbe Regel wie `startet_nachlauf` (R72, R74)."""
+    startet, ueber ein eigenes Binding; dieselbe Regel wie `startet_nachlauf` (R72, R74). Ein
+    unechter Klick meldet es mit dem Argument "unecht" (R76b)."""
     assert "if (NIE.test(b)) { return ECHT.test(b) || TEXT.test(b); }" in ABSENDE_SKRIPT
-    assert 'melde("__bewerbung_nachlauf")' in ABSENDE_SKRIPT
+    assert 'melde("__bewerbung_nachlauf", art)' in ABSENDE_SKRIPT
     assert "else if (startetNachlauf(k)) { aufNachlauf(); }" in ABSENDE_SKRIPT
+    assert 'if (schaerft(k) || startetNachlauf(k)) { aufNachlauf("unecht"); }' in ABSENDE_SKRIPT
 
 
 # --- Das Seitenskript selbst, in Node mit einem kleinen DOM-Fake --------------------------------
@@ -557,7 +559,8 @@ const daten = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const gemeldet = [];
 global.window = global;
 for (const name of ["absenden", "nachlauf", "eingabe"]) {
-  window["__bewerbung_" + name] = () => { gemeldet.push(name); };
+  // Mit Argument (etwa "unecht", R76b) als "nachlauf:unecht".
+  window["__bewerbung_" + name] = (...args) => { gemeldet.push([name, ...args].join(":")); };
 }
 const handler = {};
 global.document = {
@@ -723,10 +726,20 @@ _DATEI = {"tag": "input", "attrs": {"type": "file"}}
 @pytest.mark.parametrize(
     ("fall", "gemeldet"),
     [
-        # click, pointerdown, keydown, change zaehlen nur mit isTrusted (R74b f) ...
-        ({"art": "click", "ziel": _knopf("Bewerbung absenden"), "echt": False}, []),
-        ({"art": "click", "ziel": _knopf("Fertig"), "echt": False}, []),
-        ({"art": "click", "ziel": _knopf("OK", type="submit"), "formular": "markiert", "echt": False}, []),
+        # Ein unechter Klick (Skript: `el.click()`) schaerft nie. Auf einen Knopf, der schaerfen
+        # oder den Nachlauf starten wuerde, startet er den Nachlauf als "unecht" (R76b); auf
+        # Knoepfe der Ausschlussklassen und auf Elemente, die keine Knoepfe sind, meldet er nichts.
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden"), "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", type="button"), "formular": "markiert",
+          "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("Fertig"), "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("OK", type="submit"), "formular": "markiert", "echt": False},
+         ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("Weiter"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Anmelden"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Entwurf speichern"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", "a"), "echt": False}, []),
+        # pointerdown, keydown, change zaehlen nur mit isTrusted (R74b f) ...
         ({"art": "pointerdown", "ziel": _knopf("Fertig")}, ["eingabe"]),
         ({"art": "pointerdown", "ziel": _knopf("Fertig"), "echt": False}, []),
         ({"art": "keydown", "ziel": {"tag": "input", "attrs": {"type": "text"}}}, ["eingabe"]),
