@@ -15,7 +15,8 @@ hoechstens eine grosse Sache:
   `__bewerbung_absenden`, macht die Erkennung ab der Uebergabe scharf; nur die Positivliste aus
   `absenden`, dazu markiert der Worker vor der Uebergabe das Bewerbungsformular), Ereignisse am
   Kontext liefern die Antwort. Passende Anfragen nach dem Klick bilden eine Gruppe, bis
-  `SAMMEL_S` nach ihrer letzten Ruhe ist oder der Hauptrahmen navigiert (R42). `abgeschickt` ist
+  `SAMMEL_S` nach ihrer letzten Ruhe ist (nie waehrend einer DNS-Pruefung der Sperre) oder der
+  Hauptrahmen ein neues Dokument laedt (R42, R62). `abgeschickt` ist
   sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
   die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
   wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
@@ -656,6 +657,8 @@ class Worker:
         seite.wait_for_timeout(_NACH_FUELLEN_MS)
         self._formular_mitte(seite)
         self._formular_markieren(seite, gefuellt)
+        # Fuer die ganze Sitzung aufgeloest: Felix' Absenden wartet nicht auf DNS (R62).
+        self.sperre.festhalten(adresse)
         self._balken_setzen(seite, BALKEN_FELIX)
         return None, self._bild(seite)
 
@@ -749,8 +752,14 @@ class Worker:
         return status, None
 
     def _gruppe_ruht(self, s: _Sitzung) -> bool:
-        """Alle Anfragen der offenen Gruppe sind fertig, und seit SAMMEL_S kam keine neue (R42)."""
-        return all(a.fertig for a in s.gruppe) and self._uhr() - s.gruppe_um > SAMMEL_S
+        """Alle Anfragen der offenen Gruppe sind fertig, und seit SAMMEL_S kam keine neue (R42).
+        Waehrend die Sperre einen Namen aufloest, wartet der Routen-Handler und mit ihm jedes
+        Ereignis; was in der Zeit geschah, kommt erst danach an. Darum ruht solange nichts, und
+        die Ruhe zaehlt fruehestens ab dem Ende der letzten Pruefung (R62)."""
+        if self.sperre.pruefungen_laufen > 0:
+            return False
+        seit = max(s.gruppe_um, self.sperre.pruefung_ende)
+        return all(a.fertig for a in s.gruppe) and self._uhr() - seit > SAMMEL_S
 
     def _gruppe_schliessen(self, s: _Sitzung) -> None:
         """Die offene Gruppe geht ganz in die Bewertung (R58); die Erkennung sammelt nicht mehr."""
@@ -1003,16 +1012,19 @@ class Worker:
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Anfrage-Ende nicht bewertet (%s)", type(fehler).__name__)
 
-    def _bei_navigation(self, rahmen: Any) -> None:
-        """Navigiert der Hauptrahmen nach der Uebergabe, endet das Sammelfenster: Die offene Gruppe
-        schliesst und wird bewertet (R58). Ohne Anfrage war der Klick nur ein Wechsel der
-        Seite und ist entschaerft; ein spaeterer Upload ist kein Absenden (R42)."""
+    def _bei_dokument(self, seite: Any) -> None:
+        """Laedt der Hauptrahmen nach der Uebergabe ein neues Dokument (`domcontentloaded` der
+        Seite, nur Hauptrahmen), endet das Sammelfenster: Die offene Gruppe schliesst und wird
+        bewertet (R58). Ohne Anfrage war der Klick nur ein Wechsel der Seite und ist
+        entschaerft; ein spaeterer Upload ist kein Absenden (R42). pushState, replaceState und
+        Hash-Wechsel laden kein Dokument und schliessen nichts: Eine Einzelseiten-App wechselt
+        so mitten in der Abgabe die Adresse (R62)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None or not s.uebergeben:
                 return
-            if getattr(rahmen, "parent_frame", None) is not None:
-                return  # ein Unterrahmen (Werbung, Captcha-Widget)
+            if seite is not s.seite:
+                return  # eine andere Seite (die des Vorbereitens)
             if s.gruppe:
                 self._gruppe_schliessen(s)
             elif s.scharf_um is not None:
@@ -1055,7 +1067,7 @@ class Worker:
     def _neue_seite(self) -> Any:
         seite = self._kontext_holen().new_page()
         seite.on("crash", self._bei_absturz)
-        seite.on("framenavigated", self._bei_navigation)
+        seite.on("domcontentloaded", self._bei_dokument)  # nur neue Dokumente im Hauptrahmen (R62)
         return seite
 
     @staticmethod

@@ -126,9 +126,14 @@ class Sperre:
         self._uhr = uhr
         self._aufloeser: Aufloeser = aufloeser if aufloeser is not None else _system_aufloeser
         self._gemerkt: dict[str, tuple[Ziel, float]] = {}
+        self._fest: dict[str, Ziel] = {}  # bis `neuer_lauf` festgehalten (Formular-Host, R62)
         self.offen: bool = False
         self.erfolg: bool = False
         self.gesperrte: list[GesperrteAnfrage] = []
+        # Waehrend einer Aufloesung wartet der Routen-Handler, und mit ihm alle Ereignisse des
+        # Browsers. Der Worker liest beides, damit eine Absende-Gruppe nicht falsch ruht (R62).
+        self.pruefungen_laufen: int = 0
+        self.pruefung_ende: float = float("-inf")
 
     def oeffnen(self) -> None:
         if self.erfolg:
@@ -146,6 +151,22 @@ class Sperre:
         self.offen = False
         self.erfolg = False
         self.gesperrte.clear()
+        self._fest.clear()
+
+    def festhalten(self, url: str) -> Ziel:
+        """Prueft das Ziel jetzt (gemerkt oder neu aufgeloest) und haelt das Ergebnis bis zum
+        naechsten `neuer_lauf` fest. Fuer den Formular-Host bei der Uebergabe: Felix' Absenden
+        wartet dann nie auf DNS und scheitert nicht an einem kurzen DNS-Ausfall (R62).
+        `unaufloesbar` wird nicht festgehalten."""
+        ziel = self.ziel_pruefen(url)
+        if ziel != "unaufloesbar":
+            try:
+                _, host, _ = _host_von(url)
+            except ValueError:
+                return ziel
+            if host:
+                self._fest[host] = ziel
+        return ziel
 
     def ist_intern(self, url: str) -> bool:
         """Intern nach der Form der URL, ohne Aufloesung. Nur data:, blob: und about: haben
@@ -173,34 +194,43 @@ class Sperre:
 
     def ziel_pruefen(self, url: str) -> Ziel:
         """Wie `ist_intern`, dazu fuer Namen die Aufloesung: `intern`, sobald eine Adresse nicht
-        global ist; `unaufloesbar`, wenn sie scheitert. Je Name kurz gemerkt (R46)."""
+        global ist; `unaufloesbar`, wenn sie scheitert. Je Name kurz gemerkt (R46), der
+        festgehaltene Formular-Host fuer die ganze Sitzung (R62)."""
         if self.ist_intern(url):
             return "intern"
         schema, host, _ = _host_von(url)  # zerlegbar, sonst waere sie intern
         if schema not in _NETZ_SCHEMATA or _ip_literal(host) is not None:
             return "extern"  # data/blob/about, ein globales IP-Literal, unbekanntes Schema (entscheide)
+        fest = self._fest.get(host)
+        if fest is not None:
+            return fest
         jetzt = self._uhr()
         gemerkt = self._gemerkt.get(host)
         if gemerkt is not None and jetzt < gemerkt[1]:
             return gemerkt[0]
-        ziel: Ziel
+        self.pruefungen_laufen += 1
         try:
-            adressen = list(self._aufloeser(host))
-        except Exception as fehler:  # noqa: BLE001 - jeder Fehler heisst: nichts geht raus
-            _LOG.info("Sperre: Host %s nicht aufgeloest (%s)", host, type(fehler).__name__)
-            ziel = "unaufloesbar"
-        else:
-            if not adressen:
-                ziel = "unaufloesbar"
-            elif any(_adresse_intern(a) for a in adressen):
-                ziel = "intern"
-            else:
-                ziel = "extern"
+            ziel = self._aufloesen(host)
+        finally:
+            self.pruefungen_laufen -= 1
+            self.pruefung_ende = self._uhr()
         if len(self._gemerkt) >= _MERKEN_MAX:
             self._gemerkt.clear()
         dauer = _MERKEN_FEHLER_S if ziel == "unaufloesbar" else _MERKEN_S
         self._gemerkt[host] = (ziel, jetzt + dauer)
         return ziel
+
+    def _aufloesen(self, host: str) -> Ziel:
+        try:
+            adressen = list(self._aufloeser(host))
+        except Exception as fehler:  # noqa: BLE001 - jeder Fehler heisst: nichts geht raus
+            _LOG.info("Sperre: Host %s nicht aufgeloest (%s)", host, type(fehler).__name__)
+            return "unaufloesbar"
+        if not adressen:
+            return "unaufloesbar"
+        if any(_adresse_intern(a) for a in adressen):
+            return "intern"
+        return "extern"
 
     def entscheide(self, methode: str, url: str) -> Entscheidung:
         methode = methode.upper()

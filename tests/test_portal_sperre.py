@@ -357,6 +357,65 @@ def test_aufloesefehler_wird_nur_kurz_gemerkt():
     assert aufloeser.gefragt == ["example.com", "example.com"]
 
 
+def test_festgehaltener_host_gilt_bis_zum_neuen_lauf():
+    """Bei der Uebergabe haelt die Sperre die Aufloesung des Formular-Hosts fest (R62): kein
+    erneutes Aufloesen nach 60 s, kein Abbruch bei einem spaeteren DNS-Ausfall. Ein neuer Lauf
+    vergisst sie."""
+    zeit = [0.0]
+    aufloeser = _Aufloeser()
+    s, route_h, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
+    assert s.festhalten("https://Jobs.Example.org./stelle?x=1") == "extern"
+    aufloeser.eintraege["jobs.example.org"] = OSError("weg")
+    zeit[0] += 3600
+    r = _Route("POST", "https://jobs.example.org/bewerbung")
+    route_h(r)
+    assert r.aufruf == "continue"
+    assert aufloeser.gefragt == ["jobs.example.org"]
+    s.neuer_lauf()
+    assert s.ziel_pruefen("https://jobs.example.org/") == "unaufloesbar"
+
+
+def test_unaufloesbarer_host_wird_nicht_festgehalten():
+    zeit = [0.0]
+    aufloeser = _Aufloeser(standard=None)
+    s, _, _ = _haengen(aufloeser, uhr=lambda: zeit[0])
+    assert s.festhalten("https://jobs.example.org/") == "unaufloesbar"
+    aufloeser.standard = (OEFFENTLICH,)
+    zeit[0] += 6
+    assert s.ziel_pruefen("https://jobs.example.org/") == "extern"
+
+
+def test_interner_host_wird_festgehalten_wie_er_ist():
+    aufloeser = _Aufloeser({"10.0.0.1.nip.io": ["10.0.0.1"]})
+    s, _, _ = _haengen(aufloeser)
+    assert s.festhalten("https://10.0.0.1.nip.io/") == "intern"
+    aufloeser.eintraege["10.0.0.1.nip.io"] = [OEFFENTLICH]
+    assert s.ziel_pruefen("https://10.0.0.1.nip.io/") == "intern"
+
+
+@pytest.mark.parametrize("antwort", [[OEFFENTLICH], OSError("weg")])
+def test_laufende_pruefung_ist_sichtbar(antwort):
+    """Waehrend der Aufloesung zaehlt `pruefungen_laufen`, danach steht ihr Ende in
+    `pruefung_ende`, auch bei einem Fehler (R62: solange ruht keine Absende-Gruppe)."""
+    zeit = [10.0]
+    waehrend = []
+
+    def aufloeser(host):
+        waehrend.append(s.pruefungen_laufen)
+        zeit[0] += 4
+        if isinstance(antwort, Exception):
+            raise antwort
+        return antwort
+
+    s = Sperre(uhr=lambda: zeit[0], aufloeser=aufloeser)
+    assert (s.pruefungen_laufen, s.pruefung_ende) == (0, float("-inf"))
+    s.ziel_pruefen("https://example.com/")
+    assert waehrend == [1]
+    assert (s.pruefungen_laufen, s.pruefung_ende) == (0, 14.0)
+    s.ziel_pruefen("https://example.com/")  # gemerkt: keine neue Pruefung
+    assert (waehrend, s.pruefung_ende) == ([1], 14.0)
+
+
 def test_system_aufloeser_bricht_nach_der_frist_ab(monkeypatch):
     """Der echte Aufloeser laeuft im Thread mit Frist; haengt getaddrinfo, wirft er (fail closed).
     Hier mit einem haengenden Fake statt echtem DNS."""

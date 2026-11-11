@@ -278,11 +278,16 @@ class FakeSeite:
         for handler in list(self.handler["close"]):
             handler(self)
 
-    def navigiert(self, hauptrahmen=True):
-        """Ein Rahmen der Seite navigiert (Playwright: `framenavigated` mit dem Frame)."""
+    def navigiert(self, hauptrahmen=True, neues_dokument=True):
+        """Ein Rahmen der Seite navigiert (Playwright: `framenavigated` mit dem Frame, auch fuer
+        pushState, replaceState und Hash-Wechsel). Laedt der Hauptrahmen ein neues Dokument,
+        folgt `domcontentloaded` der Seite; die anderen Faelle laden keins."""
         rahmen = FakeRahmen(None if hauptrahmen else FakeRahmen(None))
         for handler in list(self.handler["framenavigated"]):
             handler(rahmen)
+        if hauptrahmen and neues_dokument:
+            for handler in list(self.handler["domcontentloaded"]):
+                handler(self)
 
 
 class FakeRahmen:
@@ -416,8 +421,11 @@ class Umgebung:
         self.fabrik = FakeFabrik(self.welt)
         # Fake-DNS fuer die Sperre (R46): jeder Name oeffentlich, ausser hier eingetragen.
         self.dns: dict[str, list[str]] = {}
+        self.beim_aufloesen = None  # Haken: laeuft, waehrend der Routen-Handler wartet (R62)
 
     def aufloesen(self, host: str) -> list[str]:
+        if self.beim_aufloesen is not None:
+            self.beim_aufloesen(host)
         return self.dns.get(host, ["93.184.216.34"])
 
     def worker(self) -> Worker:
@@ -1217,8 +1225,8 @@ def test_offene_anfrage_haelt_das_sammelfenster_offen(u):
 
 
 def test_navigation_des_hauptrahmens_beendet_das_sammelfenster(u):
-    """Navigiert der Hauptrahmen, ist die Gruppe zu: Ihre letzte Anfrage entscheidet sofort, eine
-    Anfrage der neuen Seite gehoert nicht mehr dazu. Ein Unterrahmen zaehlt nicht (R42)."""
+    """Laedt der Hauptrahmen ein neues Dokument, ist die Gruppe zu und wird sofort bewertet; eine
+    Anfrage der neuen Seite gehoert nicht mehr dazu. Ein Unterrahmen zaehlt nicht (R42, R62)."""
     w = _im_fenster(u)
     k = u.kontext
     seite = k.offene_seiten()[-1]
@@ -1236,6 +1244,104 @@ def test_navigation_des_hauptrahmens_beendet_das_sammelfenster(u):
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_422")
     assert "abgeschickt" not in u.arten()
+
+
+def test_adresswechsel_ohne_neues_dokument_schliesst_die_gruppe_nicht(u):
+    """Eine Einzelseiten-App legt die Bewerbung an (201), wechselt per pushState oder Hash die
+    Adresse und schliesst sie dann ab, was scheitert (422). Kein neues Dokument, also bleibt die
+    Gruppe offen: gemischt, nie `abgeschickt`, die Marke bleibt (R62, R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    anlegen = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anlegen, 201, "application/json", b'{"id": 7}')
+    seite.navigiert(neues_dokument=False)  # framenavigated, aber kein domcontentloaded
+    abschluss = k.anfrage("POST", f"https://{HOST}/bewerbung/7/abschliessen", post_data=b"x=1")
+    k.antworten(abschluss, 422, "application/json", b'{"errors": ["x"]}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_422")
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+
+
+def test_waehrend_einer_dns_pruefung_schliesst_keine_gruppe(u):
+    """Die Sperre loest einen neuen Namen auf, der Routen-Handler wartet (R46). Ein Takt in dieser
+    Zeit sieht keine Ruhe, auch wenn die Uhr weiterlaeuft; die Anfrage, die waehrenddessen auflief,
+    gehoert danach noch zur Gruppe (R62)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anlegen = _felix_schickt_ab(u)
+    k.antworten(anlegen, 201, "application/json", b'{"id": 7}')
+    waehrenddessen = []
+
+    def langsam(host):
+        if host == "cdn.beispiel.net":
+            u.uhr.t += 3 * SAMMEL_S
+            w.schritt()
+            waehrenddessen.append(u.arten()[-1])
+
+    u.beim_aufloesen = langsam
+    k.anfrage("GET", "https://cdn.beispiel.net/app.js")
+    u.beim_aufloesen = None
+    abschluss = k.anfrage("POST", f"https://{HOST}/bewerbung/7/abschliessen", post_data=b"x=1")
+    k.antworten(abschluss, 422, "application/json", b'{"errors": ["x"]}')
+    _ruhe(u)
+    w.schritt()
+
+    assert waehrenddessen == ["im_fenster"]
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_422")
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+
+
+def test_ruhe_zaehlt_erst_ab_dem_ende_der_dns_pruefung(u):
+    """Waehrend die Sperre 4 s auf DNS wartet, laufen keine Ereignisse; was in der Zeit geschah,
+    kommt danach an. Die Ruhe der Gruppe zaehlt darum erst ab dem Ende der Pruefung: Der
+    abschliessende POST gehoert noch dazu (R62)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anlegen = _felix_schickt_ab(u)
+    k.antworten(anlegen, 201, "application/json", b'{"id": 7}')
+
+    def langsam(host):
+        if host == "cdn.beispiel.net":
+            u.uhr.t += 2 * SAMMEL_S
+
+    u.beim_aufloesen = langsam
+    k.anfrage("GET", "https://cdn.beispiel.net/app.js")
+    u.beim_aufloesen = None
+    abschluss = k.anfrage("POST", f"https://{HOST}/bewerbung/7/abschliessen", post_data=b"x=1")
+    k.antworten(abschluss, 422, "application/json", b'{"errors": ["x"]}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_422")
+    assert "abgeschickt" not in u.arten()
+
+
+def test_formular_host_bleibt_fuer_die_sitzung_aufgeloest(u):
+    """Bei der Uebergabe haelt die Sperre die Aufloesung des Formular-Hosts fuer die ganze Sitzung
+    fest: Eine Stunde spaeter wartet Felix' Absenden nicht auf DNS und scheitert nicht an einem
+    DNS-Ausfall (R62)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    gefragt = []
+    u.beim_aufloesen = gefragt.append
+    u.dns[HOST] = []  # der Name loest sich nicht mehr auf
+    u.uhr.t += 3600
+    anfrage = _felix_schickt_ab(u)
+    assert HOST not in gefragt
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
 def test_navigation_ohne_anfrage_entschaerft_den_klick(u):
