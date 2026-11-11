@@ -885,6 +885,33 @@ class Worker:
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
 
+    def _bei_nachlauf(self, *_args: object) -> None:
+        """Klick auf einen Knopf, dessen Beschriftung NIE und ECHT zugleich trifft ("Entwurf
+        verwerfen und Bewerbung absenden"): nie scharf, aber wie ein entschaerfter Klick startet
+        er den Nachlauf (R72, R70). Kam die Anfrage im selben Paket davor, zaehlt sie gleich mit.
+        Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28)."""
+        try:
+            s = self._sitzung
+            if s is None or s.erfolg or s.erkennung is None:
+                return
+            jetzt = self._uhr()
+            s.letzte_eingabe = jetzt
+            if not s.uebergeben:
+                self._zweifeln(s, jetzt)
+                return
+            s.zweifel = False
+            s.nachlauf_klick = jetzt
+            erkennung = s.erkennung
+            if any(
+                jetzt - k.seit <= _NACHZUEGLER_S
+                and erkennung.geht_ans_formular(k.anfrage.method, k.anfrage.url)
+                and not ist_beacon(_ressource(k.anfrage))
+                for k in s.kandidaten
+            ):
+                self._marke_setzen(s, "Anfrage zum Klick ohne Schaerfen")
+        except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
+            _LOG.warning("Worker: Nachlauf-Klick nicht bewertet (%s)", type(fehler).__name__)
+
     def _nachziehen(self, s: _Sitzung, erkennung: AbsendeErkennung) -> None:
         """Zieht die juengste noch unbeantwortete Nicht-GET-Anfrage nach, die hoechstens
         _NACHZUEGLER_S vor diesem Binding ankam: Sie lag mit dem Klick im selben Paket. Aeltere
@@ -1134,6 +1161,7 @@ class Worker:
                 kontext.add_init_script(BALKEN_SKRIPT)
                 kontext.expose_binding("__bewerbung_absenden", self._bei_absenden)
                 kontext.expose_binding("__bewerbung_eingabe", self._bei_eingabe)
+                kontext.expose_binding("__bewerbung_nachlauf", self._bei_nachlauf)
                 kontext.expose_binding("__bewerbung_balken_holen", self._balken_holen)
                 kontext.on("request", self._bei_anfrage)
                 kontext.on("response", self._bei_antwort)

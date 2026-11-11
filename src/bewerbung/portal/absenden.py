@@ -102,6 +102,16 @@ def schaerft_nicht(beschriftung: str) -> bool:
     return ausgenommen and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
 
 
+def nur_nachlauf(beschriftung: str) -> bool:
+    """`nurNachlauf` aus ``ABSENDE_SKRIPT`` in Python: NIE und ECHT treffen zugleich ("Entwurf
+    verwerfen und Bewerbung absenden"). Der Klick schaerft nie, startet aber den Nachlauf wie ein
+    entschaerfter Klick (R72): Nicht-GET an den Formular-Host setzt dann die Marke."""
+    text = " ".join(beschriftung.split())
+    return bool(re.search(NIE_MUSTER, text, re.IGNORECASE)) and bool(
+        re.search(ECHT_MUSTER, text, re.IGNORECASE)
+    )
+
+
 def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
     """Die Positivliste aus ``ABSENDE_SKRIPT`` in Python (R42): True heisst, Klick oder Submit
     ueber diesen Knopf macht die Erkennung scharf. `formular_submit`: Der Knopf ist ein
@@ -166,8 +176,17 @@ ABSENDE_SKRIPT = r"""
     if (TEXT.test(b) || ECHT.test(b)) { return true; }
     return formularSubmit(k);
   };
+  // NIE und ECHT zugleich: schaerft nie, startet aber den Nachlauf im Worker (R72).
+  const nurNachlauf = (k) => {
+    if (!k) { return false; }
+    const b = beschriftung(k);
+    return NIE.test(b) && ECHT.test(b);
+  };
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
+  };
+  const aufNachlauf = () => {
+    if (typeof window.__bewerbung_nachlauf === "function") { melde("__bewerbung_nachlauf"); }
   };
   const aufEingabe = () => {
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
@@ -177,10 +196,15 @@ ABSENDE_SKRIPT = r"""
       // Ohne Knopf (Enter ohne Submit-Knopf, Absenden per Skript) zaehlt nur das erkannte Formular.
       const k = ev && ev.submitter;
       if (k ? schaerft(k) : erkannt(ev && ev.target)) { aufAbsenden(); }
+      else if (nurNachlauf(k)) { aufNachlauf(); }
     } catch (e) {}
   }, true);
   document.addEventListener("click", (ev) => {
-    try { if (schaerft(knopfVon(ev.target))) { aufAbsenden(); } } catch (e) {}
+    try {
+      const k = knopfVon(ev.target);
+      if (schaerft(k)) { aufAbsenden(); }
+      else if (nurNachlauf(k)) { aufNachlauf(); }
+    } catch (e) {}
   }, true);
   document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
   document.addEventListener("pointerdown", () => { try { aufEingabe(); } catch (e) {} }, true);

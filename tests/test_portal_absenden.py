@@ -445,6 +445,39 @@ def test_kombinierte_beschriftungen_schaerfen_weiter(beschriftung: str) -> None:
     assert schaerft(beschriftung, formular_submit=True) is True
 
 
+@pytest.mark.parametrize(
+    ("beschriftung", "nachlauf"),
+    [
+        ("Entwurf verwerfen und Bewerbung absenden", True),
+        ("Save & send draft", True),
+        ("Save and submit later", True),
+        ("Entwurf speichern und senden", True),
+        ("Entwurf speichern", False),
+        ("Spaeter bewerben", False),
+        ("Bewerbung absenden", False),
+        ("Weiter", False),
+        ("", False),
+    ],
+)
+def test_nur_nachlauf_wenn_nie_und_echt_treffen(beschriftung: str, nachlauf: bool) -> None:
+    """NIE und ECHT zugleich: nie scharf, aber der Klick startet den Nachlauf (R72). NIE allein
+    (oder ECHT allein) nicht."""
+    from bewerbung.portal.absenden import nur_nachlauf, schaerft
+
+    assert nur_nachlauf(beschriftung) is nachlauf
+    if nachlauf:
+        assert schaerft(beschriftung) is False
+        assert schaerft(beschriftung, formular_submit=True) is False
+
+
+def test_absende_skript_meldet_den_nachlauf_klick() -> None:
+    """Das Seitenskript meldet einen Klick (oder Submit ueber einen Knopf), der nur den Nachlauf
+    startet, ueber ein eigenes Binding; dieselbe Regel wie `nur_nachlauf` (R72)."""
+    assert "NIE.test(b) && ECHT.test(b)" in ABSENDE_SKRIPT
+    assert 'melde("__bewerbung_nachlauf")' in ABSENDE_SKRIPT
+    assert "else if (nurNachlauf(k)) { aufNachlauf(); }" in ABSENDE_SKRIPT
+
+
 def test_nie_muster_wie_im_ruling_auch_im_seitenskript() -> None:
     """R71: dieselbe Zeichenkette in Python und im Seitenskript; sie gilt vor ECHT."""
     from bewerbung.portal.absenden import ECHT_MUSTER, NIE_MUSTER

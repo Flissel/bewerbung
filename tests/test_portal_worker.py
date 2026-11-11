@@ -363,12 +363,15 @@ class FakeKontext:
     def klick(self, beschriftung, formular_submit=False):
         """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden, wenn
         die Positivliste aus ABSENDE_SKRIPT ihn nimmt (R42; Schritt, Upload nie: R24, R27a).
-        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars."""
-        from bewerbung.portal.absenden import schaerft
+        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars. Treffen NIE
+        und ECHT zugleich, meldet das Skript den Nachlauf, falls das Binding da ist (R72)."""
+        from bewerbung.portal.absenden import nur_nachlauf, schaerft
 
         self.binding("__bewerbung_eingabe")
         if schaerft(beschriftung, formular_submit=formular_submit):
             self.binding("__bewerbung_absenden")
+        elif nur_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
+            self.binding("__bewerbung_nachlauf")
 
     def datei_gewaehlt(self):
         """Felix waehlt im nativen Dialog eine Datei: change an input[type=file] meldet Eingabe."""
@@ -540,7 +543,7 @@ def _zum_oeffnen(u: Umgebung) -> Worker:
     return w
 
 
-def _klickt_beim_fuellen(u: Umgebung) -> None:
+def _klickt_beim_fuellen(u: Umgebung, beschriftung: str = "Bewerbung absenden") -> None:
     """Felix klickt beim Fuellen auf Absenden; die Pruefung im Browser haelt den Klick auf
     (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter."""
     geklickt: list[bool] = []
@@ -548,7 +551,7 @@ def _klickt_beim_fuellen(u: Umgebung) -> None:
     def klickt():
         if not geklickt:
             geklickt.append(True)
-            u.kontext.klick("Bewerbung absenden")
+            u.kontext.klick(beschriftung)
             u.uhr.t += 1.0
 
     u.welt.beim_felder_lesen = klickt
@@ -1369,6 +1372,76 @@ def test_beacon_im_nachlauf_setzt_keine_marke(u, art):
     w.schritt()
 
     _normales_ende(u, w)
+
+
+def test_entwurf_verwerfen_und_absenden_startet_den_nachlauf(u):
+    """"Entwurf verwerfen und Bewerbung absenden" trifft NIE und ECHT: nie scharf, aber der Klick
+    startet den Nachlauf. Der POST 200 an den Formular-Host danach setzt die Marke: nie
+    `abgeschickt`, das Ende ist `absenden_unklar` (R72)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Entwurf verwerfen und Bewerbung absenden", formular_submit=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_entwurf_speichern_allein_startet_keinen_nachlauf(u):
+    """NIE ohne ECHT ("Entwurf speichern"): weder scharf noch Nachlauf, der POST danach setzt
+    keine Marke (R72, unveraendert)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Entwurf speichern", formular_submit=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+def test_nachlauf_klick_im_selben_paket_wie_die_anfrage_setzt_die_marke(u):
+    """Der POST kam kurz vor dem Nachlauf-Binding an (selbes Paket): Er zaehlt wie beim
+    Schaerfen mit (R26.3, R72)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.klick("Entwurf verwerfen und Bewerbung absenden")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nachlauf_klick_beim_fuellen_ist_zweifel(u):
+    """Ein NIE+ECHT-Klick beim Fuellen zaehlt wie ein Absende-Klick beim Fuellen: Zweifel, die
+    Autosave-Anfrage danach setzt die Marke (R28, R72)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u, "Entwurf verwerfen und Bewerbung absenden")
+    entwurf = []
+
+    def autosave(ms):
+        if ms == 5000 and not entwurf:
+            u.uhr.t += 2.0
+            entwurf.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+            u.kontext.antworten(entwurf[0], 200, "application/json", b'{"ok": true}')
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+    w.schritt()
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    _beenden_ist_unklar(u, w)
 
 
 def test_neuer_klick_beendet_den_nachlauf_und_schaerft(u):
