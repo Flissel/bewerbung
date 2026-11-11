@@ -72,8 +72,11 @@ NEBEN_MUSTER = (
 # "Speichern" allein, "Entwurf speichern", "Speichern und weiter" nie (R69).
 ECHT_MUSTER = (
     r"absend|abschick|bewerbung (ab)?senden|submit application|"
-    r"(speicher\w*|save|preview|vorschau)\s+(und|and|&)\s+(ab)?(senden|send|submit|bewerben|apply)"
+    r"(speicher\w*|save|preview|vorschau)\s+(und|and|&)\s+(ab)?(senden|send|submit|bewerben|apply)\b"
 )
+# Entwurf, spaeter: Diese Knoepfe senden nicht ab, auch wenn ECHT trifft ("Save & send draft",
+# "Save and submit later"). Irgendwo in der Beschriftung, vor jeder anderen Regel (R71).
+NIE_MUSTER = r"entwurf|draft|später|spaeter|later"
 # Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
 # Bewerbungsformulars schaerft.
 TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
@@ -87,8 +90,11 @@ def ist_beacon(art: str) -> bool:
 
 def schaerft_nicht(beschriftung: str) -> bool:
     """Die Ausnahme aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
-    auf einen Knopf mit dieser Beschriftung macht die Erkennung nie scharf (R24, R27a, R59)."""
+    auf einen Knopf mit dieser Beschriftung macht die Erkennung nie scharf (R24, R27a, R59).
+    Entwurf und spaeter schaerfen nie, auch nicht ueber ECHT (R71)."""
     text = " ".join(beschriftung.split())
+    if re.search(NIE_MUSTER, text, re.IGNORECASE):
+        return True
     ausgenommen = any(
         re.search(muster, text, re.IGNORECASE)
         for muster in (SCHRITT_MUSTER, UPLOAD_MUSTER, NEBEN_MUSTER)
@@ -120,6 +126,7 @@ ABSENDE_SKRIPT = r"""
   const UPLOAD = /__UPLOAD__/i;
   const NEBEN = /__NEBEN__/i;
   const ECHT = /__ECHT__/i;
+  const NIE = /__NIE__/i;
   const MARKE = "__MARKE__";
   const knopfVon = (el) => {
     try {
@@ -150,10 +157,11 @@ ABSENDE_SKRIPT = r"""
   };
   // Positivliste (R42): starke Beschriftung oder Submit des erkannten Formulars. Schritt-,
   // Upload- und Nebenknoepfe nie, ausser die Beschriftung sagt selbst, dass sie absendet
-  // (R24, R27a, R59).
+  // (R24, R27a, R59). Entwurf und spaeter nie, auch nicht ueber ECHT (R71).
   const schaerft = (k) => {
     if (!k) { return false; }
     const b = beschriftung(k);
+    if (NIE.test(b)) { return false; }
     if ((SCHRITT.test(b) || UPLOAD.test(b) || NEBEN.test(b)) && !ECHT.test(b)) { return false; }
     if (TEXT.test(b) || ECHT.test(b)) { return true; }
     return formularSubmit(k);
@@ -188,7 +196,9 @@ ABSENDE_SKRIPT = r"""
 })();
 """.replace("__SCHRITT__", SCHRITT_MUSTER).replace("__UPLOAD__", UPLOAD_MUSTER).replace(
     "__NEBEN__", NEBEN_MUSTER
-).replace("__ECHT__", ECHT_MUSTER).replace("__TEXT__", TEXT_MUSTER).replace(
+).replace("__ECHT__", ECHT_MUSTER).replace("__NIE__", NIE_MUSTER).replace(
+    "__TEXT__", TEXT_MUSTER
+).replace(
     "__MARKE__", FORMULAR_MARKE
 )
 

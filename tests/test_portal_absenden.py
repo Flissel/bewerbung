@@ -305,7 +305,7 @@ def test_entschaerfen_beendet_scharf_ohne_ergebnis() -> None:
         ("Abbrechen", True),
         ("Cancel", True),
         ("Bewerbung speichern und absenden", False),
-        ("Entwurf verwerfen und Bewerbung absenden", False),
+        ("Entwurf verwerfen und Bewerbung absenden", True),  # Entwurf: nie, auch ueber ECHT (R71)
         ("Address", False),
         # Kombinierte Beschriftungen, die selbst absenden (R69) ...
         ("Speichern und absenden", False),
@@ -411,6 +411,48 @@ def test_nebenknopf_muster_wie_im_brief() -> None:
         r"draft|zurück|zurueck|back\b|vorschau|preview|abbrech|cancel"
     )
     assert "(SCHRITT.test(b) || UPLOAD.test(b) || NEBEN.test(b)) && !ECHT.test(b)" in ABSENDE_SKRIPT
+
+
+@pytest.mark.parametrize(
+    "beschriftung",
+    [
+        "Save & send draft",
+        "Save and submit later",
+        "Entwurf speichern und senden",
+        "Save and sender",
+        "Bewerbung später absenden",
+        "Spaeter bewerben",
+        "Submit draft",
+    ],
+)
+@pytest.mark.parametrize("formular_submit", [False, True])
+def test_entwurf_spaeter_und_halbe_woerter_schaerfen_nie(beschriftung: str, formular_submit: bool) -> None:
+    """Entwurf, draft, spaeter, later: nie scharf, auch nicht ueber ECHT; das kombinierte Muster
+    endet an einer Wortgrenze ("sender" ist kein "send", R71)."""
+    from bewerbung.portal.absenden import schaerft, schaerft_nicht
+
+    assert schaerft_nicht(beschriftung) is True
+    assert schaerft(beschriftung, formular_submit=formular_submit) is False
+
+
+@pytest.mark.parametrize(
+    "beschriftung", ["Save and submit", "Speichern und absenden", "Bewerbung absenden"]
+)
+def test_kombinierte_beschriftungen_schaerfen_weiter(beschriftung: str) -> None:
+    from bewerbung.portal.absenden import schaerft
+
+    assert schaerft(beschriftung) is True
+    assert schaerft(beschriftung, formular_submit=True) is True
+
+
+def test_nie_muster_wie_im_ruling_auch_im_seitenskript() -> None:
+    """R71: dieselbe Zeichenkette in Python und im Seitenskript; sie gilt vor ECHT."""
+    from bewerbung.portal.absenden import ECHT_MUSTER, NIE_MUSTER
+
+    assert NIE_MUSTER == r"entwurf|draft|später|spaeter|later"
+    assert f"/{NIE_MUSTER}/i" in ABSENDE_SKRIPT
+    assert "if (NIE.test(b)) { return false; }" in ABSENDE_SKRIPT
+    assert ECHT_MUSTER.endswith(r"(ab)?(senden|send|submit|bewerben|apply)\b")
 
 
 def test_absende_skript_schaerft_typlose_knoepfe_nicht_mehr() -> None:
