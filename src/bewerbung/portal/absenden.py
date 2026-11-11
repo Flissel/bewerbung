@@ -7,10 +7,13 @@ ohne erkanntes Absenden.
 
 Scharf macht nur eine Positivliste (R42): ein Knopf mit starker Absende-Beschriftung
 (``TEXT_MUSTER``, ``ECHT_MUSTER``) oder der ausdrueckliche Submit des Bewerbungsformulars, das
-der Worker beim Fuellen markiert (``FORMULAR_MARKE``). Ab dem ersten Treffer sammelt die
-Erkennung passende Anfragen zu einer Gruppe, bis der Worker sie schliesst (``SAMMEL_S`` Ruhe
-oder Navigation des Hauptrahmens); die letzte Anfrage der Gruppe entscheidet. Bei arbeitnow
-zaehlt nur der Absende-Endpunkt aus Spec §9 (``ENDPUNKTE``).
+der Worker beim Fuellen markiert (``FORMULAR_MARKE``). Schritt-, Upload- und Nebenknoepfe
+("Hinzufügen", "Entwurf speichern") nie, ausser ``ECHT_MUSTER`` trifft (R24, R27a, R59). Ab dem
+ersten Treffer sammelt die Erkennung passende Anfragen zu einer Gruppe, bis der Worker sie
+schliesst (``SAMMEL_S`` Ruhe, neues Dokument im Hauptrahmen, Felix' Eingabe nach einem
+Fehlschlag); Beacons gehoeren nie dazu. `abgeschickt` ist eine Gruppe nur, wenn alle Mitglieder
+Erfolg hatten (R58, im Worker). Bei arbeitnow zaehlt nur der Absende-Endpunkt aus Spec §9
+(``ENDPUNKTE``).
 """
 
 from __future__ import annotations
@@ -31,6 +34,8 @@ SCHARF_S = 60.0
 SAMMEL_S = 2.0
 _MAX_LESEN = 1024 * 1024
 _LESENDE_METHODEN = frozenset({"GET", "HEAD", "OPTIONS"})
+# sendBeacon (Playwright: Ressourcentyp "ping") gehoert nie zu einer Absende-Gruppe (R58).
+_NIE_IN_GRUPPE = frozenset({"ping", "beacon"})
 _STANDARD_PORTS = {"http": 80, "https": 443}
 _VOID = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
@@ -314,12 +319,12 @@ class AbsendeErkennung:
 
     def entschaerfen(self) -> None:
         """Beendet den scharfen Zustand ohne Ergebnis (der Klick fuehrte zu keiner Anfrage). Eine
-        offene Gruppe bleibt offen: Sie endet nur mit Ruhe oder Navigation (R42)."""
+        offene Gruppe bleibt offen: Sie schliesst nur der Worker (`gruppe_schliessen`, R42)."""
         self._scharf_seit = None
 
     def gruppe_schliessen(self) -> None:
-        """Die Gruppe ist zu (Ruhe oder Navigation); ihre letzte Anfrage entscheidet. Erst ein neuer
-        Absende-Klick schaerft wieder."""
+        """Die Gruppe ist zu (Ruhe, neues Dokument, Eingabe nach einem Fehlschlag); der Worker
+        bewertet sie. Erst ein neuer Absende-Klick schaerft wieder."""
         self._sammelt = False
         self._scharf_seit = None
 
@@ -349,9 +354,12 @@ class AbsendeErkennung:
             return False
         return self._endpunkt.fullmatch(pfad) is not None
 
-    def ist_absendeanfrage(self, methode: str, url: str) -> bool:
+    def ist_absendeanfrage(self, methode: str, url: str, art: str = "") -> bool:
         """Passende Anfrage nach einem Absende-Klick (binnen SCHARF_S) oder in der offenen
-        Gruppe. Die erste eroeffnet die Gruppe; ab dann zaehlt SCHARF_S nicht mehr (R42)."""
+        Gruppe. Die erste eroeffnet die Gruppe; ab dann zaehlt SCHARF_S nicht mehr (R42).
+        `art` ist der Ressourcentyp: Beacons (`ping`, `beacon`) zaehlen nie (R58)."""
+        if art.strip().lower() in _NIE_IN_GRUPPE:
+            return False
         if not self._sammelt:
             if self._scharf_seit is None:
                 return False

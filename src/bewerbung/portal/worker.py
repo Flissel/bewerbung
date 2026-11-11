@@ -15,9 +15,11 @@ hoechstens eine grosse Sache:
   `__bewerbung_absenden`, macht die Erkennung ab der Uebergabe scharf; nur die Positivliste aus
   `absenden`, dazu markiert der Worker vor der Uebergabe das Bewerbungsformular), Ereignisse am
   Kontext liefern die Antwort. Passende Anfragen nach dem Klick bilden eine Gruppe, bis
-  `SAMMEL_S` nach ihrer letzten Ruhe ist oder der Hauptrahmen navigiert; die letzte entscheidet
-  (R42). Die Sperre schliesst erst, wenn ein Takt den Erfolg bewertet
-  (`nach_erfolg`), und bleibt danach zu, auch ueber einen Neustart hinweg (`erfolg` im Zustand).
+  `SAMMEL_S` nach ihrer letzten Ruhe ist oder der Hauptrahmen navigiert (R42). `abgeschickt` ist
+  sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
+  die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
+  wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
+  Neustart hinweg (`erfolg` im Zustand).
   Ein Klick vor der Uebergabe schaerft nicht: Die Anfragen des Bots (Upload, Autosave) waeren
   vom Absenden nicht zu unterscheiden. Folgt ihm eine Nicht-GET-Anfrage an den Formular-Host,
   setzt der Worker die Marke `absendung_offen`: Die Sitzung endet ohne Erfolg als
@@ -274,7 +276,8 @@ class _Sitzung:
     geschlossen: bool = False
     gruppe: list[_Absendung] = field(default_factory=list)  # offene Absende-Gruppe (R42)
     gruppe_um: float = 0.0  # letzte Bewegung der Gruppe (Anfrage oder Ende einer Anfrage)
-    entscheidend: list[_Absendung] = field(default_factory=list)  # je geschlossener Gruppe die letzte
+    zu_bewerten: list[list[_Absendung]] = field(default_factory=list)  # geschlossene Gruppen (R58)
+    gemischt: bool = False  # eine Gruppe hatte Erfolg und Fehlschlag (oder Abbruch): unklar (R58)
     kandidaten: list[_Absendung] = field(default_factory=list)  # Nicht-GET vor dem Klick
     vor_uebergabe: list[_Absendung] = field(default_factory=list)  # Kandidaten der Fuellzeit (R48)
     zugeordnet_um: float = float("-inf")  # wann zuletzt eine Absende-Anfrage zugeordnet wurde
@@ -299,6 +302,15 @@ def _host(url: str) -> str:
 
 def _status(wert: object) -> int | None:
     return wert if type(wert) is int and 100 <= wert <= 599 else None
+
+
+def _ressource(anfrage: object) -> str:
+    """Ressourcentyp der Anfrage (Playwright: `resource_type`, sendBeacon heisst `ping`)."""
+    try:
+        art = getattr(anfrage, "resource_type", "")
+    except Exception:  # noqa: BLE001 - ohne Typ zaehlt die Anfrage wie bisher
+        return ""
+    return art if isinstance(art, str) else ""
 
 
 def _mtime(pfad: Path) -> float:
@@ -663,7 +675,10 @@ class Worker:
             _LOG.info("Worker: Fenster von Lauf %s nach dem Absenden geschlossen (%s)", lauf, grund)
             return
         fehler = s.letzter_fehler or grund
-        offen = s.marke or s.gruppe or s.entscheidend or self._zustand(lauf).absendung_offen
+        offen = (
+            s.marke or s.gemischt or s.gruppe or s.zu_bewerten
+            or self._zustand(lauf).absendung_offen
+        )
         # Nach einem Fehlschlag klickte Felix noch einmal Absenden, ohne Ergebnis: Mit dem alten
         # Fehler ginge der Lauf auf `bereit` und liesse sich neu fuellen (R48).
         nachgeklickt = s.letzter_fehler is not None and s.klicks > s.fehler_klick
@@ -677,41 +692,84 @@ class Worker:
     # --- Absende-Ergebnis -------------------------------------------------------------------
 
     def _ergebnisse_melden(self, *, beim_beenden: bool = False) -> None:
-        """Bewertet die Absende-Gruppen in der Reihenfolge, in der Felix sie ausloeste; je Gruppe
-        entscheidet ihre letzte Anfrage (R42). Beim Ende der Sitzung schliesst eine offene Gruppe
-        sofort (die Sperre ist schon zu, nichts kommt mehr dazu). Die Sperre schliesst nur
-        `nach_erfolg`; geoeffnet wird sie hier nie (R23, R26.2)."""
+        """Bewertet die geschlossenen Absende-Gruppen in der Reihenfolge, in der Felix sie
+        ausloeste, jede erst, wenn alle ihre Anfragen fertig sind (R42, R58):
+
+        - alle Mitglieder Erfolg: `abgeschickt`;
+        - alle Fehlschlag, keines abgebrochen: `fehlgeschlagen`, Felix darf erneut absenden (die
+          Marke faellt, wenn sonst nichts offen ist);
+        - gemischt oder ein Mitglied abgebrochen: nie `abgeschickt`. Gemeldet wird der letzte
+          Fehlschlag, die Marke bleibt: Ohne spaetere reine Erfolgsgruppe endet die Sitzung
+          `absenden_unklar` (vielleicht ist eine Bewerbung raus, Leitregel).
+
+        Beim Ende der Sitzung schliesst eine offene Gruppe sofort (die Sperre ist schon zu, nichts
+        kommt mehr dazu). Die Sperre schliesst nur `nach_erfolg`; geoeffnet wird sie hier nie
+        (R23, R26.2)."""
         s = self._sitzung
         if s is None or s.erkennung is None:
             return
         if s.gruppe and (beim_beenden or self._gruppe_ruht(s)):
             self._gruppe_schliessen(s)
-        while not s.erfolg and s.entscheidend and s.entscheidend[0].fertig:
-            absendung = s.entscheidend.pop(0)
-            status, art, inhalt = self._antwort_lesen(absendung)
-            ausgang, code = s.erkennung.ergebnis(status, art, inhalt)
+        while not s.erfolg and s.zu_bewerten and all(a.fertig for a in s.zu_bewerten[0]):
+            gruppe = s.zu_bewerten.pop(0)
+            ergebnisse = [self._mitglied_bewerten(s.erkennung, a) for a in gruppe]
+            fehlschlaege = [e for e in ergebnisse if e[1] is not None]
             lauf = s.auftrag.lauf_id
-            if ausgang == "abgeschickt":
-                self._erfolg(s, status, warten=not beim_beenden)
+            if not fehlschlaege:
+                self._erfolg(s, ergebnisse[-1][0], warten=not beim_beenden)
                 return
-            s.letzter_fehler = code or "fehlgeschlagen"
-            s.fehler_klick = max(s.fehler_klick, absendung.klick)
-            if not s.entscheidend and not s.gruppe and not s.marke:
-                # Felix darf erneut absenden. Die Marke aus der Fuellzeit bleibt (R28).
+            status, code = fehlschlaege[-1]
+            s.letzter_fehler = code
+            s.fehler_klick = max(s.fehler_klick, *(a.klick for a in gruppe))
+            rein = len(fehlschlaege) == len(gruppe) and not any(a.abgebrochen for a in gruppe)
+            if not rein:
+                # Vielleicht ist eine Bewerbung raus: Die Marke bleibt, Felix entscheidet (R58).
+                s.gemischt = True
+                _LOG.warning("Worker: Absende-Gruppe von Lauf %s gemischt (%d von %d fehlgeschlagen),"
+                             " Absenden unklar", lauf, len(fehlschlaege), len(gruppe))
+                self._marke_speichern(s)
+            elif not s.zu_bewerten and not s.gruppe and not s.marke and not s.gemischt:
+                # Felix darf erneut absenden. Die Marke aus der Fuellzeit oder einer gemischten
+                # Gruppe bleibt (R28, R58).
                 self._zustand_aendern(lauf, absendung_offen=False)
-            self._melden(lauf, "fehlgeschlagen", fehler=s.letzter_fehler, status_code=_status(status))
-            _LOG.info("Worker: Absenden von Lauf %s fehlgeschlagen (%s)", lauf, s.letzter_fehler)
+            self._melden(lauf, "fehlgeschlagen", fehler=code, status_code=_status(status))
+            _LOG.info("Worker: Absenden von Lauf %s fehlgeschlagen (%s)", lauf, code)
+
+    def _mitglied_bewerten(
+        self, erkennung: AbsendeErkennung, absendung: _Absendung
+    ) -> tuple[int | None, str | None]:
+        """(Status, Fehlercode) einer Anfrage der Gruppe; Code None heisst Erfolg. Eine
+        abgebrochene Anfrage ist nie Erfolg, auch wenn ihr Kopf (2xx) noch ankam (R58)."""
+        status, art, inhalt = self._antwort_lesen(absendung)
+        ausgang, code = erkennung.ergebnis(status, art, inhalt)
+        if ausgang != "abgeschickt":
+            return status, code or "fehlgeschlagen"
+        if absendung.abgebrochen:
+            return None, "abgebrochen"
+        return status, None
 
     def _gruppe_ruht(self, s: _Sitzung) -> bool:
         """Alle Anfragen der offenen Gruppe sind fertig, und seit SAMMEL_S kam keine neue (R42)."""
         return all(a.fertig for a in s.gruppe) and self._uhr() - s.gruppe_um > SAMMEL_S
 
     def _gruppe_schliessen(self, s: _Sitzung) -> None:
-        """Die letzte Anfrage der offenen Gruppe entscheidet; die Erkennung sammelt nicht mehr."""
-        s.entscheidend.append(s.gruppe[-1])
+        """Die offene Gruppe geht ganz in die Bewertung (R58); die Erkennung sammelt nicht mehr."""
+        s.zu_bewerten.append(s.gruppe)
         s.gruppe = []
         if s.erkennung is not None:
             s.erkennung.gruppe_schliessen()
+
+    @staticmethod
+    def _fehlschlag_erkennbar(gruppe: list[_Absendung]) -> bool:
+        """Eine Anfrage der Gruppe ist abgebrochen oder hat einen Fehlerstatus (ohne den Inhalt zu
+        lesen: das geht im Binding nicht)."""
+        for a in gruppe:
+            if a.abgebrochen:
+                return True
+            status = getattr(a.antwort, "status", None)
+            if type(status) is int and status >= 400:
+                return True
+        return False
 
     def _antwort_lesen(self, absendung: _Absendung) -> tuple[int | None, str, bytes]:
         antwort = absendung.antwort
@@ -796,7 +854,7 @@ class Worker:
             if kandidat.antwort is not None or kandidat.fertig:
                 continue
             anfrage = kandidat.anfrage
-            if erkennung.ist_absendeanfrage(anfrage.method, anfrage.url):
+            if erkennung.ist_absendeanfrage(anfrage.method, anfrage.url, _ressource(anfrage)):
                 self._zuordnen(s, kandidat, jetzt)
                 _LOG.info("Worker: Absende-Anfrage %s an %s (nachgezogen)",
                           anfrage.method, _host(anfrage.url))
@@ -847,7 +905,13 @@ class Worker:
         """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
         ohne Anfrage (etwa von der Pruefung im Browser aufgehalten), endet sein scharfer Zustand
         mit der naechsten Eingabe: Ein spaeterer Upload ist kein Absenden (R24). Das pointerdown
-        des Klicks selbst kommt vor dem Klick-Binding und entschaerft ihn darum nie."""
+        des Klicks selbst kommt vor dem Klick-Binding und entschaerft ihn darum nie.
+
+        Hat die offene Gruppe schon einen erkennbaren Fehlschlag (Fehlerstatus, Abbruch), schliesst
+        Felix' Eingabe sie: Er korrigiert, was danach kommt (Autosave, Autocomplete), gehoert ohne
+        neuen Absende-Klick nicht mehr dazu (R58). Nach einem Erfolg schliesst eine Eingabe nicht:
+        Ein spaeterer Fehlschlag derselben Abgabe muss die Gruppe gemischt machen, sonst stuende
+        ein falsches `abgeschickt` (Leitregel)."""
         try:
             s = self._sitzung
             if s is None:
@@ -858,6 +922,8 @@ class Worker:
                 # Vor der Uebergabe kann das change der Dateiauswahl vom Bot kommen; danach ist
                 # es Felix: Der Zweifel aus der Fuellzeit endet (die Marke bleibt, R28).
                 s.zweifel = False
+            if s.gruppe and self._fehlschlag_erkennbar(s.gruppe):
+                self._gruppe_schliessen(s)
             if (
                 s.erkennung is not None
                 and s.scharf_um is not None
@@ -876,8 +942,9 @@ class Worker:
         s = self._sitzung
         if s is None:
             return None
+        geschlossen = (a for gruppe in s.zu_bewerten for a in gruppe)
         return next(
-            (a for a in (*s.gruppe, *s.entscheidend, *s.kandidaten) if a.anfrage is anfrage), None
+            (a for a in (*s.gruppe, *geschlossen, *s.kandidaten) if a.anfrage is anfrage), None
         )
 
     def _bei_anfrage(self, anfrage: Any) -> None:
@@ -897,7 +964,7 @@ class Worker:
             if s.gruppe and self._gruppe_ruht(s):
                 self._gruppe_schliessen(s)  # die Ruhe kam vor dieser Anfrage
             jetzt = self._uhr()
-            if s.erkennung.ist_absendeanfrage(anfrage.method, anfrage.url):
+            if s.erkennung.ist_absendeanfrage(anfrage.method, anfrage.url, _ressource(anfrage)):
                 self._zuordnen(s, _Absendung(anfrage, seit=jetzt), jetzt)
                 _LOG.info("Worker: Absende-Anfrage %s an %s", anfrage.method, _host(anfrage.url))
             elif str(anfrage.method).upper() not in _LESENDE_METHODEN:
@@ -938,7 +1005,7 @@ class Worker:
 
     def _bei_navigation(self, rahmen: Any) -> None:
         """Navigiert der Hauptrahmen nach der Uebergabe, endet das Sammelfenster: Die offene Gruppe
-        schliesst (ihre letzte Anfrage entscheidet). Ohne Anfrage war der Klick nur ein Wechsel der
+        schliesst und wird bewertet (R58). Ohne Anfrage war der Klick nur ein Wechsel der
         Seite und ist entschaerft; ein spaeterer Upload ist kein Absenden (R42)."""
         try:
             s = self._sitzung

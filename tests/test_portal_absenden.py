@@ -160,6 +160,24 @@ def test_arbeitnow_zaehlt_nur_den_absende_endpunkt() -> None:
     assert e.geht_ans_formular("POST", "https://www.arbeitnow.com/api/abc/upload")
 
 
+@pytest.mark.parametrize("art", ["ping", "beacon", " PING "])
+def test_beacons_gehoeren_nie_zur_gruppe(art: str) -> None:
+    """sendBeacon (Playwright-Ressourcentyp `ping`) eroeffnet keine Gruppe und tritt keiner
+    offenen bei, auch nicht am arbeitnow-Endpunkt (R58)."""
+    e = _erkennung([0.0])
+    url = "https://jobs.example.org/bewerbung/senden"
+    e.scharf()
+    assert not e.ist_absendeanfrage("POST", url, art)
+    assert not e.sammelt
+    assert e.ist_absendeanfrage("POST", url, "fetch")
+    assert not e.ist_absendeanfrage("POST", url, art)  # auch nicht in der offenen Gruppe
+    a = AbsendeErkennung(formular_host="www.arbeitnow.com", portal="arbeitnow", uhr=lambda: 0.0)
+    a.scharf()
+    endpunkt = "https://www.arbeitnow.com/api/abc/send_application"
+    assert not a.ist_absendeanfrage("POST", endpunkt, art)
+    assert a.ist_absendeanfrage("POST", endpunkt, "xhr")
+
+
 def test_scharf_startet_fenster_neu() -> None:
     zeit = [0.0]
     e = _erkennung(zeit)

@@ -124,10 +124,11 @@ class FakeAntwort:
 
 
 class FakeAnfrage:
-    def __init__(self, methode, url, post_data=None):
+    def __init__(self, methode, url, post_data=None, resource_type="fetch"):
         self.method = methode
         self.url = url
         self.post_data_buffer = post_data
+        self.resource_type = resource_type  # Playwright: sendBeacon heisst "ping"
         self.antwort = None
         self.route_ergebnis = None
 
@@ -330,8 +331,8 @@ class FakeKontext:
         for handler in list(self.handler[ereignis]):
             handler(arg)
 
-    def anfrage(self, methode, url, post_data=None) -> FakeAnfrage:
-        anfrage = FakeAnfrage(methode, url, post_data)
+    def anfrage(self, methode, url, post_data=None, resource_type="fetch") -> FakeAnfrage:
+        anfrage = FakeAnfrage(methode, url, post_data, resource_type)
         self.emit("request", anfrage)
         route = FakeRoute(self.welt, anfrage)
         for handler in self.routen:
@@ -345,6 +346,10 @@ class FakeKontext:
         anfrage.antwort = FakeAntwort(status, content_type, inhalt, anfrage)
         self.emit("response", anfrage.antwort)
         self.emit("requestfinished", anfrage)
+
+    def abbrechen(self, anfrage):
+        """Die Anfrage bricht ab (etwa beim Seitenwechsel): Playwright meldet `requestfailed`."""
+        self.emit("requestfailed", anfrage)
 
     def binding(self, name):
         offen = self.offene_seiten()
@@ -964,7 +969,8 @@ def test_nebenknopf_mit_type_submit_im_formular_ist_kein_absenden(u, beschriftun
 
 def test_upload_erfolg_dann_bewerbung_fehlschlag_ist_fehlgeschlagen(u):
     """Nach dem Absende-Klick laedt die Seite erst den Lebenslauf hoch (200), dann scheitert die
-    Bewerbung selbst (422): Die letzte Anfrage entscheidet, nicht die erste (R42)."""
+    Bewerbung selbst (422): nie `abgeschickt`, die Meldung nennt den Fehlschlag (R42). Die Gruppe
+    ist gemischt: Die Marke bleibt, die Sitzung endet `absenden_unklar` (R58)."""
     w = _im_fenster(u)
     k = u.kontext
     k.klick("Bewerbung absenden")
@@ -980,11 +986,14 @@ def test_upload_erfolg_dann_bewerbung_fehlschlag_ist_fehlgeschlagen(u):
     assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
     assert "abgeschickt" not in u.arten()
     assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
-def test_im_sammelfenster_entscheidet_die_letzte_anfrage(u):
-    """Zwei Anfragen binnen SAMMEL_S: Vor der Ruhe faellt keine Entscheidung, dann zaehlt die
-    letzte (R42)."""
+def test_im_sammelfenster_fehlschlag_dann_erfolg_ist_nicht_abgeschickt(u):
+    """Zwei Anfragen binnen SAMMEL_S an denselben Host: erst 422, dann 200 (Autosave, Telemetrie,
+    GraphQL-Autocomplete). Vor der Ruhe faellt keine Entscheidung, Ruhe zaehlt ab der letzten
+    Anfrage (R42); die gemischte Gruppe ist nie `abgeschickt`, die Marke bleibt (R58)."""
     w = _im_fenster(u)
     k = u.kontext
     k.klick("Bewerbung absenden")
@@ -993,8 +1002,8 @@ def test_im_sammelfenster_entscheidet_die_letzte_anfrage(u):
     u.uhr.t += SAMMEL_S - 0.5
     w.schritt()
     assert u.arten()[-1] == "im_fenster"  # das Fenster sammelt noch
-    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
-    k.antworten(zweite, 201, "application/json", b'{"ok": true}')
+    zweite = k.anfrage("POST", f"https://{HOST}/graphql", post_data=b"x=2")
+    k.antworten(zweite, 200, "application/json", b'{"data": {}}')
     u.uhr.t += SAMMEL_S - 0.5
     w.schritt()
     assert u.arten()[-1] == "im_fenster"  # Ruhe zaehlt ab der letzten Anfrage
@@ -1002,8 +1011,190 @@ def test_im_sammelfenster_entscheidet_die_letzte_anfrage(u):
     w.schritt()
 
     meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
+    assert "abgeschickt" not in u.arten()
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_doppelklick_201_dann_409_haelt_die_marke(u):
+    """Doppelklick: Die erste Anfrage legt die Bewerbung an (201), die zweite wird als Duplikat
+    abgelehnt (409), beide in einer Gruppe. Nie `abgeschickt`, aber auch nicht `bereit`: Die
+    Meldung nennt den letzten Fehlschlag, die Marke bleibt, die Sitzung endet `absenden_unklar`
+    (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    erste = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.klick("Bewerbung absenden")  # zweiter Klick, die erste Antwort steht noch aus
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(erste, 201, "application/json", b'{"id": 7}')
+    k.antworten(zweite, 409, "application/json", b'{"error": "schon beworben"}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_409", 409)
+    assert _zustand(u)["absendung_offen"] is True
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    _beenden_ist_unklar(u, w)
+
+
+def test_erfolg_dann_abgebrochene_anfrage_haelt_die_marke(u):
+    """Nach dem Erfolg bricht eine weitere Anfrage der Gruppe ab (Tracking-POST beim
+    Seitenwechsel): Das letzte Mitglied ist abgebrochen, nie `abgeschickt`; Meldung
+    `fehlgeschlagen` mit `abgebrochen`, die Marke bleibt (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    nachlauf = k.anfrage("POST", f"https://{HOST}/tracking", post_data=b"x=1")
+    k.abbrechen(nachlauf)
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "abgebrochen")
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_abgebrochene_anfrage_vor_dem_fehlschlag_haelt_die_marke(u):
+    """Doppelklick auf ein natives Formular: Der Browser bricht die erste Navigation ab (die
+    Bewerbung kam vielleicht schon an), die zweite wird abgelehnt (409). Ein abgebrochenes
+    Mitglied macht die Gruppe nie rein fehlgeschlagen: Die Marke bleibt (R58, Leitregel)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    erste = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.abbrechen(erste)
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(zweite, 409, "text/html", b"<p>Schon beworben</p>")
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_409", 409)
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_felix_eingabe_nach_fehlschlag_schliesst_die_gruppe(u):
+    """Nach dem Fehlschlag korrigiert Felix ein Feld (Eingabe); die Seite schickt danach einen
+    POST an denselben Host (Autocomplete, 200). Ohne neues Schaerfen gehoert er nicht mehr zur
+    Gruppe: kein `abgeschickt`, die Gruppe ist rein fehlgeschlagen, die Marke faellt (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "application/json", b'{"errors": ["E-Mail fehlt"]}')
+    u.uhr.t += 0.5
+    k.binding("__bewerbung_eingabe")  # Felix tippt
+    u.uhr.t += 0.5
+    nachlauf = k.anfrage("POST", f"https://{HOST}/graphql", post_data=b"q=1")
+    k.antworten(nachlauf, 200, "application/json", b'{"data": {}}')
+    _ruhe(u)
+    w.schritt()
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is False
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "http_422")
+
+
+def test_felix_eingabe_nach_erfolg_laesst_spaeteren_fehlschlag_zaehlen(u):
+    """Erst eine erfolgreiche Anfrage (Bewerbung angelegt), dann bewegt Felix etwas, dann
+    scheitert der abschliessende POST. Eine Eingabe schliesst nur eine Gruppe mit erkennbarem
+    Fehlschlag; sonst kippte das ein falsches `abgeschickt` (Leitregel): gemischt, Marke bleibt."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anlegen = _felix_schickt_ab(u)
+    k.antworten(anlegen, 201, "application/json", b'{"id": 7}')
+    u.uhr.t += 0.2
+    k.binding("__bewerbung_eingabe")
+    abschluss = k.anfrage("POST", f"https://{HOST}/bewerbung/7/abschliessen", post_data=b"x=1")
+    k.antworten(abschluss, 422, "application/json", b'{"errors": ["x"]}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("fehlgeschlagen", "http_422")
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+
+
+@pytest.mark.parametrize("art", ["ping", "beacon"])
+def test_beacon_nach_erfolg_aendert_nichts(u, art):
+    """sendBeacon (Playwright: Ressourcentyp `ping`) gehoert nie zu einer Absende-Gruppe: Ein
+    abgelehnter Beacon nach dem Erfolg aendert nichts (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    beacon = k.anfrage("POST", f"https://{HOST}/statistik", post_data=b"x=1", resource_type=art)
+    k.antworten(beacon, 404, "text/plain", b"")
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
-    assert u.arten().count("fehlgeschlagen") == 0
+
+
+def test_gemischte_gruppe_dann_reine_erfolgsgruppe_ist_abgeschickt(u):
+    """Nach einer gemischten Gruppe korrigiert Felix und schickt erneut ab; die neue Gruppe ist
+    rein erfolgreich: `abgeschickt` wie bisher (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 200, "application/json", b'{"ok": true}')
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 422, "application/json", b'{"errors": ["x"]}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    assert _zustand(u)["absendung_offen"] is True
+
+    u.uhr.t += 5
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+    assert _zustand(u)["absendung_offen"] is False
+    assert _zustand(u)["erfolg"] is True
+
+
+def test_reiner_fehlschlag_nach_gemischter_gruppe_loescht_die_marke_nicht(u):
+    """Nach einer gemischten Gruppe (vielleicht raus) scheitert ein zweiter Versuch rein (409
+    Duplikat): Die Marke der gemischten Gruppe bleibt, die Sitzung endet `absenden_unklar`; sonst
+    ginge der Lauf ueber `bereit` in eine zweite Bewerbung (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    erste = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(erste, 201, "application/json", b'{"id": 7}')
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(zweite, 409, "application/json", b'{"error": "duplikat"}')
+    _ruhe(u)
+    w.schritt()
+    u.uhr.t += 5
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 409, "application/json", b'{"error": "duplikat"}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-2:] == ["fehlgeschlagen", "fehlgeschlagen"]
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
 def test_offene_anfrage_haelt_das_sammelfenster_offen(u):
