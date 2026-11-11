@@ -1649,10 +1649,11 @@ def test_adresswechsel_im_unterrahmen_entschaerft_nicht(u):
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
-def test_eingabe_aus_unterrahmen_entschaerft_den_klick_nicht(u):
+def test_eingabe_aus_unterrahmen_macht_den_scharfen_klick_zum_nachlauf(u):
     """Felix klickt Absenden, das Portal zeigt ein Captcha im iframe; Felix loest es (Eingabe im
-    Unterrahmen), dann sendet das Portal selbst. Die Eingabe im Unterrahmen setzt nur die
-    Ruhezeit zurueck: Der Klick bleibt scharf, die Anfrage gehoert zur Gruppe (R74b e)."""
+    Unterrahmen), dann sendet das Portal selbst. Ob die Anfrage danach das Absenden ist oder ein
+    Upload im iframe, ist nicht zu unterscheiden: Die Eingabe wandelt den Klick ohne zugeordnete
+    Anfrage in einen Nachlauf, die Anfrage setzt die Marke, nie `abgeschickt` (R76a)."""
     w = _im_fenster(u)
     k = u.kontext
     k.klick("Bewerbung absenden")
@@ -1664,8 +1665,50 @@ def test_eingabe_aus_unterrahmen_entschaerft_den_klick_nicht(u):
     _ruhe(u)
     w.schritt()
 
-    meldung, _, _ = u.letzte()
-    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_upload_im_unterrahmen_nach_aufgehaltenem_klick_ist_nie_abgeschickt(u):
+    """Ablauf aus dem Review: Felix klickt Absenden, die Pruefung im Browser haelt den Klick auf
+    (keine Anfrage). Er waehlt in einem Upload-Widget im iframe eine Datei, das Widget laedt sie
+    per POST 201 an den Formular-Host. Das ist kein Absenden: Marke, nie `abgeschickt` (R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 3.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # Dateiauswahl im Widget
+    u.uhr.t += 2.0
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 201, "application/json", b'{"id": 7}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_langes_captcha_im_unterrahmen_haelt_den_nachlauf(u):
+    """Das Captcha dauert laenger als SCHARF_S: Der Nachlauf zaehlt ab der Eingabe im iframe, und
+    jede weitere Eingabe dort haelt ihn offen. Das Portal sendet erst danach: Marke (R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 55.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # Captcha erscheint, Felix beginnt
+    u.uhr.t += 55.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # neues Bild, Felix klickt weiter
+    u.uhr.t += 40.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
 def test_eingabe_im_hauptrahmen_entschaerft_den_klick_weiter(u):

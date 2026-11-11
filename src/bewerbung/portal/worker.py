@@ -22,9 +22,10 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   Eingabe dazwischen die Marke (Nachlauf, R70). Denselben Nachlauf startet ein Knopf, der nicht
   schaerft, aber absenden koennte (Binding `__bewerbung_nachlauf`: unbekannter Knopf, NIE mit
   ECHT oder TEXT; R72, R74a). Bindings aus Unterrahmen (Captcha, Zahlung, Login) schaerfen nie;
-  ein Klick dort startet den Nachlauf ab jetzt (R76d), ihre Eingabe setzt nur die Ruhezeit
-  zurueck (R74b e). Nach einem Fehlschlag setzt jede Nicht-GET-Anfrage an den Formular-Host
-  ohne scharfe Gruppe die Marke (R76d). Eine Gruppe
+  ein Klick dort startet den Nachlauf ab jetzt (R76d), eine Eingabe dort wandelt einen scharfen
+  Klick ohne Anfrage in einen Nachlauf und haelt einen laufenden offen (R76a). Nach einem
+  Fehlschlag setzt jede Nicht-GET-Anfrage an den Formular-Host ohne scharfe Gruppe die Marke
+  (R76d). Eine Gruppe
   ist `abgeschickt` nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt
   die Marke, und die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre
   schliesst erst, wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch
@@ -1045,10 +1046,14 @@ class Worker:
         Ein spaeterer Fehlschlag derselben Abgabe muss die Gruppe gemischt machen, sonst stuende
         ein falsches `abgeschickt` (Leitregel).
 
-        Eine Eingabe aus einem Unterrahmen (Captcha-Widget, Zahlungs- oder Login-iframe) setzt nur
-        die Ruhezeit zurueck: Sie entschaerft keinen Klick, beendet weder Nachlauf noch Zweifel
-        und schliesst keine Gruppe. So bleibt ein Absende-Klick scharf, wenn Felix danach ein
-        Captcha loest und das Portal selbst abschickt (R74b e)."""
+        Eine Eingabe aus einem Unterrahmen (Captcha-Widget, Upload-, Zahlungs- oder Login-iframe)
+        beendet weder Nachlauf noch Zweifel und schliesst keine Gruppe (R74b e). Ob die Anfrage
+        danach Felix' Absenden ist (das Portal sendet nach dem Captcha selbst) oder ein Upload im
+        iframe, ist nicht zu unterscheiden: Einen scharfen Klick ohne zugeordnete Anfrage wandelt
+        sie darum in einen Nachlauf, also Marke statt Gruppe, nie `abgeschickt` (R76a). Der
+        Nachlauf zaehlt ab dieser Eingabe, und jede weitere im Unterrahmen haelt ihn offen: Ein
+        Captcha kann laenger dauern als SCHARF_S (Leitregel: ein verpasstes Absenden nie
+        `bereit`)."""
         try:
             s = self._sitzung
             if s is None:
@@ -1056,6 +1061,7 @@ class Worker:
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
             if _aus_unterrahmen(quelle):
+                self._eingabe_im_unterrahmen(s, jetzt)
                 return
             if s.uebergeben:
                 # Vor der Uebergabe kann das change der Dateiauswahl vom Bot kommen; danach ist
@@ -1076,6 +1082,22 @@ class Worker:
                 s.scharf_um = None
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Eingabe nicht bewertet (%s)", type(fehler).__name__)
+
+    def _eingabe_im_unterrahmen(self, s: _Sitzung, jetzt: float) -> None:
+        """Eingabe in einem iframe nach der Uebergabe (R76a): Ein laufender Nachlauf zaehlt ab
+        jetzt neu; ein scharfer Klick ohne zugeordnete Anfrage (dieselbe Bedingung wie beim
+        R24-Entschaerfen) wird zum Nachlauf ab jetzt."""
+        if not s.uebergeben:
+            return
+        if self._im_nachlauf(s, jetzt):
+            s.nachlauf_klick = jetzt
+        if (
+            s.scharf_um is not None
+            and s.zugeordnet_um < s.scharf_um
+            and jetzt - s.scharf_um > _NACHZUEGLER_S
+        ):
+            self._nach_seitenwechsel_entschaerfen(s)
+            s.nachlauf_klick = jetzt
 
     def _balken_holen(self, *_args: object) -> str:
         return self._balken
