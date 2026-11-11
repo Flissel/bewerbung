@@ -21,11 +21,12 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   entschaerft (R68); bis SCHARF_S nach dem Klick setzt dann Nicht-GET an den Formular-Host ohne
   Eingabe dazwischen die Marke (Nachlauf, R70). Denselben Nachlauf startet ein Knopf, der nicht
   schaerft, aber absenden koennte (Binding `__bewerbung_nachlauf`: unbekannter Knopf, NIE mit
-  ECHT oder TEXT; R72, R74a). `abgeschickt` ist
-  sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
-  die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
-  wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
-  Neustart hinweg (`erfolg` im Zustand).
+  ECHT oder TEXT; R72, R74a). Bindings aus Unterrahmen (Captcha, Zahlung, Login) schaerfen nie
+  und starten keinen Nachlauf; ihre Eingabe setzt nur die Ruhezeit zurueck (R74b e). Eine Gruppe
+  ist `abgeschickt` nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt
+  die Marke, und die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre
+  schliesst erst, wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch
+  ueber einen Neustart hinweg (`erfolg` im Zustand).
   Ein Klick vor der Uebergabe schaerft nicht: Die Anfragen des Bots (Upload, Autosave) waeren
   vom Absenden nicht zu unterscheiden. Folgt ihm eine Nicht-GET-Anfrage an den Formular-Host,
   setzt der Worker die Marke `absendung_offen`: Die Sitzung endet ohne Erfolg als
@@ -324,6 +325,18 @@ def _ressource(anfrage: object) -> str:
     except Exception:  # noqa: BLE001 - ohne Typ zaehlt die Anfrage wie bisher
         return ""
     return art if isinstance(art, str) else ""
+
+
+def _aus_unterrahmen(quelle: object) -> bool:
+    """Das Binding kam aus einem Unterrahmen (iframe: Captcha, Zahlung, Anmeldung). Playwright
+    gibt als erstes Argument die Quelle `{"context", "page", "frame"}`; der Hauptrahmen hat keinen
+    `parent_frame`. Das Init-Skript laeuft in jedem Rahmen, darum prueft der Worker das (R74b e)."""
+    if not isinstance(quelle, dict):
+        return False
+    try:
+        return getattr(quelle.get("frame"), "parent_frame", None) is not None
+    except Exception:  # noqa: BLE001 - ohne lesbaren Rahmen wie bisher: Hauptrahmen
+        return False
 
 
 def _mtime(pfad: Path) -> float:
@@ -861,7 +874,9 @@ class Worker:
     def _bei_sperre(self, anfrage: GesperrteAnfrage) -> None:
         _LOG.info("gesperrt: %s %s", anfrage.methode, anfrage.host)
 
-    def _bei_absenden(self, *_args: object) -> None:
+    def _bei_absenden(self, quelle: object = None, *_args: object) -> None:
+        """Absende-Klick (Positivliste). Vor der Uebergabe Zweifel (R28), danach schaerft er, aber
+        nur aus dem Hauptrahmen: Ein Klick in einem iframe ist nie das Bewerbungsformular (R74b e)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
@@ -870,6 +885,8 @@ class Worker:
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
                 self._zweifeln(s, jetzt)
+                return
+            if _aus_unterrahmen(quelle):
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
             self._nachzuegler_der_fuellzeit(s, jetzt)
@@ -883,7 +900,7 @@ class Worker:
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
 
-    def _bei_nachlauf(self, *_args: object) -> None:
+    def _bei_nachlauf(self, quelle: object = None, *_args: object) -> None:
         """Klick auf einen Knopf, der nicht schaerft, aber absenden koennte (`startet_nachlauf`:
         NIE mit ECHT oder TEXT, unbekannter Knopf wie "Fertig" oder "Bestätigen"; R72, R74a), oder
         Submit eines nicht markierten Formulars ohne Knopf, oder ein Submit, den das Portal selbst
@@ -894,7 +911,8 @@ class Worker:
 
         Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
         Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
-        den Zweifel (`_bei_eingabe`)."""
+        den Zweifel (`_bei_eingabe`). Aus einem iframe startet er nach der Uebergabe nichts
+        (R74b e)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
@@ -903,6 +921,8 @@ class Worker:
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
                 self._zweifeln(s, jetzt)
+                return
+            if _aus_unterrahmen(quelle):
                 return
             self._nachzuegler_der_fuellzeit(s, jetzt)  # wie beim Absende-Klick (R48, R74b b)
             s.klicks += 1  # wie ein Absende-Klick: danach ohne Ergebnis ist das Ende unklar (R48)
@@ -1005,7 +1025,7 @@ class Worker:
             return False
         return True
 
-    def _bei_eingabe(self, *_args: object) -> None:
+    def _bei_eingabe(self, quelle: object = None, *_args: object) -> None:
         """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
         ohne Anfrage (etwa von der Pruefung im Browser aufgehalten), endet sein scharfer Zustand
         mit der naechsten Eingabe: Ein spaeterer Upload ist kein Absenden (R24). Das pointerdown
@@ -1015,13 +1035,20 @@ class Worker:
         Felix' Eingabe sie: Er korrigiert, was danach kommt (Autosave, Autocomplete), gehoert ohne
         neuen Absende-Klick nicht mehr dazu (R58). Nach einem Erfolg schliesst eine Eingabe nicht:
         Ein spaeterer Fehlschlag derselben Abgabe muss die Gruppe gemischt machen, sonst stuende
-        ein falsches `abgeschickt` (Leitregel)."""
+        ein falsches `abgeschickt` (Leitregel).
+
+        Eine Eingabe aus einem Unterrahmen (Captcha-Widget, Zahlungs- oder Login-iframe) setzt nur
+        die Ruhezeit zurueck: Sie entschaerft keinen Klick, beendet weder Nachlauf noch Zweifel
+        und schliesst keine Gruppe. So bleibt ein Absende-Klick scharf, wenn Felix danach ein
+        Captcha loest und das Portal selbst abschickt (R74b e)."""
         try:
             s = self._sitzung
             if s is None:
                 return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
+            if _aus_unterrahmen(quelle):
+                return
             if s.uebergeben:
                 # Vor der Uebergabe kann das change der Dateiauswahl vom Bot kommen; danach ist
                 # es Felix: Der Zweifel aus der Fuellzeit endet (die Marke bleibt, R28).

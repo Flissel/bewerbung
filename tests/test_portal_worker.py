@@ -356,23 +356,26 @@ class FakeKontext:
         """Die Anfrage bricht ab (etwa beim Seitenwechsel): Playwright meldet `requestfailed`."""
         self.emit("requestfailed", anfrage)
 
-    def binding(self, name):
+    def binding(self, name, unterrahmen=False):
+        """Das Seitenskript ruft ein Binding; Playwright gibt als erstes Argument die Quelle mit
+        dem Rahmen. `unterrahmen`: aus einem iframe (Captcha, Zahlung, Anmeldung)."""
         offen = self.offene_seiten()
-        return self.bindings[name]({"context": self, "page": offen[-1] if offen else None, "frame": None})
+        rahmen = FakeRahmen(FakeRahmen(None)) if unterrahmen else FakeRahmen(None)
+        return self.bindings[name]({"context": self, "page": offen[-1] if offen else None, "frame": rahmen})
 
-    def klick(self, beschriftung, formular_submit=False):
+    def klick(self, beschriftung, formular_submit=False, unterrahmen=False):
         """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden, wenn
         die Positivliste aus ABSENDE_SKRIPT ihn nimmt (R42; Schritt, Upload nie: R24, R27a).
         `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars. Startet der
         Knopf den Nachlauf (NIE mit ECHT oder TEXT, unbekannter Knopf), meldet das Skript ihn,
-        falls das Binding da ist (R72, R74)."""
+        falls das Binding da ist (R72, R74). `unterrahmen`: der Knopf liegt in einem iframe."""
         from bewerbung.portal.absenden import schaerft, startet_nachlauf
 
-        self.binding("__bewerbung_eingabe")
+        self.binding("__bewerbung_eingabe", unterrahmen)
         if schaerft(beschriftung, formular_submit=formular_submit):
-            self.binding("__bewerbung_absenden")
+            self.binding("__bewerbung_absenden", unterrahmen)
         elif startet_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
-            self.binding("__bewerbung_nachlauf")
+            self.binding("__bewerbung_nachlauf", unterrahmen)
 
     def datei_gewaehlt(self):
         """Felix waehlt im nativen Dialog eine Datei: change an input[type=file] meldet Eingabe."""
@@ -544,7 +547,9 @@ def _zum_oeffnen(u: Umgebung) -> Worker:
     return w
 
 
-def _klickt_beim_fuellen(u: Umgebung, beschriftung: str = "Bewerbung absenden") -> None:
+def _klickt_beim_fuellen(
+    u: Umgebung, beschriftung: str = "Bewerbung absenden", unterrahmen: bool = False
+) -> None:
     """Felix klickt beim Fuellen auf Absenden; die Pruefung im Browser haelt den Klick auf
     (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter."""
     geklickt: list[bool] = []
@@ -552,7 +557,7 @@ def _klickt_beim_fuellen(u: Umgebung, beschriftung: str = "Bewerbung absenden") 
     def klickt():
         if not geklickt:
             geklickt.append(True)
-            u.kontext.klick(beschriftung)
+            u.kontext.klick(beschriftung, unterrahmen=unterrahmen)
             u.uhr.t += 1.0
 
     u.welt.beim_felder_lesen = klickt
@@ -1616,6 +1621,134 @@ def test_adresswechsel_im_unterrahmen_entschaerft_nicht(u):
 
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_eingabe_aus_unterrahmen_entschaerft_den_klick_nicht(u):
+    """Felix klickt Absenden, das Portal zeigt ein Captcha im iframe; Felix loest es (Eingabe im
+    Unterrahmen), dann sendet das Portal selbst. Die Eingabe im Unterrahmen setzt nur die
+    Ruhezeit zurueck: Der Klick bleibt scharf, die Anfrage gehoert zur Gruppe (R74b e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+
+
+def test_eingabe_im_hauptrahmen_entschaerft_den_klick_weiter(u):
+    """Gegenstueck: Eine Eingabe im Hauptrahmen nach _NACHZUEGLER_S entschaerft den Klick wie
+    bisher, der POST danach ist kein Absenden (R24)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert "abgeschickt" not in u.arten()
+
+
+def test_eingabe_aus_unterrahmen_beendet_den_nachlauf_nicht(u):
+    """Nach einem unbekannten Knopf loest Felix ein Captcha im iframe: Der Nachlauf laeuft weiter,
+    der POST danach setzt die Marke (R74b e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Fertig")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_aus_unterrahmen_schliesst_die_gruppe_nicht(u):
+    """Nach dem Fehlschlag bewegt Felix etwas in einem iframe; die Anfrage danach gehoert noch zur
+    Gruppe (keine Eingabe im Formular): gemischt, die Marke bleibt (R58, R74b e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    u.uhr.t += 0.5
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 0.5
+    danach = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(danach, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_aus_unterrahmen_beendet_den_zweifel_nicht(u):
+    """Den Zweifel aus der Fuellzeit beendet nur Felix' Eingabe im Formular, nicht eine im iframe:
+    Der POST danach setzt die Marke (R28, R74b e)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    w.schritt()  # oeffnen
+    k = u.kontext
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    anfrage = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+@pytest.mark.parametrize("beschriftung", ["Bewerbung absenden", "Fertig"])
+def test_klick_aus_unterrahmen_schaerft_nie_und_startet_keinen_nachlauf(u, beschriftung):
+    """Nur das Bewerbungsformular im Hauptrahmen zaehlt: Ein Klick in einem iframe (Zahlung,
+    Anmeldung, Captcha "Verify") schaerft nie und startet keinen Nachlauf (R74b e). Das
+    Init-Skript laeuft auch in Unterrahmen, darum prueft der Worker die Quelle des Bindings."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung, unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+def test_klick_aus_unterrahmen_beim_fuellen_ist_zweifel(u):
+    """Vor der Uebergabe bleibt jeder Absende-Klick Zweifel, auch aus einem iframe: Er kann nur
+    `unklar` bewirken, nie `abgeschickt` (R28, Leitregel)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u, unterrahmen=True)
+    entwurf = []
+
+    def autosave(ms):
+        if ms == 5000 and not entwurf:
+            entwurf.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    _beenden_ist_unklar(u, w)
 
 
 def test_adresswechsel_bei_offener_gruppe_schliesst_sie_nicht(u):
