@@ -278,12 +278,13 @@ class FakeSeite:
         for handler in list(self.handler["close"]):
             handler(self)
 
-    def navigiert(self, hauptrahmen=True, neues_dokument=True):
+    def navigiert(self, hauptrahmen=True, neues_dokument=True, adresswechsel=True):
         """Ein Rahmen der Seite navigiert (Playwright: `framenavigated` mit dem Frame, auch fuer
         pushState, replaceState und Hash-Wechsel). Laedt der Hauptrahmen ein neues Dokument,
-        folgt `domcontentloaded` der Seite; die anderen Faelle laden keins."""
+        folgt `domcontentloaded` der Seite; die anderen Faelle laden keins. `adresswechsel=False`:
+        nur `domcontentloaded`, ohne `framenavigated` davor (prueft `_bei_dokument` allein)."""
         rahmen = FakeRahmen(None if hauptrahmen else FakeRahmen(None))
-        for handler in list(self.handler["framenavigated"]):
+        for handler in list(self.handler["framenavigated"] if adresswechsel else []):
             handler(rahmen)
         if hauptrahmen and neues_dokument:
             for handler in list(self.handler["domcontentloaded"]):
@@ -1316,6 +1317,27 @@ def test_nachlauf_nach_neuem_dokument_setzt_die_marke(u):
     seite = k.offene_seiten()[-1]
     k.klick("Bewerbung absenden")
     seite.navigiert()  # framenavigated und domcontentloaded
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_neues_dokument_allein_entschaerft_und_startet_den_nachlauf(u):
+    """Der Nachlauf-Zweig von `_bei_dokument` fuer sich: Der Klick schaerft, keine Anfrage, der
+    Hauptrahmen meldet ein neues Dokument (ohne dass `framenavigated` den Klick schon
+    entschaerft hat). Der POST 200 an den Formular-Host danach binnen SCHARF_S gehoert zu keiner
+    Gruppe und setzt die Marke; das Ende ist `absenden_unklar` (R70, R74b c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(adresswechsel=False)  # nur domcontentloaded
     u.uhr.t += 1.0
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
     k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
