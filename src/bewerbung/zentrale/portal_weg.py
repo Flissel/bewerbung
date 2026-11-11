@@ -48,8 +48,13 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   `fenster_zeitueberschreitung`); dasselbe tut `beenden` im Pult sofort. Spaete Meldungen
   danach: `abgeschickt` wird verbucht, `sitzung_ende` mit unklarem Absenden macht den Lauf
   `unklar`, alles andere ist nur ein Ereignis.
+- **Worker weg** (`WORKER_WEG_GRENZE`, R60): `im_fenster`, das Lebenszeichen des Workers
+  (`lebenszeichen.json` im Meldungs-Verzeichnis) seit 10 min alt oder unlesbar und seit 10 min
+  keine Meldung des Laufs: Befehl `beenden`, dann `unklar` mit Fehler `worker_weg`. Spaete
+  Meldungen wirken wie in `unklar` sonst auch (`abgeschickt` wird verbucht).
 - **Auftragsordner** (R47): Ist er nicht beschreibbar (Volume root-eigen, falsche UID), ruhen
-  Not-Aus-Spiegel, Aufraeumen und Zeitgrenze; der Tick loggt das einmal als Fehler, nicht je Takt.
+  Not-Aus-Spiegel, Aufraeumen, Zeitgrenze und Worker-weg; der Tick loggt das einmal als Fehler,
+  nicht je Takt.
 
 Logs nennen Lauf-IDs, Bewerbungen, Codes und Hosts, nie Feldwerte, Namen oder Adressen.
 Akteure: `portal-worker` fuer Meldungen, `zentrale` fuer den Tick.
@@ -81,6 +86,7 @@ from bewerbung.portal.protokoll import (
     MeldungV1,
     auftrag_schreiben,
     befehl_schreiben,
+    lebenszeichen_lesen,
     meldungen_lesen,
     not_aus_spiegeln,
 )
@@ -150,6 +156,9 @@ _QUELLEN: Mapping[str, frozenset[Zustand]] = {
 # `fenster_angefragt` ohne Meldung des Workers so lange: `beenden`, dann zurueck auf `bereit`
 # (R45). Gemessen ab der letzten Aenderung des Laufs (`geaendert`).
 FENSTER_ZEITGRENZE = timedelta(minutes=10)
+# `im_fenster`, Lebenszeichen des Workers so alt (oder keins) und so lange keine Meldung des Laufs:
+# `beenden`, dann `unklar` mit Fehler `worker_weg` (R60).
+WORKER_WEG_GRENZE = timedelta(minutes=10)
 # `sitzung_ende` mit diesen Codes heisst: Ein Absenden ist vielleicht raus, der Worker fuellt den
 # Lauf nie neu. Der Lauf wird immer `unklar`, auch nach einem Fehler oder vor dem Fenster (R30a).
 _ABSENDEN_UNKLAR: frozenset[str] = frozenset({"absturz_beim_absenden", "absenden_unklar"})
@@ -789,6 +798,63 @@ def _fenster_zeitgrenze(repository: ZentraleRepository, auftraege: Path, jetzt: 
     return zurueck
 
 
+def _worker_lebt(meldungen: Path, jetzt: datetime) -> bool:
+    """Das Lebenszeichen des Workers ist hoechstens WORKER_WEG_GRENZE alt. Fehlt es, ist es
+    unlesbar oder liegt es weiter als die Grenze in der Zukunft, gilt es als alt (R60)."""
+    um = lebenszeichen_lesen(meldungen)
+    return um is not None and abs(jetzt - um) <= WORKER_WEG_GRENZE
+
+
+def _fenster_ohne_worker(
+    repository: ZentraleRepository, auftraege: Path, meldungen: Path, jetzt: datetime
+) -> int:
+    """`im_fenster`, aber der Worker ist weg: Lebenszeichen aelter als WORKER_WEG_GRENZE (oder
+    keins) und seit WORKER_WEG_GRENZE keine Meldung dieses Laufs (`geaendert`). Erst der Befehl
+    `beenden`, dann `unklar` mit Fehler `worker_weg` (R60), denn niemand weiss, ob Felix vor dem
+    Ausfall abgeschickt hat; sonst bliebe das eine Fenster fuer alle belegt. Kommt der Worker
+    spaeter doch, wirken seine Meldungen nach `_wirkung` (abgeschickt wird verbucht)."""
+    laeufe = laeufe_im_zustand(repository, "im_fenster")
+    if not laeufe or _worker_lebt(meldungen, jetzt):
+        return 0
+    weg = 0
+    for lauf in laeufe:
+        try:
+            if jetzt - datetime.fromisoformat(lauf.geaendert) <= WORKER_WEG_GRENZE:
+                continue
+            befehl_schreiben(
+                auftraege,
+                BefehlV1(
+                    schema_version="1",
+                    lauf_id=lauf.lauf_id,
+                    nr=befehl_nummer(repository, lauf.lauf_id),
+                    art="beenden",
+                    antworten={},
+                ),
+            )
+            uebergang(
+                repository,
+                lauf.lauf_id,
+                von="im_fenster",
+                nach="unklar",
+                akteur=AKTEUR_ZENTRALE,
+                jetzt=jetzt,
+                art="worker_weg",
+                fehler="worker_weg",
+            )
+        except Exception as fehler:  # noqa: BLE001 - ein Lauf haelt die anderen nicht auf
+            _LOG.warning(
+                "Portal: Lauf %s nicht auf unklar gesetzt (%s)", lauf.lauf_id, type(fehler).__name__
+            )
+            continue
+        weg += 1
+        _LOG.warning(
+            "Portal: Worker seit %d min ohne Lebenszeichen, Lauf %s im Fenster ist unklar",
+            int(WORKER_WEG_GRENZE.total_seconds() // 60),
+            lauf.lauf_id,
+        )
+    return weg
+
+
 def _nur_wenn(**werte: object) -> dict[str, object]:
     """Nur die Felder, die die Meldung wirklich traegt (nicht None, nicht leer)."""
     return {name: wert for name, wert in werte.items() if wert is not None and wert != ()}
@@ -1042,11 +1108,12 @@ def portal_schritt(
 ) -> PortalBericht:
     """Der Portal-Teil eines Ticks, in dieser Reihenfolge: Not-Aus spiegeln, Laeufe aufraeumen
     (und abgeschickte nachbuchen), je aktivem Lauf die neuen Meldungen, zuletzt die Zeitgrenze
-    fuer angefragte Fenster (nach den Meldungen: eine gerade angekommene zaehlt noch). Ein
-    Fehler bei einem Lauf haelt die anderen nicht auf (nur der Typname im Log; die Meldung
-    kommt im naechsten Tick wieder dran). Ist der Auftragsordner nicht beschreibbar, ruhen die
-    Schritte, die dort schreiben (Not-Aus, Aufraeumen, Zeitgrenze); Nachbuchen und Meldungen
-    laufen weiter, der Fehler steht einmal im Log statt je Takt (R47)."""
+    fuer angefragte Fenster und offene Fenster ohne Worker (nach den Meldungen: eine gerade
+    angekommene zaehlt noch). Ein Fehler bei einem Lauf haelt die anderen nicht auf (nur der
+    Typname im Log; die Meldung kommt im naechsten Tick wieder dran). Ist der Auftragsordner
+    nicht beschreibbar, ruhen die Schritte, die dort schreiben (Not-Aus, Aufraeumen,
+    Zeitgrenze, Worker weg); Nachbuchen und Meldungen laufen weiter, der Fehler steht einmal
+    im Log statt je Takt (R47)."""
     beschreibbar = _auftraege_beschreibbar(Path(auftraege))
     verworfen = 0
     if beschreibbar:
@@ -1071,6 +1138,9 @@ def portal_schritt(
             )
     if beschreibbar:
         zaehler.uebergaenge += _fenster_zeitgrenze(repository, Path(auftraege), jetzt)
+        zaehler.uebergaenge += _fenster_ohne_worker(
+            repository, Path(auftraege), Path(meldungen), jetzt
+        )
     return PortalBericht(
         meldungen=zaehler.meldungen,
         uebergaenge=zaehler.uebergaenge,

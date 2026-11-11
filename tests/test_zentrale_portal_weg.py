@@ -46,6 +46,7 @@ from bewerbung.portal.protokoll import (
     MeldungV1,
     auftraege_lesen,
     befehle_lesen,
+    lebenszeichen_schreiben,
     meldung_schreiben,
     not_aus_gesetzt,
 )
@@ -1081,6 +1082,104 @@ def test_abgeschickt_in_unklar_wird_verbucht(portal) -> None:
     p.tick()
 
     assert p.lauf().zustand == "abgeschickt"
+    assert p.kommandos().count("send.approve") == 1
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
+def _lebt(p: Portal) -> None:
+    """Der Worker schreibt sein Lebenszeichen (jetzt)."""
+    lebenszeichen_schreiben(p.meldungen, p.uhr())
+
+
+def test_im_fenster_mit_frischem_lebenszeichen_bleibt(portal) -> None:
+    """Felix arbeitet lange im Fenster, der Worker meldet nichts, lebt aber: nichts geschieht
+    (R60)."""
+    p = portal()
+    p.bis_im_fenster()
+    for _ in range(4):
+        p.uhr.vorstellen(minutes=9)
+        _lebt(p)
+        p.tick()
+    assert p.lauf().zustand == "im_fenster"
+    assert befehle_lesen(p.auftraege, p.lauf_id, 1) == []
+
+
+def test_im_fenster_ohne_worker_wird_unklar(portal, caplog) -> None:
+    """Lebenszeichen aelter als 10 min und seit 10 min keine Meldung des Laufs: erst der Befehl
+    `beenden`, dann `unklar` mit Fehler `worker_weg` (R60). Nicht `bereit`: Niemand weiss, ob Felix
+    vor dem Ausfall abgeschickt hat."""
+    from bewerbung.zentrale.portal_weg import WORKER_WEG_GRENZE
+
+    p = portal()
+    p.bis_im_fenster()
+    _lebt(p)
+    p.uhr.vorstellen(seconds=WORKER_WEG_GRENZE.total_seconds() - 1)
+    p.tick()
+    assert p.lauf().zustand == "im_fenster"
+    assert befehle_lesen(p.auftraege, p.lauf_id, 1) == []
+
+    p.uhr.vorstellen(seconds=2)
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler) == ("unklar", "worker_weg")
+    (befehl,) = befehle_lesen(p.auftraege, p.lauf_id, 1)
+    assert (befehl.nr, befehl.art) == (1, "beenden")
+    assert _ereignisse(p)[-1] == ("worker_weg", "im_fenster", "unklar", "zentrale")
+    assert p.lauf_id in caplog.text
+    p.uhr.vorstellen(minutes=30)
+    p.tick()
+    assert len(befehle_lesen(p.auftraege, p.lauf_id, 1)) == 1  # nur einmal
+
+
+@pytest.mark.parametrize(
+    "inhalt",
+    [None, b"{kaputt", b'{"um": "2026-11-11T12:00:00"}', b'{"um": "2999-01-01T00:00:00+00:00"}'],
+    ids=["fehlt", "kaputt", "ohne_zeitzone", "zukunft"],
+)
+def test_fehlendes_oder_unlesbares_lebenszeichen_gilt_als_alt(portal, caplog, inhalt) -> None:
+    """Unlesbar heisst alt, ohne Stacktrace je Takt (R60). Ein Lebenszeichen weit aus der Zukunft
+    zaehlt auch nicht: Es hielte das Fenster sonst fuer immer."""
+    p = portal()
+    p.bis_im_fenster()
+    if inhalt is not None:
+        (p.meldungen / "lebenszeichen.json").write_bytes(inhalt)
+    p.uhr.vorstellen(minutes=11)
+    caplog.clear()
+    p.tick()
+    p.tick()
+    assert (p.lauf().zustand, p.lauf().fehler) == ("unklar", "worker_weg")
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_altes_lebenszeichen_mit_frischer_meldung_bleibt(portal) -> None:
+    """Das Lebenszeichen fehlt seit 18 min, aber der Lauf meldete vor 9 min etwas: nichts (R60)."""
+    p = portal()
+    p.bis_im_fenster()
+    p.uhr.vorstellen(minutes=9)
+    p.melden("fehlgeschlagen", fehler="http_422", status_code=422)
+    p.tick()
+    p.uhr.vorstellen(minutes=9)
+    p.tick()
+    assert p.lauf().zustand == "im_fenster"
+    assert befehle_lesen(p.auftraege, p.lauf_id, 1) == []
+
+
+def test_spaetes_abgeschickt_nach_worker_weg_wird_verbucht(portal) -> None:
+    """Der Worker kam doch zurueck, Felix hatte abgeschickt: Das Absenden in `unklar` wird nach
+    den vorhandenen Regeln verbucht (R49 M1, R60)."""
+    p = portal()
+    p.bis_im_fenster()
+    p.uhr.vorstellen(minutes=11)
+    p.tick()
+    assert p.lauf().zustand == "unklar"
+    p.melden("abgeschickt")
+
+    bericht = p.tick()
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert bericht.portal is not None and bericht.portal.verbucht == 1
     assert p.kommandos().count("send.approve") == 1
     p.tick()
     assert p.status() is ApplicationStatus.VERSENDET
