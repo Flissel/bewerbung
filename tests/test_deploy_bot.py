@@ -1320,6 +1320,59 @@ def test_dockerfile_portal_legt_mountpunkte_fuer_den_portal_nutzer_an() -> None:
     assert "useradd" in vor_user
 
 
+def _befehle_ohne_kommentar(pfad: Path) -> str:
+    zeilen = pfad.read_text(encoding="utf-8").splitlines()
+    return "\n".join(z for z in zeilen if not z.lstrip().startswith("#"))
+
+
+def test_dockerfile_zentrale_legt_die_portal_mountpunkte_fuer_den_bot_nutzer_an() -> None:
+    """R47: Ohne Mountpunkt im Image legt Docker /portal/... als root an; ein neues benanntes
+    Volume uebernaehme dann root als Eigentuemer, und weder die Zentrale (Auftraege) noch der
+    Worker (Meldungen, gleiche UID) koennte schreiben."""
+    text = _befehle_ohne_kommentar(BOT / "zentrale" / "Dockerfile")
+    vor_user = text.split("USER ${UID}:${GID}")[0]
+    dienste = _compose()["services"]
+    ziele = sorted(
+        {
+            v.split(":")[1]
+            for name in ("zentrale-ui", "zentrale-tick")
+            for v in _volumes(dienste[name])
+            if v.split(":")[1].startswith("/portal/")
+        }
+    )
+    assert ziele == ["/portal/auftraege", "/portal/meldungen"]
+    assert "mkdir -p /daten/applications /portal/auftraege /portal/meldungen" in vor_user
+    assert 'chown -R "${UID}:${GID}" /daten /portal/auftraege /portal/meldungen' in vor_user
+
+
+def test_portal_image_baut_mit_der_uid_und_gid_des_bots() -> None:
+    """R47: Zentrale und Worker teilen die Volumes; beide Images bekommen UID/GID aus derselben
+    Quelle (BOT_UID/BOT_GID, Vorgabe 1000)."""
+    dienste = _compose()["services"]
+    erwartet = {"UID": "${BOT_UID:-1000}", "GID": "${BOT_GID:-1000}"}
+    assert dienste["zentrale-ui"]["build"]["args"] == erwartet
+    assert dienste["portal"]["build"]["args"] == erwartet
+    text = _befehle_ohne_kommentar(_REPO / "container" / "Dockerfile")
+    assert "ARG UID=1000" in text and "ARG GID=1000" in text
+    assert 'groupadd --gid "${GID}" portal' in text
+    assert 'useradd --uid "${UID}" --gid "${GID}" --create-home portal' in text
+    assert "--uid 1000" not in text
+    # Erst nach dem Browser: Eine andere UID laedt Chromium nicht neu.
+    assert text.index("ARG UID=1000") > text.index("playwright install")
+    assert text.index("ARG UID=1000") < text.index("useradd")
+
+
+def test_portal_readme_legt_das_fenster_netz_intern_an() -> None:
+    """R49 M5: Das Fenster-Netz hat keinen Weg nach draussen; die Anleitung legt es nur intern an
+    (wie der Helfer der sales-claw) und nennt die Kennung aus BOT_UID/BOT_GID."""
+    text = (_REPO / "container" / "README.md").read_text(encoding="utf-8")
+    assert "docker network create --internal bewerbung-fenster" in text
+    assert "deploy/fenster-netz-anlegen.sh" in text
+    assert re.search(r"docker network create (?!--internal )", text) is None
+    assert "{{.Internal}}" in text
+    assert "BOT_UID" in text and "BOT_GID" in text
+
+
 def test_portal_build_kontext_ist_eine_erlaubnisliste() -> None:
     kontext = _regeln(_REPO / "container" / "Dockerfile.dockerignore")
     assert kontext[0] == "*"

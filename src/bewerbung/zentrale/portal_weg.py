@@ -48,6 +48,8 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   `fenster_zeitueberschreitung`); dasselbe tut `beenden` im Pult sofort. Spaete Meldungen
   danach: `abgeschickt` wird verbucht, `sitzung_ende` mit unklarem Absenden macht den Lauf
   `unklar`, alles andere ist nur ein Ereignis.
+- **Auftragsordner** (R47): Ist er nicht beschreibbar (Volume root-eigen, falsche UID), ruhen
+  Not-Aus-Spiegel, Aufraeumen und Zeitgrenze; der Tick loggt das einmal als Fehler, nicht je Takt.
 
 Logs nennen Lauf-IDs, Bewerbungen, Codes und Hosts, nie Feldwerte, Namen oder Adressen.
 Akteure: `portal-worker` fuer Meldungen, `zentrale` fuer den Tick.
@@ -57,7 +59,9 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import sqlite3
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -125,6 +129,10 @@ _WARTET = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
 _GUELTIG = frozenset({_WARTET, ApplicationStatus.PORTAL_WIRD_AUSGEFUELLT})
 _AKTIV: tuple[Zustand, ...] = tuple(z for z in get_args(Zustand) if z not in ENDZUSTAENDE)
 _FENSTER: frozenset[Zustand] = frozenset({"fenster_angefragt", "im_fenster"})
+# Probedatei im Auftragsordner (R47); der Worker liest dort nur Ordner mit Lauf-ID.
+_SCHREIBPROBE = ".schreibprobe-"
+# Auftragsordner, die zuletzt nicht beschreibbar waren: gemeldet wird nur der Wechsel (R47).
+_NICHT_BESCHREIBBAR: set[str] = set()
 # Aus welchen Zustaenden eine Meldung des Workers etwas bewirken darf (dazu UEBERGAENGE).
 _QUELLEN: Mapping[str, frozenset[Zustand]] = {
     "vorbereitet": frozenset({"wartet_auf_worker", "frage_offen"}),
@@ -993,6 +1001,36 @@ def _meldungen_verarbeiten(
             return  # weitere Meldungen dieses Laufs zaehlen nicht mehr
 
 
+def _auftraege_beschreibbar(auftraege: Path) -> bool:
+    """Legt im Auftragsordner eine Probedatei an und loescht sie wieder. Gemeldet wird nur der
+    Wechsel: einmal ein Fehler, wenn er nicht (mehr) beschreibbar ist, einmal eine Info, wenn er
+    es wieder ist (R47). Im Log steht die Variable, nie der Pfad."""
+    schluessel = str(auftraege)
+    try:
+        auftraege.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(dir=auftraege, prefix=_SCHREIBPROBE, suffix=".tmp")
+    except OSError as fehler:
+        if schluessel not in _NICHT_BESCHREIBBAR:
+            _NICHT_BESCHREIBBAR.add(schluessel)
+            _LOG.error(
+                "Portal: Auftragsordner (BEWERBUNG_PORTAL_AUFTRAEGE) nicht beschreibbar (%s); "
+                "Not-Aus-Spiegel, Aufraeumen und Zeitgrenze ruhen, bis er es ist. Er muss "
+                "UID/GID des Bots gehoeren (BOT_UID/BOT_GID; das Zentrale-Image legt "
+                "/portal/auftraege so an, ein schon root-eigenes Volume braucht ein chown).",
+                type(fehler).__name__,
+            )
+        return False
+    os.close(fd)
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+    if schluessel in _NICHT_BESCHREIBBAR:
+        _NICHT_BESCHREIBBAR.discard(schluessel)
+        _LOG.info("Portal: Auftragsordner (BEWERBUNG_PORTAL_AUFTRAEGE) wieder beschreibbar")
+    return True
+
+
 def portal_schritt(
     repository: ZentraleRepository,
     *,
@@ -1006,9 +1044,14 @@ def portal_schritt(
     (und abgeschickte nachbuchen), je aktivem Lauf die neuen Meldungen, zuletzt die Zeitgrenze
     fuer angefragte Fenster (nach den Meldungen: eine gerade angekommene zaehlt noch). Ein
     Fehler bei einem Lauf haelt die anderen nicht auf (nur der Typname im Log; die Meldung
-    kommt im naechsten Tick wieder dran)."""
-    not_aus_spiegeln(Path(auftraege), not_aus)
-    verworfen = _aufraeumen(repository, Path(auftraege), jetzt)
+    kommt im naechsten Tick wieder dran). Ist der Auftragsordner nicht beschreibbar, ruhen die
+    Schritte, die dort schreiben (Not-Aus, Aufraeumen, Zeitgrenze); Nachbuchen und Meldungen
+    laufen weiter, der Fehler steht einmal im Log statt je Takt (R47)."""
+    beschreibbar = _auftraege_beschreibbar(Path(auftraege))
+    verworfen = 0
+    if beschreibbar:
+        not_aus_spiegeln(Path(auftraege), not_aus)
+        verworfen = _aufraeumen(repository, Path(auftraege), jetzt)
     zaehler = _Zaehler(verbucht=_nachbuchen(repository))
     for lauf in laeufe_im_zustand(repository, *_AKTIV):
         try:
@@ -1026,7 +1069,8 @@ def portal_schritt(
                 lauf.lauf_id,
                 type(fehler).__name__,
             )
-    zaehler.uebergaenge += _fenster_zeitgrenze(repository, Path(auftraege), jetzt)
+    if beschreibbar:
+        zaehler.uebergaenge += _fenster_zeitgrenze(repository, Path(auftraege), jetzt)
     return PortalBericht(
         meldungen=zaehler.meldungen,
         uebergaenge=zaehler.uebergaenge,

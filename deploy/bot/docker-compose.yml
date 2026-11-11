@@ -530,6 +530,10 @@ services:
     build:
       context: ../..
       dockerfile: container/Dockerfile
+      # Dieselbe Kennung wie die Zentrale: beide teilen die Portal-Volumes (R47).
+      args:
+        UID: ${BOT_UID:-1000}
+        GID: ${BOT_GID:-1000}
     image: bewerbung-bot/portal:p1
     container_name: bewerbung-portal
     restart: unless-stopped
@@ -601,7 +605,8 @@ networks:
   # Ausgang des Portal-Browsers zu den Portalen; nur `portal` haengt hier.
   bewerbung-portal-aus:
     name: bewerbung-portal-aus
-  # Fenster-Netz zur sales-ui (Relay); wird ausserhalb dieses Projekts angelegt.
+  # Fenster-Netz zur sales-ui (Relay); wird ausserhalb dieses Projekts angelegt, und zwar
+  # intern (sales-claw deploy/fenster-netz-anlegen.sh, siehe container/README.md).
   bewerbung-fenster:
     external: true
     name: bewerbung-fenster

@@ -19,9 +19,16 @@ RUN pip install --no-cache-dir ".[portal]" websockify==0.12.0 \
  && python -m playwright install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/*
 
+# UID/GID wie das Zentrale-Image (Compose: BOT_UID/BOT_GID, Vorgabe 1000): Beide teilen die
+# Volumes der Auftraege und Meldungen (R47). Erst hier deklariert, damit eine andere UID den
+# Browser oben nicht neu laedt.
+ARG UID=1000
+ARG GID=1000
+
 COPY container/entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh \
- && useradd --uid 1000 --create-home portal \
+ && groupadd --gid "${GID}" portal \
+ && useradd --uid "${UID}" --gid "${GID}" --create-home portal \
  && chown portal:portal /app \
  && mkdir -p /auftraege /meldungen /profil \
  && chown portal:portal /auftraege /meldungen /profil

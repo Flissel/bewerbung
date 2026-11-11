@@ -1422,6 +1422,49 @@ def test_not_aus_wird_gespiegelt(portal) -> None:
     assert not_aus_gesetzt(p.auftraege)
 
 
+def test_nicht_beschreibbarer_auftragsordner_meldet_einmal_einen_klaren_fehler(
+    portal, monkeypatch, caplog
+) -> None:
+    """R47: Gehoert der Auftragsordner nicht der UID des Bots, loggt der Tick genau einmal einen
+    klaren Fehler (ohne Stacktrace, ohne Pfad) statt je Takt, und der Tick laeuft weiter. Ist der
+    Ordner wieder beschreibbar, wird der Not-Aus gespiegelt und das einmal gemeldet."""
+    import tempfile
+
+    p = portal()
+    echt = tempfile.mkstemp
+    gesperrt = True
+
+    def mkstemp(*werte: object, **optionen: object):
+        ziel = optionen.get("dir")
+        if gesperrt and ziel is not None:
+            pfad = Path(str(ziel)).resolve()
+            if pfad == p.auftraege.resolve() or p.auftraege.resolve() in pfad.parents:
+                raise PermissionError(13, "Permission denied")
+        return echt(*werte, **optionen)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    not_aus_setzen(p.repository, an=True, von="felix", grund=None)
+    caplog.set_level(logging.INFO)
+    for _ in range(3):
+        bericht = p.tick()
+        assert bericht.portal is not None  # der Rest des Portal-Schritts laeuft
+    fehler = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(fehler) == 1, [r.getMessage() for r in fehler]
+    assert "BEWERBUNG_PORTAL_AUFTRAEGE" in fehler[0].getMessage()
+    assert "BOT_UID" in fehler[0].getMessage()
+    assert fehler[0].exc_info is None
+    assert "Schritt im Tick gescheitert" not in caplog.text
+    assert str(p.auftraege) not in caplog.text and p.auftraege.name not in caplog.text
+    assert not not_aus_gesetzt(p.auftraege)
+
+    gesperrt = False
+    caplog.clear()
+    p.tick()
+    assert not_aus_gesetzt(p.auftraege)
+    assert "wieder beschreibbar" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 def test_send_once_ohne_abgeschickt_blockiert(repo: ZentraleRepository, tmp_path: Path) -> None:
     uebergabe = PortalUebergabe(
         repo,

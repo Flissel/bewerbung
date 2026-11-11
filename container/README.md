@@ -10,11 +10,22 @@ hier liegende eigene Compose-Datei ist entfallen.
     docker compose -p bewerbung-bot -f deploy/bot/docker-compose.yml --profile portal build portal
     docker compose -p bewerbung-bot -f deploy/bot/docker-compose.yml --profile portal up -d portal
 
-Das Netz `bewerbung-fenster` ist extern und muss vorher existieren
-(`docker network create bewerbung-fenster`). Ohne `--profile portal` bleibt der
-Dienst aus; die uebrigen Dienste des Bot-Stacks sind davon unberuehrt.
+Das Netz `bewerbung-fenster` ist extern, muss vorher existieren und ist **intern**
+(kein Weg nach draussen; nur das Relay der sales-ui spricht darueber mit dem Fenster).
+Angelegt wird es mit dem Helfer der sales-claw, `deploy/fenster-netz-anlegen.sh`
+(idempotent; ein vorhandenes, nicht internes Netz lehnt er ab), oder von Hand mit
+`docker network create --internal bewerbung-fenster`. Pruefen:
+`docker network inspect bewerbung-fenster -f '{{.Internal}}'` muss `true` ergeben; ein
+altes Netz ohne `--internal` erst entfernen und neu anlegen. Ohne `--profile portal`
+bleibt der Dienst aus; die uebrigen Dienste des Bot-Stacks sind davon unberuehrt.
 
-Die Mountpunkte `/auftraege`, `/meldungen` und `/profil` gehoeren im Image dem Nutzer `portal` (UID 1000). Volumes, die vorher als root angelegt wurden, brauchen einmalig ein `chown 1000:1000` (z. B. `docker run --rm -v <volume>:/v alpine chown -R 1000:1000 /v`).
+Die Mountpunkte `/auftraege`, `/meldungen` und `/profil` gehoeren im Image dem Nutzer
+`portal`. Seine Kennung kommt beim Bau aus `BOT_UID`/`BOT_GID` (bot.env, Vorgabe 1000),
+dieselbe wie im Zentrale-Image, das `/portal/auftraege` und `/portal/meldungen` ebenso
+anlegt: Beide teilen die Volumes. Volumes, die vorher als root angelegt wurden, brauchen
+einmalig ein `chown` auf diese Kennung (z. B.
+`docker run --rm -v <volume>:/v alpine chown -R 1000:1000 /v`). Sonst meldet der Tick
+einmal "Auftragsordner (BEWERBUNG_PORTAL_AUFTRAEGE) nicht beschreibbar".
 
 ## Das Fenster
 
