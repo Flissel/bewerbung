@@ -17,8 +17,9 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   Kontext liefern die Antwort. Passende Anfragen nach dem Klick bilden eine Gruppe, bis
   `SAMMEL_S` nach ihrer letzten Ruhe ist (nie waehrend einer DNS-Pruefung der Sperre) oder der
   Hauptrahmen ein neues Dokument laedt (R42, R62). Wechselt der Hauptrahmen vor der ersten
-  passenden Anfrage nur die Adresse (auch pushState, Hash), ist der Klick entschaerft (R68).
-  `abgeschickt` ist
+  passenden Anfrage die Seite oder nur die Adresse (auch pushState, Hash), ist der Klick
+  entschaerft (R68); bis SCHARF_S nach dem Klick setzt dann Nicht-GET an den Formular-Host ohne
+  Eingabe dazwischen die Marke (Nachlauf, R70). `abgeschickt` ist
   sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
   die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
   wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
@@ -56,7 +57,9 @@ from .absenden import (
     ABSENDE_SKRIPT,
     FORMULAR_MARKIEREN,
     SAMMEL_S,
+    SCHARF_S,
     AbsendeErkennung,
+    ist_beacon,
 )
 from .aufloesen import _ist_formular
 from .browser import BrowserError, fuelle_seite
@@ -287,6 +290,9 @@ class _Sitzung:
     vor_uebergabe: list[_Absendung] = field(default_factory=list)  # Kandidaten der Fuellzeit (R48)
     zugeordnet_um: float = float("-inf")  # wann zuletzt eine Absende-Anfrage zugeordnet wurde
     scharf_um: float | None = None  # wann der letzte Absende-Klick die Erkennung schaerfte
+    # Ein Seitenwechsel hat diesen Klick entschaerft; bis SCHARF_S danach setzt Nicht-GET an den
+    # Formular-Host die Marke (Nachlauf, R70).
+    nachlauf_klick: float | None = None
     uebergeben: bool = False  # `im_fenster` ist geschrieben; erst ab hier schaerft ein Klick
     zweifel: bool = False  # Absende-Klick vor der Uebergabe (R28)
     marke: bool = False  # nach dem Zweifel ging Nicht-GET an den Formular-Host: Absenden unklar
@@ -874,6 +880,7 @@ class Worker:
             s.klicks += 1
             s.erkennung.scharf()
             s.scharf_um = jetzt
+            s.nachlauf_klick = None  # ein neuer Klick schaerft wie immer (R70)
             self._nachziehen(s, s.erkennung)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
@@ -927,15 +934,34 @@ class Worker:
         if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.kandidaten):
             self._marke_setzen(s)
 
-    def _marke_setzen(self, s: _Sitzung) -> None:
-        """Nach dem Zweifel ging Nicht-GET an den Formular-Host: vielleicht Felix' Absenden. Nie
-        als `abgeschickt` bewertet; die Marke verhindert jedes neue Fuellen (R28)."""
+    def _marke_setzen(self, s: _Sitzung, anlass: str = "Anfrage nach Klick beim Fuellen") -> None:
+        """Nach dem Zweifel (oder im Nachlauf eines entschaerften Klicks, R70) ging Nicht-GET an
+        den Formular-Host: vielleicht Felix' Absenden. Nie als `abgeschickt` bewertet; die Marke
+        verhindert jedes neue Fuellen, die Sitzung endet `absenden_unklar` (R28)."""
         if s.marke:
             return
         s.marke = True
-        _LOG.warning("Worker: Absenden von Lauf %s unklar (Anfrage nach Klick beim Fuellen)",
-                     s.auftrag.lauf_id)
+        _LOG.warning("Worker: Absenden von Lauf %s unklar (%s)", s.auftrag.lauf_id, anlass)
         self._marke_speichern(s)
+
+    def _nach_seitenwechsel_entschaerfen(self, s: _Sitzung) -> None:
+        """Ein Seitenwechsel (neues Dokument oder Adresswechsel im Hauptrahmen) ohne offene Gruppe
+        entschaerft den Klick (R42, R68). Der Wechsel kann aber vor dem `request` des Absendens
+        ankommen (pushState und fetch im selben Takt): Bis SCHARF_S nach dem Klick laeuft darum
+        der Nachlauf, in dem Nicht-GET an den Formular-Host die Marke setzt (R70)."""
+        if s.scharf_um is not None:
+            s.nachlauf_klick = s.scharf_um
+        if s.erkennung is not None:
+            s.erkennung.entschaerfen()
+        s.scharf_um = None
+
+    def _im_nachlauf(self, s: _Sitzung, jetzt: float) -> bool:
+        if s.nachlauf_klick is None:
+            return False
+        if jetzt - s.nachlauf_klick > SCHARF_S:
+            s.nachlauf_klick = None
+            return False
+        return True
 
     def _bei_eingabe(self, *_args: object) -> None:
         """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
@@ -958,6 +984,9 @@ class Worker:
                 # Vor der Uebergabe kann das change der Dateiauswahl vom Bot kommen; danach ist
                 # es Felix: Der Zweifel aus der Fuellzeit endet (die Marke bleibt, R28).
                 s.zweifel = False
+            if s.nachlauf_klick is not None and jetzt - s.nachlauf_klick > _NACHZUEGLER_S:
+                # Felix bearbeitet wieder: Der Nachlauf des entschaerften Klicks endet (R70).
+                s.nachlauf_klick = None
             if s.gruppe and self._fehlschlag_erkennbar(s.gruppe):
                 self._gruppe_schliessen(s)
             if (
@@ -1006,6 +1035,14 @@ class Worker:
             elif str(anfrage.method).upper() not in _LESENDE_METHODEN:
                 s.kandidaten.append(_Absendung(anfrage, seit=jetzt))
                 del s.kandidaten[:-_KANDIDATEN_MAX]
+                if (
+                    ans_formular
+                    and not ist_beacon(_ressource(anfrage))
+                    and self._im_nachlauf(s, jetzt)
+                ):
+                    # Vielleicht das Absenden zum entschaerften Klick: keine Gruppe, keine
+                    # Meldung, nur die Marke; die Sitzung endet `absenden_unklar` (R70).
+                    self._marke_setzen(s, "Anfrage nach entschaerftem Klick")
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Anfrage nicht bewertet (%s)", type(fehler).__name__)
 
@@ -1043,9 +1080,10 @@ class Worker:
         """Der Hauptrahmen der Seite navigiert (`framenavigated`, auch pushState, replaceState
         und Hash-Wechsel). Ist noch keine Gruppe offen, war ein scharfer Klick nur ein Wechsel
         der Seite oder Route und ist entschaerft: Sonst oeffnete der naechste Schritt (Laden per
-        POST, GraphQL) mit 2xx eine Gruppe, ein falsches `abgeschickt`. Entschaerfen verfehlt
-        hoechstens ein Absenden, und das endet `unklar` (R68). Eine offene Gruppe schliesst hier
-        nie, nur ein neues Dokument (`_bei_dokument`, R62)."""
+        POST, GraphQL) mit 2xx eine Gruppe, ein falsches `abgeschickt` (R68). Weil der Wechsel
+        vor dem `request` eines echten Absendens ankommen kann, folgt der Nachlauf: Nicht-GET an
+        den Formular-Host setzt die Marke, das Ende ist `absenden_unklar` (R70). Eine offene
+        Gruppe schliesst hier nie, nur ein neues Dokument (`_bei_dokument`, R62)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None or not s.uebergeben:
@@ -1055,16 +1093,16 @@ class Worker:
             if getattr(rahmen, "parent_frame", None) is not None:
                 return  # ein Unterrahmen (Werbung, Captcha-Widget)
             if not s.gruppe and s.scharf_um is not None:
-                s.erkennung.entschaerfen()
-                s.scharf_um = None
+                self._nach_seitenwechsel_entschaerfen(s)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Adresswechsel nicht bewertet (%s)", type(fehler).__name__)
 
     def _bei_dokument(self, seite: Any) -> None:
         """Laedt der Hauptrahmen nach der Uebergabe ein neues Dokument (`domcontentloaded` der
         Seite, nur Hauptrahmen), endet das Sammelfenster: Die offene Gruppe schliesst und wird
-        bewertet (R58). Ohne Anfrage war der Klick nur ein Wechsel der Seite und ist
-        entschaerft; ein spaeterer Upload ist kein Absenden (R42). pushState, replaceState und
+        bewertet (R58). Ohne Anfrage war der Klick wohl nur ein Wechsel der Seite und ist
+        entschaerft; ein spaeterer Upload ist kein Absenden (R42), setzt aber im Nachlauf die
+        Marke (R70). pushState, replaceState und
         Hash-Wechsel laden kein Dokument und schliessen keine Gruppe: Eine Einzelseiten-App
         wechselt so mitten in der Abgabe die Adresse (R62); einen Klick ohne Gruppe entschaerfen
         sie (`_bei_navigation`, R68)."""
@@ -1077,8 +1115,7 @@ class Worker:
             if s.gruppe:
                 self._gruppe_schliessen(s)
             elif s.scharf_um is not None:
-                s.erkennung.entschaerfen()
-                s.scharf_um = None
+                self._nach_seitenwechsel_entschaerfen(s)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Navigation nicht bewertet (%s)", type(fehler).__name__)
 

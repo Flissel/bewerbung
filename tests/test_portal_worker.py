@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from bewerbung.portal import worker as worker_modul
-from bewerbung.portal.absenden import ABSENDE_SKRIPT, FORMULAR_MARKIEREN, SAMMEL_S
+from bewerbung.portal.absenden import ABSENDE_SKRIPT, FORMULAR_MARKIEREN, SAMMEL_S, SCHARF_S
 from bewerbung.portal.portale import FELDER_SKRIPT
 from bewerbung.portal.protokoll import (
     AuftragV1,
@@ -1268,10 +1268,20 @@ def test_adresswechsel_ohne_neues_dokument_schliesst_die_gruppe_nicht(u):
     assert _zustand(u)["absendung_offen"] is True
 
 
+def _normales_ende(u: Umgebung, w: Worker) -> None:
+    """Felix beendet das Fenster im Pult: Ohne Marke endet die Sitzung nicht unklar."""
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert meldung.art == "sitzung_ende" and meldung.fehler != "absenden_unklar"
+    assert _zustand(u)["absendung_offen"] is False
+
+
 def test_adresswechsel_nach_scharfem_klick_ohne_anfrage_entschaerft(u):
-    """Der Klick schaerft, fuehrt aber nur zu einem Routenwechsel der Einzelseiten-App (pushState,
-    kein neues Dokument, keine Anfrage). Der naechste Schritt laedt per POST 200 an den
-    Formular-Host: Das ist kein Absenden, der Klick ist mit dem Adresswechsel entschaerft (R68)."""
+    """Der Klick schaerft, die Einzelseiten-App wechselt per pushState die Route und schickt im
+    selben Takt per POST 200 an den Formular-Host; `framenavigated` kommt vor dem `request`. Der
+    Adresswechsel entschaerft (R68), aber die Anfrage im Nachlauf setzt die Marke: kein
+    `abgeschickt`, und das Ende ist `absenden_unklar`, nie `bereit` (R70)."""
     w = _im_fenster(u)
     k = u.kontext
     seite = k.offene_seiten()[-1]
@@ -1283,9 +1293,101 @@ def test_adresswechsel_nach_scharfem_klick_ohne_anfrage_entschaerft(u):
     _ruhe(u)
     w.schritt()
 
-    assert "abgeschickt" not in u.arten()
+    assert u.arten()[-1] == "im_fenster"  # keine Meldung, keine Gruppe
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nachlauf_nach_neuem_dokument_setzt_die_marke(u):
+    """Der Klick schaerft, der Hauptrahmen laedt ein neues Dokument, danach geht ein POST 200 an
+    den Formular-Host: Das kann das Absenden zum Klick sein. Marke, Ende `absenden_unklar`
+    (R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert()  # framenavigated und domcontentloaded
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
     assert u.arten()[-1] == "im_fenster"
-    assert _zustand(u)["absendung_offen"] is False
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_beendet_den_nachlauf(u):
+    """Nach dem Adresswechsel gibt Felix etwas ein: Er bearbeitet wieder, ein POST danach setzt
+    aus dem Nachlauf keine Marke (R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(neues_dokument=False)
+    u.uhr.t += 1.0
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+def test_nachlauf_endet_scharf_s_nach_dem_klick(u):
+    """Der Nachlauf reicht bis SCHARF_S nach dem schaerfenden Klick; ein POST danach setzt keine
+    Marke (R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(neues_dokument=False)
+    u.uhr.t += SCHARF_S + 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+@pytest.mark.parametrize("art", ["ping", "beacon"])
+def test_beacon_im_nachlauf_setzt_keine_marke(u, art):
+    """sendBeacon beim Seitenwechsel ist nie Absenden, auch nicht im Nachlauf (R58, R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert()
+    k.anfrage("POST", f"https://{HOST}/statistik", post_data=b"x=1", resource_type=art)
+    _ruhe(u)
+    w.schritt()
+
+    _normales_ende(u, w)
+
+
+def test_neuer_klick_beendet_den_nachlauf_und_schaerft(u):
+    """Nach dem Adresswechsel klickt Felix noch einmal Absenden: Der Klick schaerft wie immer,
+    die Anfrage gehoert zu seiner Gruppe und wird bewertet (R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(neues_dokument=False)
+    u.uhr.t += 5.0
+    k.klick("Bewerbung absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
 def test_adresswechsel_im_unterrahmen_entschaerft_nicht(u):

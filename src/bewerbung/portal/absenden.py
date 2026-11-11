@@ -79,6 +79,12 @@ ECHT_MUSTER = (
 TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
 
 
+def ist_beacon(art: str) -> bool:
+    """sendBeacon (Playwright-Ressourcentyp `ping`, auch `beacon`): nie Absenden, weder in einer
+    Gruppe (R58) noch im Nachlauf nach einem entschaerften Klick (R70)."""
+    return art.strip().lower() in _NIE_IN_GRUPPE
+
+
 def schaerft_nicht(beschriftung: str) -> bool:
     """Die Ausnahme aus ``ABSENDE_SKRIPT`` in Python (dieselben Muster): True heisst, der Klick
     auf einen Knopf mit dieser Beschriftung macht die Erkennung nie scharf (R24, R27a, R59)."""
@@ -364,7 +370,7 @@ class AbsendeErkennung:
         """Passende Anfrage nach einem Absende-Klick (binnen SCHARF_S) oder in der offenen
         Gruppe. Die erste eroeffnet die Gruppe; ab dann zaehlt SCHARF_S nicht mehr (R42).
         `art` ist der Ressourcentyp: Beacons (`ping`, `beacon`) zaehlen nie (R58)."""
-        if art.strip().lower() in _NIE_IN_GRUPPE:
+        if ist_beacon(art):
             return False
         if not self._sammelt:
             if self._scharf_seit is None:
