@@ -807,7 +807,11 @@ def test_fehlschlag_bleibt_offen_und_meldet_fehler(u):
     assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
     assert w.sperre.offen is True
     assert len(k.offene_seiten()) == 1
-    assert k.anfrage("POST", f"https://{HOST}/bewerbung/senden").route_ergebnis == "continue"
+    # Die Sperre laesst Felix' naechsten Versuch durch. Als Probe ein Beacon: Ein gewoehnlicher
+    # POST an den Formular-Host ohne Klick setzte nach dem Fehlschlag die Marke (R76d), die Sperre
+    # unterscheidet die Ressourcentypen nicht.
+    probe = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", resource_type="ping")
+    assert probe.route_ergebnis == "continue"
 
     # Endet die Sitzung, steht der letzte Fehlercode im sitzung_ende (R1).
     u.befehl(LAUF_A, 2, "beenden")
@@ -1738,10 +1742,12 @@ def test_eingabe_aus_unterrahmen_beendet_den_zweifel_nicht(u):
 
 
 @pytest.mark.parametrize("beschriftung", ["Bewerbung absenden", "Fertig"])
-def test_klick_aus_unterrahmen_schaerft_nie_und_startet_keinen_nachlauf(u, beschriftung):
-    """Nur das Bewerbungsformular im Hauptrahmen zaehlt: Ein Klick in einem iframe (Zahlung,
-    Anmeldung, Captcha "Verify") schaerft nie und startet keinen Nachlauf (R74b e). Das
-    Init-Skript laeuft auch in Unterrahmen, darum prueft der Worker die Quelle des Bindings."""
+def test_klick_aus_unterrahmen_schaerft_nie_und_startet_den_nachlauf(u, beschriftung):
+    """Nur das Bewerbungsformular im Hauptrahmen schaerft: Ein Klick in einem iframe (Zahlung,
+    Anmeldung, Captcha "Verify") schaerft nie. Er kann aber das Absenden ausloesen (das Portal
+    sendet nach dem Captcha selbst): Er startet ab jetzt den Nachlauf, der POST danach setzt die
+    Marke, nie `abgeschickt` (R76d). Das Init-Skript laeuft auch in Unterrahmen, darum prueft der
+    Worker die Quelle des Bindings."""
     w = _im_fenster(u)
     k = u.kontext
     k.klick(beschriftung, unterrahmen=True)
@@ -1752,7 +1758,106 @@ def test_klick_aus_unterrahmen_schaerft_nie_und_startet_keinen_nachlauf(u, besch
     w.schritt()
 
     assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_klick_im_unterrahmen_nach_scharf_s_setzt_die_marke(u):
+    """Felix klickt Absenden, die Pruefung haelt den Klick auf (keine Anfrage). Erst nach mehr als
+    SCHARF_S bestaetigt er ein Captcha im iframe, das Portal sendet selbst: Der Klick im
+    Unterrahmen startet den Nachlauf ab jetzt, der POST setzt die Marke (R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += SCHARF_S + 5.0
+    k.klick("Bestätigen", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_aus_unterrahmen_nach_fehlschlag_ohne_ergebnis_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix in einem iframe (Captcha "Verify"), keine Anfrage folgt.
+    Der Klick zaehlt wie ein Absende-Klick fuer `nachgeklickt`: Ende `absenden_unklar`, nicht der
+    alte Fehler (R48, R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "text/html", b"<p>Captcha fehlt</p>")
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    u.uhr.t += 5
+    k.klick("Bestätigen", unterrahmen=True)
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def _fehlschlag_422(u: Umgebung, w: Worker) -> None:
+    """Felix schickt ab, das Portal antwortet 422; die Gruppe ruht und ist bewertet."""
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+
+
+def test_nach_fehlschlag_setzt_anfrage_an_den_formular_host_ohne_klick_die_marke(u):
+    """Nach dem 422 loest Felix ein Captcha im iframe (nur Eingabe im Unterrahmen), das Portal
+    sendet selbst ohne Klick: Nach einem Fehlschlag setzt jede Nicht-GET-Anfrage an den
+    Formular-Host ohne scharfe Gruppe die Marke, das Ende ist `absenden_unklar` (R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += SCHARF_S + 1
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nach_fehlschlag_setzt_ein_beacon_keine_marke(u):
+    """Beacons (Telemetrie) nach dem Fehlschlag sind nie ein Absenden (R58, R76d): Ende mit dem
+    alten Fehler."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.anfrage("POST", f"https://{HOST}/telemetrie", post_data=b"x", resource_type="ping")
+    u.uhr.t += 1
     _normales_ende(u, w)
+
+
+def test_nach_fehlschlag_bleibt_erneutes_reines_absenden_abgeschickt(u):
+    """Nach dem 422 korrigiert Felix, ein Autosave geht an den Formular-Host (Marke), dann schickt
+    er neu ab und bekommt 200: Eine reine Erfolgsgruppe bleibt `abgeschickt` (R58, R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe")
+    autosave = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=2")
+    k.antworten(autosave, 200, "application/json", b'{"ok": true}')
+    u.uhr.t += 5
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
 
 
 def test_klick_aus_unterrahmen_beim_fuellen_ist_zweifel(u):
