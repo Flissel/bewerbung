@@ -8,7 +8,7 @@
 - **Worker:** Ein neuer Container `bewerbung-portal` (Worker, Chromium, Xvfb, x11vnc, websockify) im Compose-Projekt `bewerbung-bot`. Er hat kein Netz zu Zentrale, Agent oder Shim.
 - **Austausch:** Zentrale und Worker tauschen sich nur über zwei Volumes aus, je eines pro Richtung:
   - `portal-auftraege`: die Zentrale schreibt, der Worker liest nur.
-  - `portal-meldungen`: der Worker schreibt, die Zentrale liest nur.
+  - `portal-meldungen`: der Worker schreibt, die Zentrale liest nur. Der Tick liest die Meldungen; `zentrale-ui` hängt das Volume `:ro` ein und liest dort nur Dateinamen (das Pult verweigert `fenster`, solange eine Meldung des Laufs unverarbeitet liegt; R61/R67).
   - Das Format steht allein in `portal/protokoll.py`.
 - **Kontrollpfad:**
   - Die Zentrale führt je Bewerbung einen Portal-Lauf (Tabelle `portal_laeufe`, Schema 10).
@@ -838,13 +838,13 @@ Bis dahin gilt §6.5 „Kein Ersatzmodell“: Unbekannte Formulare gehen ins Fen
   - Volumes `portal-auftraege:/portal/auftraege` und `portal-meldungen:/portal/meldungen:ro`.
   - Umgebung `BEWERBUNG_PORTAL: ${BEWERBUNG_PORTAL:-aus}`, `BEWERBUNG_PORTAL_AUFTRAEGE: /portal/auftraege`, `BEWERBUNG_PORTAL_MELDUNGEN: /portal/meldungen`, `BEWERBUNG_PORTAL_EMAIL: ${BEWERBUNG_PORTAL_EMAIL:-}`.
 - `zentrale-ui`:
-  - Volume `portal-auftraege:/portal/auftraege`.
-  - Umgebung `BEWERBUNG_PORTAL`, `BEWERBUNG_PORTAL_AUFTRAEGE`.
+  - Volumes `portal-auftraege:/portal/auftraege` und `portal-meldungen:/portal/meldungen:ro` (nur Dateinamen, R61/R67).
+  - Umgebung `BEWERBUNG_PORTAL`, `BEWERBUNG_PORTAL_AUFTRAEGE`, `BEWERBUNG_PORTAL_MELDUNGEN`.
 - `.env.beispiel`: `BEWERBUNG_PORTAL=aus` und `BEWERBUNG_PORTAL_EMAIL=`, mit Kommentar „Versandadresse, kein Geheimnis“.
 
 - [ ] **Step 1: Write the failing tests** (YAML lesen, im Muster der vorhandenen Deploy-Tests)
   - `test_portal_dienst_hat_kein_netz_zur_zentrale`: Die Netze sind genau `{bewerbung-portal-aus, bewerbung-fenster}`. Keins der Netze von `zentrale-ui`, `zentrale-tick`, `agent`, `shim`, `versand` ist dabei.
-  - `test_portal_volumes_gerichtet`: Im Worker sind die Aufträge `:ro`. Im Tick sind die Meldungen `:ro`. `zentrale-ui` hat keine Meldungen.
+  - `test_portal_volumes_gerichtet`: Im Worker sind die Aufträge `:ro`. Im Tick sind die Meldungen `:ro`. `zentrale-ui` hat die Meldungen genau als `portal-meldungen:/portal/meldungen:ro` und kein Profil (R61/R67).
   - `test_portal_dienst_haertung`: `init`, `shm_size` gleich `1gb`, `cap_drop` mit `ALL`, keine `ports`, Profil `portal`.
   - `test_fenster_netz_ist_extern`
   - `test_entrypoint_ohne_web_und_mit_1280x900`: Text-Prüfung von `entrypoint.sh`: kein `--web` und `1280x900x24`.
