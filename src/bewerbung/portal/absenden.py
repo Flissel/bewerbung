@@ -30,7 +30,7 @@ Ausgang = Literal["abgeschickt", "fehlgeschlagen"]
 
 SCHARF_S = 60.0
 # Nach der letzten Anfrage einer Absende-Gruppe (fertig, keine neue): so lange Ruhe, dann
-# entscheidet ihre letzte Anfrage (R42).
+# schliesst die Gruppe und der Worker bewertet sie als Ganzes (R42, R58).
 SAMMEL_S = 2.0
 _MAX_LESEN = 1024 * 1024
 _LESENDE_METHODEN = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -67,7 +67,13 @@ NEBEN_MUSTER = (
     r"hinzufüg|hinzufueg|add\b|entfern|remove|lösch|loesch|delete|speicher|save|entwurf|"
     r"draft|zurück|zurueck|back\b|vorschau|preview|abbrech|cancel"
 )
-ECHT_MUSTER = r"absend|abschick|bewerbung (ab)?senden|submit application"
+# Kombinierte Beschriftungen ("Speichern und absenden", "Save & submit", "Preview and submit",
+# "Daten speichern und bewerben") senden selbst ab und schaerfen trotz Schritt-/Nebenmuster;
+# "Speichern" allein, "Entwurf speichern", "Speichern und weiter" nie (R69).
+ECHT_MUSTER = (
+    r"absend|abschick|bewerbung (ab)?senden|submit application|"
+    r"(speicher\w*|save|preview|vorschau)\s+(und|and|&)\s+(ab)?(senden|send|submit|bewerben|apply)"
+)
 # Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
 # Bewerbungsformulars schaerft.
 TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"

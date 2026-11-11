@@ -307,6 +307,21 @@ def test_entschaerfen_beendet_scharf_ohne_ergebnis() -> None:
         ("Bewerbung speichern und absenden", False),
         ("Entwurf verwerfen und Bewerbung absenden", False),
         ("Address", False),
+        # Kombinierte Beschriftungen, die selbst absenden (R69) ...
+        ("Speichern und absenden", False),
+        ("Save and submit", False),
+        ("Save & Submit", False),
+        ("Save and apply", False),
+        ("Preview and submit", False),
+        ("Vorschau und absenden", False),
+        ("Daten speichern und bewerben", False),
+        ("Speichern und abschicken", False),
+        # ... aber nicht Speichern allein oder mit einem Schritt.
+        ("Speichern", True),
+        ("Speichern und weiter", True),
+        ("Save and continue", True),
+        ("Save and close", True),
+        ("Preview application", True),
     ],
 )
 def test_schritt_und_upload_knoepfe_machen_nicht_scharf(beschriftung: str, schritt: bool) -> None:
@@ -348,6 +363,19 @@ def test_schritt_und_upload_knoepfe_machen_nicht_scharf(beschriftung: str, schri
         ("Bewerbung speichern und absenden", True, True),
         ("Bewerbung speichern und absenden", False, True),
         ("Address", True, True),
+        # Kombinierte Beschriftungen schaerfen, als Submit wie als typloser Knopf (R69) ...
+        ("Speichern und absenden", True, True),
+        ("Save and submit", True, True),
+        ("Save and submit", False, True),
+        ("Save & Submit", False, True),
+        ("Preview and submit", False, True),
+        ("Daten speichern und bewerben", False, True),
+        ("Save and apply", True, True),
+        # ... "Speichern" allein, als Entwurf oder mit einem Schritt nie.
+        ("Speichern", True, False),
+        ("Entwurf speichern", False, False),
+        ("Speichern und weiter", True, False),
+        ("Save and continue", True, False),
     ],
 )
 def test_nur_die_positivliste_schaerft(beschriftung: str, formular_submit: bool, scharf: bool) -> None:
