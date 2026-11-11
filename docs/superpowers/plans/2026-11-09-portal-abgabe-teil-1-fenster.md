@@ -1016,6 +1016,24 @@ Bis dahin gilt §6.5 „Kein Ersatzmodell“: Unbekannte Formulare gehen ins Fen
 **Files:**
 - Test (nach der Abnahme): `tests/fixtures/portal_antworten/arbeitnow_ok.json` (aufgezeichnet, ohne persönliche Daten) und der Test `test_arbeitnow_echte_antwort_ist_abgeschickt` in `tests/test_portal_absenden.py`
 
+**Vorbedingungen aus der Ausführung (Endreviews 11.11.2026, Entscheidung R55):** Der Merge schaltet nichts ein (`BEWERBUNG_PORTAL` steht auf `aus`, der Dienst `portal` nur im Profil `portal`). Vor Step 3 Nr. 5 (`BEWERBUNG_PORTAL=an`) läuft eine eigene kleine Fixrunde mit Felix' Go:
+- V1: Eine Absende-Gruppe mit einem 2xx/3xx-Mitglied oder einem abgebrochenen letzten Mitglied hält die Marke; die Meldung bleibt `fehlgeschlagen`, die Sitzung endet `absenden_unklar` statt `bereit` (sonst Doppelbewerbung nach Doppelklick oder Autosave-404).
+- V2: Ein Nachzügler-POST an den Formular-Host nach einem Fehlschlag kippt nicht mehr auf `abgeschickt` (Felix' Eingabe nach der ersten Antwort schließt die Gruppe; Beacons/Pings zählen nicht; Endpunkt-Listen je Portal wie bei arbeitnow, zuerst Ashby-artiges GraphQL).
+- V3: `type=submit`-Nebenknöpfe („Hinzufügen“, „Entfernen“, „Löschen“, „Speichern“, „Entwurf“) schärfen nicht.
+- V4: Die Zentrale hat für `im_fenster` eine Zeitgrenze, falls der Worker dauerhaft tot ist.
+- V5: `fenster` wird verweigert, solange für den Lauf unverarbeitete Meldungen liegen (Marken-Rennen).
+- V6: Der DNS-Check blockiert den Dispatcher-Thread nicht; nur neue Dokument-Navigationen schließen die Gruppe.
+- sales-claw: `03_RUNBOOK.md:3467/3477/3514/3626` und `:133` auf `deploy/sales-ui-neu.sh` umstellen; `trennen()` nur bei passendem Benutzer; SC-M9-Test schärfen.
+
+**Notizen für die Ausführung:**
+1. Der erste Deploy läuft mit dem alten `update.sh` im Speicher: die Basis-sales-ui kommt ohne Fenster-Netz hoch, und der ALT==NEU-Frühausstieg repariert das nicht. Nach dem Update einmal `bash deploy/sales-ui-neu.sh` (mit Felix' OK).
+2. `NOVNC_SHA256` beim ersten Bau ermitteln und im Dockerfile eintragen.
+3. `BEWERBUNG_FENSTER_SCHLUESSEL` / `PORTAL_FENSTER_SCHLUESSEL` verdeckt per Skript erzeugen und ablegen; nie anzeigen.
+4. Real prüfen: rfb.js-Optionen, Basic-Auth gegen websockify, close vor accept unter uvicorn (403), Compose-Merge mit `docker-compose.fenster.yml`.
+5. Netzseitige Sperre für `bewerbung-portal-aus` (festes Subnetz + DOCKER-USER/nftables gegen RFC1918, CGNAT, Link-Local, ULA): ändert die Firewall der VM, nur mit Felix' OK (R46; DNS-Rebinding bleibt bis dahin offen).
+6. Beobachten: WebSocket-Frames vor der Freigabe, Verhalten beim Schließen des letzten Tabs, Schärf-Skript im echten Browser (bisher nur gegen eine Fake-Seite geprüft).
+7. Vorhandene Portal-Volumes, die root gehören, brauchen einmal `chown` auf `BOT_UID:BOT_GID`; das Portal-Image mit denselben Build-Args neu bauen.
+
 - [ ] **Step 1: Claim auf dem Board.**
   - Zeile `cc-portal-abgabe` in `C:\Users\User\Desktop\secondbrain\00_Meta\002_Koordination_Live.md` eintragen und sofort committen.
   - Hat jemand anderes einen aktiven Claim auf `~/bewerbung-bot` oder `~/sales-claw`: nicht anfassen, Felix fragen.
@@ -1040,7 +1058,8 @@ Bis dahin gilt §6.5 „Kein Ersatzmodell“: Unbekannte Formulare gehen ins Fen
   - Der Bau aus sauberem Stand gelingt.
   - `docker exec bewerbung-portal pkill -f chrome`: Danach kommt eine neue Meldung `im_fenster` bzw. der Worker bereitet weiter vor, und die Karte bleibt unverändert.
   - Nach einer Stunde: `docker exec bewerbung-portal ps -eo stat | grep -c '^Z'` gibt `0`.
-  - Aus einer Seite im Container-Browser ist `http://sales-ui:8791/` nicht erreichbar (`ERR_NAME_NOT_RESOLVED`): kurzes Prüfskript per `docker exec`, mit denselben `CHROMIUM_ARGS`.
+  - Aus einer Seite im Container-Browser liefert `http://sales-ui:8791/` keinen UI-Inhalt: kurzes Prüfskript per `docker exec`, mit denselben `CHROMIUM_ARGS`. Docker-DNS löst den Dienst-Alias im Netz `bewerbung-fenster` auf, `ERR_NAME_NOT_RESOLVED` ist also nicht zu erwarten. Erwartet: Abbruch durch die Sperre (intern), schlimmstenfalls 421 oder Weiterleitung auf `/login`, nie eine UI-Seite.
+  - Kein `docker-compose.override.yml` im sales-claw-Verzeichnis (ein explizites `-f` lädt es nicht mehr). `docker network inspect bewerbung-fenster -f '{{.Internal}}'` gibt `true`. `docker inspect sales-ui` zeigt beide Netze.
   - Ein WebSocket ohne Sitzungs-Cookie auf `/freigaben/bewerbung/fenster/ws` wird geschlossen: Python-`websockets`-Client von der VM.
 - [ ] **Step 6: Abnahme mit Felix** („Felix im Fenster“, arbeitnow, §10).
   1. Felix wählt eine Stelle, dann „Neuer Lauf“, dann Unterlagen freigeben (Portal).
