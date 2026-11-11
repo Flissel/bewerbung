@@ -1024,6 +1024,7 @@ Bis dahin gilt §6.5 „Kein Ersatzmodell“: Unbekannte Formulare gehen ins Fen
 - V5: `fenster` wird verweigert, solange für den Lauf unverarbeitete Meldungen liegen (Marken-Rennen).
 - V6: Der DNS-Check blockiert den Dispatcher-Thread nicht; nur neue Dokument-Navigationen schließen die Gruppe.
 - V7: Ein unerkannter Absende-Knopf (Beschriftung trifft kein Muster) lässt den POST nur Kandidat sein → die Sitzung endet `bereit`. Für arbeitnow geschlossen (R72); für andere Portale nach der Live-Beobachtung in T13 entscheiden (z. B. 2xx-Kandidat an den Formular-Host gefolgt von neuem Dokument → `unklar`).
+- V8: Restpunkte aus dem Nachreview der V-Runde (R73): (a) Beschriftungen mit „später/later“, die sonst nur TEXT treffen (z. B. „Jetzt bewerben, Unterlagen später nachreichen“), schärfen nicht und starten keinen Nachlauf → echtes Absenden endet `bereit`; Fix: `nur_nachlauf` = NIE und (ECHT oder TEXT). (b) `_bei_nachlauf` prüft Anfragen aus der Füllzeit (`vor_uebergabe`) nicht (R48-Gleichstand, ~50 ms). (c) Der `_bei_dokument`-Zweig des Nachlaufs ist ungetestet. (d) NIE trifft „Entwürfe“ nicht (`entw(u|ü|ue)rf`). (e) Bestätigungsdialog/Captcha nach dem Klick: R24-Entschärfen bei Eingabe startet keinen Nachlauf → gehört zu V7. (f) Nachlauf-Klicks zählen nicht für `nachgeklickt`; Tastatur-/Zeiger-Listener ohne `isTrusted`.
 - sales-claw: `03_RUNBOOK.md:3467/3477/3514/3626` und `:133` auf `deploy/sales-ui-neu.sh` umstellen; `trennen()` nur bei passendem Benutzer; SC-M9-Test schärfen.
 
 **Notizen für die Ausführung:**
