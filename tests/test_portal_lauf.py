@@ -99,9 +99,10 @@ def test_leere_lauf_id_bei_gueltigem_token_wird_abgelehnt():
 
 
 def test_status_ungewiss_ist_gueltig(tmp_path):
-    """Fix-Runde 2: browser.sende_ab schreibt "ungewiss", wenn der
-    Absenden-Klick warf und unklar ist, ob er durchging. append_lauf muss
-    diesen Status wie jeden anderen gueltigen akzeptieren."""
+    """Fix-Runde 2: "ungewiss" stand fuer einen Absenden-Klick, der warf und
+    unklar liess, ob er durchging (der Absende-Weg ist entfernt, R49 M7; alte
+    Zeilen bleiben). append_lauf muss diesen Status wie jeden anderen gueltigen
+    akzeptieren."""
     pfad = tmp_path / "laeufe.jsonl"
     append_lauf(pfad, {**neuer_lauf("job-1"), "status": "ungewiss"})
     gelesen = read_laeufe(pfad)

@@ -17,7 +17,8 @@ from pathlib import Path
 # gefunden war - z.B. weil die Seite waehrenddessen navigierte. Ob die
 # Bewerbung ankam, ist dann nicht bekannt. Wie "abgeschickt" nicht absendbar:
 # ein zweiter Versuch waere die gefaehrlichere Wette. Der Mensch muss von
-# Hand nachsehen (browser.sende_ab).
+# Hand nachsehen. (Den Absende-Weg, der ihn schrieb, hat R49 M7 entfernt;
+# vorhandene Zeilen in laeufe.jsonl bleiben gueltig.)
 _STATUS = ("offen", "wartet_auf_freigabe", "abgeschickt", "verworfen", "angehalten", "ungewiss")
 _PFLICHTFELDER = ("lauf_id", "job_id", "token", "status", "gestartet")
 
