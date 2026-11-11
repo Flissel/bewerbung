@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -320,6 +320,64 @@ CREATE TABLE tagesuebersichten (
 )
 
 
+# Portal-Abgabe (Teil 1): Ein Portal-Lauf je Bewerbung und Versuch. Hoechstens ein Lauf
+# je Bewerbung ist aktiv (Teilindex). `feldtabelle`, `fragen` und `antworten` sind
+# JSON-Text. `portal_ereignisse` ist die Spur der Zustandswechsel und enthaelt nie
+# Feldwerte.
+_MIGRATION_10: tuple[tuple[str, str], ...] = (
+    (
+        "portal_laeufe",
+        """
+CREATE TABLE portal_laeufe (
+  lauf_id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL,
+  artifact_version INTEGER NOT NULL,
+  formular_url TEXT NOT NULL,
+  zustand TEXT NOT NULL CHECK (zustand IN (
+    'wartet_auf_worker', 'frage_offen', 'bereit', 'selbst_bewerben', 'offline',
+    'fenster_angefragt', 'im_fenster', 'unklar', 'abgeschickt', 'verworfen'
+  )),
+  hindernis TEXT,
+  feldtabelle TEXT NOT NULL DEFAULT '[]',
+  feldtabelle_sha256 TEXT,
+  fragen TEXT NOT NULL DEFAULT '[]',
+  antworten TEXT NOT NULL DEFAULT '{}',
+  fehler TEXT,
+  status_code INTEGER,
+  rest_nach_freigabe INTEGER NOT NULL DEFAULT 0 CHECK (rest_nach_freigabe IN (0, 1)),
+  am_pc INTEGER NOT NULL DEFAULT 0 CHECK (am_pc IN (0, 1)),
+  bild_version INTEGER NOT NULL DEFAULT 0,
+  letzte_meldung INTEGER NOT NULL DEFAULT 0,
+  letzter_befehl INTEGER NOT NULL DEFAULT 0,
+  freigabe_von TEXT,
+  erstellt TEXT NOT NULL,
+  geaendert TEXT NOT NULL
+)
+""",
+    ),
+    (
+        "portal_ereignisse",
+        """
+CREATE TABLE portal_ereignisse (
+  id INTEGER PRIMARY KEY,
+  lauf_id TEXT NOT NULL,
+  art TEXT NOT NULL,
+  von TEXT NOT NULL,
+  nach TEXT NOT NULL,
+  akteur TEXT NOT NULL,
+  am TEXT NOT NULL
+)
+""",
+    ),
+)
+_MIGRATION_10_INDIZES: tuple[str, ...] = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS portal_laeufe_ein_aktiver "
+    "ON portal_laeufe(application_id) "
+    "WHERE zustand NOT IN ('abgeschickt', 'verworfen')",
+    "CREATE INDEX IF NOT EXISTS portal_ereignisse_lauf ON portal_ereignisse(lauf_id, id)",
+)
+
+
 def open_database(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, check_same_thread=False)
@@ -382,6 +440,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v7(connection)
     _initialize_v8(connection)
     _initialize_v9(connection)
+    _initialize_v10(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -525,6 +584,27 @@ def _initialize_v9(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (9,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _initialize_v10(connection: sqlite3.Connection) -> None:
+    """Portal-Laeufe und Portal-Ereignisse (Portal-Abgabe), atomar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for name, anweisung in _MIGRATION_10:
+            if not _table_exists(connection, name):
+                connection.execute(anweisung)
+        for anweisung in _MIGRATION_10_INDIZES:
+            connection.execute(anweisung)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (10,),
         )
         connection.commit()
     except BaseException:

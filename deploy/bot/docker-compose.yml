@@ -141,10 +141,18 @@ services:
       # zeigt das Pult einen veralteten Not-Aus. Ein unbekannter Wert beendet auch diesen Dienst.
       BEWERBUNG_AUTONOM: ${BEWERBUNG_AUTONOM:-aus}
       BEWERBUNG_NOT_AUS: ${BEWERBUNG_NOT_AUS:-}
+      # Portal-Abgabe: "aus" (Vorgabe) oder "an". Die UI schreibt nur Auftraege. Die Meldungen
+      # liest sie nur (Dateinamen): Liegt fuer einen Lauf eine, die der Tick noch nicht
+      # verarbeitet hat, gibt das Pult kein Fenster frei (R61). Mit "an" sind beide Pflicht.
+      BEWERBUNG_PORTAL: ${BEWERBUNG_PORTAL:-aus}
+      BEWERBUNG_PORTAL_AUFTRAEGE: /portal/auftraege
+      BEWERBUNG_PORTAL_MELDUNGEN: /portal/meldungen
     ports:
       - "127.0.0.1:18765:8765"
     volumes:
       - zentrale-daten:/daten
+      - portal-auftraege:/portal/auftraege
+      - portal-meldungen:/portal/meldungen:ro
     networks: [bewerbung-ui]
     read_only: true
     tmpfs: ["/tmp"]
@@ -204,8 +212,15 @@ services:
       # ausfuehren. Kein `restart`: Es liest neue Werte aus bot.env nicht ein, und ein Neustart
       # nur von zentrale-tick liesse das Pult einen veralteten Not-Aus zeigen.
       BEWERBUNG_NOT_AUS: ${BEWERBUNG_NOT_AUS:-}
+      # Portal-Abgabe: Der Tick legt Auftraege ab und liest die Meldungen des Workers.
+      BEWERBUNG_PORTAL: ${BEWERBUNG_PORTAL:-aus}
+      BEWERBUNG_PORTAL_AUFTRAEGE: /portal/auftraege
+      BEWERBUNG_PORTAL_MELDUNGEN: /portal/meldungen
+      BEWERBUNG_PORTAL_EMAIL: ${BEWERBUNG_PORTAL_EMAIL:-}
     volumes:
       - zentrale-daten:/daten
+      - portal-auftraege:/portal/auftraege
+      - portal-meldungen:/portal/meldungen:ro
       # Nur lesend. create_host_path: false - fehlt ein Ordner, scheitert der
       # Start, statt dass Docker ihn leer und root-eigen anlegt.
       - type: bind
@@ -506,6 +521,49 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]
 
+  # Portal-Abgabe (Profil `portal`): Xvfb + Chromium, gesteuert vom Worker; Felix
+  # sieht das Fenster ueber das Relay der sales-ui im externen Netz
+  # `bewerbung-fenster`. Kein Netz zur Zentrale, kein veroeffentlichter Port.
+  #   Bauen:  ... --profile portal build portal
+  #   Start:  ... --profile portal up -d portal
+  # Das Fenster-Geheimnis kommt aus bot.env (PORTAL_FENSTER_SCHLUESSEL, auf der VM per
+  # Skript erzeugt). Leer endet der Container sofort (der Entrypoint startet nichts);
+  # darum `:-` statt `:?`, damit die uebrigen Dienste ohne den Wert bestehen.
+  portal:
+    profiles: ["portal"]
+    build:
+      context: ../..
+      dockerfile: container/Dockerfile
+      # Dieselbe Kennung wie die Zentrale: beide teilen die Portal-Volumes (R47).
+      args:
+        UID: ${BOT_UID:-1000}
+        GID: ${BOT_GID:-1000}
+    image: bewerbung-bot/portal:p1
+    container_name: bewerbung-portal
+    restart: unless-stopped
+    init: true
+    # Chromium braucht mehr als die 64 MB Vorgabe fuer /dev/shm.
+    shm_size: "1gb"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PORTAL_AUFTRAEGE: /auftraege
+      PORTAL_MELDUNGEN: /meldungen
+      PORTAL_PROFIL: /profil
+      PORTAL_INTERNE_NAMEN: "sales-ui,bewerbung-portal,zentrale-ui"
+      PORTAL_FENSTER_SCHLUESSEL: ${PORTAL_FENSTER_SCHLUESSEL:-}
+    volumes:
+      - portal-auftraege:/auftraege:ro
+      - portal-meldungen:/meldungen
+      - portal-profil:/profil
+    networks: [bewerbung-portal-aus, bewerbung-fenster]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 6080), timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
 volumes:
   zentrale-daten:
     name: bewerbung-zentrale-daten
@@ -515,6 +573,14 @@ volumes:
   # liegen nicht hier.
   claw-daten:
     name: bewerbung-claw-daten
+  # Portal-Abgabe: Auftraege (Zentrale schreibt, Worker liest), Meldungen (Worker
+  # schreibt, Tick liest) und das Browserprofil mit Felix' Sitzungen.
+  portal-auftraege:
+    name: bewerbung-portal-auftraege
+  portal-meldungen:
+    name: bewerbung-portal-meldungen
+  portal-profil:
+    name: bewerbung-portal-profil
 
 networks:
   bewerbung-scraper:
@@ -540,3 +606,11 @@ networks:
   # Ausgang des Shims (Claude-CLI zu Anthropic); nur `shim` haengt hier.
   bewerbung-shim-aus:
     name: bewerbung-shim-aus
+  # Ausgang des Portal-Browsers zu den Portalen; nur `portal` haengt hier.
+  bewerbung-portal-aus:
+    name: bewerbung-portal-aus
+  # Fenster-Netz zur sales-ui (Relay); wird ausserhalb dieses Projekts angelegt, und zwar
+  # intern (sales-claw deploy/fenster-netz-anlegen.sh, siehe container/README.md).
+  bewerbung-fenster:
+    external: true
+    name: bewerbung-fenster

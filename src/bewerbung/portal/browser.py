@@ -1,19 +1,19 @@
-"""Playwright: Formular fuellen, Beleg machen, absenden.
+"""Playwright: Formular fuellen, Beleg machen. Abgeschickt wird hier nie: Das tut
+Felix im Fenster, der Worker erkennt es nur (den frueheren Absende-Weg dieses
+Moduls hat R49 M7 entfernt).
 
 Playwright wird erst innerhalb der Funktionen importiert, die es brauchen.
 So bleibt das Modul auf dem Windows-Rechner importierbar, wo Playwright nicht
-installiert ist - und die Pruefungen in `pruefe_hindernisse` und `sende_ab`
-sind ohne Browser testbar.
+installiert ist - und die Pruefungen in `pruefe_hindernisse` sind ohne Browser
+testbar.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
-from urllib.parse import urlparse
 
 from .felder import Feld, felder_aus_html
-from .lauf import LaufError, pruefe_token
 
 # CAPTCHA-Einbindungen sind keine Formularfelder - dafuer bleibt ein Regex
 # richtig. Erfasst werden nur Muster, die eine tatsaechliche Einbindung
@@ -44,10 +44,6 @@ _PASSWORT_OHNE_STRUKTUR = re.compile(
     r"<input\b[^>]*\btype\s*=\s*(['\"]?)password\1(?=[\s/>])",
     re.IGNORECASE,
 )
-
-# Status, bei dem sende_ab tatsaechlich klicken darf. Alles andere - auch
-# unbekannte, gross-/kleingeschriebene oder umlaufende Werte - blockiert.
-_ABSENDBEREIT = "wartet_auf_freigabe"
 
 
 def _selector_wert(wert: str) -> str:
@@ -149,104 +145,3 @@ def mach_beleg(page, ziel: Path) -> Path:
     ziel.parent.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(ziel), full_page=True)
     return ziel
-
-
-def sende_ab(page, lauf: dict, lauf_id: str, token: str, erwarteter_host: str) -> None:
-    """Klickt den Absenden-Knopf, aber nur mit gueltiger Freigabe und auf
-    demselben Host, den der Mensch in der Freigabe-Nachricht gesehen hat.
-
-    Die Pruefungen laufen vor jedem Browserzugriff: Ein Lauf, der schon
-    abgeschickt ist, wird nicht erneut versucht - eine doppelt eingereichte
-    Bewerbung ist schlimmer als eine ungewisse. Der Status wird normalisiert
-    verglichen (getrimmt, kleingeschrieben), damit weder Gross-/Klein-
-    schreibung noch umlaufende Leerzeichen die Sperre umgehen - und absend-
-    bar ist ausschliesslich der Status `wartet_auf_freigabe`: jeder andere
-    Wert (`offen`, `verworfen`, `angehalten`, `ungewiss`, Tippfehler, `None`,
-    ...) blockiert ebenso wie `abgeschickt`.
-
-    `erwarteter_host` ist der Hostname, den der Mensch beim Freigeben gesehen
-    hat (siehe `freigabe._formular_ziel`, `urlparse(...).hostname`). Fuenf
-    Fix-Runden in Task 7 haerteten, WIE dieser Host in der Freigabe-Nachricht
-    dargestellt wird - keine davon pruefte, OB der dargestellte Host noch die
-    Seite ist, auf der tatsaechlich geklickt wird. Zwischen dem Absenden der
-    Freigabe-Anfrage und diesem Klick kann die Seite navigiert haben (Redirect,
-    Zwischenseite, ein zweiter Lauf im selben Browser). Verglichen wird
-    ausschliesslich der Hostname (`urlparse(page.url).hostname`), nicht die
-    ganze URL - Pfad und Abfrage duerfen sich unterdessen aendern, ohne die
-    Bindung faelschlich auszuloesen. Ein leerer `erwarteter_host` (auch
-    Whitespace oder `None`) lehnt immer ab, selbst wenn `page.url` ebenfalls
-    keinen Hostnamen ergibt - "keine Bindung bekannt" darf nie als "passt
-    schon" gewertet werden."""
-    status = str(lauf.get("status") or "").strip().casefold()
-    if status == "abgeschickt":
-        raise BrowserError(f"Lauf {lauf.get('lauf_id')} wurde bereits abgeschickt")
-    if status != _ABSENDBEREIT:
-        raise BrowserError(
-            f"Lauf {lauf.get('lauf_id')} ist nicht freigabebereit (status={lauf.get('status')!r})"
-        )
-    try:
-        pruefe_token(lauf, lauf_id, token)
-    except LaufError as fehler:
-        raise BrowserError(str(fehler)) from fehler
-
-    # Host-Bindung: page.url wird selbst erst hier angefasst, nicht frueher -
-    # dieselbe Reihenfolge wie bei Status und Token, die letzte Schranke darf
-    # keinen Browserzugriff vor einer bestandenen Pruefung erlauben. Sowohl
-    # das Lesen von page.url als auch das Parsen koennen scheitern (z.B.
-    # waehrend einer laufenden Navigation) - beides fail-closed statt
-    # stillschweigend als "passt schon" gewertet.
-    # Ein leerer erwarteter Host darf die Bindung nicht abschalten: ohne
-    # diese eigene Pruefung waere (tatsaechlicher_host or "") != (erwarteter_
-    # host or "").strip() wahr-gleich, sobald BEIDE Seiten leer sind - und
-    # das ist real erreichbar. _formular_ziel (Auflage 1 aus Task 7) liefert
-    # fuer eine kaputte URL bereits "", ein kuenftiger Aufrufer, der den Host
-    # aus derselben URL ableitet, koennte diese Leerstring unbemerkt
-    # durchreichen. Ein leerer erwarteter Host bedeutet "keine Bindung
-    # bekannt" und muss deshalb IMMER ablehnen, unabhaengig davon, was
-    # page.url ergibt.
-    erwartet_normalisiert = (erwarteter_host or "").strip().casefold()
-    if not erwartet_normalisiert:
-        raise BrowserError("Kein erwarteter Host angegeben - Freigabe kann nicht gebunden werden")
-
-    try:
-        tatsaechlicher_host = urlparse(str(page.url)).hostname
-    except Exception as fehler:
-        raise BrowserError(f"Seiten-URL nicht lesbar: {fehler}") from fehler
-    if (tatsaechlicher_host or "").casefold() != erwartet_normalisiert:
-        raise BrowserError(
-            "Die Seite hat seit der Freigabe-Anfrage den Host gewechselt: "
-            f"erwartet {erwarteter_host!r}, tatsaechlich {tatsaechlicher_host!r}"
-        )
-
-    try:
-        # Die Suche nach dem Knopf ist eine Sondierung wie in fuelle_seite
-        # (I6-Zwilling): Wirft sie, ist klar, dass nichts geklickt wurde -
-        # keine rohe Playwright-Ausnahme darf hier entkommen, aber der
-        # Lauf bleibt absendbar fuer einen erneuten Versuch.
-        knopf = page.query_selector("button[type=submit], input[type=submit]")
-    except Exception as fehler:
-        raise BrowserError(f"Suche nach dem Absenden-Knopf fehlgeschlagen: {fehler}") from fehler
-    if knopf is None:
-        raise BrowserError("Kein Absenden-Knopf gefunden")
-
-    try:
-        knopf.click()
-    except Exception as fehler:
-        # Anders als bei der Knopfsuche ist hier unklar, ob der Klick schon
-        # durchging: click() wirft typischerweise gerade WEIL die Seite
-        # waehrenddessen navigiert - der Klick kann also bereits abgesetzt
-        # sein. Ein zweiter Versuch waere die gefaehrlichere Wette
-        # (Doppeleinreichung), deshalb wird nicht "abgeschickt" behauptet
-        # und auch nicht stillschweigend wieder freigegeben, sondern
-        # "ungewiss" - nicht absendbar, wie "abgeschickt". Der Mensch muss
-        # von Hand nachsehen, ob die Bewerbung ankam.
-        lauf["status"] = "ungewiss"
-        raise BrowserError(
-            f"Absenden von Lauf {lauf.get('lauf_id')} unklar - bitte von Hand pruefen: {fehler}"
-        ) from fehler
-
-    # Ohne diese Zeile haengt die Zusage "wird nie wiederholt" an einem
-    # Aufrufer, der den Status selbst zurueckschreibt - das darf nicht sein,
-    # sende_ab ist die letzte Schranke und muss den Lauf selbst als
-    # abgeschickt markieren, sobald der Klick tatsaechlich stattgefunden hat.
-    lauf["status"] = "abgeschickt"

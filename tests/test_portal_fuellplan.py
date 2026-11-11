@@ -289,3 +289,149 @@ def test_ab_wann_in_deutschland_gemeldet_gesperrt():
     plan, offen = fuellplan(felder, {"melding": "vorname"}, WERTE)
     assert plan == {}
     assert {f.feld_id for f in offen} == {"melding"}
+
+
+# --- plane / gesperrt_art --------------------------------------------------
+import hashlib  # noqa: E402
+
+from bewerbung.portal.fuellplan import gesperrt_art, plane  # noqa: E402
+
+
+def _f(feld_id, label="", typ="text", pflicht=False, optionen=()):
+    return Feld(feld_id, feld_id, label, typ, pflicht, tuple(optionen))
+
+
+def _fid(feld_id):
+    return "f-" + hashlib.sha256(feld_id.encode()).hexdigest()[:12]
+
+
+_W = {"vorname": "Felix", "nachname": "Baumann"}
+_DATEIEN = {
+    "gesamt": "Felix_Baumann_Bewerbung.pdf",
+    "anschreiben": "Anschreiben.pdf",
+    "lebenslauf": "Lebenslauf.pdf",
+}
+
+
+def _plan(felder, zuordnung=None, standard=None, antworten=None, dateien=_DATEIEN):
+    return plane(
+        felder,
+        zuordnung or {},
+        _W,
+        standardwerte=standard or {},
+        antworten=antworten or {},
+        dateien=dateien,
+    )
+
+
+def test_gesperrt_art_gruppen():
+    assert gesperrt_art(_f("x", "Gehaltsvorstellung")) == "gehalt"
+    assert gesperrt_art(_f("x", "Arbeitserlaubnis?")) == "arbeitserlaubnis"
+    assert gesperrt_art(_f("x", "Earliest join date")) == "eintritt"
+    assert gesperrt_art(_f("x", "Geschlecht")) == "sensibel"
+    assert gesperrt_art(_f("x", "Vorname")) is None
+
+
+def test_plane_zugeordnet_und_unzugeordnet():
+    p = _plan(
+        [_f("v", "Vorname"), _f("n", "Nachname"), _f("z", "Zusatz"), _f("t", "Tel")],
+        {"v": "vorname", "n": "nachname", "t": "telefon"},
+    )
+    assert p.werte == {"v": "Felix", "n": "Baumann"}
+    quellen = {z.feld: z.quelle for z in p.zeilen}
+    assert quellen == {"Vorname": "profil", "Nachname": "profil", "Zusatz": "leer", "Tel": "leer"}
+    assert p.fragen == ()
+
+
+def test_plane_gesperrte_felder():
+    felder = [
+        _f("g", "Gehaltsvorstellung", pflicht=True),
+        _f("e", "Eintrittsdatum", pflicht=True),
+        _f("a", "Arbeitserlaubnis", pflicht=True),
+        _f("s", "Geschlecht", pflicht=True, optionen=["Männlich", "Weiblich", "Keine Angabe"]),
+        _f("s2", "Herkunft", pflicht=True, optionen=["A", "B"]),
+        _f("s3", "Behinderung", pflicht=True, optionen=["Ja", "Nein"]),
+    ]
+    # Auch eine fehlerhafte Zuordnung darf ein gesperrtes Feld nie aus dem Profil fuellen.
+    zuordnung = {"g": "vorname"}
+    p = _plan(
+        felder,
+        zuordnung,
+        standard={"eintritt": "1.1.", "arbeitserlaubnis": "ja", "gehalt": "", "sensibel": "X"},
+        antworten={_fid("s3"): "Nein"},
+    )
+    assert p.werte == {"e": "1.1.", "a": "ja", "s": "Keine Angabe", "s3": "Nein"}
+    zeilen = {z.feld: z for z in p.zeilen}
+    assert zeilen["Eintrittsdatum"].quelle == "standardwert"
+    assert zeilen["Geschlecht"].quelle == "keine_angabe"
+    assert zeilen["Behinderung"].quelle == "antwort"
+    assert zeilen["Gehaltsvorstellung"].quelle == "leer"
+    # Gehalt ohne Standardwert und sensibles Pflichtfeld ohne Option werden Fragen.
+    assert {(f.art, f.frage_id) for f in p.fragen} == {
+        ("gehalt", _fid("g")),
+        ("sensibel", _fid("s2")),
+    }
+    s2 = next(f for f in p.fragen if f.art == "sensibel")
+    assert s2.optionen == ("A", "B") and s2.feld == "Herkunft"
+
+
+def test_plane_gehalt_antwort_und_optionale_felder():
+    p = _plan(
+        [_f("g", "Gehalt", pflicht=True), _f("g2", "Salary", pflicht=False)],
+        antworten={_fid("g"): "70k"},
+    )
+    assert p.werte == {"g": "70k"}
+    assert p.fragen == ()
+    assert [z.quelle for z in p.zeilen] == ["antwort", "leer"]
+
+
+def test_plane_sensibel_nie_aus_standardwerten():
+    p = _plan(
+        [_f("s", "Gender", pflicht=True, optionen=["M", "F"])],
+        standard={"sensibel": "M", "gehalt": "M"},
+    )
+    assert p.werte == {}
+    assert len(p.fragen) == 1 and p.fragen[0].art == "sensibel"
+
+
+def test_agb_haekchen_nie_im_plan():
+    p = _plan(
+        [_f("agb", "Ich akzeptiere die Datenschutzerklärung", typ="checkbox", pflicht=True)],
+        {"agb": "vorname"},
+    )
+    assert p.werte == {}
+    assert p.fragen == ()
+    assert p.zeilen[0].wert == "" and p.zeilen[0].quelle == "leer"
+    assert p.zeilen[0].hinweis == "setzt Felix"
+
+
+def test_ein_dateifeld_bekommt_gesamt_pdf_zwei_getrennte():
+    p = _plan([_f("cv", typ="file")], {"cv": "lebenslauf"})
+    assert p.dateien == {"cv": "Felix_Baumann_Bewerbung.pdf"}
+    assert p.zeilen[0].quelle == "datei"
+
+    p = _plan(
+        [_f("cv", typ="file"), _f("al", typ="file"), _f("zz", typ="file", pflicht=True)],
+        {"cv": "lebenslauf", "al": "anschreiben"},
+    )
+    assert p.dateien == {"cv": "Lebenslauf.pdf", "al": "Anschreiben.pdf"}
+    assert p.zeilen[2].quelle == "leer" and p.zeilen[2].hinweis == "im Fenster hochladen"
+
+    # Fehlt die Datei im Auftrag, wird sie wie ein sonstiger Upload behandelt.
+    p = _plan([_f("cv", typ="file")], {"cv": "lebenslauf"}, dateien={})
+    assert p.dateien == {}
+    assert p.zeilen[0].hinweis == "im Fenster hochladen"
+
+
+def test_gesperrtes_dateifeld_wird_keine_frage():
+    p = _plan(
+        [_f("gn", "Gehaltsnachweis", typ="file", pflicht=True)],
+        {"gn": "lebenslauf"},
+        standard={"gehalt": "70k"},
+        antworten={_fid("gn"): "70k"},
+    )
+    assert p.werte == {}
+    assert p.dateien == {}
+    assert p.fragen == ()
+    assert p.zeilen[0].quelle == "leer"
+    assert p.zeilen[0].hinweis == "im Fenster hochladen"

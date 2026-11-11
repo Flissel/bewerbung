@@ -1734,7 +1734,7 @@ def test_karte_autonom_als_dict_ist_json(hermes: ZentraleRepository, tmp_path: P
     daten = karte.als_dict()
 
     assert set(daten) == {f.name for f in fields(PultKarte)}
-    assert [f.name for f in fields(PultKarte)][-1] == "autonom"
+    assert [f.name for f in fields(PultKarte)][-1] == "portal"
     assert isinstance(daten["autonom"], dict) and daten["autonom"] is not karte.autonom
     assert json.loads(json.dumps(daten, ensure_ascii=False)) == daten
 

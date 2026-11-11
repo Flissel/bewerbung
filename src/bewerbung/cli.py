@@ -319,7 +319,13 @@ def cmd_zentrale_start(args) -> int:
 
     import uvicorn
 
-    from .zentrale.betrieb import autonom_schalter
+    from .zentrale.betrieb import (
+        PORTAL_AUFTRAEGE_VARIABLE,
+        PORTAL_MELDUNGEN_VARIABLE,
+        PORTAL_VARIABLE,
+        autonom_schalter,
+        portal_schalter,
+    )
     from .zentrale.not_aus import umgebung_not_aus
     from .zentrale.web import create_app
 
@@ -349,9 +355,28 @@ def cmd_zentrale_start(args) -> int:
     try:
         autonom = autonom_schalter(os.environ.get("BEWERBUNG_AUTONOM"))
         not_aus_umgebung = umgebung_not_aus(os.environ.get("BEWERBUNG_NOT_AUS"))
+        portal_an = portal_schalter(os.environ.get(PORTAL_VARIABLE))
     except ValueError as fehler:
         print(f"FEHLER  {fehler}; der Dienst startet nicht.", file=sys.stderr)
         return 2
+    # Portal-Abgabe: Das Pult schreibt Befehle nur mit BEWERBUNG_PORTAL=an ins Auftragsverzeichnis.
+    # Das Meldungsverzeichnis liest es nur: Ein Fenster gibt es erst, wenn der Tick jede Meldung
+    # des Laufs verarbeitet hat (R61).
+    portal_auftraege: Path | None = None
+    portal_meldungen: Path | None = None
+    if portal_an:
+        pfade: dict[str, Path] = {}
+        for variable in (PORTAL_AUFTRAEGE_VARIABLE, PORTAL_MELDUNGEN_VARIABLE):
+            text = os.environ.get(variable, "").strip()
+            if not text:
+                print(
+                    f"FEHLER  {PORTAL_VARIABLE}=an braucht {variable}; der Dienst startet nicht.",
+                    file=sys.stderr,
+                )
+                return 2
+            pfade[variable] = Path(text)
+        portal_auftraege = pfade[PORTAL_AUFTRAEGE_VARIABLE]
+        portal_meldungen = pfade[PORTAL_MELDUNGEN_VARIABLE]
 
     uvicorn.run(
         create_app(
@@ -362,6 +387,8 @@ def cmd_zentrale_start(args) -> int:
             eingang_schluessel=eingang_schluessel,
             autonom=autonom,
             not_aus_umgebung=not_aus_umgebung,
+            portal_auftraege=portal_auftraege,
+            portal_meldungen=portal_meldungen,
         ),
         host=args.host,
         port=args.port,

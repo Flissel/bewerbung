@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
+import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -36,7 +40,7 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
     # job-scraper (Meilenstein 2) bleibt; seine Definition prueft
     # deploy/bot/job-scraper/test/betrieb.test.mjs.
     # H2 bringt agent, shim und claw im Profil `hermes` dazu (eigene Tests unten).
-    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "versand", "job-scraper", *HERMES}
+    assert set(dienste) == {"zentrale-ui", "zentrale-tick", "versand", "job-scraper", "portal", *HERMES}
     for name in ZENTRALE:
         dienst = dienste[name]
         assert dienst["container_name"].startswith("bewerbung-")
@@ -76,11 +80,17 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
         "bewerbung-agent": {"name": "bewerbung-agent", "internal": True},
         "bewerbung-agent-aus": {"name": "bewerbung-agent-aus"},
         "bewerbung-shim-aus": {"name": "bewerbung-shim-aus"},
+        # Portal-Abgabe: Ausgang des Browsers und das externe Fenster-Netz.
+        "bewerbung-portal-aus": {"name": "bewerbung-portal-aus"},
+        "bewerbung-fenster": {"external": True, "name": "bewerbung-fenster"},
     }
     assert compose["volumes"] == {
         "zentrale-daten": {"name": "bewerbung-zentrale-daten"},
         "versand-daten": {"name": "bewerbung-versand-daten"},
         "claw-daten": {"name": "bewerbung-claw-daten"},
+        "portal-auftraege": {"name": "bewerbung-portal-auftraege"},
+        "portal-meldungen": {"name": "bewerbung-portal-meldungen"},
+        "portal-profil": {"name": "bewerbung-portal-profil"},
     }
 
 
@@ -105,6 +115,8 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
     # scheitern, statt dass Docker ihn leer und root-eigen anlegt.
     assert tick["volumes"] == [
         "zentrale-daten:/daten",
+        "portal-auftraege:/portal/auftraege",
+        "portal-meldungen:/portal/meldungen:ro",
         {
             "type": "bind",
             "source": "/home/debian/bewerbung-bot/profil",
@@ -120,7 +132,12 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
             "bind": {"create_host_path": False},
         },
     ]
-    assert ui["volumes"] == ["zentrale-daten:/daten"]
+    # Die Meldungen nur lesend (R61: das Pult prueft auf unverarbeitete Meldungen).
+    assert ui["volumes"] == [
+        "zentrale-daten:/daten",
+        "portal-auftraege:/portal/auftraege",
+        "portal-meldungen:/portal/meldungen:ro",
+    ]
     for name in (
         "BEWERBUNG_BASIS_URL",
         "BENACHRICHTIGUNG_SMTP_USER",
@@ -154,6 +171,11 @@ def test_profil_und_vorlage_nur_lesend_und_geheimnisse_nur_im_tick() -> None:
         # A2: dieselben zwei Schalter wie beim Tick (das Pult zeigt Autonomie und Not-Aus).
         "BEWERBUNG_AUTONOM": "${BEWERBUNG_AUTONOM:-aus}",
         "BEWERBUNG_NOT_AUS": "${BEWERBUNG_NOT_AUS:-}",
+        # Portal-Abgabe: Schalter und Auftragsordner (die UI legt nur Auftraege ab), dazu der
+        # Meldungsordner nur lesend (R61: kein Fenster bei unverarbeiteten Meldungen).
+        "BEWERBUNG_PORTAL": "${BEWERBUNG_PORTAL:-aus}",
+        "BEWERBUNG_PORTAL_AUFTRAEGE": "/portal/auftraege",
+        "BEWERBUNG_PORTAL_MELDUNGEN": "/portal/meldungen",
     }
     assert "env_file" not in ui and "env_file" not in tick
     assert ui["command"] == [
@@ -194,7 +216,7 @@ def test_pii_und_schriften_bleiben_ausserhalb_von_git_und_build_kontext() -> Non
     assert "deploy/bot/.env" in ignoriert
     assert "state/" in ignoriert
     # Kein .dockerignore im Wurzelverzeichnis: ein "*" dort braeche den Bau
-    # von container/compose.yml. BuildKit liest <Dockerfile>.dockerignore.
+    # des Portal-Containers (deploy/bot, Profil `portal`). BuildKit liest <Dockerfile>.dockerignore.
     assert not (_REPO / ".dockerignore").exists()
     kontext = _regeln(BOT / "zentrale" / "Dockerfile.dockerignore")
     assert kontext[0] == "*"
@@ -1111,3 +1133,269 @@ def test_compose_kopf_nennt_die_hermes_dienste_und_raeumt_nichts_ab() -> None:
     assert "claw:a1" in kopf
     befehle = "\n".join(_regeln(BOT / "docker-compose.yml"))
     assert "remove-orphans" not in befehle and "prune" not in befehle
+
+
+# --- Portal-Container (Task 9) ---------------------------------------------
+
+PORTAL_NETZE = {"bewerbung-portal-aus", "bewerbung-fenster"}
+ENTRYPOINT = _REPO / "container" / "entrypoint.sh"
+
+
+def _volumes(dienst: dict) -> list[str]:
+    return [str(v) for v in dienst.get("volumes", [])]
+
+
+def test_portal_dienst_hat_kein_netz_zur_zentrale() -> None:
+    compose = _compose()
+    dienste = compose["services"]
+    portal = dienste["portal"]
+    assert set(portal["networks"]) == PORTAL_NETZE
+    zugeordnet = {compose["networks"][n].get("name", n) for n in portal["networks"]}
+    assert zugeordnet == PORTAL_NETZE
+    for name in ("zentrale-ui", "zentrale-tick", "agent", "shim", "versand"):
+        namen = {compose["networks"][n].get("name", n) for n in dienste[name]["networks"]}
+        assert not namen & PORTAL_NETZE, name
+    # Kein anderer Dienst haengt im Fenster-Netz oder im Portal-Ausgang.
+    for name, dienst in dienste.items():
+        if name != "portal":
+            assert not set(dienst.get("networks", [])) & PORTAL_NETZE, name
+
+
+def test_portal_volumes_gerichtet() -> None:
+    compose = _compose()
+    dienste = compose["services"]
+    assert _volumes(dienste["portal"]) == [
+        "portal-auftraege:/auftraege:ro",
+        "portal-meldungen:/meldungen",
+        "portal-profil:/profil",
+    ]
+    tick = _volumes(dienste["zentrale-tick"])
+    assert "portal-auftraege:/portal/auftraege" in tick
+    assert "portal-meldungen:/portal/meldungen:ro" in tick
+    ui = _volumes(dienste["zentrale-ui"])
+    assert "portal-auftraege:/portal/auftraege" in ui
+    # Das Pult liest die Meldungen nur (Dateinamen, R61): kein Fenster, solange der Tick eine
+    # Meldung des Laufs noch nicht verarbeitet hat. Das Profil des Workers sieht es nie.
+    assert [v for v in ui if "portal-meldungen" in v] == ["portal-meldungen:/portal/meldungen:ro"]
+    assert not any("portal-profil" in v for v in ui)
+    namen = compose["volumes"]
+    assert namen["portal-auftraege"]["name"] == "bewerbung-portal-auftraege"
+    assert namen["portal-meldungen"]["name"] == "bewerbung-portal-meldungen"
+    assert namen["portal-profil"]["name"] == "bewerbung-portal-profil"
+
+
+def test_portal_dienst_haertung() -> None:
+    portal = _compose()["services"]["portal"]
+    assert portal["profiles"] == ["portal"]
+    assert portal["container_name"] == "bewerbung-portal"
+    assert portal["restart"] == "unless-stopped"
+    assert portal["init"] is True
+    assert portal["shm_size"] == "1gb"
+    assert portal["cap_drop"] == ["ALL"]
+    assert portal["security_opt"] == ["no-new-privileges:true"]
+    assert "ports" not in portal
+    env = portal["environment"]
+    assert env["PORTAL_AUFTRAEGE"] == "/auftraege"
+    assert env["PORTAL_MELDUNGEN"] == "/meldungen"
+    assert env["PORTAL_PROFIL"] == "/profil"
+    assert env["PORTAL_INTERNE_NAMEN"] == "sales-ui,bewerbung-portal,zentrale-ui"
+    test = " ".join(portal["healthcheck"]["test"])
+    assert "127.0.0.1" in test and "6080" in test
+
+
+def test_portal_tick_und_ui_umgebung() -> None:
+    dienste = _compose()["services"]
+    tick = dienste["zentrale-tick"]["environment"]
+    assert tick["BEWERBUNG_PORTAL"] == "${BEWERBUNG_PORTAL:-aus}"
+    assert tick["BEWERBUNG_PORTAL_AUFTRAEGE"] == "/portal/auftraege"
+    assert tick["BEWERBUNG_PORTAL_MELDUNGEN"] == "/portal/meldungen"
+    assert tick["BEWERBUNG_PORTAL_EMAIL"] == "${BEWERBUNG_PORTAL_EMAIL:-}"
+    ui = dienste["zentrale-ui"]["environment"]
+    assert ui["BEWERBUNG_PORTAL"] == "${BEWERBUNG_PORTAL:-aus}"
+    assert ui["BEWERBUNG_PORTAL_AUFTRAEGE"] == "/portal/auftraege"
+    assert ui["BEWERBUNG_PORTAL_MELDUNGEN"] == "/portal/meldungen"  # nur lesend (R61)
+    assert "BEWERBUNG_PORTAL_EMAIL" not in ui
+
+
+def test_fenster_netz_ist_extern() -> None:
+    netze = _compose()["networks"]
+    assert netze["bewerbung-fenster"] == {"external": True, "name": "bewerbung-fenster"}
+    assert netze["bewerbung-portal-aus"]["name"] == "bewerbung-portal-aus"
+    assert not netze["bewerbung-portal-aus"].get("internal", False)
+
+
+def test_portal_fensterschluessel_nur_per_umgebung_und_nie_pflicht() -> None:
+    compose = _compose()
+    env = compose["services"]["portal"]["environment"]
+    assert env["PORTAL_FENSTER_SCHLUESSEL"] == "${PORTAL_FENSTER_SCHLUESSEL:-}"
+    text = (BOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert re.search(r"\$\{PORTAL_FENSTER_SCHLUESSEL:?\?", text) is None
+    for name, dienst in compose["services"].items():
+        if name != "portal":
+            assert "PORTAL_FENSTER_SCHLUESSEL" not in str(dienst.get("environment", {})), name
+
+
+def test_env_beispiel_portal_werte() -> None:
+    zeilen = (BOT / ".env.beispiel").read_text(encoding="utf-8").splitlines()
+    assert [z for z in zeilen if z.startswith("PORTAL_FENSTER_SCHLUESSEL=")] == [
+        "PORTAL_FENSTER_SCHLUESSEL="
+    ]
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_PORTAL=")] == ["BEWERBUNG_PORTAL=aus"]
+    assert [z for z in zeilen if z.startswith("BEWERBUNG_PORTAL_EMAIL=")] == [
+        "BEWERBUNG_PORTAL_EMAIL="
+    ]
+
+
+def test_playwright_ist_fest_gepinnt() -> None:
+    daten = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    assert daten["project"]["optional-dependencies"]["portal"] == ["playwright==1.62.0"]
+
+
+def test_alte_compose_datei_ist_weg() -> None:
+    assert not (_REPO / "container" / "compose.yml").exists()
+    for pfad in (_REPO / "container").glob("*"):
+        if pfad.is_file():
+            assert "container/compose.yml" not in pfad.read_text(encoding="utf-8"), pfad
+
+
+def test_dockerfile_portal() -> None:
+    datei = (_REPO / "container" / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim-bookworm" in datei
+    for paket in ("xvfb", "x11vnc", "x11-xkb-utils", "fonts-dejavu-core", "fonts-liberation"):
+        assert paket in datei
+    assert 'pip install --no-cache-dir ".[portal]" websockify==0.12.0' in datei
+    assert "python -m playwright install --with-deps chromium" in datei
+    assert "ENV DISPLAY=:99" in datei and "EXPOSE 6080" in datei
+    assert 'CMD ["./entrypoint.sh"]' in datei
+    assert "USER portal" in datei
+
+
+def test_entrypoint_ohne_web_und_mit_1280x900() -> None:
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    assert "--web" not in text
+    assert "1280x900x24" in text
+    assert "python -m bewerbung.portal.worker" in text
+    assert "wait -n" in text
+
+
+def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    for teil in (
+        "-rfbport 0",
+        "-unixsock /tmp/vnc.sock",
+        "-localhost",
+        "--unix-target /tmp/vnc.sock",
+        "--auth-plugin websockify.auth_plugins.BasicHTTPAuth",
+        "--auth-source",
+        "PORTAL_FENSTER_SCHLUESSEL",
+    ):
+        assert teil in text, teil
+    assert "localhost:5900" not in text and "-rfbport 5900" not in text
+    assert "set -x" not in text and "set -o xtrace" not in text
+    assert not [z for z in text.splitlines() if "echo" in z and "SCHLUESSEL}" in z]
+    assert b"\r" not in ENTRYPOINT.read_bytes()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
+def test_entrypoint_syntax_und_leerer_schluessel_schlaegt_zu(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    pruefung = subprocess.run([bash, "-n", str(ENTRYPOINT)], capture_output=True, text=True)
+    assert pruefung.returncode == 0, pruefung.stderr
+    # Ein falsches Xvfb im PATH: Startete der Entrypoint etwas, laege die Marke da.
+    marke = tmp_path / "gestartet"
+    xvfb = tmp_path / "Xvfb"
+    xvfb.write_text(f"#!/bin/sh\necho x > {marke.as_posix()}\n", encoding="utf-8")
+    xvfb.chmod(0o755)
+    for wert in ("", None):
+        env = {"PATH": f"{tmp_path.as_posix()}:/usr/bin:/bin", "DISPLAY": ":99"}
+        if wert is not None:
+            env["PORTAL_FENSTER_SCHLUESSEL"] = wert
+        lauf = subprocess.run(
+            [bash, str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=30
+        )
+        assert lauf.returncode == 1
+        assert "PORTAL_FENSTER_SCHLUESSEL" in lauf.stderr
+        assert not marke.exists()
+
+
+def test_dockerfile_portal_legt_mountpunkte_fuer_den_portal_nutzer_an() -> None:
+    zeilen = (_REPO / "container" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    befehle = [z for z in zeilen if not z.lstrip().startswith("#")]
+    text = "\n".join(befehle)
+    vor_user = text.split("USER portal")[0]
+    # Docker legt fehlende Mountpunkte als root an; mit cap_drop ALL koennte der Worker
+    # (UID 1000) dann weder Meldungen noch Browserprofil schreiben.
+    assert "mkdir -p /auftraege /meldungen /profil" in vor_user
+    assert "chown portal:portal /auftraege /meldungen /profil" in vor_user
+    assert "useradd" in vor_user
+
+
+def _befehle_ohne_kommentar(pfad: Path) -> str:
+    zeilen = pfad.read_text(encoding="utf-8").splitlines()
+    return "\n".join(z for z in zeilen if not z.lstrip().startswith("#"))
+
+
+def test_dockerfile_zentrale_legt_die_portal_mountpunkte_fuer_den_bot_nutzer_an() -> None:
+    """R47: Ohne Mountpunkt im Image legt Docker /portal/... als root an; ein neues benanntes
+    Volume uebernaehme dann root als Eigentuemer, und weder die Zentrale (Auftraege) noch der
+    Worker (Meldungen, gleiche UID) koennte schreiben."""
+    text = _befehle_ohne_kommentar(BOT / "zentrale" / "Dockerfile")
+    vor_user = text.split("USER ${UID}:${GID}")[0]
+    dienste = _compose()["services"]
+    ziele = sorted(
+        {
+            v.split(":")[1]
+            for name in ("zentrale-ui", "zentrale-tick")
+            for v in _volumes(dienste[name])
+            if v.split(":")[1].startswith("/portal/")
+        }
+    )
+    assert ziele == ["/portal/auftraege", "/portal/meldungen"]
+    assert "mkdir -p /daten/applications /portal/auftraege /portal/meldungen" in vor_user
+    assert 'chown -R "${UID}:${GID}" /daten /portal/auftraege /portal/meldungen' in vor_user
+
+
+def test_portal_image_baut_mit_der_uid_und_gid_des_bots() -> None:
+    """R47: Zentrale und Worker teilen die Volumes; beide Images bekommen UID/GID aus derselben
+    Quelle (BOT_UID/BOT_GID, Vorgabe 1000)."""
+    dienste = _compose()["services"]
+    erwartet = {"UID": "${BOT_UID:-1000}", "GID": "${BOT_GID:-1000}"}
+    assert dienste["zentrale-ui"]["build"]["args"] == erwartet
+    assert dienste["portal"]["build"]["args"] == erwartet
+    text = _befehle_ohne_kommentar(_REPO / "container" / "Dockerfile")
+    assert "ARG UID=1000" in text and "ARG GID=1000" in text
+    assert 'groupadd --gid "${GID}" portal' in text
+    assert 'useradd --uid "${UID}" --gid "${GID}" --create-home portal' in text
+    assert "--uid 1000" not in text
+    # Erst nach dem Browser: Eine andere UID laedt Chromium nicht neu.
+    assert text.index("ARG UID=1000") > text.index("playwright install")
+    assert text.index("ARG UID=1000") < text.index("useradd")
+
+
+def test_portal_readme_legt_das_fenster_netz_intern_an() -> None:
+    """R49 M5: Das Fenster-Netz hat keinen Weg nach draussen; die Anleitung legt es nur intern an
+    (wie der Helfer der sales-claw) und nennt die Kennung aus BOT_UID/BOT_GID."""
+    text = (_REPO / "container" / "README.md").read_text(encoding="utf-8")
+    assert "docker network create --internal bewerbung-fenster" in text
+    assert "deploy/fenster-netz-anlegen.sh" in text
+    assert re.search(r"docker network create (?!--internal )", text) is None
+    assert "{{.Internal}}" in text
+    assert "BOT_UID" in text and "BOT_GID" in text
+
+
+def test_portal_build_kontext_ist_eine_erlaubnisliste() -> None:
+    kontext = _regeln(_REPO / "container" / "Dockerfile.dockerignore")
+    assert kontext[0] == "*"
+    erlaubt = {r for r in kontext if r.startswith("!")}
+    # Genau die COPY-Quellen des Dockerfiles.
+    copy = [
+        z.split()[1]
+        for z in (_REPO / "container" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        if z.startswith("COPY ")
+    ]
+    assert erlaubt == {"!" + quelle.removeprefix("./") for quelle in copy}
+    assert not (_REPO / ".dockerignore").exists()
+    # Kein README/Lizenzfeld im Paket, das der Bau braeuchte.
+    daten = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "readme" not in daten["project"] and "license-files" not in daten["project"]

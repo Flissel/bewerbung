@@ -71,6 +71,11 @@ bleibt auch stehen, wenn die Autonomie spaeter ausgeschaltet wird: Die Unterlage
 Fassungen entscheidet Felix dann im Pult. Der Versand einer Fassung, deren Unterlagen die
 Autonomie freigab, wird auch von einem Tick ohne Autonomie vermerkt (nie eine Mail an Felix); die
 Fassung wartet dann, bis die Autonomie wieder an ist.
+
+Portal-Weg (Portal-Abgabe Teil 1): Die Versand-Freigaben einer Bewerbung mit Versandziel Portal
+gehen nie per Mail an Felix (`betrieb.tick_und_zustellen` sondert sie aus); verbucht werden sie,
+wenn der Worker das Absenden meldet. Darum stellt die Nachzustellung sie nie neu aus
+(`_portal_versand`), auch wenn das Versandziel sich nicht lesen laesst (im Zweifel keine Mail).
 """
 
 from __future__ import annotations
@@ -669,6 +674,21 @@ def _autonom_vermerkt(
     return False
 
 
+def _portal_versand(repository: ZentraleRepository, application_id: str) -> bool:
+    """Ob das aktuelle Versandziel das Portal ist (`versandziel_lesen`). Ein Ziel, das sich nicht
+    lesen laesst, gilt als Portal: Die Versand-Freigabe wird dann nicht neu ausgestellt, und eine
+    Mail gaebe es ohnehin nicht (`portal_weg.portal_freigaben_aussondern`, fail closed)."""
+    try:
+        return versandziel_lesen(repository, application_id).kanal == "portal"
+    except KeyError:
+        return False
+    except ValueError:
+        _LOG.warning(
+            "Versandziel von %s unlesbar; Versand-Freigabe nicht nachgestellt", application_id
+        )
+        return True
+
+
 def _go_liegt_vor(repository: ZentraleRepository, application_id: str, artifact_version: int) -> bool:
     """durchsicht.go_liegt_vor; laesst es sich nicht pruefen, gilt: kein GO
     (geloggt wird nur der Typname)."""
@@ -757,6 +777,8 @@ def _neu_ausstellen_in_transaktion(
     version = bewerbung["artifact_version"]
     if _autonom_vermerkt(repository, application_id, stage, version):
         return []  # die Autonomie entscheidet diese Freigaben: Felix bekommt dazu keine Mail
+    if stage == "send" and _portal_versand(repository, application_id):
+        return []  # Portal-Weg: verbucht, wenn der Worker das Absenden meldet; nie eine Mail
     bindung = verbindung.execute(
         """
         SELECT sha256 FROM artifacts

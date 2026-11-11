@@ -7,8 +7,8 @@
 # Lebenslauf-Vorlage, kein profil/ im Image: beides wird zur Laufzeit nur
 # lesend eingehaengt.
 #
-# Laeuft mit read_only-Wurzel; beschreibbar sind nur /daten (Volume) und /tmp
-# (tmpfs). Darum HOME=/tmp: render.py legt Profil und HOME von LibreOffice je
+# Laeuft mit read_only-Wurzel; beschreibbar sind nur /daten (Volume), die
+# Portal-Volumes unter /portal und /tmp (tmpfs). Darum HOME=/tmp: render.py legt Profil und HOME von LibreOffice je
 # Aufruf in ein tempfile-Verzeichnis unter /tmp.
 FROM python:3.11-slim-bookworm
 
@@ -46,10 +46,13 @@ COPY src ./src
 RUN uv sync --frozen --no-dev --extra ui --extra agent --no-editable \
  && rm /usr/local/bin/uv
 
+# Mountpunkte der Portal-Volumes (R47): Ein neues benanntes Volume uebernimmt beim ersten
+# Einbinden den Eigentuemer des Mountpunkts. Fehlte er, waere es root-eigen, und weder die
+# Zentrale (Auftraege) noch der Worker im Portal-Image (Meldungen, gleiche UID) koennte schreiben.
 RUN groupadd --gid "${GID}" bot \
  && useradd --uid "${UID}" --gid "${GID}" --no-create-home --home-dir /tmp bot \
- && mkdir -p /daten/applications \
- && chown -R "${UID}:${GID}" /daten
+ && mkdir -p /daten/applications /portal/auftraege /portal/meldungen \
+ && chown -R "${UID}:${GID}" /daten /portal/auftraege /portal/meldungen
 
 USER ${UID}:${GID}
 EXPOSE 8765

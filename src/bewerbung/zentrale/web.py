@@ -155,6 +155,8 @@ def create_app(
     eingang_schluessel: str = "",
     autonom: bool = False,
     not_aus_umgebung: bool = False,
+    portal_auftraege: Path | None = None,
+    portal_meldungen: Path | None = None,
 ) -> FastAPI:
     """`pult_schluessel` schaltet die Pult-API unter /api/pult frei (Kopf
     `X-Pult-Key`); leer heisst: jede Pult-Route antwortet 503. `durchsicht_aktiv`
@@ -164,7 +166,11 @@ def create_app(
     den das Pult nicht loesen kann (A2); beide liest `zentrale-start` mit denselben
     Funktionen wie der Tick. `eingang_schluessel` schaltet die Eingangs-API unter
     /api/eingang frei (Kopf `X-Eingang-Key`, ein eigener Schluessel, nie der des
-    Pults); leer heisst: jede Eingangsroute antwortet 503."""
+    Pults); leer heisst: jede Eingangsroute antwortet 503. `portal_auftraege`
+    (BEWERBUNG_PORTAL=an, BEWERBUNG_PORTAL_AUFTRAEGE) ist das Verzeichnis, in das das Pult
+    Befehle fuer den Portal-Worker schreibt; None heisst Portal aus. `portal_meldungen`
+    (BEWERBUNG_PORTAL_MELDUNGEN, nur lesend) braucht es dann auch: Das Pult gibt kein Fenster
+    frei, solange der Tick eine Meldung des Laufs noch nicht verarbeitet hat (R61)."""
     module_directory = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(module_directory / "templates"))
     app = FastAPI(title="Bewerbungszentrale")
@@ -506,6 +512,8 @@ def create_app(
             pdf_kopfzeilen={**_FREIGABE_KOPFZEILEN, "Content-Disposition": _PDF_ANZEIGE},
             autonom=autonom,
             not_aus_umgebung=not_aus_umgebung,
+            portal_auftraege=portal_auftraege,
+            portal_meldungen=portal_meldungen,
         ),
         prefix="/api/pult",
     )

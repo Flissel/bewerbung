@@ -637,6 +637,20 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         # A2: der Not-Aus (lesen, setzen/loesen). Er haelt Versand an und veraendert
         # keine Bewerbung.
         "/api/pult/not-aus",
+        # Portal-Abgabe: Anders als H1/A2 aendern diese Routen den Zustand eines Portal-Laufs
+        # und loesen den Worker aus (`fenster`, `beenden` schreiben Befehle; `ausgang` verbucht
+        # das Absenden; `nicht-bewerben` archiviert). Sie senden nie selbst: Felix sendet im
+        # Fenster. Gebunden an Fassung, Lauf und Feldtabelle (§13 Nr. 9).
+        "/api/pult/bewerbungen/{application_id}/portal/fenster",
+        "/api/pult/bewerbungen/{application_id}/portal/beenden",
+        "/api/pult/bewerbungen/{application_id}/portal/antworten",
+        "/api/pult/bewerbungen/{application_id}/portal/ausgang",
+        "/api/pult/bewerbungen/{application_id}/portal/selbst",
+        "/api/pult/bewerbungen/{application_id}/portal/am-pc",
+        "/api/pult/bewerbungen/{application_id}/portal/nicht-bewerben",
+        "/api/pult/bewerbungen/{application_id}/portal/bild.png",
+        "/api/pult/bewerbungen/{application_id}/portal/bewerbung.pdf",
+        "/api/pult/portal/fenster",
         # Eingangs-API (A1): die Warteliste lesen, eine Mail melden. Eigener Schluessel,
         # keine Entscheidung, keine Aktion nach aussen.
         "/api/eingang/warteliste",
@@ -651,6 +665,12 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
     assert set(schema["paths"]["/api/pult/laeufe"]) == {"post"}
     assert set(schema["paths"]["/api/pult/laeufe/{lauf_id}/abbrechen"]) == {"post"}
     assert set(schema["paths"]["/api/pult/not-aus"]) == {"get", "post"}
+    portal = f"{pult}/{{application_id}}/portal"
+    for aktion in ("fenster", "beenden", "antworten", "ausgang", "selbst", "am-pc", "nicht-bewerben"):
+        assert set(schema["paths"][f"{portal}/{aktion}"]) == {"post"}
+    assert set(schema["paths"][f"{portal}/bild.png"]) == {"get"}
+    assert set(schema["paths"][f"{portal}/bewerbung.pdf"]) == {"get"}
+    assert set(schema["paths"]["/api/pult/portal/fenster"]) == {"get"}
     assert set(schema["paths"]["/api/eingang/warteliste"]) == {"get"}
     assert set(schema["paths"]["/api/eingang/mails"]) == {"post"}
     assert set(schema["paths"]["/freigabe/{approval_id}"]) == {"get", "post"}
@@ -682,7 +702,7 @@ def test_health_and_assets_are_local(tmp_path: Path) -> None:
     dashboard = client.get("/")
     stylesheet = client.get("/static/app.css")
 
-    assert health.json() == {"status": "ok", "schema_version": 9}
+    assert health.json() == {"status": "ok", "schema_version": 10}
     assert dashboard.status_code == 200
     assert stylesheet.status_code == 200
     # M1: root-relativ - hinter tailscale serve (https) waere eine absolute

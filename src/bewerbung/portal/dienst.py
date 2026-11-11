@@ -27,7 +27,7 @@ def uebernimm_laeufe(
     """Schreibt abgeschickte Laeufe in die Historie und gibt sie zurueck.
 
     Uebernommen wird nur, was den Status 'abgeschickt' traegt - der Vergleich
-    ist normalisiert (getrimmt, kleingeschrieben), wie in `browser.sende_ab`:
+    ist normalisiert (getrimmt, kleingeschrieben):
     `laeufe.jsonl` wird auch von Hand gepflegt, eine Gross-/Kleinschreibungs-
     oder Leerzeichen-Abweichung darf eine tatsaechlich abgeschickte Bewerbung
     nicht stillschweigend aus der Historie fernhalten.

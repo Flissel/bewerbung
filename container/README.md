@@ -1,91 +1,42 @@
 # Portal-Container
 
-Baut und startet den Container auf der VM `192.168.178.65`.
+Das Abbild fuer den Container `bewerbung-portal` (Xvfb, Chromium per Playwright,
+x11vnc, websockify, Worker `python -m bewerbung.portal.worker`). Der Dienst steht
+im Bot-Compose `deploy/bot/docker-compose.yml`, Profil `portal`. Die frueher
+hier liegende eigene Compose-Datei ist entfallen.
 
-## Stand dieses Containers
+## Bauen und starten (VM `192.168.178.65`)
 
-**Kann heute:** eine X11-Anzeige (`Xvfb`) mit `x11vnc`- und noVNC-Bruecke
-bereitstellen, damit sich der Nutzer manuell verbinden kann (siehe
-„Sitzungen herstellen" unten — dort steht auch, was noetig ist, damit ein
-so hergestelltes Profil tatsaechlich im Volume liegt statt beim naechsten
-`up --build` verloren zu gehen; ohne diesen zusaetzlichen Schritt **nicht**
-der Fall). Der Playwright-Browser aus dem Basisimage steht im Container
-bereit; ohne eine laufende Ereignisschleife startet ihn aber noch nichts
-automatisch — bis `bewerbung.portal.dienst` diese Schleife liefert,
-geschieht das noetigenfalls per `docker exec` in denselben `DISPLAY`.
+    docker compose -p bewerbung-bot -f deploy/bot/docker-compose.yml --profile portal build portal
+    docker compose -p bewerbung-bot -f deploy/bot/docker-compose.yml --profile portal up -d portal
 
-**Kann noch nicht:** eigenstaendig Auftraege annehmen, Formulare ausfuellen
-oder Freigaben ueber Telegram verarbeiten. Das ist die Ereignisschleife von
-`bewerbung.portal.dienst`
-(`docs/superpowers/plans/2026-08-05-portal-container.md`, Abschnitt
-„Bekannte Lücken"): Nach allen neun Aufgaben des Plans ist der Portalweg
-eine Bibliothek gepruefter Bausteine plus zwei CLI-Unterbefehle
-(`bewerbung portal-paket`, `bewerbung portal-import`) — keine laufende
-Schleife, die auf eingehende Auftraege wartet. `append_lauf` wird in `src/`
-nirgends produktiv gerufen, nichts schreibt von selbst `laeufe.jsonl`,
-Playwright wird nirgends importiert. `entrypoint.sh` startet deshalb
-bewusst nur Xvfb/x11vnc/websockify, nicht `python -m bewerbung.portal.dienst`
-— dieses Modul haette weiterhin nichts zu tun und wuerde den Container ohne
-erkennbaren Nutzen unter `restart: unless-stopped` in eine Neustartschleife
-schicken, in der noVNC nie bedient wird.
+Das Netz `bewerbung-fenster` ist extern, muss vorher existieren und ist **intern**
+(kein Weg nach draussen; nur das Relay der sales-ui spricht darueber mit dem Fenster).
+Angelegt wird es mit dem Helfer der sales-claw, `deploy/fenster-netz-anlegen.sh`
+(idempotent; ein vorhandenes, nicht internes Netz lehnt er ab), oder von Hand mit
+`docker network create --internal bewerbung-fenster`. Pruefen:
+`docker network inspect bewerbung-fenster -f '{{.Internal}}'` muss `true` ergeben; ein
+altes Netz ohne `--internal` erst entfernen und neu anlegen. Ohne `--profile portal`
+bleibt der Dienst aus; die uebrigen Dienste des Bot-Stacks sind davon unberuehrt.
 
-## Erste Einrichtung
+Die Mountpunkte `/auftraege`, `/meldungen` und `/profil` gehoeren im Image dem Nutzer
+`portal`. Seine Kennung kommt beim Bau aus `BOT_UID`/`BOT_GID` (bot.env, Vorgabe 1000),
+dieselbe wie im Zentrale-Image, das `/portal/auftraege` und `/portal/meldungen` ebenso
+anlegt: Beide teilen die Volumes. Volumes, die vorher als root angelegt wurden, brauchen
+einmalig ein `chown` auf diese Kennung (z. B.
+`docker run --rm -v <volume>:/v alpine chown -R 1000:1000 /v`). Sonst meldet der Tick
+einmal "Auftragsordner (BEWERBUNG_PORTAL_AUFTRAEGE) nicht beschreibbar".
 
-    docker compose -f container/compose.yml up -d --build
+## Das Fenster
 
-## Sitzungen herstellen
-
-noVNC ist nur VM-intern erreichbar. Vom Windows-Rechner aus einen SSH-Tunnel
-legen und dann `http://localhost:6080` im Browser oeffnen:
-
-    ssh -L 6080:127.0.0.1:6080 debian@192.168.178.65
-
-**Ohne explizites `user-data-dir` ueberlebt keine Sitzung einen Neubau.**
-Nichts im Repo setzt heute ein `user-data-dir` — ein Browser, der von Hand
-ohne weitere Angabe gestartet wird, schreibt sein Profil nach `$HOME` im
-Container. Das liegt nicht im Volume `bewerbung-portal-state` und ist beim
-naechsten `docker compose up -d --build` weg, inklusive aller Anmeldungen.
-(Eine fruehere Fassung dieser Datei behauptete, das Profil liege im Volume
-und ueberlebe Neustarts — das stimmte nicht, solange niemand `user-data-dir`
-setzt.)
-
-Bis `bewerbung.portal.dienst` einen Browser mit festem Profil selbst
-startet, deshalb auf der VM (nach dem SSH-Login von oben, in einer zweiten
-Sitzung) einen Chromium mit **persistentem Profil unter `/state`** starten:
-
-    docker exec -d bewerbung-portal python3 -c "
-    from playwright.sync_api import sync_playwright
-    import time
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context('/state/browser-profil', headless=False)
-        (ctx.pages[0] if ctx.pages else ctx.new_page()).goto('about:blank')
-        while True:
-            time.sleep(3600)
-    "
-
-`DISPLAY=:99` kommt aus dem Image (siehe `Dockerfile`) und gilt automatisch
-auch fuer `docker exec` — der Chromium erscheint im selben `DISPLAY` wie
-`x11vnc`, also sichtbar unter `http://localhost:6080`. Der Nutzer meldet
-sich dort einmal je Portal an; das Profil liegt jetzt unter
-`/state/browser-profil` im Volume `bewerbung-portal-state` und uebersteht
-`up --build`, solange derselbe Pfad benutzt wird. Der Browser-**Prozess**
-selbst ueberlebt einen Neubau nicht (der obige Befehl muss danach erneut
-laufen) — nur das **Profil** im Volume tut es.
-
-**Es liegt kein Passwort im Container.** Laeuft eine Sitzung ab, meldet der
-Nutzer sich ueber denselben Weg neu an.
-
-## Secrets
-
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `MODELL_BASIS_URL` und
-`MODELL_SCHLUESSEL` kommen ausschliesslich aus `container/.env`, einer Datei
-neben `compose.yml`, die **nicht** im Repo liegt (siehe `.gitignore`). Vor
-dem ersten Start dort eintragen:
-
-    TELEGRAM_BOT_TOKEN=...
-    TELEGRAM_CHAT_ID=...
-    MODELL_BASIS_URL=...
-    MODELL_SCHLUESSEL=...
+x11vnc lauscht nur auf dem Unix-Socket `/tmp/vnc.sock` (kein TCP-Port).
+websockify verbindet sich damit und verlangt HTTP Basic (Nutzer `portal`,
+Passwort aus `PORTAL_FENSTER_SCHLUESSEL`). Das Geheimnis kommt aus `bot.env`
+(Vorlage `deploy/bot/.env.beispiel`), wird auf der VM per Skript erzeugt und nie
+ins Repo geschrieben; dieselbe Zeichenfolge bekommt die sales-ui als
+`BEWERBUNG_FENSTER_SCHLUESSEL`. Ist es leer, bricht `entrypoint.sh` mit Exit 1
+ab, bevor etwas startet. Es wird nirgends ausgegeben. Veroeffentlicht ist kein
+Port; erreichbar ist 6080 nur im Netz `bewerbung-fenster` (Relay der sales-ui).
 
 ## Auflage: keine Fehlerberichterstattung mit Frame-Locals
 
@@ -121,11 +72,11 @@ Netzzugriff — siehe `tools.deny` in `openclaw.json`.
 in diesem Ordner vorbereitet, wird aber von nichts geladen oder
 durchgesetzt. `Dockerfile` kopiert ausschliesslich `pyproject.toml`, `src`
 und `container/entrypoint.sh` in das Abbild — `openclaw.json` ist nicht
-darunter. `compose.yml` definiert keinen OpenClaw-Dienst und mountet die
-Datei auch nicht in den einzigen Dienst, den es kennt (`bewerbung-portal`).
+darunter. Der Compose-Dienst `portal` bindet keinen OpenClaw-Dienst ein und mountet die
+Datei auch nicht in den Dienst `portal`.
 Das ist zurzeit folgenlos, weil in diesem Container ohnehin kein
-OpenClaw-Agent laeuft (siehe „Stand dieses Containers" oben — es gibt
-keinen Worker). Wer den kuenftigen OpenClaw-Agenten anbindet, muss
+OpenClaw-Agent laeuft (der Container fuehrt nur den Portal-Worker aus — es gibt
+keinen OpenClaw-Dienst). Wer den kuenftigen OpenClaw-Agenten anbindet, muss
 `openclaw.json` tatsaechlich ausliefern (z. B. per Volume-Mount oder
 `COPY`) und OpenClaws Konfigurationspfad darauf zeigen lassen, **bevor**
 der Agent zum ersten Mal laeuft — bis dahin gilt keine der beiden obigen

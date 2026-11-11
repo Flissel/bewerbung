@@ -34,7 +34,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from bewerbung.zentrale import autonomie, durchsicht, entwuerfe, laeufe, pruefnotiz, zustellung
+from bewerbung.zentrale import (
+    autonomie,
+    durchsicht,
+    entwuerfe,
+    laeufe,
+    portal_laeufe,
+    pruefnotiz,
+    zustellung,
+)
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import (
     _LEBENDIG_PARAMETER,
@@ -118,7 +126,13 @@ class PultKarte:
     `FRAGEN_VERFALL`), sonst None. Zeiten sind UTC-ISO. `autonom` ist None, wenn die
     Autonomie aus ist (`BEWERBUNG_AUTONOM`), wenn die Fassung nicht autonom laufen kann
     (`nicht_autonom`: nicht von Hermes, Portal, ohne Pruefnotiz) und wenn ihr Stand nicht
-    lesbar ist (die Karte bleibt, der Grund steht im Protokoll)."""
+    lesbar ist (die Karte bleibt, der Grund steht im Protokoll).
+    `portal` ist bei Unterlagen-Karten None; bei einer Portal-Karte (Bewerbung in
+    `wartet_auf_absendefreigabe` mit aktivem Portal-Lauf, `portal_karten`) der Stand des
+    Laufs: lauf_id, zustand, hindernis, feldtabelle, feldtabelle_sha256, fragen, antworten,
+    fehler, status_code, rest_nach_freigabe, bild_version, formular_url, am_pc,
+    briefdatum_alter_tage und fenster_belegt_von (die Bewerbung, deren Lauf das Fenster
+    belegt, sonst None)."""
 
     application_id: str
     firma: str
@@ -139,6 +153,7 @@ class PultKarte:
     feedback_offen_seit: str | None
     pruefnotiz: dict[str, object] | None
     autonom: dict[str, object] | None
+    portal: dict[str, object] | None = None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -426,6 +441,131 @@ def offene_bewerbungen(
                 autonom=_autonom(repository, application_id) if autonom else None,
             )
         )
+    return karten
+
+
+
+# --- Portal-Karten ---------------------------------------------------------------------
+
+_WARTET_VERSAND = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+_PORTAL_KARTEN_SQL = """
+    SELECT a.application_id, a.company, a.role, a.channel, a.artifact_version,
+           bindung.sha256 AS bindung, bindung.created_at AS fassung_seit,
+           j.location, j.url, r.fit, r.reason
+    FROM applications AS a
+    JOIN artifacts AS bindung
+      ON bindung.application_id = a.application_id
+     AND bindung.kind = 'approval-binding'
+     AND bindung.version = a.artifact_version
+    LEFT JOIN jobs AS j ON j.job_id = a.job_id
+    LEFT JOIN rankings AS r ON r.job_id = a.job_id
+    WHERE a.status = ?
+    ORDER BY bindung.created_at, a.application_id
+"""
+
+
+def _alter_tage(seit: str, jetzt: datetime) -> int:
+    """Ganze Tage von `seit` (ISO-Zeit der Artefaktzeile) bis `jetzt`; nie negativ."""
+    try:
+        beginn = datetime.fromisoformat(seit)
+    except ValueError:
+        return 0
+    if beginn.tzinfo is None:
+        beginn = beginn.replace(tzinfo=timezone.utc)
+    return max(0, (jetzt - beginn).days)
+
+
+def portal_darstellung(
+    lauf: portal_laeufe.PortalLauf, *, briefdatum_alter_tage: int, fenster_belegt_von: str | None
+) -> dict[str, object]:
+    """Der Stand eines Portal-Laufs, wie ihn die Karte zeigt. Nie Pfade, nie Ausnahmetexte."""
+    return {
+        "lauf_id": lauf.lauf_id,
+        "zustand": lauf.zustand,
+        "hindernis": lauf.hindernis,
+        "feldtabelle": [zeile.model_dump(mode="json") for zeile in lauf.feldtabelle],
+        "feldtabelle_sha256": portal_laeufe.feldtabelle_sha256(lauf.feldtabelle, lauf.antworten),
+        "fragen": [frage.model_dump(mode="json") for frage in lauf.fragen],
+        "antworten": dict(lauf.antworten),
+        "fehler": lauf.fehler,
+        "status_code": lauf.status_code,
+        "rest_nach_freigabe": lauf.rest_nach_freigabe,
+        "bild_version": lauf.bild_version,
+        "formular_url": lauf.formular_url,
+        "am_pc": lauf.am_pc,
+        "briefdatum_alter_tage": briefdatum_alter_tage,
+        "fenster_belegt_von": fenster_belegt_von,
+    }
+
+
+def fenster_belegt_von(
+    repository: ZentraleRepository, *, ausser_lauf: str | None = None
+) -> portal_laeufe.PortalLauf | None:
+    """Der Lauf, der das Fenster belegt (`fenster_angefragt` oder `im_fenster`), ohne
+    `ausser_lauf`; sonst None."""
+    for lauf in portal_laeufe.laeufe_im_zustand(repository, "fenster_angefragt", "im_fenster"):
+        if lauf.lauf_id != ausser_lauf:
+            return lauf
+    return None
+
+
+def portal_karten(
+    repository: ZentraleRepository, *, artifact_root: Path | None, jetzt: datetime
+) -> list[PultKarte]:
+    """Karten der Bewerbungen in `wartet_auf_absendefreigabe` mit aktivem Portal-Lauf, der zur
+    aktuellen Fassung gehoert; der aelteste Lauf zuerst. `seit` ist die Erstellung des Laufs.
+    Nur lesend."""
+    try:
+        wurzel = None if artifact_root is None else Path(artifact_root).resolve(strict=True)
+    except (OSError, ValueError):
+        wurzel = None
+    zeilen = repository.connection.execute(_PORTAL_KARTEN_SQL, (_WARTET_VERSAND,)).fetchall()
+    karten: list[PultKarte] = []
+    for zeile in zeilen:
+        lauf = None
+        try:
+            application_id = zeile["application_id"]
+            lauf = portal_laeufe.aktiver_lauf(repository, application_id)
+            fassung = zeile["artifact_version"]
+            if lauf is None or lauf.artifact_version != fassung:
+                continue
+            belegt = fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id)
+            entwurf = _entwurf(repository, application_id, fassung)
+            karten.append(
+                PultKarte(
+                    application_id=application_id,
+                    firma=_einzeilig(zeile["company"]),
+                    rolle=_einzeilig(zeile["role"]),
+                    fassung=fassung,
+                    bindung=zeile["bindung"],
+                    score=None if zeile["fit"] is None else round(zeile["fit"] / 20, 1),
+                    luecke=_luecke(zeile["reason"]),
+                    anzeige_url=_anzeige_url(zeile["url"]),
+                    ort=_einzeilig(zeile["location"]) or None,
+                    kanal=zeile["channel"],
+                    versand=_versand(repository, application_id, zeile["channel"]),
+                    pruefhinweise=_pruefhinweise(repository, application_id, fassung, wurzel),
+                    was_neu=_was_neu(repository, application_id, fassung, entwurf),
+                    anschreiben=durchsicht._mehrzeilig(entwurf.brieftext()) if entwurf else "",
+                    wartet_auf_durchsicht=False,
+                    seit=lauf.erstellt,
+                    feedback_offen_seit=None,
+                    pruefnotiz=_pruefnotiz(repository, application_id, fassung),
+                    autonom=None,
+                    portal=portal_darstellung(
+                        lauf,
+                        briefdatum_alter_tage=_alter_tage(zeile["fassung_seit"], jetzt),
+                        fenster_belegt_von=None if belegt is None else belegt.application_id,
+                    ),
+                )
+            )
+        except Exception as fehler:  # noqa: BLE001 - eine kaputte Karte haelt die Liste nicht auf
+            _LOG.warning(
+                "Portal-Karte zu Lauf %s nicht lesbar (%s)",
+                "-" if lauf is None else lauf.lauf_id,
+                type(fehler).__name__,
+            )
+    karten.sort(key=lambda karte: karte.seit)
     return karten
 
 

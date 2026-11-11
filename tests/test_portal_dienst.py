@@ -186,7 +186,7 @@ def test_grossschreibung_und_leerzeichen_im_status_werden_normalisiert(tmp_path)
     applications.jsonl) - read_laeufe liest eine solche Zeile ungeprueft
     zurueck. Gross-/Kleinschreibung und umlaufende Leerzeichen duerfen eine
     tatsaechlich abgeschickte Bewerbung nicht stillschweigend aus der
-    Historie fernhalten, dieselbe Normalisierung wie in browser.sende_ab."""
+    Historie fernhalten (getrimmt, kleingeschrieben)."""
     laeufe = tmp_path / "laeufe.jsonl"
     historie = tmp_path / "applications.jsonl"
     lauf = {**neuer_lauf("job-1"), "status": "Abgeschickt "}

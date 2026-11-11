@@ -649,6 +649,7 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "feedback_offen_seit",
         "pruefnotiz",
         "autonom",
+        "portal",
     }
     assert set(karte["versand"]) == {"kanal", "an", "warnung"}
     assert karte["pruefnotiz"] is None
