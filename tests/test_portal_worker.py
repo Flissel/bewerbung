@@ -2097,7 +2097,9 @@ def test_kaputter_zustand_ohne_erfolg_fuellt_nicht_neu(u):
 def test_kaputter_zustand_beantwortet_offenes_oeffnen(u):
     """Ist zustand.json unlesbar, waehrend ein `oeffnen` noch offen ist, gilt es nicht still als
     erledigt (sonst haenge der Lauf in der Zentrale in `fenster_angefragt`): Der Worker antwortet
-    `abgelehnt` mit `zustand_unlesbar`, ohne Browser. Ein neues `oeffnen` fuellt (R45)."""
+    `abgelehnt` mit `zustand_unlesbar`, ohne Browser (R45). Die abgeleitete Marke gilt damit nicht
+    als gemeldet, denn `abgelehnt` macht den Lauf nicht `unklar` (R63): Das naechste `oeffnen`
+    fuellt nicht, sondern meldet das unklare Absenden; erst ein `oeffnen` danach fuellt (R44)."""
     _zum_oeffnen(u)
     (u.meldungen / LAUF_A / "zustand.json").write_bytes(b"{kaputt")
 
@@ -2107,12 +2109,31 @@ def test_kaputter_zustand_beantwortet_offenes_oeffnen(u):
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler) == ("abgelehnt", "zustand_unlesbar")
     assert u.fabrik.kontexte == []
+    assert (_zustand(u)["absendung_offen"], _zustand(u)["marke_gemeldet"]) == (True, False)
     neu.schritt()
     assert u.arten() == ["vorbereitet", "abgelehnt"]  # einmal, der Befehl ist erledigt
 
     u.befehl(LAUF_A, 2, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
     neu.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+    assert u.fabrik.kontexte == []
+    assert _zustand(u)["marke_gemeldet"] is True
+
+    u.befehl(LAUF_A, 3, "oeffnen", antworten={GEHALT_FRAGE: "60000"})
+    neu.schritt()
     assert u.arten()[-1] == "im_fenster"
+
+
+def test_kaputter_zustand_ohne_offenes_oeffnen_gilt_als_gemeldet(u):
+    """Ohne offenes `oeffnen` bleibt der Abgleich wie bisher: Die abgeleitete Marke gilt als
+    gemeldet, ein neueres `oeffnen` fuellt (R30c, R44)."""
+    _im_fenster(u)
+    u.befehl(LAUF_A, 2, "beenden")
+    w2 = u.neustart()
+    (u.meldungen / LAUF_A / "zustand.json").write_bytes(b"{kaputt")
+    w2.schritt()
+    assert (_zustand(u)["absendung_offen"], _zustand(u)["marke_gemeldet"]) == (True, True)
 
 
 def test_browser_start_scheitert_beim_vorbereiten_zaehlt_nicht(u):

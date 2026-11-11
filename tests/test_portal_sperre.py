@@ -357,6 +357,39 @@ def test_aufloesefehler_wird_nur_kurz_gemerkt():
     assert aufloeser.gefragt == ["example.com", "example.com"]
 
 
+def test_warnung_intern_hoechstens_einmal_je_minute_und_host(caplog):
+    """Ein DNS-Sinkhole liefert fuer viele Anfragen interne Adressen: Die Warnung kommt je Host
+    hoechstens einmal pro Minute (Routen und WebSockets zusammen), abgebrochen wird jedes Mal
+    (R63)."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger=sperre_modul.__name__)
+    zeit = [0.0]
+    aufloeser = _Aufloeser({"sinkhole.example.com": ["0.0.0.0"]})
+    _, route_h, ws_h = _haengen(aufloeser, uhr=lambda: zeit[0])
+
+    def warnungen():
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    for _ in range(5):
+        r = _Route("GET", "https://sinkhole.example.com/pixel?id=1")
+        route_h(r)
+        assert r.aufruf == "abort"
+    w = _WS("wss://sinkhole.example.com/live")
+    ws_h(w)
+    assert w.aufruf == "close"
+    route_h(_Route("GET", "http://10.0.0.1/"))  # ein anderer Host warnt fuer sich
+    assert len(warnungen()) == 2
+    assert all("?" not in t and "id=1" not in t for t in warnungen())
+    zeit[0] += 59
+    route_h(_Route("GET", "https://sinkhole.example.com/a"))
+    assert len(warnungen()) == 2
+    zeit[0] += 2
+    route_h(_Route("GET", "https://sinkhole.example.com/a"))
+    assert len(warnungen()) == 3
+    assert "sinkhole.example.com" in warnungen()[-1]
+
+
 def test_festgehaltener_host_gilt_bis_zum_neuen_lauf():
     """Bei der Uebergabe haelt die Sperre die Aufloesung des Formular-Hosts fest (R62): kein
     erneutes Aufloesen nach 60 s, kein Abbruch bei einem spaeteren DNS-Ausfall. Ein neuer Lauf

@@ -52,6 +52,7 @@ _AUFLOESEN_S = 5.0  # Frist fuer eine Aufloesung; danach gilt der Name als unauf
 _MERKEN_S = 60.0  # aufgeloeste Namen
 _MERKEN_FEHLER_S = 5.0  # Namen, deren Aufloesung scheiterte
 _MERKEN_MAX = 512
+_WARNEN_S = 60.0  # Warnung "intern" je Host hoechstens so oft (R63, DNS-Sinkholes)
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sperre-dns")
 
 
@@ -127,6 +128,7 @@ class Sperre:
         self._aufloeser: Aufloeser = aufloeser if aufloeser is not None else _system_aufloeser
         self._gemerkt: dict[str, tuple[Ziel, float]] = {}
         self._fest: dict[str, Ziel] = {}  # bis `neuer_lauf` festgehalten (Formular-Host, R62)
+        self._gewarnt: dict[str, float] = {}  # Host -> letzte Warnung "intern" (R63)
         self.offen: bool = False
         self.erfolg: bool = False
         self.gesperrte: list[GesperrteAnfrage] = []
@@ -220,6 +222,21 @@ class Sperre:
         self._gemerkt[host] = (ziel, jetzt + dauer)
         return ziel
 
+    def intern_warnen(self, was: str, url: str) -> None:
+        """Warnt, dass ein internes Ziel abgebrochen wurde; je Host hoechstens einmal pro
+        Minute, sonst nur Debug (ein DNS-Sinkhole liefert sonst eine Warnung je Anfrage, R63).
+        Nennt nur den Host."""
+        host = _host_fuer_log(url)
+        jetzt = self._uhr()
+        zuletzt = self._gewarnt.get(host)
+        if zuletzt is not None and jetzt - zuletzt < _WARNEN_S:
+            _LOG.debug("%s abgebrochen: Host %s", was, host)
+            return
+        if len(self._gewarnt) >= _MERKEN_MAX:
+            self._gewarnt.clear()
+        self._gewarnt[host] = jetzt
+        _LOG.warning("%s abgebrochen: Host %s", was, host)
+
     def _aufloesen(self, host: str) -> Ziel:
         try:
             adressen = list(self._aufloeser(host))
@@ -290,7 +307,7 @@ def an_kontext_haengen(
         url = route.request.url
         ziel = sperre.ziel_pruefen(url)
         if ziel == "intern":
-            _LOG.warning("Interner Zugriffsversuch abgebrochen: Host %s", _host_fuer_log(url))
+            sperre.intern_warnen("Interner Zugriffsversuch", url)
             route.abort()
             return
         if ziel == "unaufloesbar":
@@ -310,7 +327,7 @@ def an_kontext_haengen(
         ziel = sperre.ziel_pruefen(url)
         if ziel != "extern":
             if ziel == "intern":
-                _LOG.warning("Interner WebSocket abgebrochen: Host %s", _host_fuer_log(url))
+                sperre.intern_warnen("Interner WebSocket", url)
             ws.close()
             return
         if sperre.entscheide("GET", url) == "weiter":

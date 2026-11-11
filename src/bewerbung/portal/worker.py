@@ -27,7 +27,7 @@ hoechstens eine grosse Sache:
   `absenden_unklar` (nach einem Absturz `absturz_beim_absenden`), und der Lauf wird erst wieder
   gefuellt, wenn nach dieser Meldung ein neuerer `oeffnen` kommt (Felix entschied im Pult, R44).
   Ist `zustand.json` unlesbar, beantwortet der Worker ein offenes `oeffnen` mit `abgelehnt`
-  (`zustand_unlesbar`, R45).
+  (`zustand_unlesbar`, R45); die abgeleitete Marke gilt dann nicht als gemeldet (R63).
 
 Der Worker klickt nie auf Absenden, setzt nie das AGB-Haekchen und umgeht keine Bot-Falle
 und kein CAPTCHA. Die Sperre ist der einzige route-Handler am Kontext; Service Worker sind
@@ -1231,6 +1231,12 @@ class Worker:
         befehle = befehle_lesen(self._auftraege, lauf_id, 1)
         erfolg = any(m.art == "abgeschickt" for m in meldungen)
         letzter = befehle[-1].nr if befehle else 0
+        offen = (
+            not erfolg
+            and bool(befehle)
+            and befehle[-1].art == "oeffnen"
+            and (not meldungen or meldungen[-1].art not in _IM_FENSTER)
+        )
         z = _Zustand(
             vorbereitet=bool(meldungen),
             letzter_befehl=letzter,
@@ -1238,15 +1244,12 @@ class Worker:
             naechste_meldung=1,
             absendung_offen=not erfolg,
             marke_befehl=letzter,
-            marke_gemeldet=True,
+            # Die Antwort auf ein offenes `oeffnen` ist `abgelehnt`; das macht den Lauf nicht
+            # `unklar`, die Marke ist also nicht gemeldet. Das naechste `oeffnen` meldet sie
+            # (`absturz_beim_absenden`), erst ein spaeteres fuellt (R44, R63).
+            marke_gemeldet=not offen,
         )
         self._zustand_schreiben(lauf_id, z)
-        offen = (
-            not erfolg
-            and bool(befehle)
-            and befehle[-1].art == "oeffnen"
-            and (not meldungen or meldungen[-1].art not in _IM_FENSTER)
-        )
         if not offen:
             return z
         # Ein noch offenes `oeffnen` gilt nicht still als erledigt: Ohne Antwort hinge der Lauf in
