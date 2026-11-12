@@ -188,6 +188,15 @@ def test_seite_stoppt_ereignisse_am_window_und_felix_absenden_bleibt_sichtbar(
     assert all(m[0] in ("absenden", "eingabe") for m in gemeldet)
 
 
+def test_seite_stoppt_submit_am_window_und_ihr_skript_submit_bleibt_sichtbar(seite: Any) -> None:
+    """Die Seite stoppt submit am window und sendet dann selbst per `requestSubmit()`. Der
+    Skript-Submit startet trotzdem den Nachlauf (R77d, R76c)."""
+    page, gemeldet = seite
+    page.evaluate(_SEITE_STOPPT_AM_WINDOW)
+    meldungen = _nach(page, gemeldet, lambda: page.evaluate("document.getElementById('f').requestSubmit()"))
+    assert meldungen == [("nachlauf", "unecht")]
+
+
 # --- R76f: Enter an das Formular gebunden ----------------------------------------------------------
 
 # Die Seite sendet das markierte Formular selbst ab, sobald eine Taste in `feld` kommt (im Handler,
