@@ -82,6 +82,44 @@ keinen OpenClaw-Dienst). Wer den kuenftigen OpenClaw-Agenten anbindet, muss
 der Agent zum ersten Mal laeuft — bis dahin gilt keine der beiden obigen
 Zusagen.
 
+## Netzsperre (zweite Schicht, R75)
+
+Im Browser sperrt `src/bewerbung/portal/sperre.py` nicht-oeffentliche Ziele. Eine Seite
+kann das per DNS-Rebinding umgehen (erst oeffentlich, dann privat aufloesen). Deshalb
+gibt es eine Sperre auf Netzebene fuer das Netz `bewerbung-portal-aus`, das ein festes
+Subnetz hat (`10.231.42.0/24`, in `docker-compose.yml`; die Regeln haengen daran):
+
+- `deploy/bot/portal-sperre.sh` legt per iptables Regeln an: in `DOCKER-USER` wird jedes
+  Ziel aus 10/8, 172.16/12, 192.168/16, 100.64/10 (Tailscale), 169.254/16, 127/8, 0/8,
+  224/4 und 240/4 abgewiesen (`REJECT`, `icmp-admin-prohibited`); in `INPUT` der Host
+  selbst (der Portal-Container braucht keinen Dienst des Hosts).
+- Ausnahme davor: Liegt ein IPv4-`nameserver` aus `/etc/resolv.conf` in einem gesperrten
+  Bereich (auf der VM `100.100.100.100`, Tailscale), darf der Container ihn auf Port 53
+  (udp und tcp) erreichen. Loopback-Nameserver (`127.*`) werden uebersprungen.
+- Kein `ip6tables`: Das Netz hat kein IPv6. Wird `enable_ipv6` eingeschaltet, braucht es
+  eine IPv6-Regel.
+- Das Skript ist idempotent (`add` zweimal aendert nichts), `del` entfernt nur die eigenen
+  Regeln und laeuft auch ohne vorheriges `add` durch.
+
+Einrichten (auf der VM, nach dem ersten `up` des Netzes; ein bestehendes Netz ohne festes
+Subnetz erst entfernen und neu anlegen lassen):
+
+    sudo install -m 0755 deploy/bot/portal-sperre.sh /usr/local/sbin/bewerbung-portal-sperre
+    sudo install -m 0644 deploy/bot/bewerbung-portal-sperre.service /etc/systemd/system/
+    sudo systemctl daemon-reload && sudo systemctl enable --now bewerbung-portal-sperre
+
+Pruefen: `sudo bewerbung-portal-sperre zeigen` listet die Regeln. Aus dem Container
+(`docker exec bewerbung-portal ...`) muss ein Name aufloesen und ein oeffentlicher Host
+erreichbar sein; `10.0.0.1`, `192.168.178.1` und `100.100.100.100:80` muessen scheitern.
+
+Rueckweg: `sudo systemctl disable --now bewerbung-portal-sperre`, danach
+`/usr/local/sbin/bewerbung-portal-sperre` und die Unit aus `/etc/systemd/system/`
+loeschen und `systemctl daemon-reload`.
+
+Grenze: Der Weg Portal -> sales-ui im Netz `bewerbung-fenster` gehoert nicht zu dieser
+Regel. Dort schuetzen die Sperre im Browser und die Host-/Anmelde-Wache der sales-ui
+(Plan T13, Schritt 5).
+
 ## Grenzen
 
 - Kein CAPTCHA-Loesen, kein Fingerprint-Spoofing, keine Proxy-Rotation.

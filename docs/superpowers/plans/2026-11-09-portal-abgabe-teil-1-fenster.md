@@ -1036,7 +1036,7 @@ Bis dahin gilt §6.5 „Kein Ersatzmodell“: Unbekannte Formulare gehen ins Fen
 2. `NOVNC_SHA256` beim ersten Bau ermitteln und im Dockerfile eintragen.
 3. `BEWERBUNG_FENSTER_SCHLUESSEL` / `PORTAL_FENSTER_SCHLUESSEL` verdeckt per Skript erzeugen und ablegen; nie anzeigen.
 4. Real prüfen: rfb.js-Optionen, Basic-Auth gegen websockify, close vor accept unter uvicorn (403), Compose-Merge mit `docker-compose.fenster.yml`.
-5. Netzseitige Sperre für `bewerbung-portal-aus` (festes Subnetz + DOCKER-USER/nftables gegen RFC1918, CGNAT, Link-Local, ULA): ändert die Firewall der VM, nur mit Felix' OK (R46; DNS-Rebinding bleibt bis dahin offen).
+5. Netzseitige Sperre für `bewerbung-portal-aus` (festes Subnetz + DOCKER-USER/nftables gegen RFC1918, CGNAT, Link-Local, ULA): ändert die Firewall der VM, nur mit Felix' OK (R46; DNS-Rebinding bleibt bis dahin offen). Skript und Unit: `deploy/bot/portal-sperre.sh`, `deploy/bot/bewerbung-portal-sperre.service` (R75); Einrichten beim Ausrollen nach dem ersten `up` des Netzes.
 6. Beobachten: WebSocket-Frames vor der Freigabe, Verhalten beim Schließen des letzten Tabs, Schärf-Skript im echten Browser (bisher nur gegen eine Fake-Seite geprüft).
 7. Vorhandene Portal-Volumes, die root gehören, brauchen einmal `chown` auf `BOT_UID:BOT_GID`; das Portal-Image mit denselben Build-Args neu bauen.
 
