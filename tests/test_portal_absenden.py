@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -573,6 +574,8 @@ const stelle = setTimeout;
 const warte = () => new Promise((fertig) => { stelle(fertig, 0); });
 const hexec = Function.prototype.call.bind(RegExp.prototype.exec);
 global.window = global;
+// Das Skript lauscht am window (capture, R77d); hier ruft `ausloesen` die Listener direkt.
+window.addEventListener = (art, fn) => { (handler[art] = handler[art] || []).push(fn); };
 for (const name of ["absenden", "nachlauf", "eingabe"]) {
   // Mit Argument (etwa "unecht", R76b) als "nachlauf:unecht".
   window["__bewerbung_" + name] = (...args) => { gemeldet.push([name, ...args].join(":")); };
@@ -1194,7 +1197,21 @@ def test_absende_skript_schaerft_typlose_knoepfe_nicht_mehr() -> None:
 def test_absende_skript_meldet_dateiauswahl_als_eingabe() -> None:
     """Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
     (change an input[type=file]) meldet Eingabe und entschaerft so einen offenen Klick (R27a)."""
-    assert 'document.addEventListener("change"' in ABSENDE_SKRIPT
-    teil = ABSENDE_SKRIPT.split('document.addEventListener("change"', 1)[1].split("}, true);", 1)[0]
+    assert 'window.addEventListener("change"' in ABSENDE_SKRIPT
+    teil = ABSENDE_SKRIPT.split('window.addEventListener("change"', 1)[1].split("}, true);", 1)[0]
     assert '"file"' in teil and "aufEingabe()" in teil and "try" in teil and "catch" in teil
     assert "aufAbsenden" not in teil
+
+
+def test_absende_skript_lauscht_am_window_in_der_capture_phase() -> None:
+    """R77d: Alle Listener haengen am window mit capture. Das Init-Skript laeuft vor jedem Skript
+    der Seite, sein Listener steht dort als erster; eine Seite, die click oder submit schon am
+    window stoppt, macht Felix' Absenden so nicht unsichtbar. Am document haengt nichts mehr."""
+    arten = re.findall(r'(\w+)\.addEventListener\("(\w+)"', ABSENDE_SKRIPT)
+    assert sorted(art for _, art in arten) == sorted(
+        ["click", "submit", "keydown", "keypress", "pointerdown", "change"]
+    )
+    assert {ziel for ziel, _ in arten} == {"window"}
+    for _, art in arten:
+        teil = ABSENDE_SKRIPT.split(f'window.addEventListener("{art}"', 1)[1]
+        assert teil.split("}, true);", 1)[0].count("addEventListener") == 0, art

@@ -159,6 +159,35 @@ def test_enter_im_feld_des_markierten_formulars_schaerft(seite: Any) -> None:
     assert all(m[0] == "absenden" for m in meldungen)
 
 
+# --- R77d: Listener am window, vor jedem Skript der Seite --------------------------------------------
+
+_SEITE_STOPPT_AM_WINDOW = """() => {
+  for (const art of ['click', 'submit', 'pointerdown', 'keydown', 'keypress', 'change']) {
+    window.addEventListener(art, (e) => e.stopImmediatePropagation(), true);
+  }
+}"""
+
+
+@pytest.mark.parametrize("aktion", ["klick", "enter"])
+def test_seite_stoppt_ereignisse_am_window_und_felix_absenden_bleibt_sichtbar(
+    seite: Any, aktion: str
+) -> None:
+    """Die Seite stoppt click, submit und die Eingabe-Ereignisse schon am window (capture). Das
+    Init-Skript lauscht dort als erstes: Felix' echter Klick und sein Enter melden trotzdem
+    `absenden`, seine Eingabe trotzdem `eingabe` (R77d)."""
+    page, gemeldet = seite
+    page.evaluate(_SEITE_STOPPT_AM_WINDOW)
+    gemeldet.clear()
+    if aktion == "klick":
+        page.click("#sub")
+    else:
+        page.press("#vorname", "Enter")
+    page.wait_for_timeout(300)
+    assert ("absenden",) in gemeldet
+    assert ("eingabe",) in gemeldet
+    assert all(m[0] in ("absenden", "eingabe") for m in gemeldet)
+
+
 # --- R76f: Enter an das Formular gebunden ----------------------------------------------------------
 
 # Die Seite sendet das markierte Formular selbst ab, sobald eine Taste in `feld` kommt (im Handler,

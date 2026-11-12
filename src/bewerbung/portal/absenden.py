@@ -29,7 +29,9 @@ und der Submit noch in derselben Aufgabe kommt; sonst zaehlt es wie ein unechter
 Knopf (R76c, R76f). Knopf des Klicks sowie Formular und Standardknopf des Enter stehen beim Klick
 bzw. keydown fest; ein spaeterer Umbau der Seite aendert sie nicht (R76g). Das Skript sichert
 beim Start, vor jedem Skript der Seite, die nativen Methoden und Getter, die es braucht; was die
-Seite danach ueberschreibt, aendert keine Entscheidung (R76f). Offen bleibt
+Seite danach ueberschreibt, aendert keine Entscheidung (R76f). Die Listener haengen am
+``window`` in der capture-Phase und stehen dort als erste: Eine Seite, die ein Ereignis schon am
+window stoppt, verbirgt es nicht (R77d). Offen bleibt
 Absenden ueber Elemente, die nicht knopf-artig sind (``<a>``, ``<div>`` mit Skript), ohne
 Seitenwechsel und ohne Skript-Klick auf einen Knopf (T13).
 """
@@ -361,7 +363,11 @@ ABSENDE_SKRIPT = r"""
     if (klickKnopf !== null && k === klickKnopf && N.zeit(ev) - klickUm <= GESTE_MS) { return true; }
     return enterMarke !== null && k === enterMarke.knopf && N.ziel(ev) === enterMarke.formular;
   };
-  document.addEventListener("submit", (ev) => {
+  // Alle Listener am window, capture (R77d): Das Init-Skript laeuft vor jedem Skript der Seite,
+  // seine Listener stehen dort als erste und sehen jedes Ereignis, auch wenn die Seite es am
+  // window stoppt. Das Ziel kommt immer aus dem gesicherten `target`, nie aus `currentTarget`.
+  // Ein input-Listener fehlt mit Absicht: execCommand der Seite erzeugt echte input-Ereignisse.
+  window.addEventListener("submit", (ev) => {
     try {
       if (!ev) { return; }
       let k = null;
@@ -373,7 +379,7 @@ ABSENDE_SKRIPT = r"""
       if (echt(ev) && nachGeste(k, ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
-  document.addEventListener("click", (ev) => {
+  window.addEventListener("click", (ev) => {
     try {
       if (!ev) { return; }
       const k = knopfVon(N.ziel(ev));
@@ -382,7 +388,7 @@ ABSENDE_SKRIPT = r"""
       if (echt(ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
-  document.addEventListener("keydown", (ev) => {
+  window.addEventListener("keydown", (ev) => {
     try {
       if (!echt(ev)) { return; }
       enterGeste = null;
@@ -390,7 +396,7 @@ ABSENDE_SKRIPT = r"""
       aufEingabe();
     } catch (e) {}
   }, true);
-  document.addEventListener("keypress", (ev) => {
+  window.addEventListener("keypress", (ev) => {
     try {
       if (!echt(ev) || N.taste(ev) !== "Enter") { return; }
       const geste = enterGeste;
@@ -399,10 +405,10 @@ ABSENDE_SKRIPT = r"""
       N.spaeter(() => { if (enterMarke === geste) { enterMarke = null; } }, 0);
     } catch (e) {}
   }, true);
-  document.addEventListener("pointerdown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
+  window.addEventListener("pointerdown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
   // Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
   // meldet Eingabe und entschaerft so einen offenen Klick ohne Anfrage.
-  document.addEventListener("change", (ev) => {
+  window.addEventListener("change", (ev) => {
     try {
       const el = echt(ev) ? N.ziel(ev) : null;
       if (el && istEingabe(el) && N.eingabeTyp(el) === "file") { aufEingabe(); }
