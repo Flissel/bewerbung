@@ -96,6 +96,10 @@ Subnetz hat (`10.231.42.0/24`, in `docker-compose.yml`; die Regeln haengen daran
 - Ausnahme davor: Liegt ein IPv4-`nameserver` aus `/etc/resolv.conf` in einem gesperrten
   Bereich (auf der VM `100.100.100.100`, Tailscale), darf der Container ihn auf Port 53
   (udp und tcp) erreichen. Loopback-Nameserver (`127.*`) werden uebersprungen.
+  Die Ausnahmen entstehen beim `add` aus `/etc/resolv.conf`; aendert sich der
+  Host-Nameserver, muss die Unit neu gestartet werden (`systemctl restart
+  bewerbung-portal-sperre`). Bei systemd-resolved (`127.0.0.53`) gibt es keine Ausnahme;
+  dann ist zu pruefen, welchen Upstream dockerd nimmt.
 - Kein `ip6tables`: Das Netz hat kein IPv6. Wird `enable_ipv6` eingeschaltet, braucht es
   eine IPv6-Regel.
 - Das Skript ist idempotent (`add` zweimal aendert nichts), `del` entfernt nur die eigenen
@@ -111,6 +115,8 @@ Subnetz erst entfernen und neu anlegen lassen):
 Pruefen: `sudo bewerbung-portal-sperre zeigen` listet die Regeln. Aus dem Container
 (`docker exec bewerbung-portal ...`) muss ein Name aufloesen und ein oeffentlicher Host
 erreichbar sein; `10.0.0.1`, `192.168.178.1` und `100.100.100.100:80` muessen scheitern.
+`docker exec bewerbung-portal getent hosts example.org` muss aufloesen, und
+`sudo iptables -vnL DOCKER-USER` zeigt, ob die Zaehler der RETURN-Regeln laufen.
 
 Rueckweg: `sudo systemctl disable --now bewerbung-portal-sperre`, danach
 `/usr/local/sbin/bewerbung-portal-sperre` und die Unit aus `/etc/systemd/system/`
