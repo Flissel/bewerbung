@@ -14,6 +14,26 @@ schliesst (``SAMMEL_S`` Ruhe, neues Dokument im Hauptrahmen, Felix' Eingabe nach
 Fehlschlag); Beacons gehoeren nie dazu. `abgeschickt` ist eine Gruppe nur, wenn alle Mitglieder
 Erfolg hatten (R58, im Worker). Bei arbeitnow zaehlt nur der Absende-Endpunkt aus Spec §9
 (``ENDPUNKTE``).
+
+Knoepfe, die nicht schaerfen, aber absenden koennten, starten den Nachlauf (``startet_nachlauf``,
+Binding ``__bewerbung_nachlauf``): NIE mit ECHT oder TEXT und jeder unbekannte Knopf, der keiner
+bekannten Nicht-Absende-Klasse angehoert (R72, R74). Nicht-GET an den Formular-Host setzt dann
+die Marke, nie `abgeschickt`. Ein Klick, den die Seite per Skript ausloest (``isTrusted`` false),
+schaerft nie; auf einen Knopf, der schaerfen oder den Nachlauf starten wuerde, startet er den
+Nachlauf mit dem Argument ``"unecht"`` (vor der Uebergabe kein Zweifel, R76b). Ein
+Submit-Ereignis ist in Chromium auch dann echt, wenn ein Skript der Seite es ausloest: Ohne Knopf
+(``submitter``) schaerft es nie und startet den Nachlauf als ``"unecht"``; mit Knopf schaerft es
+nur binnen 1000 ms nach Felix' echtem Klick auf diesen Knopf oder nach seinem Enter in einem
+textartigen Feld, wenn der Knopf der Standardknopf dessen Formulars ist, dieses Formular sendet
+und der Submit noch in derselben Aufgabe kommt; sonst zaehlt es wie ein unechter Klick auf den
+Knopf (R76c, R76f). Knopf des Klicks sowie Formular und Standardknopf des Enter stehen beim Klick
+bzw. keydown fest; ein spaeterer Umbau der Seite aendert sie nicht (R76g). Das Skript sichert
+beim Start, vor jedem Skript der Seite, die nativen Methoden und Getter, die es braucht; was die
+Seite danach ueberschreibt, aendert keine Entscheidung (R76f). Die Listener haengen am
+``window`` in der capture-Phase und stehen dort als erste: Eine Seite, die ein Ereignis schon am
+window stoppt, verbirgt es nicht (R77d). Offen bleibt
+Absenden ueber Elemente, die nicht knopf-artig sind (``<a>``, ``<div>`` mit Skript), ohne
+Seitenwechsel und ohne Skript-Klick auf einen Knopf (T13).
 """
 
 from __future__ import annotations
@@ -75,11 +95,15 @@ ECHT_MUSTER = (
     r"(speicher\w*|save|preview|vorschau)\s+(und|and|&)\s+(ab)?(senden|send|submit|bewerben|apply)\b"
 )
 # Entwurf, spaeter: Diese Knoepfe senden nicht ab, auch wenn ECHT trifft ("Save & send draft",
-# "Save and submit later"). Irgendwo in der Beschriftung, vor jeder anderen Regel (R71).
-NIE_MUSTER = r"entwurf|draft|später|spaeter|later"
+# "Save and submit later"). Irgendwo in der Beschriftung, vor jeder anderen Regel (R71); auch
+# "Entwürfe", "later" nur am Wortanfang ("collateral" ist kein spaeter, R74b d).
+NIE_MUSTER = r"entw(u|ü|ue)rf|draft|später|spaeter|\blater"
 # Starke Absende-Beschriftung (R42): Nur sie oder der ausdrueckliche Submit des erkannten
 # Bewerbungsformulars schaerft.
 TEXT_MUSTER = r"bewerb|apply|absenden|senden|submit"
+# Anmelde-Knoepfe (Login, Registrierung, Passwort): nur Ausschluss fuer "unbekannt", sie starten
+# keinen Nachlauf. Schaerfen nie ueber dieses Muster und aendern `schaerft` nicht (R74a).
+ANMELDE_MUSTER = r"anmeld|einlogg|login|log in|sign in|sign up|registrier|passwort|password"
 
 
 def ist_beacon(art: str) -> bool:
@@ -102,14 +126,30 @@ def schaerft_nicht(beschriftung: str) -> bool:
     return ausgenommen and not re.search(ECHT_MUSTER, text, re.IGNORECASE)
 
 
-def nur_nachlauf(beschriftung: str) -> bool:
-    """`nurNachlauf` aus ``ABSENDE_SKRIPT`` in Python: NIE und ECHT treffen zugleich ("Entwurf
-    verwerfen und Bewerbung absenden"). Der Klick schaerft nie, startet aber den Nachlauf wie ein
-    entschaerfter Klick (R72): Nicht-GET an den Formular-Host setzt dann die Marke."""
+def startet_nachlauf(beschriftung: str) -> bool:
+    """`startetNachlauf` aus ``ABSENDE_SKRIPT`` in Python: Der Klick auf einen Knopf mit dieser
+    Beschriftung schaerft nie, startet aber den Nachlauf wie ein entschaerfter Klick (R70):
+    Nicht-GET an den Formular-Host setzt dann die Marke, das Ende ist `absenden_unklar`.
+
+    - NIE und (ECHT oder TEXT): "Entwurf verwerfen und Bewerbung absenden", "Jetzt bewerben,
+      Unterlagen später nachreichen" (R72, R74b a). NIE allein nie ("Entwurf speichern").
+    - Unbekannter Knopf (R74a): kein Absende-Muster und keine bekannte Nicht-Absende-Klasse
+      (Schritt, Upload, Nebenknopf, Anmeldung), etwa "Fertig", "Los", "Bestätigen", auch ohne
+      Beschriftung.
+
+    Schaerft der Knopf als Submit des markierten Formulars (`schaerft(..., formular_submit=True)`),
+    gilt das zuerst; das Skript fragt `schaerft` vor dieser Regel."""
     text = " ".join(beschriftung.split())
-    return bool(re.search(NIE_MUSTER, text, re.IGNORECASE)) and bool(
-        re.search(ECHT_MUSTER, text, re.IGNORECASE)
-    )
+
+    def trifft(muster: str) -> bool:
+        return re.search(muster, text, re.IGNORECASE) is not None
+
+    if trifft(NIE_MUSTER):
+        return trifft(ECHT_MUSTER) or trifft(TEXT_MUSTER)
+    # TEXT oder ECHT schaerft (oder ist mit Schritt/Upload/Neben ausgenommen); die anderen sind
+    # die bekannten Nicht-Absende-Klassen. Trifft nichts davon, ist der Knopf unbekannt.
+    klassen = (TEXT_MUSTER, ECHT_MUSTER, SCHRITT_MUSTER, UPLOAD_MUSTER, NEBEN_MUSTER, ANMELDE_MUSTER)
+    return not any(trifft(muster) for muster in klassen)
 
 
 def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
@@ -126,29 +166,91 @@ def schaerft(beschriftung: str, *, formular_submit: bool = False) -> bool:
 
 ABSENDE_SKRIPT = r"""
 (() => {
-  const melde = (name) => {
+  // Native Primitive, gesichert beim Start (R76f): Das Init-Skript laeuft vor jedem Skript der
+  // Seite. Was die Seite danach ueberschreibt (performance.now, Node.prototype.contains, closest,
+  // getAttribute, RegExp.prototype.test, Getter wie target oder key, setTimeout), aendert keine
+  // Entscheidung, denn das Skript ruft nur diese Kopien auf. Fehlt eine, meldet es nichts.
+  let N = null;
+  try {
+    const binde = (f) => Function.prototype.call.bind(f);
+    const lies = (proto, name) => binde(Object.getOwnPropertyDescriptor(proto, name).get);
+    N = {
+      exec: binde(RegExp.prototype.exec),
+      zeit: lies(Event.prototype, "timeStamp"),
+      ziel: lies(Event.prototype, "target"),
+      taste: lies(KeyboardEvent.prototype, "key"),
+      submitter: lies(SubmitEvent.prototype, "submitter"),
+      text: lies(Node.prototype, "textContent"),
+      attr: binde(Element.prototype.getAttribute),
+      naechstes: binde(Element.prototype.closest),
+      alle: binde(Document.prototype.querySelectorAll),
+      anzahl: lies(NodeList.prototype, "length"),
+      eingabeTyp: lies(HTMLInputElement.prototype, "type"),
+      eingabeWert: lies(HTMLInputElement.prototype, "value"),
+      eingabeFormular: lies(HTMLInputElement.prototype, "form"),
+      knopfTyp: lies(HTMLButtonElement.prototype, "type"),
+      knopfFormular: lies(HTMLButtonElement.prototype, "form"),
+      klein: binde(String.prototype.toLowerCase),
+      spaeter: Function.prototype.bind.call(setTimeout, window),
+      definiere: Object.defineProperty,
+      leer: Object.create,
+    };
+  } catch (e) { N = null; }
+  if (!N) { return; }
+  const melde = (name, art) => {
     try {
-      if (typeof window[name] === "function") { window[name](); }
+      if (typeof window[name] !== "function") { return; }
+      if (art) { window[name](art); } else { window[name](); }
     } catch (e) { /* nie die Seite stoeren */ }
   };
-  const TEXT = /__TEXT__/i;
-  const SCHRITT = /__SCHRITT__/i;
-  const UPLOAD = /__UPLOAD__/i;
-  const NEBEN = /__NEBEN__/i;
-  const ECHT = /__ECHT__/i;
-  const NIE = /__NIE__/i;
+  // Die Muster bekommen ein eigenes `test` ueber die gesicherte exec: `NIE.test(b)` ruft so nie
+  // RegExp.prototype.test oder .exec der Seite.
+  const muster = (re) => {
+    N.definiere(re, "test", { value: (s) => N.exec(re, s) !== null });
+    return re;
+  };
+  const TEXT = muster(/__TEXT__/i);
+  const SCHRITT = muster(/__SCHRITT__/i);
+  const UPLOAD = muster(/__UPLOAD__/i);
+  const NEBEN = muster(/__NEBEN__/i);
+  const ECHT = muster(/__ECHT__/i);
+  const NIE = muster(/__NIE__/i);
+  const ANMELDE = muster(/__ANMELDE__/i);
   const MARKE = "__MARKE__";
+  // Element-Art ueber die gesicherten Getter (wirft fuer jedes andere Element).
+  const istEingabe = (el) => { try { N.eingabeTyp(el); return true; } catch (e) { return false; } };
+  const istKnopf = (el) => { try { N.knopfFormular(el); return true; } catch (e) { return false; } };
+  const formularVon = (el) => {
+    try { return N.eingabeFormular(el); } catch (e) { /* kein input */ }
+    try { return N.knopfFormular(el); } catch (e) { /* kein button */ }
+    return null;
+  };
+  // Knopf-artig: auch input[type=button] und input[type=image] (R74a). Andere Elemente (<a>,
+  // <div> mit Skript) zaehlen nicht; das bleibt offen (V7, T13).
   const knopfVon = (el) => {
     try {
-      if (!el || typeof el.closest !== "function") { return null; }
-      return el.closest("button, input[type=submit], [role=button]");
+      if (!el) { return null; }
+      return N.naechstes(el, "button, input[type=submit], input[type=button], input[type=image], [role=button]");
     } catch (e) { return null; }
   };
+  // Leerraum zusammenfassen wie replace(/\s+/g, " ").trim(), nur ueber die gesicherte exec.
+  const WORT = /\S+/g;
+  const normal = (t) => {
+    let aus = "";
+    WORT.lastIndex = 0;
+    for (let m = N.exec(WORT, t); m !== null; m = N.exec(WORT, t)) {
+      aus = aus === "" ? m[0] : aus + " " + m[0];
+    }
+    return aus;
+  };
+  // Beschriftung: Text des Knopfs, bei input value, sonst alt; zuletzt aria-label.
   const beschriftung = (k) => {
     try {
-      let t = k.tagName.toLowerCase() === "input" ? (k.value || "") : (k.textContent || "");
-      if (!t.trim()) { t = k.getAttribute("aria-label") || ""; }
-      return t.replace(/\s+/g, " ").trim();
+      const eingabe = istEingabe(k);
+      let t = normal((eingabe ? N.eingabeWert(k) : N.text(k)) || "");
+      if (eingabe && t === "") { t = normal(N.attr(k, "alt") || ""); }
+      if (t === "") { t = normal(N.attr(k, "aria-label") || ""); }
+      return t;
     } catch (e) { return ""; }
   };
   // Das Bewerbungsformular, das der Worker nach dem Fuellen markiert hat.
@@ -159,10 +261,9 @@ ABSENDE_SKRIPT = r"""
   // zaehlt nicht (R42).
   const formularSubmit = (k) => {
     try {
-      const tag = k.tagName.toLowerCase();
-      const typ = (k.getAttribute("type") || "").toLowerCase();
-      if (!((tag === "input" || tag === "button") && typ === "submit")) { return false; }
-      return erkannt(k.form || k.closest("form"));
+      const typ = N.klein(N.attr(k, "type") || "");
+      if (!((istEingabe(k) || istKnopf(k)) && typ === "submit")) { return false; }
+      return erkannt(formularVon(k) || N.naechstes(k, "form"));
     } catch (e) { return false; }
   };
   // Positivliste (R42): starke Beschriftung oder Submit des erkannten Formulars. Schritt-,
@@ -176,45 +277,141 @@ ABSENDE_SKRIPT = r"""
     if (TEXT.test(b) || ECHT.test(b)) { return true; }
     return formularSubmit(k);
   };
-  // NIE und ECHT zugleich: schaerft nie, startet aber den Nachlauf im Worker (R72).
-  const nurNachlauf = (k) => {
+  // Schaerft nie, startet aber den Nachlauf im Worker: NIE und (ECHT oder TEXT) (R72, R74b a)
+  // oder ein unbekannter Knopf, der weder schaerft noch einer bekannten Nicht-Absende-Klasse
+  // angehoert (Schritt, Upload, Nebenknopf, Anmeldung; R74a).
+  const startetNachlauf = (k) => {
     if (!k) { return false; }
     const b = beschriftung(k);
-    return NIE.test(b) && ECHT.test(b);
+    if (NIE.test(b)) { return ECHT.test(b) || TEXT.test(b); }
+    return !(TEXT.test(b) || ECHT.test(b) || SCHRITT.test(b) || UPLOAD.test(b) || NEBEN.test(b)
+             || ANMELDE.test(b));
   };
   const aufAbsenden = () => {
     if (typeof window.__bewerbung_absenden === "function") { melde("__bewerbung_absenden"); }
   };
-  const aufNachlauf = () => {
-    if (typeof window.__bewerbung_nachlauf === "function") { melde("__bewerbung_nachlauf"); }
+  // `art` "unecht": nicht Felix, sondern ein Skript der Seite (R76b); vor der Uebergabe kein
+  // Zweifel.
+  const aufNachlauf = (art) => {
+    if (typeof window.__bewerbung_nachlauf === "function") { melde("__bewerbung_nachlauf", art); }
   };
   const aufEingabe = () => {
     if (typeof window.__bewerbung_eingabe === "function") { melde("__bewerbung_eingabe"); }
   };
-  document.addEventListener("submit", (ev) => {
+  // Klick oder Submit ueber einen Knopf: schaerft, startet den Nachlauf oder nichts.
+  const knopfMelden = (k) => {
+    if (schaerft(k)) { aufAbsenden(); }
+    else if (startetNachlauf(k)) { aufNachlauf(); }
+  };
+  // Dasselbe fuer einen Klick, den die Seite per Skript ausloest (kein echtes Ereignis): Er
+  // schaerft nie. Wuerde der Knopf schaerfen oder den Nachlauf starten, startet er den Nachlauf
+  // als "unecht" (Felix klickte vielleicht ein <div>, dessen Skript den Knopf klickt); Knoepfe
+  // der Ausschlussklassen melden nichts (R76b).
+  const unechtMelden = (k) => {
+    if (schaerft(k) || startetNachlauf(k)) { aufNachlauf("unecht"); }
+  };
+  // Nur echte Ereignisse (isTrusted) zaehlen als Felix: Eingabe und Dateiauswahl, die das Portal
+  // selbst ausloest, entschaerfen nicht und beenden keinen Nachlauf (R74b f). isTrusted ist eine
+  // eigene, unveraenderliche Eigenschaft jedes Ereignisses; die Seite kann sie nicht ueberschreiben.
+  const echt = (ev) => !!ev && ev.isTrusted === true;
+  // Felix' letzte echte Geste (R76c, R76f, R76g). Ein Submit-Ereignis ist auch dann echt, wenn
+  // ein Skript der Seite es ausloest; es schaerft darum nur
+  // - binnen GESTE_MS nach Felix' Klick auf genau diesen Knopf (Zeit aus den Zeitstempeln der
+  //   Ereignisse), oder
+  // - nach Enter in einem textartigen input, wenn der Knopf der Standardknopf dessen Formulars
+  //   ist und dieses Formular sendet, und nur bis zum Ende dieser Aufgabe: keydown merkt Feld,
+  //   Formular und Standardknopf, keypress setzt die Marke (darin loest Chromium den impliziten
+  //   Submit synchron aus; keydown und keypress kommen von einer echten Tastatur in getrennten
+  //   Aufgaben), setTimeout(0) loescht sie.
+  // Der Knopf des Klicks und Formular und Standardknopf des Enter stehen beim Klick bzw. keydown
+  // fest (R76g): Baut die Seite danach um (Element in den Absende-Knopf umhaengen, form-Attribut,
+  // Reihenfolge der Knoepfe), zaehlt beim Submit nur noch die Identitaet.
+  const GESTE_MS = 1000;
+  const DOK = document;
+  let klickKnopf = null;
+  let klickUm = -Infinity;
+  let enterGeste = null;
+  let enterMarke = null;
+  const TEXTARTIG = N.leer(null);
+  for (const typ of ["text", "search", "url", "tel", "email", "password", "number", "date",
+                     "month", "week", "time", "datetime-local"]) { TEXTARTIG[typ] = true; }
+  const textfeld = (el) => { try { return TEXTARTIG[N.eingabeTyp(el)] === true; } catch (e) { return false; } };
+  const sendeKnopf = (el) => {
+    try { const typ = N.eingabeTyp(el); return typ === "submit" || typ === "image"; } catch (e) { /* kein input */ }
+    try { return N.knopfTyp(el) === "submit"; } catch (e) { return false; }
+  };
+  // Der Standardknopf von f: der Submit-Knopf, den der Browser als :default fuehrt und dessen
+  // Formular f ist (auch ueber das form-Attribut ausserhalb von f).
+  const standardknopf = (f) => {
     try {
-      // Ohne Knopf (Enter ohne Submit-Knopf, Absenden per Skript) zaehlt nur das erkannte Formular.
-      const k = ev && ev.submitter;
-      if (k ? schaerft(k) : erkannt(ev && ev.target)) { aufAbsenden(); }
-      else if (nurNachlauf(k)) { aufNachlauf(); }
+      const liste = N.alle(DOK, "button:default, input:default");
+      const n = N.anzahl(liste);
+      for (let i = 0; i < n; i += 1) {
+        const el = liste[i];
+        if (sendeKnopf(el) && formularVon(el) === f) { return el; }
+      }
+    } catch (e) { /* keiner */ }
+    return null;
+  };
+  const enterGesteVon = (feld) => {
+    if (!feld || !textfeld(feld)) { return null; }
+    const formular = formularVon(feld);
+    const knopf = formular ? standardknopf(formular) : null;
+    return knopf ? { feld: feld, formular: formular, knopf: knopf } : null;
+  };
+  const nachGeste = (k, ev) => {
+    if (klickKnopf !== null && k === klickKnopf && N.zeit(ev) - klickUm <= GESTE_MS) { return true; }
+    return enterMarke !== null && k === enterMarke.knopf && N.ziel(ev) === enterMarke.formular;
+  };
+  // Alle Listener am window, capture (R77d): Das Init-Skript laeuft vor jedem Skript der Seite,
+  // seine Listener stehen dort als erste und sehen jedes Ereignis, auch wenn die Seite es am
+  // window stoppt. Das Ziel kommt immer aus dem gesicherten `target`, nie aus `currentTarget`.
+  // Ein input-Listener fehlt mit Absicht: execCommand der Seite erzeugt echte input-Ereignisse.
+  window.addEventListener("submit", (ev) => {
+    try {
+      if (!ev) { return; }
+      let k = null;
+      try { k = N.submitter(ev); } catch (e) { k = null; }
+      // Ohne Knopf kommt der Submit von einem Skript der Seite (Felix' Enter laeuft ueber den
+      // Standardknopf): nie scharf, auch im markierten Formular nicht; Nachlauf als "unecht".
+      if (!k) { aufNachlauf("unecht"); return; }
+      // Mit Knopf nur nach Felix' Geste wie der Klick, sonst wie ein unechter Klick (R76c).
+      if (echt(ev) && nachGeste(k, ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
-  document.addEventListener("click", (ev) => {
+  window.addEventListener("click", (ev) => {
     try {
-      const k = knopfVon(ev.target);
-      if (schaerft(k)) { aufAbsenden(); }
-      else if (nurNachlauf(k)) { aufNachlauf(); }
+      if (!ev) { return; }
+      const k = knopfVon(N.ziel(ev));
+      if (echt(ev)) { klickKnopf = k; klickUm = N.zeit(ev); }
+      if (!k) { return; }
+      if (echt(ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
-  document.addEventListener("keydown", () => { try { aufEingabe(); } catch (e) {} }, true);
-  document.addEventListener("pointerdown", () => { try { aufEingabe(); } catch (e) {} }, true);
+  window.addEventListener("keydown", (ev) => {
+    try {
+      if (!echt(ev)) { return; }
+      enterGeste = null;
+      if (N.taste(ev) === "Enter") { enterGeste = enterGesteVon(N.ziel(ev)); }
+      aufEingabe();
+    } catch (e) {}
+  }, true);
+  window.addEventListener("keypress", (ev) => {
+    try {
+      if (!echt(ev) || N.taste(ev) !== "Enter") { return; }
+      const geste = enterGeste;
+      if (geste === null || N.ziel(ev) !== geste.feld) { return; }
+      enterMarke = geste;
+      N.spaeter(() => { if (enterMarke === geste) { enterMarke = null; } }, 0);
+    } catch (e) {}
+  }, true);
+  window.addEventListener("pointerdown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
   // Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
   // meldet Eingabe und entschaerft so einen offenen Klick ohne Anfrage.
-  document.addEventListener("change", (ev) => {
+  window.addEventListener("change", (ev) => {
     try {
-      const el = ev && ev.target;
-      if (el && el.tagName && el.tagName.toLowerCase() === "input"
-          && String(el.type || "").toLowerCase() === "file") { aufEingabe(); }
+      const el = echt(ev) ? N.ziel(ev) : null;
+      if (el && istEingabe(el) && N.eingabeTyp(el) === "file") { aufEingabe(); }
     } catch (e) {}
   }, true);
 })();
@@ -222,7 +419,7 @@ ABSENDE_SKRIPT = r"""
     "__NEBEN__", NEBEN_MUSTER
 ).replace("__ECHT__", ECHT_MUSTER).replace("__NIE__", NIE_MUSTER).replace(
     "__TEXT__", TEXT_MUSTER
-).replace(
+).replace("__ANMELDE__", ANMELDE_MUSTER).replace(
     "__MARKE__", FORMULAR_MARKE
 )
 

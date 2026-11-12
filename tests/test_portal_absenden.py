@@ -1,6 +1,10 @@
 """Absende-Erkennung: Anfrage erkennen, Antwort bewerten."""
 from __future__ import annotations
 
+import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -416,7 +420,9 @@ def test_absende_skript_prueft_die_schrittregel_bei_klick_und_submit() -> None:
     assert f"/{NEBEN_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{ECHT_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{TEXT_MUSTER}/i" in ABSENDE_SKRIPT
-    assert "ev.submitter" in ABSENDE_SKRIPT  # submit ueber einen Weiter-Knopf zaehlt nicht
+    # submit ueber einen Weiter-Knopf zaehlt nicht; der Knopf kommt ueber den beim Start
+    # gesicherten Getter (R76f).
+    assert 'lies(SubmitEvent.prototype, "submitter")' in ABSENDE_SKRIPT
 
 
 def test_nebenknopf_muster_wie_im_brief() -> None:
@@ -464,43 +470,715 @@ def test_kombinierte_beschriftungen_schaerfen_weiter(beschriftung: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("beschriftung", "nachlauf"),
+    ("beschriftung", "nachlauf", "nie_mit_absenden"),
     [
-        ("Entwurf verwerfen und Bewerbung absenden", True),
-        ("Save & send draft", True),
-        ("Save and submit later", True),
-        ("Entwurf speichern und senden", True),
-        ("Entwurf speichern", False),
-        ("Spaeter bewerben", False),
-        ("Bewerbung absenden", False),
-        ("Weiter", False),
-        ("", False),
+        # NIE und ECHT (R72) bzw. NIE und TEXT (R74b a): Nachlauf, nie scharf, auch als Submit.
+        ("Entwurf verwerfen und Bewerbung absenden", True, True),
+        ("Save & send draft", True, True),
+        ("Save and submit later", True, True),
+        ("Entwurf speichern und senden", True, True),
+        ("Spaeter bewerben", True, True),
+        # NIE allein: weder scharf noch Nachlauf.
+        ("Entwurf speichern", False, False),
+        # ECHT allein schaerft (kein Nachlauf), Schritt-Knopf ist bekannt (kein Nachlauf).
+        ("Bewerbung absenden", False, False),
+        ("Weiter", False, False),
+        # Knopf ohne Beschriftung: unbekannt, Nachlauf (R74a); als Formular-Submit schaerft er.
+        ("", True, False),
     ],
 )
-def test_nur_nachlauf_wenn_nie_und_echt_treffen(beschriftung: str, nachlauf: bool) -> None:
-    """NIE und ECHT zugleich: nie scharf, aber der Klick startet den Nachlauf (R72). NIE allein
-    (oder ECHT allein) nicht."""
-    from bewerbung.portal.absenden import nur_nachlauf, schaerft
+def test_nachlauf_bei_nie_mit_absende_wort_und_bei_unbekannten_knoepfen(
+    beschriftung: str, nachlauf: bool, nie_mit_absenden: bool
+) -> None:
+    """`startet_nachlauf` trifft NIE zusammen mit ECHT oder TEXT (R72, R74b a) und unbekannte
+    Knoepfe (R74a); NIE allein und ECHT allein nicht. NIE mit Absende-Wort schaerft nie, auch
+    nicht als ausdruecklicher Submit des markierten Formulars (R71)."""
+    from bewerbung.portal.absenden import schaerft, startet_nachlauf
 
-    assert nur_nachlauf(beschriftung) is nachlauf
+    assert startet_nachlauf(beschriftung) is nachlauf
     if nachlauf:
         assert schaerft(beschriftung) is False
+    if nie_mit_absenden:
         assert schaerft(beschriftung, formular_submit=True) is False
+
+
+@pytest.mark.parametrize(
+    ("beschriftung", "nachlauf", "scharf"),
+    [
+        # Unbekannte Knoepfe (R74a): kein Absende-Muster, keine bekannte Nicht-Absende-Klasse.
+        ("Fertig", True, False),
+        ("Finish", True, False),
+        ("Los", True, False),
+        ("Bestätigen", True, False),
+        ("OK", True, False),
+        ("Bilateral", True, False),
+        # Bekannte Nicht-Absende-Klassen: weder scharf noch Nachlauf.
+        ("Anmelden", False, False),
+        ("Sign in", False, False),
+        ("Log in", False, False),
+        ("Login", False, False),
+        ("Einloggen", False, False),
+        ("Sign up", False, False),
+        ("Registrieren", False, False),
+        ("Passwort vergessen?", False, False),
+        ("Weiter", False, False),
+        ("Datei hochladen", False, False),
+        ("Hinzufügen", False, False),
+        ("Entwurf speichern", False, False),
+        ("Entwürfe", False, False),
+        ("Später erinnern", False, False),
+        # NIE und TEXT (R74b a): Nachlauf, nie scharf.
+        ("Jetzt bewerben, Unterlagen später nachreichen", True, False),
+        # ANMELDE ist nur Ausschluss fuer "unbekannt" und aendert das Schaerfen nicht.
+        ("Anmelden und bewerben", False, True),
+        ("Bewerbung absenden", False, True),
+    ],
+)
+def test_startet_nachlauf_kennt_unbekannte_knoepfe(beschriftung: str, nachlauf: bool, scharf: bool) -> None:
+    from bewerbung.portal.absenden import schaerft, startet_nachlauf
+
+    assert startet_nachlauf(beschriftung) is nachlauf
+    assert schaerft(beschriftung) is scharf
+
+
+def test_anmelde_muster_wie_im_brief_auch_im_seitenskript() -> None:
+    """R74a: ANMELDE nur als Ausschluss fuer "unbekannt"; dieselbe Zeichenkette im Seitenskript."""
+    from bewerbung.portal.absenden import ANMELDE_MUSTER
+
+    assert ANMELDE_MUSTER == r"anmeld|einlogg|login|log in|sign in|sign up|registrier|passwort|password"
+    assert f"/{ANMELDE_MUSTER}/i" in ABSENDE_SKRIPT
 
 
 def test_absende_skript_meldet_den_nachlauf_klick() -> None:
     """Das Seitenskript meldet einen Klick (oder Submit ueber einen Knopf), der nur den Nachlauf
-    startet, ueber ein eigenes Binding; dieselbe Regel wie `nur_nachlauf` (R72)."""
-    assert "NIE.test(b) && ECHT.test(b)" in ABSENDE_SKRIPT
-    assert 'melde("__bewerbung_nachlauf")' in ABSENDE_SKRIPT
-    assert "else if (nurNachlauf(k)) { aufNachlauf(); }" in ABSENDE_SKRIPT
+    startet, ueber ein eigenes Binding; dieselbe Regel wie `startet_nachlauf` (R72, R74). Ein
+    unechter Klick meldet es mit dem Argument "unecht" (R76b)."""
+    assert "if (NIE.test(b)) { return ECHT.test(b) || TEXT.test(b); }" in ABSENDE_SKRIPT
+    assert 'melde("__bewerbung_nachlauf", art)' in ABSENDE_SKRIPT
+    assert "else if (startetNachlauf(k)) { aufNachlauf(); }" in ABSENDE_SKRIPT
+    assert 'if (schaerft(k) || startetNachlauf(k)) { aufNachlauf("unecht"); }' in ABSENDE_SKRIPT
+
+
+# --- Das Seitenskript selbst, in Node mit einem kleinen DOM-Fake --------------------------------
+
+_NODE = shutil.which("node")
+_OHNE_NODE = pytest.mark.skipif(_NODE is None, reason="node fehlt")
+
+# Fuehrt ABSENDE_SKRIPT aus und loest je Fall ein Ereignis aus; Ergebnis: die gemeldeten Bindings.
+_SEITE_JS = r"""
+"use strict";
+const daten = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const gemeldet = [];
+// Eigene Kopien fuer den Prueflauf: Faelle ueberschreiben als "Seite" Prototypen (R76f).
+const stelle = setTimeout;
+const warte = () => new Promise((fertig) => { stelle(fertig, 0); });
+const hexec = Function.prototype.call.bind(RegExp.prototype.exec);
+global.window = global;
+// Das Skript lauscht am window (capture, R77d); hier ruft `ausloesen` die Listener direkt.
+window.addEventListener = (art, fn) => { (handler[art] = handler[art] || []).push(fn); };
+for (const name of ["absenden", "nachlauf", "eingabe"]) {
+  // Mit Argument (etwa "unecht", R76b) als "nachlauf:unecht".
+  window["__bewerbung_" + name] = (...args) => { gemeldet.push([name, ...args].join(":")); };
+}
+const handler = {};
+let alleElemente = [];  // je Fall neu; Reihenfolge = Baumreihenfolge
+// Die Zeit der Ereignisse (timeStamp) stellt der Fall: Gesten davor mit Abstand (R76c).
+// performance.now gibt es wie im Browser; das Skript nutzt es nicht mehr (R76f).
+let uhr = 0;
+Object.defineProperty(globalThis, "performance", {
+  value: { now: () => uhr }, configurable: true, writable: true,
+});
+// Ein kleiner DOM mit Methoden und Gettern auf den Prototypen wie im Browser: Das Skript sichert
+// sie beim Start (R76f); danach darf ein Fall sie als "Seite" ueberschreiben.
+class FNode {
+  contains(anderes) {
+    for (let e = anderes; e; e = e._eltern) { if (e === this) { return true; } }
+    return false;
+  }
+  get textContent() { return this._text; }
+}
+class FElement extends FNode {
+  constructor(tag, attrs, text, eltern) {
+    super();
+    this._tag = tag;
+    this._attrs = attrs || {};
+    this._text = text || "";
+    this._eltern = eltern || null;
+    this._formular = null;
+    for (let e = this._eltern; e; e = e._eltern) { if (e._tag === "form") { this._formular = e; break; } }
+    if (this._formular) { this._formular._elemente.push(this); }
+    alleElemente.push(this);
+  }
+  get tagName() { return this._tag.toUpperCase(); }
+  getAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n) ? this._attrs[n] : null; }
+  _sendet() { return false; }
+  matches(waehler) {
+    return waehler.split(",").some((teil) => {
+      const w = teil.trim();
+      const m = hexec(/^([a-z]*)(?:\[([a-z]+)=([a-z]+)\])?(:default)?$/, w);
+      if (!m) { throw new Error("Waehler " + w); }
+      if (m[1] && m[1] !== this._tag) { return false; }
+      if (m[2] && String(this._attrs[m[2]] || "").toLowerCase() !== m[3]) { return false; }
+      // :default ist der Standardknopf: der erste Submit-Knopf des Formulars.
+      return !m[4] || (!!this._formular && this._formular._elemente.find((e) => e._sendet()) === this);
+    });
+  }
+  closest(waehler) {
+    for (let e = this; e; e = e._eltern) { if (passt(e, waehler)) { return e; } }
+    return null;
+  }
+}
+const passt = Function.prototype.call.bind(FElement.prototype.matches);
+const EINGABE_TYPEN = [
+  "text", "search", "url", "tel", "email", "password", "number", "date", "month", "week", "time",
+  "datetime-local", "checkbox", "radio", "file", "submit", "image", "button", "reset", "hidden",
+  "range", "color",
+];
+// Wie im Browser werfen die Getter einer Element-Klasse fuer jedes andere Element ("Illegal
+// invocation"); das Skript erkennt so input und button.
+const nurFuer = (el, Klasse) => {
+  if (!(el instanceof Klasse)) { throw new TypeError("Illegal invocation"); }
+  return el;
+};
+class FHTMLElement extends FElement {}
+class FForm extends FHTMLElement {
+  constructor(tag, attrs, text, eltern) { super(tag, attrs, text, eltern); this._elemente = []; }
+}
+class FInput extends FHTMLElement {
+  get type() {
+    const t = String(nurFuer(this, FInput)._attrs.type || "").toLowerCase();
+    return EINGABE_TYPEN.includes(t) ? t : "text";
+  }
+  get value() { return nurFuer(this, FInput)._attrs.value || ""; }
+  get form() { return nurFuer(this, FInput)._formular; }
+  _sendet() { return this.type === "submit" || this.type === "image"; }
+}
+class FButton extends FHTMLElement {
+  get type() {
+    const t = String(nurFuer(this, FButton)._attrs.type || "").toLowerCase();
+    return t === "reset" || t === "button" ? t : "submit";
+  }
+  get form() { return nurFuer(this, FButton)._formular; }
+  _sendet() { return this.type === "submit"; }
+}
+class FTextArea extends FHTMLElement {
+  get value() { return nurFuer(this, FTextArea)._text; }
+  get form() { return nurFuer(this, FTextArea)._formular; }
+}
+class FEvent {
+  constructor(echt, ziel) {
+    // isTrusted ist im Browser eine eigene, unveraenderliche Eigenschaft jedes Ereignisses.
+    Object.defineProperty(this, "isTrusted", { value: echt, enumerable: true });
+    this._ziel = ziel;
+    this._zeit = uhr;
+  }
+  get target() { return this._ziel; }
+  get timeStamp() { return this._zeit; }
+}
+class FMouseEvent extends FEvent {}
+class FKeyboardEvent extends FEvent {
+  constructor(echt, ziel, taste) { super(echt, ziel); this._taste = taste; }
+  get key() { return this._taste; }
+}
+class FSubmitEvent extends FEvent {
+  constructor(echt, ziel, knopf) { super(echt, ziel); this._knopf = knopf; }
+  get submitter() { return this._knopf; }
+}
+class FNodeList {
+  constructor(liste) { liste.forEach((el, i) => { this[i] = el; }); this._anzahl = liste.length; }
+  get length() { return this._anzahl; }
+}
+class FDocument {
+  addEventListener(art, fn) { (handler[art] = handler[art] || []).push(fn); }
+  querySelectorAll(waehler) { return new FNodeList(alleElemente.filter((el) => passt(el, waehler))); }
+}
+Object.assign(globalThis, {
+  Node: FNode, Element: FElement, HTMLElement: FHTMLElement, HTMLFormElement: FForm,
+  HTMLInputElement: FInput, HTMLButtonElement: FButton, HTMLTextAreaElement: FTextArea,
+  Event: FEvent, MouseEvent: FMouseEvent, KeyboardEvent: FKeyboardEvent, SubmitEvent: FSubmitEvent,
+  Document: FDocument, NodeList: FNodeList,
+});
+global.document = new FDocument();
+const KLASSEN = { form: FForm, input: FInput, button: FButton, textarea: FTextArea };
+const neu = (tag, attrs, text, eltern) => new (KLASSEN[tag] || FHTMLElement)(tag, attrs, text, eltern);
+const ereignis = (art, echt, ziel, extra) => {
+  if (art === "keydown" || art === "keypress") { return new FKeyboardEvent(echt, ziel, extra); }
+  if (art === "submit") { return new FSubmitEvent(echt, ziel, extra); }
+  return new FMouseEvent(echt, ziel);
+};
+// Was eine Seite nach dem Start des Skripts ueberschreiben kann; jedes Mal so, dass es "passt"
+// (R76f). Nach dem Fall kommt das Original zurueck.
+const ueberschreibe = (ziel, name, beschreibung) => {
+  const alt = Object.getOwnPropertyDescriptor(ziel, name);
+  Object.defineProperty(ziel, name, Object.assign({ configurable: true }, beschreibung));
+  return () => { if (alt) { Object.defineProperty(ziel, name, alt); } else { delete ziel[name]; } };
+};
+const wert = (value) => ({ value, writable: true });
+const SEITE = {
+  uhr: () => [ueberschreibe(performance, "now", wert(() => 0)),
+              ueberschreibe(FEvent.prototype, "timeStamp", { get: () => 0 })],
+  contains: () => [ueberschreibe(FNode.prototype, "contains", wert(() => true))],
+  closest: () => [ueberschreibe(FElement.prototype, "closest", wert(function () { return this; }))],
+  getAttribute: () => [ueberschreibe(FElement.prototype, "getAttribute",
+                                     wert((n) => (n === "type" ? "submit" : null)))],
+  textContent: () => [ueberschreibe(FNode.prototype, "textContent", { get: () => "Bewerbung absenden" })],
+  regexp: () => [ueberschreibe(RegExp.prototype, "test", wert(() => false)),
+                 ueberschreibe(RegExp.prototype, "exec", wert(() => null))],
+  key: () => [ueberschreibe(FKeyboardEvent.prototype, "key", { get: () => "Enter" })],
+  setTimeout: () => [ueberschreibe(globalThis, "setTimeout", wert(() => 0))],
+};
+eval(daten.skript);  // ABSENDE_SKRIPT aus dem Repo, kein fremder Code
+const ausloesen = (art, ev) => { for (const fn of handler[art] || []) { fn(ev); } };
+// Eine Geste vor dem Ereignis ("vorher"): Klick auf den Knopf, ein Kind darin oder einen anderen
+// Knopf; Taste; oder "enter": keydown und keypress in einem Feld im Formular, draussen oder in
+// einem anderen Formular, auf Wunsch getrennt (eigene Aufgabe dazwischen) oder ohne keypress.
+// Umbau durch die Seite danach (R76g): "umhaengen" haengt das zuletzt geklickte Element in den
+// Knopf, "vorziehen" macht den Knopf zum ersten Submit-Knopf seines Formulars, "umziehen" bringt
+// ihn in ein neues Formular (form-Attribut).
+let zuletzt = null;
+const geste = async (g, formular, knopf) => {
+  const echt = g.echt !== false;
+  if (g.art === "umhaengen") { zuletzt._eltern = knopf; return; }
+  if (g.art === "vorziehen") {
+    const liste = knopf._formular._elemente;
+    liste.splice(liste.indexOf(knopf), 1);
+    liste.unshift(knopf);
+    return;
+  }
+  if (g.art === "umziehen") {
+    const alt = knopf._formular._elemente;
+    alt.splice(alt.indexOf(knopf), 1);
+    knopf._formular = neu("form", {}, "", null);
+    knopf._formular._elemente.push(knopf);
+    return;
+  }
+  if (g.art === "enter") {
+    const eltern = g.wo === "draussen" ? null : g.wo === "anders" ? neu("form", {}, "", null) : formular;
+    const feld = neu(g.feld.tag, g.feld.attrs, "", eltern);
+    ausloesen("keydown", ereignis("keydown", echt, feld, g.taste || "Enter"));
+    if (g.getrennt) { await warte(); }
+    if (!g.ohne_keypress) { ausloesen("keypress", ereignis("keypress", echt, feld, g.taste || "Enter")); }
+    if (g.neue_aufgabe) { await warte(); }
+    return;
+  }
+  let auf = null;
+  if (g.auf === "knopf") { auf = knopf; }
+  if (g.auf === "kind") { auf = knopf ? neu("span", {}, "", knopf) : null; }
+  if (g.auf === "anderer") { auf = neu("button", {}, "Anderer Knopf", formular); }
+  if (g.auf === "kind_anderer") { auf = neu("span", {}, "", neu("button", { type: "button" }, "Weiter", formular)); }
+  zuletzt = auf;
+  ausloesen(g.art, ereignis(g.art, echt, auf, g.taste));
+};
+(async () => {
+  const ergebnisse = [];
+  for (const f of daten.faelle) {
+    await warte();  // jeder Fall ist eine eigene Aufgabe (Enter-Marke, R76f)
+    uhr += 100000;  // weit weg von den Gesten des vorigen Falls
+    alleElemente = [];
+    const formular = f.formular ? neu("form", {}, "", null) : null;
+    if (formular && f.formular === "markiert") { formular[daten.marke] = true; }
+    if (f.davor) { neu(f.davor.tag, f.davor.attrs, f.davor.text, formular); }
+    const knopf = f.ziel ? neu(f.ziel.tag, f.ziel.attrs, f.ziel.text, formular) : null;
+    const ziel = knopf && f.kind ? neu(f.kind, {}, "", knopf) : knopf;
+    const zurueck = [];
+    for (const name of f.seite || []) { zurueck.push(...SEITE[name]()); }
+    try {
+      for (const g of f.vorher || []) {
+        await geste(g, formular, knopf);
+        uhr += g.danach_ms || 0;
+      }
+      gemeldet.length = 0;  // Meldungen der Gesten zaehlen nicht mit
+      const echt = f.echt !== false;
+      // Ziel des Submits ist das Formular, zu dem der Knopf jetzt gehoert.
+      const ev = f.art === "submit"
+        ? ereignis("submit", echt, (knopf && knopf._formular) || formular, knopf)
+        : ereignis(f.art, echt, ziel, f.taste);
+      ausloesen(f.art, ev);
+    } finally {
+      for (const z of zurueck.reverse()) { z(); }
+    }
+    ergebnisse.push(gemeldet.slice());
+  }
+  process.stdout.write(JSON.stringify(ergebnisse));
+})().catch((fehler) => {
+  process.stderr.write(String((fehler && fehler.stack) || fehler));
+  process.exitCode = 1;
+});
+"""
+
+
+def _im_seitenskript(tmp_path: Path, faelle: list[dict]) -> list[list[str]]:
+    """Alles als ASCII-JSON (Umlaute als \\u-Escapes): Node liest Skript und Beschriftungen
+    unabhaengig von der Codepage so wie Chromium."""
+    from bewerbung.portal.absenden import FORMULAR_MARKE
+
+    datei = tmp_path / "seite.js"
+    datei.write_text(_SEITE_JS, encoding="utf-8")
+    eingabe = json.dumps({"skript": ABSENDE_SKRIPT, "marke": FORMULAR_MARKE, "faelle": faelle})
+    lauf = subprocess.run(
+        [_NODE, str(datei)], input=eingabe.encode("ascii"), capture_output=True, timeout=60, check=False
+    )
+    assert lauf.returncode == 0, lauf.stderr.decode("utf-8", "replace")
+    return json.loads(lauf.stdout.decode("utf-8"))
+
+
+def _knopf(beschriftung: str, tag: str = "button", **attrs: str) -> dict:
+    if tag == "input":
+        return {"tag": tag, "attrs": {"value": beschriftung, **attrs}, "text": ""}
+    return {"tag": tag, "attrs": attrs, "text": beschriftung}
+
+
+# Die 31 Beschriftungen der Gleichstand-Pruefung aus R72 ...
+_BISHER = [
+    "Speichern und absenden", "Save and submit", "Save & Submit", "Save and apply",
+    "Preview and submit", "Vorschau und absenden", "Daten speichern und bewerben",
+    "Speichern und abschicken", "Speichern", "Entwurf speichern", "Speichern und weiter",
+    "Save and continue", "Save and close", "Preview application", "Hinzufügen",
+    "Bewerbung speichern", "Bewerbung speichern und absenden", "Weiter", "Save  and\tsubmit",
+    "Saved and submitted", "Speicherung und Absendung", "Save & send draft", "Save and submit later",
+    "Entwurf speichern und senden", "Save and sender", "Bewerbung später absenden", "Spaeter bewerben",
+    "Bewerbung absenden", "Entwurf verwerfen und Bewerbung absenden", "Save and send", "Save and apply now",
+]
+# ... und die neuen aus R74 (unbekannt, ANMELDE, Entwuerfe, later, NIE mit TEXT).
+_NEU = [
+    "Fertig", "Finish", "Los", "Bestätigen", "OK", "", "Alle ablehnen", "Address", "Bilateral",
+    "Anmelden", "Sign in", "Log in", "Login", "Einloggen", "Sign up", "Registrieren",
+    "Passwort vergessen?", "Anmelden und bewerben", "Datei hochladen", "Lebenslauf HOCHLADEN",
+    "Zurück", "NÄCHSTE", "Löschen", "Entwürfe", "ENTWÜRFE VERWERFEN UND BEWERBUNG ABSENDEN",
+    "Entwuerfe", "Collateral absenden", "Apply later", "Später erinnern",
+    "Jetzt bewerben, Unterlagen später nachreichen", "Jetzt bewerben", "Submit application",
+    "Weiter zur Bewerbung", "Anhänge prüfen und abschicken", "Save and submit",
+    "Save\nand  submit later",
+]
+
+
+def _erwartet(beschriftung: str, *, formular_submit: bool) -> list[str]:
+    from bewerbung.portal.absenden import schaerft, startet_nachlauf
+
+    if schaerft(beschriftung, formular_submit=formular_submit):
+        return ["absenden"]
+    return ["nachlauf"] if startet_nachlauf(beschriftung) else []
+
+
+def _erwartet_unecht(beschriftung: str, *, formular_submit: bool) -> list[str]:
+    """Ein unechter Klick (oder ein Submit ohne Felix' Geste) auf diesen Knopf (R76b, R76c)."""
+    from bewerbung.portal.absenden import schaerft, startet_nachlauf
+
+    if schaerft(beschriftung, formular_submit=formular_submit) or startet_nachlauf(beschriftung):
+        return ["nachlauf:unecht"]
+    return []
+
+
+# Felix klickt den Knopf, 5 ms spaeter kommt das Submit-Ereignis (R76c).
+_KLICK_DAVOR = [{"art": "click", "auf": "knopf", "danach_ms": 5}]
+
+
+@_OHNE_NODE
+def test_seitenskript_und_python_entscheiden_gleich(tmp_path: Path) -> None:
+    """Gleichstand Python <-> Seitenskript (R74, R76): dieselben Beschriftungen als typloser Knopf,
+    als input[type=button], als Submit-Knopf des markierten Formulars (Klick und submit-Ereignis
+    nach Felix' Klick), dazu ohne Felix: Submit ohne Geste und unechter Klick."""
+    beschriftungen = _BISHER + _NEU
+    assert len(_BISHER) == 31 and len(set(beschriftungen)) == len(beschriftungen)
+    faelle: list[dict] = []
+    erwartet: list[list[str]] = []
+    for b in beschriftungen:
+        submit = _knopf(b, type="submit")
+        faelle += [
+            {"art": "click", "ziel": _knopf(b)},
+            {"art": "click", "ziel": _knopf(b, "input", type="button")},
+            {"art": "click", "ziel": submit, "formular": "markiert"},
+            {"art": "submit", "ziel": submit, "formular": "markiert", "vorher": _KLICK_DAVOR},
+            {"art": "submit", "ziel": submit, "formular": "markiert"},
+            {"art": "click", "ziel": _knopf(b), "echt": False},
+        ]
+        erwartet += [_erwartet(b, formular_submit=False)] * 2 + [_erwartet(b, formular_submit=True)] * 2
+        erwartet += [_erwartet_unecht(b, formular_submit=True), _erwartet_unecht(b, formular_submit=False)]
+    ergebnisse = _im_seitenskript(tmp_path, faelle)
+    abweichungen = [
+        (f["art"], f["ziel"], e, js) for f, e, js in zip(faelle, erwartet, ergebnisse) if e != js
+    ]
+    assert abweichungen == []
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Knopf-artig sind auch input[type=button] und input[type=image] (R74a); Beschriftung:
+        # value, sonst alt, sonst aria-label.
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", "input", type="button")}, ["absenden"]),
+        ({"art": "click", "ziel": {"tag": "input", "attrs": {"type": "image", "alt": "Absenden"}}},
+         ["absenden"]),
+        ({"art": "click", "ziel": {"tag": "input", "attrs": {"type": "image", "aria-label": "Fertig"}}},
+         ["nachlauf"]),
+        ({"art": "click", "ziel": {"tag": "input", "attrs": {"type": "image", "alt": "Weiter"}}}, []),
+        ({"art": "click", "ziel": {"tag": "input", "attrs": {"type": "image"}}}, ["nachlauf"]),
+        ({"art": "click", "ziel": {"tag": "button", "attrs": {"aria-label": "Anmelden"}, "text": " "}},
+         []),
+        ({"art": "click", "ziel": _knopf("Los", "div", role="button")}, ["nachlauf"]),
+        ({"art": "click", "ziel": _knopf("Fertig"), "kind": "span"}, ["nachlauf"]),
+        # Nicht knopf-artig: bleibt offen (V7-Restluecke, T13).
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", "a")}, []),
+        ({"art": "click", "ziel": _knopf("Fertig", "div")}, []),
+        # Submit ohne Knopf kommt von einem Skript der Seite (Felix' Enter laeuft ueber den
+        # Standardknopf): nie scharf, auch im markierten Formular nicht; Nachlauf als "unecht"
+        # (R76c). Das Ereignis ist dabei echt (isTrusted), wie in Chromium.
+        ({"art": "submit", "formular": "markiert"}, ["nachlauf:unecht"]),
+        ({"art": "submit", "formular": "anders"}, ["nachlauf:unecht"]),
+        # Submit mit Knopf nach Felix' Klick auf diesen Knopf wie der Klick.
+        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "anders",
+          "vorher": _KLICK_DAVOR}, []),
+        ({"art": "submit", "ziel": _knopf("Fertig", type="submit"), "formular": "anders",
+          "vorher": _KLICK_DAVOR}, ["nachlauf"]),
+        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert",
+          "vorher": _KLICK_DAVOR}, ["absenden"]),
+        ({"art": "submit", "ziel": _knopf("Absenden", "input", type="image"), "formular": "anders",
+          "vorher": _KLICK_DAVOR}, ["absenden"]),
+    ],
+)
+def test_seitenskript_klassen_im_dom(tmp_path: Path, fall: dict, gemeldet: list[str]) -> None:
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+_DATEI = {"tag": "input", "attrs": {"type": "file"}}
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Ein unechter Klick (Skript: `el.click()`) schaerft nie. Auf einen Knopf, der schaerfen
+        # oder den Nachlauf starten wuerde, startet er den Nachlauf als "unecht" (R76b); auf
+        # Knoepfe der Ausschlussklassen und auf Elemente, die keine Knoepfe sind, meldet er nichts.
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden"), "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", type="button"), "formular": "markiert",
+          "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("Fertig"), "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("OK", type="submit"), "formular": "markiert", "echt": False},
+         ["nachlauf:unecht"]),
+        ({"art": "click", "ziel": _knopf("Weiter"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Anmelden"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Entwurf speichern"), "echt": False}, []),
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", "a"), "echt": False}, []),
+        # pointerdown, keydown, change zaehlen nur mit isTrusted (R74b f) ...
+        ({"art": "pointerdown", "ziel": _knopf("Fertig")}, ["eingabe"]),
+        ({"art": "pointerdown", "ziel": _knopf("Fertig"), "echt": False}, []),
+        ({"art": "keydown", "ziel": {"tag": "input", "attrs": {"type": "text"}}}, ["eingabe"]),
+        ({"art": "keydown", "ziel": {"tag": "input", "attrs": {"type": "text"}}, "echt": False}, []),
+        ({"art": "change", "ziel": _DATEI}, ["eingabe"]),
+        ({"art": "change", "ziel": _DATEI, "echt": False}, []),
+        # ... ein submit ohne isTrusted (dispatchEvent der Seite) schaerft nie, auch nach Felix'
+        # Klick nicht: ohne Knopf Nachlauf als "unecht", mit Knopf wie ein unechter Klick auf ihn
+        # (R76c).
+        ({"art": "submit", "formular": "markiert", "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "submit", "formular": "anders", "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _knopf("Bewerbung absenden", type="submit"), "formular": "markiert",
+          "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _knopf("Bewerbung absenden", type="submit"), "formular": "markiert",
+          "echt": False, "vorher": _KLICK_DAVOR}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "markiert",
+          "echt": False}, []),
+    ],
+)
+def test_seitenskript_zaehlt_nur_echte_ereignisse(tmp_path: Path, fall: dict, gemeldet: list[str]) -> None:
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+_ABSENDEN = _knopf("Bewerbung absenden", type="submit")
+# Felix drueckt Enter in einem Textfeld des Formulars: keydown und keypress in derselben Aufgabe
+# wie der Submit (R76f).
+_ENTER = {"art": "enter", "feld": {"tag": "input", "attrs": {"type": "text"}}}
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Ein Submit mit Knopf schaerft nur nach Felix' echter Geste: Klick auf genau diesen Knopf
+        # (oder ein Element darin) binnen 1000 ms (R76c) oder Enter in einem Textfeld desselben
+        # Formulars, Submit noch in derselben Aufgabe (R76f). Sonst kam er von einem Skript
+        # (`.click()` auf den Knopf, Submit mit Knopf) und zaehlt wie ein unechter Klick.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert"}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 500}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "kind", "danach_ms": 500}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 1000}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 1001}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "anderer", "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "echt": False, "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "vorher": [_ENTER]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "neue_aufgabe": True}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "taste": "a"}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "echt": False}]}, ["nachlauf:unecht"]),
+        # Andere Klassen: mit Geste wie der Klick, ohne wie ein unechter Klick.
+        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert"}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert",
+          "vorher": [_ENTER]}, ["absenden"]),
+        ({"art": "submit", "ziel": _knopf("Fertig", type="submit"), "formular": "anders",
+          "vorher": [_ENTER]}, ["nachlauf"]),
+        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "anders"}, []),
+    ],
+)
+def test_seitenskript_submit_schaerft_nur_nach_felix_geste(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Textartige Felder (auch ohne type), Submit ueber den Standardknopf in derselben Aufgabe.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "vorher": [_ENTER]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "input", "attrs": {}}}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "input", "attrs": {"type": "email"}}}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _knopf("Absenden", "input", type="image"), "formular": "markiert",
+          "vorher": [_ENTER]}, ["absenden"]),
+        # keydown und keypress getrennt (echte Tastatur): Die Marke setzt keypress.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "getrennt": True}]}, ["absenden"]),
+        # Kein Textfeld: mehrzeilig, contenteditable, Checkbox.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "textarea", "attrs": {}}}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "div", "attrs": {"contenteditable": "true"}}}]},
+         ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "input", "attrs": {"type": "checkbox"}}}]},
+         ["nachlauf:unecht"]),
+        # Feld ausserhalb des Formulars oder in einem anderen Formular.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "wo": "draussen"}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "wo": "anders"}]}, ["nachlauf:unecht"]),
+        # Der Knopf ist nicht der Standardknopf (davor steht ein anderer Submit-Knopf).
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "davor": _knopf("Weiter", type="submit"), "vorher": [_ENTER]}, ["nachlauf:unecht"]),
+        # Nur keydown (die Seite verhindert keypress) oder Submit erst in einer spaeteren Aufgabe.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "ohne_keypress": True}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "neue_aufgabe": True}]}, ["nachlauf:unecht"]),
+    ],
+)
+def test_seitenskript_enter_zaehlt_nur_im_textfeld_des_formulars_fuer_den_standardknopf(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    """R76f: Enter gilt nur, wenn Felix es in einem textartigen input (nicht textarea, nicht
+    contenteditable) desselben Formulars drueckt und der Submit ueber dessen Standardknopf (den
+    ersten Submit-Knopf) noch in derselben Aufgabe kommt."""
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Uhr und Zeitstempel stehen still: Felix' Klick liegt trotzdem 5 s zurueck.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["uhr"],
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 5000}]}, ["nachlauf:unecht"]),
+        # contains "enthaelt" alles: Felix klickte einen anderen Knopf.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["contains"],
+          "vorher": [{"art": "click", "auf": "anderer", "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        # closest macht jedes Element zum Knopf: ein Link bleibt kein Knopf.
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", "a"), "seite": ["closest"]}, []),
+        # getAttribute macht jeden Knopf zum Submit: "OK" (type=button) bleibt unbekannt.
+        ({"art": "click", "ziel": _knopf("OK", type="button"), "formular": "markiert",
+          "seite": ["getAttribute"]}, ["nachlauf"]),
+        # textContent beschriftet jeden Knopf als Absende-Knopf.
+        ({"art": "click", "ziel": _knopf("OK"), "seite": ["textContent"]}, ["nachlauf"]),
+        # RegExp trifft nie: "Entwurf speichern" als Submit des markierten Formulars schaerft nicht.
+        ({"art": "click", "ziel": _knopf("Entwurf speichern", type="submit"), "formular": "markiert",
+          "seite": ["regexp"]}, []),
+        # key meldet immer Enter: Felix tippte "a".
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["key"],
+          "vorher": [{**_ENTER, "taste": "a"}]}, ["nachlauf:unecht"]),
+        # setTimeout tut nichts: Die Enter-Marke endet trotzdem mit der Aufgabe.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["setTimeout"],
+          "vorher": [{**_ENTER, "neue_aufgabe": True}]}, ["nachlauf:unecht"]),
+    ],
+)
+def test_seitenskript_ueberschriebene_primitive_schaerfen_nicht(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    """R76f: Das Skript sichert beim Start (vor jedem Skript der Seite) die nativen Methoden und
+    Getter; was die Seite danach ueberschreibt, aendert die Entscheidung nicht."""
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Felix klickt in einen Weiter-Knopf; die Seite haengt das geklickte Element danach in den
+        # Absende-Knopf um. Der Knopf des Klicks stand beim Klick fest.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "kind_anderer"}, {"art": "umhaengen"}]},
+         ["nachlauf:unecht"]),
+        # Gegenprobe: Klick in den Absende-Knopf selbst.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "kind"}]}, ["absenden"]),
+        # Felix drueckt Enter (Standardknopf: "Weiter"); danach zieht die Seite den Absende-Knopf
+        # vor und sendet ueber ihn.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "davor": _knopf("Weiter", type="submit"), "vorher": [_ENTER, {"art": "vorziehen"}]},
+         ["nachlauf:unecht"]),
+        # Felix drueckt Enter (Standardknopf: der Absende-Knopf); danach haengt die Seite ihn an ein
+        # anderes Formular und sendet dieses ueber ihn.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [_ENTER, {"art": "umziehen"}]}, ["nachlauf:unecht"]),
+    ],
+)
+def test_seitenskript_geste_steht_beim_ereignis_fest(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    """R76g: Knopf des Klicks sowie Formular und Standardknopf des Enter stehen beim Klick bzw.
+    keydown fest. Was die Seite danach umbaut, macht keinen anderen Knopf zu Felix' Geste."""
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@pytest.mark.parametrize(
+    ("beschriftung", "nie"),
+    [
+        # Entwurf auch im Plural und umschrieben (R74b d) ...
+        ("Entwürfe", True),
+        ("ENTWÜRFE", True),
+        ("Entwuerfe anzeigen", True),
+        ("Entwürfe verwerfen und Bewerbung absenden", True),
+        ("Bewerbungsentwurf absenden", True),
+        # ... "later" nur am Wortanfang: "collateral", "bilateral" sind kein "spaeter".
+        ("Collateral absenden", False),
+        ("Bilateral bewerben", False),
+        ("Apply later", True),
+        ("Save and submit LATER", True),
+        ("Später bewerben", True),
+    ],
+)
+def test_nie_trifft_entwuerfe_und_later_nur_am_wortanfang(beschriftung: str, nie: bool) -> None:
+    from bewerbung.portal.absenden import schaerft, schaerft_nicht
+
+    assert schaerft_nicht(beschriftung) is nie
+    # NIE schaerft nie; die Faelle ohne NIE treffen alle TEXT oder ECHT und schaerfen.
+    assert schaerft(beschriftung) is (not nie)
 
 
 def test_nie_muster_wie_im_ruling_auch_im_seitenskript() -> None:
-    """R71: dieselbe Zeichenkette in Python und im Seitenskript; sie gilt vor ECHT."""
+    """R71, R74b d: dieselbe Zeichenkette in Python und im Seitenskript; sie gilt vor ECHT."""
     from bewerbung.portal.absenden import ECHT_MUSTER, NIE_MUSTER
 
-    assert NIE_MUSTER == r"entwurf|draft|später|spaeter|later"
+    assert NIE_MUSTER == r"entw(u|ü|ue)rf|draft|später|spaeter|\blater"
     assert f"/{NIE_MUSTER}/i" in ABSENDE_SKRIPT
     assert "if (NIE.test(b)) { return false; }" in ABSENDE_SKRIPT
     assert ECHT_MUSTER.endswith(r"(ab)?(senden|send|submit|bewerben|apply)\b")
@@ -519,7 +1197,21 @@ def test_absende_skript_schaerft_typlose_knoepfe_nicht_mehr() -> None:
 def test_absende_skript_meldet_dateiauswahl_als_eingabe() -> None:
     """Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
     (change an input[type=file]) meldet Eingabe und entschaerft so einen offenen Klick (R27a)."""
-    assert 'document.addEventListener("change"' in ABSENDE_SKRIPT
-    teil = ABSENDE_SKRIPT.split('document.addEventListener("change"', 1)[1].split("}, true);", 1)[0]
+    assert 'window.addEventListener("change"' in ABSENDE_SKRIPT
+    teil = ABSENDE_SKRIPT.split('window.addEventListener("change"', 1)[1].split("}, true);", 1)[0]
     assert '"file"' in teil and "aufEingabe()" in teil and "try" in teil and "catch" in teil
     assert "aufAbsenden" not in teil
+
+
+def test_absende_skript_lauscht_am_window_in_der_capture_phase() -> None:
+    """R77d: Alle Listener haengen am window mit capture. Das Init-Skript laeuft vor jedem Skript
+    der Seite, sein Listener steht dort als erster; eine Seite, die click oder submit schon am
+    window stoppt, macht Felix' Absenden so nicht unsichtbar. Am document haengt nichts mehr."""
+    arten = re.findall(r'(\w+)\.addEventListener\("(\w+)"', ABSENDE_SKRIPT)
+    assert sorted(art for _, art in arten) == sorted(
+        ["click", "submit", "keydown", "keypress", "pointerdown", "change"]
+    )
+    assert {ziel for ziel, _ in arten} == {"window"}
+    for _, art in arten:
+        teil = ABSENDE_SKRIPT.split(f'window.addEventListener("{art}"', 1)[1]
+        assert teil.split("}, true);", 1)[0].count("addEventListener") == 0, art

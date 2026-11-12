@@ -81,7 +81,11 @@ def test_compose_bindet_nur_an_loopback_und_trennt_die_netze() -> None:
         "bewerbung-agent-aus": {"name": "bewerbung-agent-aus"},
         "bewerbung-shim-aus": {"name": "bewerbung-shim-aus"},
         # Portal-Abgabe: Ausgang des Browsers und das externe Fenster-Netz.
-        "bewerbung-portal-aus": {"name": "bewerbung-portal-aus"},
+        # Festes Subnetz fuer die Netzsperre (portal-sperre.sh, test_deploy_portal_sperre.py).
+        "bewerbung-portal-aus": {
+            "name": "bewerbung-portal-aus",
+            "ipam": {"config": [{"subnet": "10.231.42.0/24"}]},
+        },
         "bewerbung-fenster": {"external": True, "name": "bewerbung-fenster"},
     }
     assert compose["volumes"] == {

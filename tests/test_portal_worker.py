@@ -278,12 +278,13 @@ class FakeSeite:
         for handler in list(self.handler["close"]):
             handler(self)
 
-    def navigiert(self, hauptrahmen=True, neues_dokument=True):
+    def navigiert(self, hauptrahmen=True, neues_dokument=True, adresswechsel=True):
         """Ein Rahmen der Seite navigiert (Playwright: `framenavigated` mit dem Frame, auch fuer
         pushState, replaceState und Hash-Wechsel). Laedt der Hauptrahmen ein neues Dokument,
-        folgt `domcontentloaded` der Seite; die anderen Faelle laden keins."""
+        folgt `domcontentloaded` der Seite; die anderen Faelle laden keins. `adresswechsel=False`:
+        nur `domcontentloaded`, ohne `framenavigated` davor (prueft `_bei_dokument` allein)."""
         rahmen = FakeRahmen(None if hauptrahmen else FakeRahmen(None))
-        for handler in list(self.handler["framenavigated"]):
+        for handler in list(self.handler["framenavigated"] if adresswechsel else []):
             handler(rahmen)
         if hauptrahmen and neues_dokument:
             for handler in list(self.handler["domcontentloaded"]):
@@ -293,6 +294,17 @@ class FakeSeite:
 class FakeRahmen:
     def __init__(self, eltern):
         self.parent_frame = eltern
+
+
+class KaputterRahmen:
+    """Ein Rahmen, dessen Eltern sich nicht lesen lassen (etwa schon abgeloest)."""
+
+    @property
+    def parent_frame(self):
+        raise RuntimeError("Frame was detached")
+
+
+_EIGENE_QUELLE = object()  # FakeKontext.binding: die Quelle aus offener Seite und Rahmen
 
 
 class FakeKontext:
@@ -356,22 +368,40 @@ class FakeKontext:
         """Die Anfrage bricht ab (etwa beim Seitenwechsel): Playwright meldet `requestfailed`."""
         self.emit("requestfailed", anfrage)
 
-    def binding(self, name):
-        offen = self.offene_seiten()
-        return self.bindings[name]({"context": self, "page": offen[-1] if offen else None, "frame": None})
+    def binding(self, name, *args, unterrahmen=False, quelle=_EIGENE_QUELLE):
+        """Das Seitenskript ruft ein Binding; Playwright gibt als erstes Argument die Quelle mit
+        Seite und Rahmen, danach die Argumente aus der Seite. Die Seite ist die zuletzt geoeffnete.
+        `unterrahmen`: aus einem iframe (Captcha, Zahlung, Anmeldung). `quelle`: eine andere
+        (etwa unlesbare) Quelle statt der echten."""
+        if quelle is _EIGENE_QUELLE:
+            offen = self.offene_seiten()
+            rahmen = FakeRahmen(FakeRahmen(None)) if unterrahmen else FakeRahmen(None)
+            quelle = {"context": self, "page": offen[-1] if offen else None, "frame": rahmen}
+        return self.bindings[name](quelle, *args)
 
-    def klick(self, beschriftung, formular_submit=False):
+    def klick(self, beschriftung, formular_submit=False, unterrahmen=False):
         """Felix klickt einen Knopf: pointerdown meldet Eingabe, der Klick meldet Absenden, wenn
         die Positivliste aus ABSENDE_SKRIPT ihn nimmt (R42; Schritt, Upload nie: R24, R27a).
-        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars. Treffen NIE
-        und ECHT zugleich, meldet das Skript den Nachlauf, falls das Binding da ist (R72)."""
-        from bewerbung.portal.absenden import nur_nachlauf, schaerft
+        `formular_submit`: ein type=submit-Knopf des markierten Bewerbungsformulars. Startet der
+        Knopf den Nachlauf (NIE mit ECHT oder TEXT, unbekannter Knopf), meldet das Skript ihn,
+        falls das Binding da ist (R72, R74). `unterrahmen`: der Knopf liegt in einem iframe."""
+        from bewerbung.portal.absenden import schaerft, startet_nachlauf
 
-        self.binding("__bewerbung_eingabe")
+        self.binding("__bewerbung_eingabe", unterrahmen=unterrahmen)
         if schaerft(beschriftung, formular_submit=formular_submit):
-            self.binding("__bewerbung_absenden")
-        elif nur_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
-            self.binding("__bewerbung_nachlauf")
+            self.binding("__bewerbung_absenden", unterrahmen=unterrahmen)
+        elif startet_nachlauf(beschriftung) and "__bewerbung_nachlauf" in self.bindings:
+            self.binding("__bewerbung_nachlauf", unterrahmen=unterrahmen)
+
+    def skript_klick(self, beschriftung, formular_submit=False):
+        """Das Portal klickt per Skript (`el.click()`, kein echtes Ereignis), etwa nach einem
+        Klick auf ein `<div>`: kein pointerdown. Wuerde der Knopf schaerfen oder den Nachlauf
+        starten, meldet das Skript `__bewerbung_nachlauf("unecht")`; Knoepfe der
+        Ausschlussklassen melden nichts (R76b)."""
+        from bewerbung.portal.absenden import schaerft, startet_nachlauf
+
+        if schaerft(beschriftung, formular_submit=formular_submit) or startet_nachlauf(beschriftung):
+            self.binding("__bewerbung_nachlauf", "unecht")
 
     def datei_gewaehlt(self):
         """Felix waehlt im nativen Dialog eine Datei: change an input[type=file] meldet Eingabe."""
@@ -543,15 +573,22 @@ def _zum_oeffnen(u: Umgebung) -> Worker:
     return w
 
 
-def _klickt_beim_fuellen(u: Umgebung, beschriftung: str = "Bewerbung absenden") -> None:
+def _klickt_beim_fuellen(
+    u: Umgebung, beschriftung: str = "Bewerbung absenden", unterrahmen: bool = False,
+    fremd: bool = False,
+) -> None:
     """Felix klickt beim Fuellen auf Absenden; die Pruefung im Browser haelt den Klick auf
-    (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter."""
+    (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter.
+    `fremd`: der Klick kommt aus einer anderen Seite (Popup), die danach zugeht."""
     geklickt: list[bool] = []
 
     def klickt():
         if not geklickt:
             geklickt.append(True)
-            u.kontext.klick(beschriftung)
+            andere = u.kontext.new_page() if fremd else None
+            u.kontext.klick(beschriftung, unterrahmen=unterrahmen)
+            if andere is not None:
+                andere.geschlossen = True
             u.uhr.t += 1.0
 
     u.welt.beim_felder_lesen = klickt
@@ -800,7 +837,11 @@ def test_fehlschlag_bleibt_offen_und_meldet_fehler(u):
     assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
     assert w.sperre.offen is True
     assert len(k.offene_seiten()) == 1
-    assert k.anfrage("POST", f"https://{HOST}/bewerbung/senden").route_ergebnis == "continue"
+    # Die Sperre laesst Felix' naechsten Versuch durch. Als Probe ein Beacon: Ein gewoehnlicher
+    # POST an den Formular-Host ohne Klick setzte nach dem Fehlschlag die Marke (R76d), die Sperre
+    # unterscheidet die Ressourcentypen nicht.
+    probe = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", resource_type="ping")
+    assert probe.route_ergebnis == "continue"
 
     # Endet die Sitzung, steht der letzte Fehlercode im sitzung_ende (R1).
     u.befehl(LAUF_A, 2, "beenden")
@@ -1095,7 +1136,9 @@ def test_abgebrochene_anfrage_vor_dem_fehlschlag_haelt_die_marke(u):
 def test_felix_eingabe_nach_fehlschlag_schliesst_die_gruppe(u):
     """Nach dem Fehlschlag korrigiert Felix ein Feld (Eingabe); die Seite schickt danach einen
     POST an denselben Host (Autocomplete, 200). Ohne neues Schaerfen gehoert er nicht mehr zur
-    Gruppe: kein `abgeschickt`, die Gruppe ist rein fehlgeschlagen, die Marke faellt (R58)."""
+    Gruppe: kein `abgeschickt`, die Gruppe ist rein fehlgeschlagen (R58). Der POST kommt nach
+    dem sichtbaren Fehlschlag und ist vom Neusenden des Portals nicht zu unterscheiden: Er setzt
+    die Marke, das Ende ist `absenden_unklar` (R76d, ab dem Schliessen der Gruppe: R77a)."""
     w = _im_fenster(u)
     k = u.kontext
     anfrage = _felix_schickt_ab(u)
@@ -1112,11 +1155,8 @@ def test_felix_eingabe_nach_fehlschlag_schliesst_die_gruppe(u):
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
     assert "abgeschickt" not in u.arten()
-    assert _zustand(u)["absendung_offen"] is False
-    u.befehl(LAUF_A, 2, "beenden")
-    w.schritt()
-    meldung, _, _ = u.letzte()
-    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "http_422")
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
 def test_felix_eingabe_nach_erfolg_laesst_spaeteren_fehlschlag_zaehlen(u):
@@ -1321,6 +1361,27 @@ def test_nachlauf_nach_neuem_dokument_setzt_die_marke(u):
     _beenden_ist_unklar(u, w)
 
 
+def test_neues_dokument_allein_entschaerft_und_startet_den_nachlauf(u):
+    """Der Nachlauf-Zweig von `_bei_dokument` fuer sich: Der Klick schaerft, keine Anfrage, der
+    Hauptrahmen meldet ein neues Dokument (ohne dass `framenavigated` den Klick schon
+    entschaerft hat). Der POST 200 an den Formular-Host danach binnen SCHARF_S gehoert zu keiner
+    Gruppe und setzt die Marke; das Ende ist `absenden_unklar` (R70, R74b c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    k.klick("Bewerbung absenden")
+    seite.navigiert(adresswechsel=False)  # nur domcontentloaded
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
 def test_eingabe_beendet_den_nachlauf(u):
     """Nach dem Adresswechsel gibt Felix etwas ein: Er bearbeitet wieder, ein POST danach setzt
     aus dem Nachlauf keine Marke (R70)."""
@@ -1423,11 +1484,70 @@ def test_nachlauf_klick_im_selben_paket_wie_die_anfrage_setzt_die_marke(u):
     _beenden_ist_unklar(u, w)
 
 
-def test_nachlauf_klick_beim_fuellen_ist_zweifel(u):
-    """Ein NIE+ECHT-Klick beim Fuellen zaehlt wie ein Absende-Klick beim Fuellen: Zweifel, die
-    Autosave-Anfrage danach setzt die Marke (R28, R72)."""
+@pytest.mark.parametrize(
+    "beschriftung", ["Fertig", "Bestätigen", "Jetzt bewerben, Unterlagen später nachreichen"]
+)
+def test_unbekannter_knopf_startet_den_nachlauf(u, beschriftung):
+    """Felix sendet ueber einen Knopf, dessen Beschriftung kein Muster trifft ("Fertig",
+    "Bestätigen" im eigenen Dialog des Portals), oder ueber NIE mit TEXT: nie scharf, aber der
+    Klick startet den Nachlauf. Der POST 200 an den Formular-Host danach setzt die Marke: kein
+    `abgeschickt`, das Ende ist `absenden_unklar` statt `bereit` (R74a, R74b a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_nach_unbekanntem_knopf_beendet_den_nachlauf(u):
+    """Nach dem unbekannten Knopf gibt Felix etwas ein: Er bearbeitet wieder, der POST danach
+    setzt keine Marke (Nachlauf endet wie R70)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Fertig")
+    u.uhr.t += 1.0
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+@pytest.mark.parametrize("beschriftung", ["Anmelden", "Weiter", "Datei hochladen", "Entwürfe"])
+def test_bekannte_nicht_absende_knoepfe_starten_keinen_nachlauf(u, beschriftung):
+    """Anmelde-, Schritt-, Upload- und Entwurfsknoepfe sind keine unbekannten Knoepfe: Der POST
+    danach setzt keine Marke (R74a, R74b d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/schritt", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+@pytest.mark.parametrize("beschriftung", ["Entwurf verwerfen und Bewerbung absenden", "Fertig"])
+def test_nachlauf_klick_beim_fuellen_ist_zweifel(u, beschriftung):
+    """Ein Nachlauf-Klick beim Fuellen (NIE+ECHT oder unbekannter Knopf) zaehlt wie ein
+    Absende-Klick beim Fuellen: Zweifel, die Autosave-Anfrage danach setzt die Marke (R28, R72,
+    R74a)."""
     w = _zum_oeffnen(u)
-    _klickt_beim_fuellen(u, "Entwurf verwerfen und Bewerbung absenden")
+    _klickt_beim_fuellen(u, beschriftung)
     entwurf = []
 
     def autosave(ms):
@@ -1449,12 +1569,13 @@ ARBEITNOW_SENDEN = "https://www.arbeitnow.com/api/entwickler-42/send_application
 
 
 def test_arbeitnow_endpunkt_ohne_klick_setzt_die_marke(u):
-    """arbeitnow: Felix sendet ueber einen Knopf, dessen Beschriftung kein Muster trifft; kein
-    Klick ist scharf. Der POST an den bekannten Endpunkt `send_application` setzt die Marke:
-    nie `abgeschickt`, das Ende ist `absenden_unklar` (R72)."""
+    """arbeitnow: Felix sendet ueber ein Element, das kein Knopf ist (<a> oder <div> mit Skript,
+    die offene V7-Restluecke); kein Klick ist scharf, keiner startet den Nachlauf. Der POST an den
+    bekannten Endpunkt `send_application` setzt die Marke: nie `abgeschickt`, das Ende ist
+    `absenden_unklar` (R72)."""
     w = _im_fenster(u, formular_url=ARBEITNOW_URL)
     k = u.kontext
-    k.klick("OK")  # schaerft nicht, startet keinen Nachlauf
+    k.binding("__bewerbung_eingabe")  # pointerdown; der Klick selbst meldet nichts
     u.uhr.t += 1.0
     anfrage = k.anfrage("POST", ARBEITNOW_SENDEN, post_data=b"x=1")
     assert anfrage.route_ergebnis == "continue"
@@ -1555,6 +1676,646 @@ def test_adresswechsel_im_unterrahmen_entschaerft_nicht(u):
 
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_eingabe_aus_unterrahmen_macht_den_scharfen_klick_zum_nachlauf(u):
+    """Felix klickt Absenden, das Portal zeigt ein Captcha im iframe; Felix loest es (Eingabe im
+    Unterrahmen), dann sendet das Portal selbst. Ob die Anfrage danach das Absenden ist oder ein
+    Upload im iframe, ist nicht zu unterscheiden: Die Eingabe wandelt den Klick ohne zugeordnete
+    Anfrage in einen Nachlauf, die Anfrage setzt die Marke, nie `abgeschickt` (R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_upload_im_unterrahmen_nach_aufgehaltenem_klick_ist_nie_abgeschickt(u):
+    """Ablauf aus dem Review: Felix klickt Absenden, die Pruefung im Browser haelt den Klick auf
+    (keine Anfrage). Er waehlt in einem Upload-Widget im iframe eine Datei, das Widget laedt sie
+    per POST 201 an den Formular-Host. Das ist kein Absenden: Marke, nie `abgeschickt` (R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 3.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # Dateiauswahl im Widget
+    u.uhr.t += 2.0
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 201, "application/json", b'{"id": 7}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_langes_captcha_im_unterrahmen_haelt_den_nachlauf(u):
+    """Das Captcha dauert laenger als SCHARF_S: Der Nachlauf zaehlt ab der Eingabe im iframe, und
+    jede weitere Eingabe dort haelt ihn offen. Das Portal sendet erst danach: Marke (R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 55.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # Captcha erscheint, Felix beginnt
+    u.uhr.t += 55.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # neues Bild, Felix klickt weiter
+    u.uhr.t += 40.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def _captcha_nach_dem_klick(u: Umgebung, herkunft: str) -> None:
+    """Felix klickt Absenden, die Pruefung haelt den Klick auf (keine Anfrage); ein Captcha
+    erscheint im iframe oder in einem Popup des Portals, Felix gibt dort etwas ein (R76a, R77b)."""
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 3.0
+    if herkunft == "fremd":
+        k.new_page()
+    k.binding("__bewerbung_eingabe", unterrahmen=herkunft == "unterrahmen")
+
+
+@pytest.mark.parametrize("herkunft", ["unterrahmen", "fremd"])
+def test_captcha_nachlauf_laeuft_nicht_nach_scharf_s_ab(u, herkunft):
+    """Das Captcha dauert: Zwischen Felix' Eingabe im iframe (oder Popup) und dem Absende-POST des
+    Portals liegen mehr als SCHARF_S. Der so entstandene Nachlauf laeuft nicht ab: Marke, Ende
+    `absenden_unklar`, nie `bereit` (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, herkunft)
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_pause_zwischen_zwei_eingaben_laenger_als_scharf_s_haelt_den_nachlauf(u):
+    """Ablauf aus dem Nachreview: Klick, Captcha-Eingabe im iframe, dann laenger als SCHARF_S
+    nichts, dann wieder eine Eingabe im iframe, und das Portal sendet. Marke (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += SCHARF_S + 5.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_nachlauf_ueberdauert_den_bestaetigen_klick_im_iframe(u):
+    """Felix bestaetigt im iframe ("Bestätigen" startet als unbekannter Knopf einen Nachlauf), das
+    Captcha stellt eine neue Aufgabe, er braucht laenger als SCHARF_S. Der Klick im iframe gehoert
+    zum selben Captcha: Der Nachlauf bleibt ohne Ablauf, der spaete POST setzt die Marke (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += 10.0
+    k.klick("Bestätigen", unterrahmen=True)
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_nachlauf_ueberdauert_ein_neues_dokument_ohne_felix(u):
+    """Nach dem Captcha laedt das Portal selbst die Seite neu (neues Dokument im Hauptrahmen, ohne
+    Felix' Eingabe) und sendet erst spaeter. Ein neues Dokument beendet keinen Nachlauf (wie
+    bisher): Marke, nie `bereit` (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += 5.0
+    seite.navigiert()
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_nachlauf_endet_mit_felix_eingabe_im_hauptrahmen(u):
+    """Gegentest zu R77c: Nach dem Captcha bearbeitet Felix wieder das Formular (Eingabe im
+    Hauptrahmen). Der Nachlauf ist beendet; ein POST ohne neuen Klick bleibt Kandidat."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += SCHARF_S + 30
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+def test_captcha_nachlauf_endet_mit_einem_neuen_scharfen_klick(u):
+    """Gegentest zu R77c: Nach dem Captcha klickt Felix noch einmal Absenden. Der Klick schaerft
+    wie immer, seine Anfrage wird bewertet: `abgeschickt`."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += SCHARF_S + 30
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+@pytest.mark.parametrize("klick", ["unbekannt", "nie_echt", "unecht", "unterrahmen"])
+def test_andere_nachlaeufe_enden_weiter_nach_scharf_s(u, klick):
+    """Gegenprobe zu R77c: Nur der Nachlauf aus einer Eingabe im iframe oder Popup laeuft nicht ab.
+    Unbekannter Knopf, NIE mit ECHT, Skript-Klick und Klick im iframe behalten SCHARF_S (R70, R72,
+    R76b, R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    if klick == "unbekannt":
+        k.klick("Fertig")
+    elif klick == "nie_echt":
+        k.klick("Entwurf verwerfen und Bewerbung absenden", formular_submit=True)
+    elif klick == "unecht":
+        k.skript_klick("Bewerbung absenden")
+    else:
+        k.klick("Bewerbung absenden", unterrahmen=True)
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is False
+
+
+def test_eingabe_im_hauptrahmen_entschaerft_den_klick_weiter(u):
+    """Gegenstueck: Eine Eingabe im Hauptrahmen nach _NACHZUEGLER_S entschaerft den Klick wie
+    bisher, der POST danach ist kein Absenden (R24)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert "abgeschickt" not in u.arten()
+
+
+def test_eingabe_aus_unterrahmen_beendet_den_nachlauf_nicht(u):
+    """Nach einem unbekannten Knopf loest Felix ein Captcha im iframe: Der Nachlauf laeuft weiter,
+    der POST danach setzt die Marke (R74b e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Fertig")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_aus_unterrahmen_schliesst_die_gruppe_nicht(u):
+    """Nach dem Fehlschlag bewegt Felix etwas in einem iframe; die Anfrage danach gehoert noch zur
+    Gruppe (keine Eingabe im Formular): gemischt, die Marke bleibt (R58, R74b e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    u.uhr.t += 0.5
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 0.5
+    danach = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(danach, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_aus_unterrahmen_beendet_den_zweifel_nicht(u):
+    """Den Zweifel aus der Fuellzeit beendet nur Felix' Eingabe im Formular, nicht eine im iframe:
+    Der POST danach setzt die Marke (R28, R74b e)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    w.schritt()  # oeffnen
+    k = u.kontext
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    anfrage = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    w.schritt()
+
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+@pytest.mark.parametrize("beschriftung", ["Bewerbung absenden", "Fertig"])
+def test_klick_aus_unterrahmen_schaerft_nie_und_startet_den_nachlauf(u, beschriftung):
+    """Nur das Bewerbungsformular im Hauptrahmen schaerft: Ein Klick in einem iframe (Zahlung,
+    Anmeldung, Captcha "Verify") schaerft nie. Er kann aber das Absenden ausloesen (das Portal
+    sendet nach dem Captcha selbst): Er startet ab jetzt den Nachlauf, der POST danach setzt die
+    Marke, nie `abgeschickt` (R76d). Das Init-Skript laeuft auch in Unterrahmen, darum prueft der
+    Worker die Quelle des Bindings."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick(beschriftung, unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_klick_im_unterrahmen_nach_scharf_s_setzt_die_marke(u):
+    """Felix klickt Absenden, die Pruefung haelt den Klick auf (keine Anfrage). Erst nach mehr als
+    SCHARF_S bestaetigt er ein Captcha im iframe, das Portal sendet selbst: Der Klick im
+    Unterrahmen startet den Nachlauf ab jetzt, der POST setzt die Marke (R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += SCHARF_S + 5.0
+    k.klick("Bestätigen", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_aus_unterrahmen_nach_fehlschlag_ohne_ergebnis_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix in einem iframe (Captcha "Verify"), keine Anfrage folgt.
+    Der Klick zaehlt wie ein Absende-Klick fuer `nachgeklickt`: Ende `absenden_unklar`, nicht der
+    alte Fehler (R48, R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "text/html", b"<p>Captcha fehlt</p>")
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    u.uhr.t += 5
+    k.klick("Bestätigen", unterrahmen=True)
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def _fehlschlag_422(u: Umgebung, w: Worker) -> None:
+    """Felix schickt ab, das Portal antwortet 422; die Gruppe ruht und ist bewertet."""
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+
+
+def test_nach_fehlschlag_setzt_anfrage_an_den_formular_host_ohne_klick_die_marke(u):
+    """Nach dem 422 loest Felix ein Captcha im iframe (nur Eingabe im Unterrahmen), das Portal
+    sendet selbst ohne Klick: Nach einem Fehlschlag setzt jede Nicht-GET-Anfrage an den
+    Formular-Host ohne scharfe Gruppe die Marke, das Ende ist `absenden_unklar` (R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += SCHARF_S + 1
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nach_fehlschlag_setzt_ein_beacon_keine_marke(u):
+    """Beacons (Telemetrie) nach dem Fehlschlag sind nie ein Absenden (R58, R76d): Ende mit dem
+    alten Fehler."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.anfrage("POST", f"https://{HOST}/telemetrie", post_data=b"x", resource_type="ping")
+    u.uhr.t += 1
+    _normales_ende(u, w)
+
+
+def test_nach_fehlschlag_bleibt_erneutes_reines_absenden_abgeschickt(u):
+    """Nach dem 422 korrigiert Felix, ein Autosave geht an den Formular-Host (Marke), dann schickt
+    er neu ab und bekommt 200: Eine reine Erfolgsgruppe bleibt `abgeschickt` (R58, R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.binding("__bewerbung_eingabe")
+    autosave = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=2")
+    k.antworten(autosave, 200, "application/json", b'{"ok": true}')
+    u.uhr.t += 5
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+
+
+def test_nach_fehlschlag_zaehlt_die_marke_ab_der_ruhe_vor_dem_takt(u):
+    """Ablauf aus dem Nachreview: 422, Felix loest das Captcha im iframe, die Ruhe ist erreicht,
+    aber noch kein Takt hat die Gruppe bewertet. Das Portal sendet selbst neu (POST 201): Die
+    Anfrage schliesst die ruhende Gruppe mit sichtbarem Fehlschlag, ab da gilt die Regel nach
+    einem Fehlschlag. Marke, nie `bereit` (R77a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    erste = _felix_schickt_ab(u)
+    k.antworten(erste, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    u.uhr.t += 1.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # Captcha
+    u.uhr.t += SAMMEL_S  # Ruhe erreicht, der Takt kommt erst danach
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(zweite, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()  # bewertet erst jetzt die 422-Gruppe
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nach_fehlschlag_zaehlt_die_marke_ab_felix_eingabe_im_selben_takt(u):
+    """Ablauf aus dem Nachreview: 422, Felix klickt ins Formular (die Eingabe im Hauptrahmen
+    schliesst die Gruppe mit sichtbarem Fehlschlag), das Portal sendet im selben Takt neu, ohne
+    Absende-Klick. Marke, nie `bereit` (R77a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    erste = _felix_schickt_ab(u)
+    k.antworten(erste, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    u.uhr.t += 0.5
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 0.3
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(zweite, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nach_erfolg_im_selben_takt_setzt_eine_anfrage_keine_marke(u, caplog):
+    """Gegenprobe zu R77a: Die geschlossene Gruppe hatte Erfolg (201), kein sichtbarer Fehlschlag.
+    Ein Autosave danach gehoert nicht zur Regel nach einem Fehlschlag: keine Marke, `abgeschickt`
+    (R58)."""
+    caplog.set_level(logging.WARNING)
+    w = _im_fenster(u)
+    k = u.kontext
+    erste = _felix_schickt_ab(u)
+    k.antworten(erste, 201, "application/json", b'{"ok": true}')
+    u.uhr.t += SAMMEL_S + 0.5
+    autosave = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=2")
+    k.antworten(autosave, 200, "application/json", b'{"ok": true}')
+    assert "Fehlschlag ohne scharfen Klick" not in caplog.text
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_klick_aus_unterrahmen_beim_fuellen_ist_zweifel(u):
+    """Vor der Uebergabe bleibt jeder Absende-Klick Zweifel, auch aus einem iframe: Er kann nur
+    `unklar` bewirken, nie `abgeschickt` (R28, Leitregel)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u, unterrahmen=True)
+    entwurf = []
+
+    def autosave(ms):
+        if ms == 5000 and not entwurf:
+            entwurf.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    _beenden_ist_unklar(u, w)
+
+
+@pytest.mark.parametrize(
+    "quelle",
+    [None, {}, {"page": None, "frame": None}, "kaputt"],
+    ids=["ohne_quelle", "leer", "ohne_seite_und_rahmen", "rahmen_wirft"],
+)
+def test_klick_ohne_lesbare_quelle_schaerft_nie_und_startet_den_nachlauf(u, quelle):
+    """Laesst sich die Quelle eines Bindings nicht lesen (fehlt, Ausnahme), gilt sie wie ein
+    Unterrahmen: Ein Absende-Klick daraus schaerft nie und startet den Nachlauf (R76e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    if quelle == "kaputt":
+        quelle = {"context": k, "page": k.offene_seiten()[-1], "frame": KaputterRahmen()}
+    k.binding("__bewerbung_absenden", quelle=quelle)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_ohne_lesbare_quelle_wandelt_den_klick_in_einen_nachlauf(u):
+    """Eine Eingabe ohne lesbare Quelle zaehlt wie eine aus einem Unterrahmen (R76e, R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe", quelle=None)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_absenden_im_popup_nach_der_uebergabe_endet_nie_bereit(u):
+    """Das Portal oeffnet den letzten Schritt in einem neuen Fenster (target=_blank, eine andere
+    Seite als die der Sitzung). Felix klickt dort Absenden, POST 201 an den Formular-Host. Eine
+    fremde Seite zaehlt wie ein Unterrahmen: Der Klick schaerft nie, startet aber den Nachlauf;
+    die Anfrage setzt die Marke, Ende `absenden_unklar`, nie `bereit` (R77b, statt R76e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.new_page()
+    k.klick("Bewerbung absenden")  # kommt aus der zuletzt geoeffneten, also der anderen Seite
+    u.uhr.t += 0.5
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_upload_im_popup_nach_aufgehaltenem_klick_ist_nie_abgeschickt(u):
+    """Ablauf aus dem Nachreview: Felix klickt Absenden im Hauptrahmen, die Pruefung haelt den
+    Klick auf (keine Anfrage). Er waehlt in einem Upload-Fenster des Portals (eigene Seite) eine
+    Datei, das Fenster laedt sie per POST 201 an den Formular-Host. Die Eingabe dort wandelt den
+    scharfen Klick in einen Nachlauf wie eine im iframe: Marke, nie `abgeschickt` (R77b, R76a;
+    vorher hielt R76e hier ein falsches `abgeschickt` fest)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.new_page()
+    k.binding("__bewerbung_eingabe")  # aus der anderen Seite
+    u.uhr.t += 2.0
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 201, "application/json", b'{"id": 7}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_aus_einer_anderen_seite_beim_fuellen_ist_zweifel(u):
+    """Vor der Uebergabe weckt ein Klick in einer anderen Seite Zweifel wie einer im iframe: Der
+    Autosave danach setzt die Marke, Ende `absenden_unklar` (R77b, R28; statt R76e)."""
+    w = _zum_oeffnen(u)
+    entwurf = []
+
+    def andere_seite_und_autosave():
+        if not entwurf:
+            k = u.kontext
+            andere = k.new_page()
+            k.klick("Bewerbung absenden")  # aus der anderen Seite
+            andere.geschlossen = True
+            entwurf.append(k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+
+    u.welt.beim_felder_lesen = andere_seite_und_autosave
+    w.schritt()  # oeffnen
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_im_popup_nach_fehlschlag_ohne_ergebnis_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix in einem Popup des Portals, keine Anfrage folgt. Der
+    Klick zaehlt wie einer im iframe fuer `nachgeklickt`: Ende `absenden_unklar`, nicht der alte
+    Fehler (R48, R77b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.new_page()
+    k.klick("Bestätigen")
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_im_popup_haelt_die_sitzung_offen(u):
+    """Felix arbeitet laenger in einem Popup des Portals (Upload, Anmeldung): Seine Eingaben dort
+    frischen die Ruhe auf wie Eingaben im iframe, die Sitzung endet nicht `ruhe` (R77b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.new_page()
+    u.uhr.t += 800
+    k.binding("__bewerbung_eingabe")  # aus dem Popup
+    u.uhr.t += 800
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+
+    u.uhr.t += SITZUNG_RUHE_S + 1 - 800  # 901 s seit der letzten Eingabe
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "ruhe")
+
+
+@pytest.mark.parametrize(
+    ("klick", "anlass"),
+    [
+        ({"beschriftung": "Bewerbung absenden"}, "Absende-Klick"),
+        ({"beschriftung": "Fertig"}, "Nachlauf-Klick"),
+        ({"beschriftung": "Bewerbung absenden", "unterrahmen": True}, "Unterrahmen-Klick"),
+        ({"beschriftung": "Bewerbung absenden", "fremd": True}, "Fremdseiten-Klick"),
+    ],
+)
+def test_zweifel_beim_fuellen_nennt_den_anlass_im_log(u, caplog, klick, anlass):
+    """Das Log zum Klick vor der Uebergabe nennt den Anlass, nie die Beschriftung (R76e)."""
+    caplog.set_level(logging.WARNING)
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u, **klick)
+    w.schritt()  # oeffnen
+
+    zweifel = [r.getMessage() for r in caplog.records if "vor der Uebergabe" in r.getMessage()]
+    assert zweifel == [f"Worker: {anlass} in Lauf {LAUF_A} vor der Uebergabe"]
+    assert klick["beschriftung"] not in caplog.text
 
 
 def test_adresswechsel_bei_offener_gruppe_schliesst_sie_nicht(u):
@@ -1707,6 +2468,94 @@ def test_klick_ohne_ergebnis_nach_fehlschlag_endet_unklar(u):
     _beenden_ist_unklar(u, w)
 
 
+def test_nachlauf_klick_ohne_ergebnis_nach_fehlschlag_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix einen Knopf, der den Nachlauf startet ("Fertig"), und
+    keine Anfrage folgt. Er zaehlt wie ein Absende-Klick: Die Sitzung endet `absenden_unklar`,
+    nicht mit dem alten Fehler (R48, R74b f)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 422, "text/html", b"<p>Fehler</p>")
+    _ruhe(u)
+    w.schritt()
+    assert u.arten()[-1] == "fehlgeschlagen"
+    u.uhr.t += 5
+    k.klick("Fertig")
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def test_nachlauf_ohne_eingabe_beendet_den_zweifel_nicht(u):
+    """Felix klickte beim Fuellen auf Absenden (Zweifel). Nach der Uebergabe sendet das Portal
+    selbst per Skript (Submit ohne Felix' Geste: nur `__bewerbung_nachlauf("unecht")`, keine
+    Eingabe). Das ist nicht Felix: Der Zweifel bleibt, auch nach dem Nachlauf setzt Nicht-GET an
+    den Formular-Host die Marke (R28, R74b f, R76c)."""
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u)
+    w.schritt()  # oeffnen
+    assert _zustand(u)["absendung_offen"] is False
+    k = u.kontext
+    k.binding("__bewerbung_nachlauf", "unecht")
+    u.uhr.t += SCHARF_S + 1
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_skript_klick_nach_der_uebergabe_startet_den_nachlauf(u):
+    """Felix klickt auf ein `<div>` "Absenden", das Portal klickt per Skript den versteckten
+    `<button type=button>Bewerbung absenden</button>` (kein echtes Ereignis). Das schaerft nie,
+    startet aber den Nachlauf: Der POST setzt die Marke, nie `bereit` (R76b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.binding("__bewerbung_eingabe")  # pointerdown auf das <div>
+    k.skript_klick("Bewerbung absenden")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_skript_klick_beim_fuellen_ist_kein_zweifel(u):
+    """Ein Skript-Klick des Portals waehrend der Bot fuellt ist nicht Felix: kein Zweifel, der
+    Autosave danach setzt keine Marke (R76b)."""
+    w = _zum_oeffnen(u)
+    entwurf = []
+
+    def skript_und_autosave():
+        if not entwurf:
+            u.kontext.skript_klick("Bewerbung absenden")
+            entwurf.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+
+    u.welt.beim_felder_lesen = skript_und_autosave
+    w.schritt()  # oeffnen
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    _normales_ende(u, w)
+
+
+def test_skript_klick_nach_fehlschlag_ohne_ergebnis_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt das Portal per Skript einen Absende-Knopf, keine Anfrage folgt:
+    Er zaehlt wie ein Nachlauf-Klick fuer `nachgeklickt`, Ende `absenden_unklar` (R48, R76b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.skript_klick("Bewerbung absenden")
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
 def test_klick_mit_neuem_fehlschlag_endet_mit_dem_fehler(u):
     """Endet auch der zweite Klick erkannt mit einem Fehler, ist nichts offen: Der Fehler steht
     im Sitzungsende (R1, R48)."""
@@ -1748,6 +2597,54 @@ def test_anfrage_kurz_vor_der_uebergabe_mit_klick_danach_setzt_die_marke(u):
     assert u.arten() == ["vorbereitet", "im_fenster"]
     assert _zustand(u)["absendung_offen"] is True
     _beenden_ist_unklar(u, w)
+
+
+def test_anfrage_kurz_vor_der_uebergabe_mit_nachlauf_klick_danach_setzt_die_marke(u):
+    """Wie beim Absende-Klick (R48): Die Anfrage kam noch in der Fuellzeit, das Nachlauf-Binding
+    (etwa ein unbekannter Knopf) erst nach der Uebergabe, binnen _NACHZUEGLER_S. Vielleicht war
+    es Felix' Absenden: Marke, das Ende ist unklar (R74b b)."""
+    w = _zum_oeffnen(u)
+    gesendet = []
+
+    def sendet(ms):
+        if ms == 5000 and not gesendet:
+            gesendet.append(u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1"))
+
+    u.welt.beim_warten = sendet
+    w.schritt()  # oeffnen
+    assert gesendet and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    u.kontext.binding("__bewerbung_nachlauf")  # gleich nach der Uebergabe
+    u.kontext.antworten(gesendet[0], 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_alte_anfrage_vor_der_uebergabe_mit_nachlauf_klick_setzt_keine_marke(u):
+    """Liegt die Anfrage aus der Fuellzeit laenger als _NACHZUEGLER_S vor dem Nachlauf-Klick,
+    zaehlt sie nicht: keine Marke, normales Ende (R48, R74b b)."""
+    w = _zum_oeffnen(u)
+
+    def autosave(ms):
+        if ms == 5000:
+            u.kontext.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+
+    u.welt.beim_warten = autosave
+    w.schritt()  # oeffnen
+    u.uhr.t += 1
+    u.kontext.binding("__bewerbung_nachlauf")
+    w.schritt()
+
+    assert u.arten() == ["vorbereitet", "im_fenster"]
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert _zustand(u)["absendung_offen"] is False
 
 
 def test_alte_anfrage_vor_der_uebergabe_setzt_keine_marke(u):
@@ -2090,6 +2987,22 @@ def test_ruhe_nach_15_minuten_beendet_sitzung(u):
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler) == ("sitzung_ende", "ruhe")
     assert w.sperre.offen is False
+    assert k.offene_seiten() == []
+
+
+def test_skript_klicks_der_seite_halten_die_sitzung_nicht_offen(u):
+    """Die Seite klickt per Skript in jedem Takt einen Absende-Knopf (`nachlauf("unecht")`), Felix
+    tut nichts. Nur echte Ereignisse halten die Ruhe offen: Nach SITZUNG_RUHE_S endet die Sitzung
+    mit `ruhe` (R77e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    for _ in range(10):
+        u.uhr.t += 100
+        k.skript_klick("Bewerbung absenden")
+        w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "ruhe")
     assert k.offene_seiten() == []
 
 

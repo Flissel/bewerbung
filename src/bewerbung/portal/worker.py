@@ -19,11 +19,19 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   Hauptrahmen ein neues Dokument laedt (R42, R62). Wechselt der Hauptrahmen vor der ersten
   passenden Anfrage die Seite oder nur die Adresse (auch pushState, Hash), ist der Klick
   entschaerft (R68); bis SCHARF_S nach dem Klick setzt dann Nicht-GET an den Formular-Host ohne
-  Eingabe dazwischen die Marke (Nachlauf, R70). `abgeschickt` ist
-  sie nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt die Marke, und
-  die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre schliesst erst,
-  wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch ueber einen
-  Neustart hinweg (`erfolg` im Zustand).
+  Eingabe dazwischen die Marke (Nachlauf, R70). Denselben Nachlauf startet ein Knopf, der nicht
+  schaerft, aber absenden koennte (Binding `__bewerbung_nachlauf`: unbekannter Knopf, NIE mit
+  ECHT oder TEXT; R72, R74a). Bindings aus Unterrahmen (Captcha, Zahlung, Login) und aus
+  anderen Seiten des Kontexts (Popups des Portals; R77b) schaerfen nie; ein Klick dort startet
+  den Nachlauf ab jetzt (R76d), eine Eingabe dort wandelt einen scharfen Klick ohne Anfrage in
+  einen Nachlauf und haelt einen laufenden offen (R76a). Dieser Nachlauf laeuft nicht nach
+  SCHARF_S ab; ihn beendet Felix' Eingabe oder ein neuer Klick im Hauptrahmen (R77c). Nach einem
+  Fehlschlag setzt jede Nicht-GET-Anfrage an den Formular-Host ohne scharfe Gruppe die Marke
+  (R76d), schon ab dem Schliessen der Gruppe mit sichtbarem Fehlschlag (R77a). Eine Gruppe
+  ist `abgeschickt` nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt
+  die Marke, und die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre
+  schliesst erst, wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch
+  ueber einen Neustart hinweg (`erfolg` im Zustand).
   Ein Klick vor der Uebergabe schaerft nicht: Die Anfragen des Bots (Upload, Autosave) waeren
   vom Absenden nicht zu unterscheiden. Folgt ihm eine Nicht-GET-Anfrage an den Formular-Host,
   setzt der Worker die Marke `absendung_offen`: Die Sitzung endet ohne Erfolg als
@@ -279,6 +287,9 @@ class _Sitzung:
     erkennung: AbsendeErkennung | None = None
     letzte_eingabe: float = 0.0
     letzter_fehler: str | None = None
+    # Eine Gruppe mit sichtbarem Fehlschlag (Status ab 400 oder Abbruch) ist geschlossen, auch wenn
+    # noch kein Takt sie bewertet hat: Ab hier gilt die Regel nach einem Fehlschlag (R77a).
+    fehlschlag_geschlossen: bool = False
     erfolg: bool = False
     schliessen_um: float | None = None
     geschlossen: bool = False
@@ -293,10 +304,14 @@ class _Sitzung:
     # Ein Seitenwechsel hat diesen Klick entschaerft; bis SCHARF_S danach setzt Nicht-GET an den
     # Formular-Host die Marke (Nachlauf, R70).
     nachlauf_klick: float | None = None
+    # Der Nachlauf entstand aus einer Eingabe im Unterrahmen oder in einer anderen Seite nach
+    # einem scharfen Klick ohne Anfrage (Captcha, R76a, R77b): Er laeuft nicht nach SCHARF_S ab,
+    # nur Felix' Eingabe im Hauptrahmen oder ein neuer Klick dort beendet ihn (R77c).
+    nachlauf_dauerhaft: bool = False
     uebergeben: bool = False  # `im_fenster` ist geschrieben; erst ab hier schaerft ein Klick
     zweifel: bool = False  # Absende-Klick vor der Uebergabe (R28)
     marke: bool = False  # nach dem Zweifel ging Nicht-GET an den Formular-Host: Absenden unklar
-    klicks: int = 0  # Absende-Klicks nach der Uebergabe
+    klicks: int = 0  # Absende- und Nachlauf-Klicks nach der Uebergabe (R48, R74b f)
     fehler_klick: int = 0  # der Klick, dessen Absenden zuletzt fehlschlug (R48)
 
 
@@ -322,6 +337,46 @@ def _ressource(anfrage: object) -> str:
     except Exception:  # noqa: BLE001 - ohne Typ zaehlt die Anfrage wie bisher
         return ""
     return art if isinstance(art, str) else ""
+
+
+Herkunft = Literal["haupt", "unterrahmen", "fremd"]
+
+
+def _herkunft(quelle: object, seite: object) -> Herkunft:
+    """Woher ein Binding kam. Playwright gibt als erstes Argument die Quelle `{"context", "page",
+    "frame"}`; das Init-Skript laeuft in jedem Rahmen jeder Seite des Kontexts.
+
+    - "fremd": eine andere Seite als die der Sitzung (Popup des Portals, target=_blank). Ihre
+      Bindings zaehlen wie aus einem Unterrahmen (R77b, statt R76e); getrennt bleibt die
+      Herkunft nur fuer das Log.
+    - "unterrahmen": ein iframe (Captcha, Upload, Zahlung, Anmeldung; R74b e). Ebenso eine
+      Quelle, die sich nicht lesen laesst (fehlt, Ausnahme): Ein Klick daraus schaerft nie und
+      startet den Nachlauf (R76e).
+    - "haupt": der Hauptrahmen der Sitzungsseite (kein `parent_frame`).
+
+    Adresswechsel und neue Dokumente einer fremden Seite zaehlen weiter nicht
+    (`_bei_navigation`, `_bei_dokument`): Sie entschaerfen nur Felix' Klick im Hauptrahmen."""
+    if not isinstance(quelle, dict):
+        return "unterrahmen"
+    try:
+        herkunftsseite = quelle.get("page")
+        if herkunftsseite is not None and herkunftsseite is not seite:
+            return "fremd"
+        rahmen = quelle.get("frame")
+        if herkunftsseite is None or rahmen is None:
+            return "unterrahmen"
+        return "haupt" if rahmen.parent_frame is None else "unterrahmen"
+    except Exception:  # noqa: BLE001 - unlesbar heisst: wie ein Unterrahmen (R76e)
+        return "unterrahmen"
+
+
+def _anlass(herkunft: Herkunft, haupt: str) -> str:
+    """Anlass fuer das Log beim Klick vor der Uebergabe (R76e, R77b), nie die Beschriftung."""
+    if herkunft == "unterrahmen":
+        return "Unterrahmen-Klick"
+    if herkunft == "fremd":
+        return "Fremdseiten-Klick"
+    return haupt
 
 
 def _mtime(pfad: Path) -> float:
@@ -682,6 +737,9 @@ class Worker:
         # weckt Zweifel und kann die Marke setzen (R26.1, R28).
         sitzung.erkennung = AbsendeErkennung(formular_host=_host(adresse), portal=art, uhr=self._uhr)
         sitzung.letzte_eingabe = self._uhr()
+        # Bewusst erst nach `_zum_formular`: Der Cookie-Klick des Bots ("Alle ablehnen") ist ein
+        # echter Klick auf einen unbekannten Knopf. Mit gesetzter Sitzung weckte er Zweifel (und
+        # nach der Uebergabe einen Nachlauf); ohne Sitzung ignorieren ihn alle Bindings (R76e).
         self._sitzung = sitzung
         # Erst die Freigabe, dann fuellen: Ein Upload bei der Dateiauswahl darf jetzt raus.
         self.sperre.oeffnen()
@@ -715,8 +773,9 @@ class Worker:
             s.marke or s.gemischt or s.gruppe or s.zu_bewerten
             or self._zustand(lauf).absendung_offen
         )
-        # Nach einem Fehlschlag klickte Felix noch einmal Absenden, ohne Ergebnis: Mit dem alten
-        # Fehler ginge der Lauf auf `bereit` und liesse sich neu fuellen (R48).
+        # Nach einem Fehlschlag klickte Felix noch einmal Absenden (oder einen Knopf, der den
+        # Nachlauf startet, R74b f), ohne Ergebnis: Mit dem alten Fehler ginge der Lauf auf
+        # `bereit` und liesse sich neu fuellen (R48).
         nachgeklickt = s.letzter_fehler is not None and s.klicks > s.fehler_klick
         if offen or nachgeklickt:
             # Vielleicht ist eine Bewerbung raus, ein Ergebnis fehlt: Die Zentrale macht den Lauf
@@ -795,7 +854,11 @@ class Worker:
         return all(a.fertig for a in s.gruppe) and self._uhr() - seit > SAMMEL_S
 
     def _gruppe_schliessen(self, s: _Sitzung) -> None:
-        """Die offene Gruppe geht ganz in die Bewertung (R58); die Erkennung sammelt nicht mehr."""
+        """Die offene Gruppe geht ganz in die Bewertung (R58); die Erkennung sammelt nicht mehr.
+        Ist ein Fehlschlag schon sichtbar, gilt die Regel nach einem Fehlschlag ab jetzt, nicht
+        erst ab dem Takt, der die Gruppe bewertet (R77a)."""
+        if self._fehlschlag_erkennbar(s.gruppe):
+            s.fehlschlag_geschlossen = True
         s.zu_bewerten.append(s.gruppe)
         s.gruppe = []
         if s.erkennung is not None:
@@ -858,59 +921,102 @@ class Worker:
     def _bei_sperre(self, anfrage: GesperrteAnfrage) -> None:
         _LOG.info("gesperrt: %s %s", anfrage.methode, anfrage.host)
 
-    def _bei_absenden(self, *_args: object) -> None:
+    def _bei_absenden(self, quelle: object = None, *_args: object) -> None:
+        """Absende-Klick (Positivliste). Vor der Uebergabe Zweifel (R28), danach schaerft er, aber
+        nur aus dem Hauptrahmen: Ein Klick in einem iframe ist nie das Bewerbungsformular (R74b e).
+        Er kann dort aber das Absenden ausloesen (Captcha "Verify", danach sendet das Portal
+        selbst): Er startet ab jetzt den Nachlauf und zaehlt als Klick (R76d). Eine unlesbare
+        Quelle (R76e) und eine andere Seite des Kontexts (Popup, R77b) zaehlen wie ein
+        Unterrahmen."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
                 return
+            herkunft = _herkunft(quelle, s.seite)
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
-                self._zweifeln(s, jetzt)
+                self._zweifeln(s, jetzt, _anlass(herkunft, "Absende-Klick"))
+                return
+            if herkunft != "haupt":
+                self._nachlauf_klick(s, jetzt, herkunft)
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
-            if s.vor_uebergabe:
-                # Der Klick fiel vielleicht noch in die Fuellzeit; seine Anfrage kam vor der
-                # Uebergabe. Nie zugeordnet, aber vielleicht raus: Marke (R48).
-                if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.vor_uebergabe):
-                    self._marke_setzen(s)
-                s.vor_uebergabe = []
+            self._nachzuegler_der_fuellzeit(s, jetzt)
             if jetzt - s.zugeordnet_um <= _NACHZUEGLER_S:
                 return  # derselbe Klick, zweite Meldung (click, dann submit): nicht neu scharf
             s.klicks += 1
             s.erkennung.scharf()
             s.scharf_um = jetzt
             s.nachlauf_klick = None  # ein neuer Klick schaerft wie immer (R70)
+            s.nachlauf_dauerhaft = False
             self._nachziehen(s, s.erkennung)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
 
-    def _bei_nachlauf(self, *_args: object) -> None:
-        """Klick auf einen Knopf, dessen Beschriftung NIE und ECHT zugleich trifft ("Entwurf
-        verwerfen und Bewerbung absenden"): nie scharf, aber wie ein entschaerfter Klick startet
-        er den Nachlauf (R72, R70). Kam die Anfrage im selben Paket davor, zaehlt sie gleich mit.
-        Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28)."""
+    def _bei_nachlauf(self, quelle: object = None, art: object = None, *_args: object) -> None:
+        """Klick auf einen Knopf, der nicht schaerft, aber absenden koennte (`startet_nachlauf`:
+        NIE mit ECHT oder TEXT, unbekannter Knopf wie "Fertig" oder "Bestätigen"; R72, R74a): nie
+        scharf, aber wie ein entschaerfter Klick startet er den Nachlauf (R70). Kam die Anfrage im
+        selben Paket davor, zaehlt sie gleich mit. Er zaehlt wie ein Absende-Klick fuer
+        `nachgeklickt` (R48). Beim Fuellen ist er Zweifel wie jeder Absende-Klick (R28).
+
+        `art` "unecht": Die Seite klickte oder sendete per Skript, ohne Felix' Geste (R76b,
+        R76c). Nach der Uebergabe wie ein Nachlauf-Klick; vor der Uebergabe nichts, denn das ist
+        nicht Felix, also kein Zweifel. Die Ruhe der Sitzung frischt er nie auf (R77e).
+
+        Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
+        Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
+        den Zweifel (`_bei_eingabe`). Aus einem iframe, mit unlesbarer Quelle oder aus einer
+        anderen Seite gilt nach der Uebergabe dasselbe (R76d, R76e, R77b)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
                 return
-            jetzt = self._uhr()
-            s.letzte_eingabe = jetzt
-            if not s.uebergeben:
-                self._zweifeln(s, jetzt)
+            herkunft = _herkunft(quelle, s.seite)
+            unecht = art == "unecht"
+            if unecht and not s.uebergeben:
                 return
-            s.zweifel = False
-            s.nachlauf_klick = jetzt
-            erkennung = s.erkennung
-            if any(
-                jetzt - k.seit <= _NACHZUEGLER_S
-                and erkennung.geht_ans_formular(k.anfrage.method, k.anfrage.url)
-                and not ist_beacon(_ressource(k.anfrage))
-                for k in s.kandidaten
-            ):
-                self._marke_setzen(s, "Anfrage zum Klick ohne Schaerfen")
+            jetzt = self._uhr()
+            if not unecht:
+                # Nur echte Ereignisse halten die Ruhe offen; ein Skript der Seite nicht (R77e).
+                s.letzte_eingabe = jetzt
+            if not s.uebergeben:
+                self._zweifeln(s, jetzt, _anlass(herkunft, "Nachlauf-Klick"))
+                return
+            self._nachlauf_klick(s, jetzt, herkunft)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Nachlauf-Klick nicht bewertet (%s)", type(fehler).__name__)
+
+    def _nachlauf_klick(self, s: _Sitzung, jetzt: float, herkunft: Herkunft) -> None:
+        """Ein Klick nach der Uebergabe, der nie schaerft, aber abgesendet haben koennte: Er startet
+        ab jetzt den Nachlauf (R70, R72) und zaehlt wie ein Absende-Klick fuer `nachgeklickt`
+        (R48, R74b f). Kam die Anfrage im selben Paket davor, setzt sie gleich die Marke.
+
+        Sein Nachlauf endet nach SCHARF_S. Laeuft schon ein Nachlauf aus einem Captcha ohne Ablauf
+        (R77c), beendet ihn nur ein Klick im Hauptrahmen; ein Klick im iframe oder Popup
+        ("Bestätigen", "Verify") gehoert zum selben Captcha und laesst ihn ohne Ablauf."""
+        self._nachzuegler_der_fuellzeit(s, jetzt)  # wie beim Absende-Klick (R48, R74b b)
+        s.klicks += 1  # wie ein Absende-Klick: danach ohne Ergebnis ist das Ende unklar (R48)
+        s.nachlauf_dauerhaft = s.nachlauf_dauerhaft and herkunft != "haupt"
+        s.nachlauf_klick = jetzt
+        erkennung = s.erkennung
+        if erkennung is not None and any(
+            jetzt - k.seit <= _NACHZUEGLER_S
+            and erkennung.geht_ans_formular(k.anfrage.method, k.anfrage.url)
+            and not ist_beacon(_ressource(k.anfrage))
+            for k in s.kandidaten
+        ):
+            self._marke_setzen(s, "Anfrage zum Klick ohne Schaerfen")
+
+    def _nachzuegler_der_fuellzeit(self, s: _Sitzung, jetzt: float) -> None:
+        """Erster Klick nach der Uebergabe (Absenden oder Nachlauf): Er fiel vielleicht noch in die
+        Fuellzeit, seine Anfrage kam vor der Uebergabe. Nie zugeordnet, aber vielleicht raus:
+        Marke (R48, R74b b). Danach zaehlen die Anfragen der Fuellzeit nicht mehr."""
+        if s.vor_uebergabe:
+            if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.vor_uebergabe):
+                self._marke_setzen(s)
+            s.vor_uebergabe = []
 
     def _nachziehen(self, s: _Sitzung, erkennung: AbsendeErkennung) -> None:
         """Zieht die juengste noch unbeantwortete Nicht-GET-Anfrage nach, die hoechstens
@@ -950,13 +1056,15 @@ class Worker:
             _LOG.warning("Worker: Absende-Marke fuer Lauf %s nicht gespeichert (%s)",
                          lauf_id, type(fehler).__name__)
 
-    def _zweifeln(self, s: _Sitzung, jetzt: float) -> None:
+    def _zweifeln(self, s: _Sitzung, jetzt: float, anlass: str = "Absende-Klick") -> None:
         """Absende-Klick vor der Uebergabe: Der Bot fuellt noch, seine Anfragen (Upload,
         Autosave) sind vom Absenden nicht zu unterscheiden. Darum nicht scharf, nur Zweifel.
         Eine Nicht-GET-Anfrage an den Formular-Host im selben Paket (davor) oder danach setzt
-        die Marke, bis Felix nach der Uebergabe selbst etwas tut (R28)."""
+        die Marke, bis Felix nach der Uebergabe selbst etwas tut (R28). Das Log nennt den Anlass
+        (Absende-, Nachlauf-, Unterrahmen- oder Fremdseiten-Klick), nie die Beschriftung (R76e,
+        R77b)."""
         if not s.zweifel:
-            _LOG.warning("Worker: Absende-Klick in Lauf %s vor der Uebergabe", s.auftrag.lauf_id)
+            _LOG.warning("Worker: %s in Lauf %s vor der Uebergabe", anlass, s.auftrag.lauf_id)
         s.zweifel = True
         if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.kandidaten):
             self._marke_setzen(s)
@@ -978,19 +1086,21 @@ class Worker:
         der Nachlauf, in dem Nicht-GET an den Formular-Host die Marke setzt (R70)."""
         if s.scharf_um is not None:
             s.nachlauf_klick = s.scharf_um
+            s.nachlauf_dauerhaft = False
         if s.erkennung is not None:
             s.erkennung.entschaerfen()
         s.scharf_um = None
 
     def _im_nachlauf(self, s: _Sitzung, jetzt: float) -> bool:
+        """Laeuft ein Nachlauf? Nach SCHARF_S endet er, ausser er kam aus einem Captcha (R77c)."""
         if s.nachlauf_klick is None:
             return False
-        if jetzt - s.nachlauf_klick > SCHARF_S:
+        if not s.nachlauf_dauerhaft and jetzt - s.nachlauf_klick > SCHARF_S:
             s.nachlauf_klick = None
             return False
         return True
 
-    def _bei_eingabe(self, *_args: object) -> None:
+    def _bei_eingabe(self, quelle: object = None, *_args: object) -> None:
         """Eingabe (pointerdown, keydown) setzt die Ruhezeit zurueck. Blieb ein Absende-Klick
         ohne Anfrage (etwa von der Pruefung im Browser aufgehalten), endet sein scharfer Zustand
         mit der naechsten Eingabe: Ein spaeterer Upload ist kein Absenden (R24). Das pointerdown
@@ -1000,20 +1110,36 @@ class Worker:
         Felix' Eingabe sie: Er korrigiert, was danach kommt (Autosave, Autocomplete), gehoert ohne
         neuen Absende-Klick nicht mehr dazu (R58). Nach einem Erfolg schliesst eine Eingabe nicht:
         Ein spaeterer Fehlschlag derselben Abgabe muss die Gruppe gemischt machen, sonst stuende
-        ein falsches `abgeschickt` (Leitregel)."""
+        ein falsches `abgeschickt` (Leitregel).
+
+        Eine Eingabe aus einem Unterrahmen (Captcha-Widget, Upload-, Zahlungs- oder Login-iframe)
+        beendet weder Nachlauf noch Zweifel und schliesst keine Gruppe (R74b e). Ob die Anfrage
+        danach Felix' Absenden ist (das Portal sendet nach dem Captcha selbst) oder ein Upload im
+        iframe, ist nicht zu unterscheiden: Einen scharfen Klick ohne zugeordnete Anfrage wandelt
+        sie darum in einen Nachlauf, also Marke statt Gruppe, nie `abgeschickt` (R76a). Der
+        Nachlauf zaehlt ab dieser Eingabe, und jede weitere im Unterrahmen haelt ihn offen: Ein
+        Captcha kann laenger dauern als SCHARF_S (Leitregel: ein verpasstes Absenden nie
+        `bereit`). Eine unlesbare Quelle (R76e) und eine andere Seite des Kontexts (Popup des
+        Portals, R77b) zaehlen wie ein Unterrahmen; auch ihre Eingaben halten die Sitzung offen."""
         try:
             s = self._sitzung
             if s is None:
                 return
+            herkunft = _herkunft(quelle, s.seite)
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
+            if herkunft != "haupt":
+                self._eingabe_im_unterrahmen(s, jetzt)
+                return
             if s.uebergeben:
                 # Vor der Uebergabe kann das change der Dateiauswahl vom Bot kommen; danach ist
                 # es Felix: Der Zweifel aus der Fuellzeit endet (die Marke bleibt, R28).
                 s.zweifel = False
             if s.nachlauf_klick is not None and jetzt - s.nachlauf_klick > _NACHZUEGLER_S:
-                # Felix bearbeitet wieder: Der Nachlauf des entschaerften Klicks endet (R70).
+                # Felix bearbeitet wieder: Der Nachlauf des entschaerften Klicks endet (R70), auch
+                # einer aus einem Captcha (R77c).
                 s.nachlauf_klick = None
+                s.nachlauf_dauerhaft = False
             if s.gruppe and self._fehlschlag_erkennbar(s.gruppe):
                 self._gruppe_schliessen(s)
             if (
@@ -1026,6 +1152,24 @@ class Worker:
                 s.scharf_um = None
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Eingabe nicht bewertet (%s)", type(fehler).__name__)
+
+    def _eingabe_im_unterrahmen(self, s: _Sitzung, jetzt: float) -> None:
+        """Eingabe in einem iframe oder einer anderen Seite (R77b) nach der Uebergabe (R76a): Ein
+        laufender Nachlauf zaehlt ab jetzt neu; ein scharfer Klick ohne zugeordnete Anfrage
+        (dieselbe Bedingung wie beim R24-Entschaerfen) wird zum Nachlauf ab jetzt, der nicht nach
+        SCHARF_S ablaeuft (R77c)."""
+        if not s.uebergeben:
+            return
+        if self._im_nachlauf(s, jetzt):
+            s.nachlauf_klick = jetzt
+        if (
+            s.scharf_um is not None
+            and s.zugeordnet_um < s.scharf_um
+            and jetzt - s.scharf_um > _NACHZUEGLER_S
+        ):
+            self._nach_seitenwechsel_entschaerfen(s)
+            s.nachlauf_klick = jetzt
+            s.nachlauf_dauerhaft = True  # das Captcha darf dauern (R77c)
 
     def _balken_holen(self, *_args: object) -> str:
         return self._balken
@@ -1070,6 +1214,16 @@ class Worker:
                     # Vielleicht das Absenden zum entschaerften Klick: keine Gruppe, keine
                     # Meldung, nur die Marke; die Sitzung endet `absenden_unklar` (R70).
                     self._marke_setzen(s, "Anfrage nach entschaerftem Klick")
+                elif (
+                    ans_formular
+                    and not ist_beacon(_ressource(anfrage))
+                    and (s.letzter_fehler is not None or s.fehlschlag_geschlossen)
+                ):
+                    # Nach einem Fehlschlag kann das Portal selbst neu senden (Captcha geloest,
+                    # Wiederholung ohne Klick): Marke, nie `abgeschickt`. Ein spaeteres reines
+                    # Erfolgsabsenden bleibt `abgeschickt` (R58, R76d). Der Fehlschlag zaehlt ab
+                    # dem Schliessen seiner Gruppe, nicht erst ab dem Takt (R77a).
+                    self._marke_setzen(s, "Anfrage nach Fehlschlag ohne scharfen Klick")
                 elif s.erkennung.geht_an_den_endpunkt(
                     anfrage.method, anfrage.url, _ressource(anfrage)
                 ):

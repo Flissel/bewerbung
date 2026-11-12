@@ -609,6 +609,12 @@ networks:
   # Ausgang des Portal-Browsers zu den Portalen; nur `portal` haengt hier.
   bewerbung-portal-aus:
     name: bewerbung-portal-aus
+    # Festes Subnetz: Die netzseitige Sperre (portal-sperre.sh, iptables in DOCKER-USER)
+    # haengt am Subnetz und braucht dafuer einen stabilen Wert. Ausserhalb der
+    # Docker-Standardpools. Kein enable_ipv6; bei IPv6 braucht es eine eigene Regel.
+    ipam:
+      config:
+        - subnet: 10.231.42.0/24
   # Fenster-Netz zur sales-ui (Relay); wird ausserhalb dieses Projekts angelegt, und zwar
   # intern (sales-claw deploy/fenster-netz-anlegen.sh, siehe container/README.md).
   bewerbung-fenster:
