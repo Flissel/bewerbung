@@ -963,7 +963,7 @@ class Worker:
 
         `art` "unecht": Die Seite klickte oder sendete per Skript, ohne Felix' Geste (R76b,
         R76c). Nach der Uebergabe wie ein Nachlauf-Klick; vor der Uebergabe nichts, denn das ist
-        nicht Felix, also kein Zweifel.
+        nicht Felix, also kein Zweifel. Die Ruhe der Sitzung frischt er nie auf (R77e).
 
         Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
         Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
@@ -978,7 +978,9 @@ class Worker:
             if unecht and not s.uebergeben:
                 return
             jetzt = self._uhr()
-            s.letzte_eingabe = jetzt
+            if not unecht:
+                # Nur echte Ereignisse halten die Ruhe offen; ein Skript der Seite nicht (R77e).
+                s.letzte_eingabe = jetzt
             if not s.uebergeben:
                 self._zweifeln(s, jetzt, _anlass(herkunft, "Nachlauf-Klick"))
                 return

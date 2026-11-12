@@ -2990,6 +2990,22 @@ def test_ruhe_nach_15_minuten_beendet_sitzung(u):
     assert k.offene_seiten() == []
 
 
+def test_skript_klicks_der_seite_halten_die_sitzung_nicht_offen(u):
+    """Die Seite klickt per Skript in jedem Takt einen Absende-Knopf (`nachlauf("unecht")`), Felix
+    tut nichts. Nur echte Ereignisse halten die Ruhe offen: Nach SITZUNG_RUHE_S endet die Sitzung
+    mit `ruhe` (R77e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    for _ in range(10):
+        u.uhr.t += 100
+        k.skript_klick("Bewerbung absenden")
+        w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "ruhe")
+    assert k.offene_seiten() == []
+
+
 def test_fenster_zu_beendet_sitzung(u):
     w = _im_fenster(u)
     u.kontext.offene_seiten()[0].felix_schliesst()
