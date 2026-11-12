@@ -419,7 +419,9 @@ def test_absende_skript_prueft_die_schrittregel_bei_klick_und_submit() -> None:
     assert f"/{NEBEN_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{ECHT_MUSTER}/i" in ABSENDE_SKRIPT
     assert f"/{TEXT_MUSTER}/i" in ABSENDE_SKRIPT
-    assert "ev.submitter" in ABSENDE_SKRIPT  # submit ueber einen Weiter-Knopf zaehlt nicht
+    # submit ueber einen Weiter-Knopf zaehlt nicht; der Knopf kommt ueber den beim Start
+    # gesicherten Getter (R76f).
+    assert 'lies(SubmitEvent.prototype, "submitter")' in ABSENDE_SKRIPT
 
 
 def test_nebenknopf_muster_wie_im_brief() -> None:
@@ -566,6 +568,10 @@ _SEITE_JS = r"""
 "use strict";
 const daten = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const gemeldet = [];
+// Eigene Kopien fuer den Prueflauf: Faelle ueberschreiben als "Seite" Prototypen (R76f).
+const stelle = setTimeout;
+const warte = () => new Promise((fertig) => { stelle(fertig, 0); });
+const hexec = Function.prototype.call.bind(RegExp.prototype.exec);
 global.window = global;
 for (const name of ["absenden", "nachlauf", "eingabe"]) {
   // Mit Argument (etwa "unecht", R76b) als "nachlauf:unecht".
@@ -575,63 +581,197 @@ const handler = {};
 global.document = {
   addEventListener: (art, fn) => { (handler[art] = handler[art] || []).push(fn); },
 };
-class El {
-  constructor(tag, attrs, text, eltern) {
-    this.tagName = tag.toUpperCase();
-    this.attrs = attrs || {};
-    this.textContent = text || "";
-    this.parent = eltern || null;
-    this.type = this.attrs.type || "";
-    this.value = this.attrs.value || "";
-    this.form = null;
-    for (let e = this.parent; e; e = e.parent) { if (e.tagName === "FORM") { this.form = e; break; } }
-  }
-  getAttribute(n) { return Object.prototype.hasOwnProperty.call(this.attrs, n) ? this.attrs[n] : null; }
-  matches(waehler) {
-    return waehler.split(",").some((w) => {
-      const m = /^([a-z]*)(?:\[([a-z]+)=([a-z]+)\])?$/.exec(w.trim());
-      if (!m) { throw new Error("Waehler " + w); }
-      if (m[1] && m[1] !== this.tagName.toLowerCase()) { return false; }
-      return !m[2] || String(this.attrs[m[2]] || "").toLowerCase() === m[3];
-    });
-  }
-  closest(waehler) {
-    for (let e = this; e; e = e.parent) { if (e.matches(waehler)) { return e; } }
-    return null;
-  }
-  contains(anderes) {
-    for (let e = anderes; e; e = e.parent) { if (e === this) { return true; } }
-    return false;
-  }
-}
-// Die Uhr des Skripts (performance.now) stellt der Fall: Gesten davor mit Abstand (R76c).
+// Die Zeit der Ereignisse (timeStamp) stellt der Fall: Gesten davor mit Abstand (R76c).
+// performance.now gibt es wie im Browser; das Skript nutzt es nicht mehr (R76f).
 let uhr = 0;
 Object.defineProperty(globalThis, "performance", {
   value: { now: () => uhr }, configurable: true, writable: true,
 });
+// Ein kleiner DOM mit Methoden und Gettern auf den Prototypen wie im Browser: Das Skript sichert
+// sie beim Start (R76f); danach darf ein Fall sie als "Seite" ueberschreiben.
+class FNode {
+  contains(anderes) {
+    for (let e = anderes; e; e = e._eltern) { if (e === this) { return true; } }
+    return false;
+  }
+  get textContent() { return this._text; }
+}
+class FElement extends FNode {
+  constructor(tag, attrs, text, eltern) {
+    super();
+    this._tag = tag;
+    this._attrs = attrs || {};
+    this._text = text || "";
+    this._eltern = eltern || null;
+    this._formular = null;
+    for (let e = this._eltern; e; e = e._eltern) { if (e._tag === "form") { this._formular = e; break; } }
+    if (this._formular) { this._formular._elemente.push(this); }
+  }
+  get tagName() { return this._tag.toUpperCase(); }
+  getAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n) ? this._attrs[n] : null; }
+  _sendet() { return false; }
+  matches(waehler) {
+    return waehler.split(",").some((teil) => {
+      const w = teil.trim();
+      // :default ist der Standardknopf: der erste Submit-Knopf des Formulars.
+      if (w === ":default") {
+        return !!this._formular && this._formular._elemente.find((e) => e._sendet()) === this;
+      }
+      const m = hexec(/^([a-z]*)(?:\[([a-z]+)=([a-z]+)\])?$/, w);
+      if (!m) { throw new Error("Waehler " + w); }
+      if (m[1] && m[1] !== this._tag) { return false; }
+      return !m[2] || String(this._attrs[m[2]] || "").toLowerCase() === m[3];
+    });
+  }
+  closest(waehler) {
+    for (let e = this; e; e = e._eltern) { if (passt(e, waehler)) { return e; } }
+    return null;
+  }
+}
+const passt = Function.prototype.call.bind(FElement.prototype.matches);
+const EINGABE_TYPEN = [
+  "text", "search", "url", "tel", "email", "password", "number", "date", "month", "week", "time",
+  "datetime-local", "checkbox", "radio", "file", "submit", "image", "button", "reset", "hidden",
+  "range", "color",
+];
+// Wie im Browser werfen die Getter einer Element-Klasse fuer jedes andere Element ("Illegal
+// invocation"); das Skript erkennt so input und button.
+const nurFuer = (el, Klasse) => {
+  if (!(el instanceof Klasse)) { throw new TypeError("Illegal invocation"); }
+  return el;
+};
+class FHTMLElement extends FElement {}
+class FForm extends FHTMLElement {
+  constructor(tag, attrs, text, eltern) { super(tag, attrs, text, eltern); this._elemente = []; }
+}
+class FInput extends FHTMLElement {
+  get type() {
+    const t = String(nurFuer(this, FInput)._attrs.type || "").toLowerCase();
+    return EINGABE_TYPEN.includes(t) ? t : "text";
+  }
+  get value() { return nurFuer(this, FInput)._attrs.value || ""; }
+  get form() { return nurFuer(this, FInput)._formular; }
+  _sendet() { return this.type === "submit" || this.type === "image"; }
+}
+class FButton extends FHTMLElement {
+  get type() {
+    const t = String(nurFuer(this, FButton)._attrs.type || "").toLowerCase();
+    return t === "reset" || t === "button" ? t : "submit";
+  }
+  get form() { return nurFuer(this, FButton)._formular; }
+  _sendet() { return this.type === "submit"; }
+}
+class FTextArea extends FHTMLElement {
+  get value() { return nurFuer(this, FTextArea)._text; }
+  get form() { return nurFuer(this, FTextArea)._formular; }
+}
+class FEvent {
+  constructor(echt, ziel) {
+    // isTrusted ist im Browser eine eigene, unveraenderliche Eigenschaft jedes Ereignisses.
+    Object.defineProperty(this, "isTrusted", { value: echt, enumerable: true });
+    this._ziel = ziel;
+    this._zeit = uhr;
+  }
+  get target() { return this._ziel; }
+  get timeStamp() { return this._zeit; }
+}
+class FMouseEvent extends FEvent {}
+class FKeyboardEvent extends FEvent {
+  constructor(echt, ziel, taste) { super(echt, ziel); this._taste = taste; }
+  get key() { return this._taste; }
+}
+class FSubmitEvent extends FEvent {
+  constructor(echt, ziel, knopf) { super(echt, ziel); this._knopf = knopf; }
+  get submitter() { return this._knopf; }
+}
+Object.assign(globalThis, {
+  Node: FNode, Element: FElement, HTMLElement: FHTMLElement, HTMLFormElement: FForm,
+  HTMLInputElement: FInput, HTMLButtonElement: FButton, HTMLTextAreaElement: FTextArea,
+  Event: FEvent, MouseEvent: FMouseEvent, KeyboardEvent: FKeyboardEvent, SubmitEvent: FSubmitEvent,
+});
+const KLASSEN = { form: FForm, input: FInput, button: FButton, textarea: FTextArea };
+const neu = (tag, attrs, text, eltern) => new (KLASSEN[tag] || FHTMLElement)(tag, attrs, text, eltern);
+const ereignis = (art, echt, ziel, extra) => {
+  if (art === "keydown" || art === "keypress") { return new FKeyboardEvent(echt, ziel, extra); }
+  if (art === "submit") { return new FSubmitEvent(echt, ziel, extra); }
+  return new FMouseEvent(echt, ziel);
+};
+// Was eine Seite nach dem Start des Skripts ueberschreiben kann; jedes Mal so, dass es "passt"
+// (R76f). Nach dem Fall kommt das Original zurueck.
+const ueberschreibe = (ziel, name, beschreibung) => {
+  const alt = Object.getOwnPropertyDescriptor(ziel, name);
+  Object.defineProperty(ziel, name, Object.assign({ configurable: true }, beschreibung));
+  return () => { if (alt) { Object.defineProperty(ziel, name, alt); } else { delete ziel[name]; } };
+};
+const wert = (value) => ({ value, writable: true });
+const SEITE = {
+  uhr: () => [ueberschreibe(performance, "now", wert(() => 0)),
+              ueberschreibe(FEvent.prototype, "timeStamp", { get: () => 0 })],
+  contains: () => [ueberschreibe(FNode.prototype, "contains", wert(() => true))],
+  closest: () => [ueberschreibe(FElement.prototype, "closest", wert(function () { return this; }))],
+  getAttribute: () => [ueberschreibe(FElement.prototype, "getAttribute",
+                                     wert((n) => (n === "type" ? "submit" : null)))],
+  textContent: () => [ueberschreibe(FNode.prototype, "textContent", { get: () => "Bewerbung absenden" })],
+  regexp: () => [ueberschreibe(RegExp.prototype, "test", wert(() => false)),
+                 ueberschreibe(RegExp.prototype, "exec", wert(() => null))],
+  key: () => [ueberschreibe(FKeyboardEvent.prototype, "key", { get: () => "Enter" })],
+  setTimeout: () => [ueberschreibe(globalThis, "setTimeout", wert(() => 0))],
+};
 eval(daten.skript);  // ABSENDE_SKRIPT aus dem Repo, kein fremder Code
 const ausloesen = (art, ev) => { for (const fn of handler[art] || []) { fn(ev); } };
-const ergebnisse = daten.faelle.map((f) => {
-  uhr += 100000;  // weit weg von den Gesten des vorigen Falls
-  const formular = f.formular ? new El("form", {}, "", null) : null;
-  if (formular && f.formular === "markiert") { formular[daten.marke] = true; }
-  const knopf = f.ziel ? new El(f.ziel.tag, f.ziel.attrs, f.ziel.text, formular) : null;
-  const ziel = knopf && f.kind ? new El(f.kind, {}, "", knopf) : knopf;
-  // Gesten vor dem Ereignis ("vorher"): Klick auf den Knopf, ein Kind darin oder einen anderen
-  // Knopf, Taste; ihre Meldungen zaehlen nicht mit.
-  for (const g of f.vorher || []) {
-    const auf = { knopf: knopf, kind: knopf ? new El("span", {}, "", knopf) : null,
-                  anderer: new El("button", {}, "Anderer Knopf", formular) }[g.auf] || null;
-    ausloesen(g.art, { isTrusted: g.echt !== false, target: auf, key: g.taste });
-    uhr += g.danach_ms || 0;
+// Eine Geste vor dem Ereignis ("vorher"): Klick auf den Knopf, ein Kind darin oder einen anderen
+// Knopf; Taste; oder "enter": keydown und keypress in einem Feld im Formular, draussen oder in
+// einem anderen Formular, auf Wunsch getrennt (eigene Aufgabe dazwischen) oder ohne keypress.
+const geste = async (g, formular, knopf) => {
+  const echt = g.echt !== false;
+  if (g.art === "enter") {
+    const eltern = g.wo === "draussen" ? null : g.wo === "anders" ? neu("form", {}, "", null) : formular;
+    const feld = neu(g.feld.tag, g.feld.attrs, "", eltern);
+    ausloesen("keydown", ereignis("keydown", echt, feld, g.taste || "Enter"));
+    if (g.getrennt) { await warte(); }
+    if (!g.ohne_keypress) { ausloesen("keypress", ereignis("keypress", echt, feld, g.taste || "Enter")); }
+    if (g.neue_aufgabe) { await warte(); }
+    return;
   }
-  gemeldet.length = 0;
-  const ev = { isTrusted: f.echt !== false, target: ziel, key: f.taste };
-  if (f.art === "submit") { ev.target = formular; ev.submitter = knopf; }
-  ausloesen(f.art, ev);
-  return gemeldet.slice();
+  let auf = null;
+  if (g.auf === "knopf") { auf = knopf; }
+  if (g.auf === "kind") { auf = knopf ? neu("span", {}, "", knopf) : null; }
+  if (g.auf === "anderer") { auf = neu("button", {}, "Anderer Knopf", formular); }
+  ausloesen(g.art, ereignis(g.art, echt, auf, g.taste));
+};
+(async () => {
+  const ergebnisse = [];
+  for (const f of daten.faelle) {
+    await warte();  // jeder Fall ist eine eigene Aufgabe (Enter-Marke, R76f)
+    uhr += 100000;  // weit weg von den Gesten des vorigen Falls
+    const formular = f.formular ? neu("form", {}, "", null) : null;
+    if (formular && f.formular === "markiert") { formular[daten.marke] = true; }
+    if (f.davor) { neu(f.davor.tag, f.davor.attrs, f.davor.text, formular); }
+    const knopf = f.ziel ? neu(f.ziel.tag, f.ziel.attrs, f.ziel.text, formular) : null;
+    const ziel = knopf && f.kind ? neu(f.kind, {}, "", knopf) : knopf;
+    const zurueck = [];
+    for (const name of f.seite || []) { zurueck.push(...SEITE[name]()); }
+    try {
+      for (const g of f.vorher || []) {
+        await geste(g, formular, knopf);
+        uhr += g.danach_ms || 0;
+      }
+      gemeldet.length = 0;  // Meldungen der Gesten zaehlen nicht mit
+      const echt = f.echt !== false;
+      const ev = f.art === "submit"
+        ? ereignis("submit", echt, formular, knopf)
+        : ereignis(f.art, echt, ziel, f.taste);
+      ausloesen(f.art, ev);
+    } finally {
+      for (const z of zurueck.reverse()) { z(); }
+    }
+    ergebnisse.push(gemeldet.slice());
+  }
+  process.stdout.write(JSON.stringify(ergebnisse));
+})().catch((fehler) => {
+  process.stderr.write(String((fehler && fehler.stack) || fehler));
+  process.exitCode = 1;
 });
-process.stdout.write(JSON.stringify(ergebnisse));
 """
 
 
@@ -814,14 +954,18 @@ def test_seitenskript_zaehlt_nur_echte_ereignisse(tmp_path: Path, fall: dict, ge
 
 
 _ABSENDEN = _knopf("Bewerbung absenden", type="submit")
+# Felix drueckt Enter in einem Textfeld des Formulars: keydown und keypress in derselben Aufgabe
+# wie der Submit (R76f).
+_ENTER = {"art": "enter", "feld": {"tag": "input", "attrs": {"type": "text"}}}
 
 
 @_OHNE_NODE
 @pytest.mark.parametrize(
     ("fall", "gemeldet"),
     [
-        # Ein Submit mit Knopf schaerft nur nach Felix' echter Geste binnen 1000 ms: Klick auf genau
-        # diesen Knopf (oder ein Element darin) oder Enter (R76c). Sonst kam er von einem Skript
+        # Ein Submit mit Knopf schaerft nur nach Felix' echter Geste: Klick auf genau diesen Knopf
+        # (oder ein Element darin) binnen 1000 ms (R76c) oder Enter in einem Textfeld desselben
+        # Formulars, Submit noch in derselben Aufgabe (R76f). Sonst kam er von einem Skript
         # (`.click()` auf den Knopf, Submit mit Knopf) und zaehlt wie ein unechter Klick.
         ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert"}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
@@ -836,27 +980,109 @@ _ABSENDEN = _knopf("Bewerbung absenden", type="submit")
           "vorher": [{"art": "click", "auf": "anderer", "danach_ms": 5}]}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
           "vorher": [{"art": "click", "auf": "knopf", "echt": False, "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "vorher": [_ENTER]}, ["absenden"]),
         ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
-          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 200}]}, ["absenden"]),
+          "vorher": [{**_ENTER, "neue_aufgabe": True}]}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
-          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 1500}]}, ["nachlauf:unecht"]),
+          "vorher": [{**_ENTER, "taste": "a"}]}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
-          "vorher": [{"art": "keydown", "taste": "a", "danach_ms": 5}]}, ["nachlauf:unecht"]),
-        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
-          "vorher": [{"art": "keydown", "taste": "Enter", "echt": False, "danach_ms": 5}]},
-         ["nachlauf:unecht"]),
+          "vorher": [{**_ENTER, "echt": False}]}, ["nachlauf:unecht"]),
         # Andere Klassen: mit Geste wie der Klick, ohne wie ein unechter Klick.
         ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert"}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert",
-          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 5}]}, ["absenden"]),
+          "vorher": [_ENTER]}, ["absenden"]),
         ({"art": "submit", "ziel": _knopf("Fertig", type="submit"), "formular": "anders",
-          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 5}]}, ["nachlauf"]),
+          "vorher": [_ENTER]}, ["nachlauf"]),
         ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "anders"}, []),
     ],
 )
 def test_seitenskript_submit_schaerft_nur_nach_felix_geste(
     tmp_path: Path, fall: dict, gemeldet: list[str]
 ) -> None:
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Textartige Felder (auch ohne type), Submit ueber den Standardknopf in derselben Aufgabe.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "vorher": [_ENTER]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "input", "attrs": {}}}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "input", "attrs": {"type": "email"}}}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _knopf("Absenden", "input", type="image"), "formular": "markiert",
+          "vorher": [_ENTER]}, ["absenden"]),
+        # keydown und keypress getrennt (echte Tastatur): Die Marke setzt keypress.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "getrennt": True}]}, ["absenden"]),
+        # Kein Textfeld: mehrzeilig, contenteditable, Checkbox.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "textarea", "attrs": {}}}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "div", "attrs": {"contenteditable": "true"}}}]},
+         ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "feld": {"tag": "input", "attrs": {"type": "checkbox"}}}]},
+         ["nachlauf:unecht"]),
+        # Feld ausserhalb des Formulars oder in einem anderen Formular.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "wo": "draussen"}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "wo": "anders"}]}, ["nachlauf:unecht"]),
+        # Der Knopf ist nicht der Standardknopf (davor steht ein anderer Submit-Knopf).
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "davor": _knopf("Weiter", type="submit"), "vorher": [_ENTER]}, ["nachlauf:unecht"]),
+        # Nur keydown (die Seite verhindert keypress) oder Submit erst in einer spaeteren Aufgabe.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "ohne_keypress": True}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{**_ENTER, "neue_aufgabe": True}]}, ["nachlauf:unecht"]),
+    ],
+)
+def test_seitenskript_enter_zaehlt_nur_im_textfeld_des_formulars_fuer_den_standardknopf(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    """R76f: Enter gilt nur, wenn Felix es in einem textartigen input (nicht textarea, nicht
+    contenteditable) desselben Formulars drueckt und der Submit ueber dessen Standardknopf (den
+    ersten Submit-Knopf) noch in derselben Aufgabe kommt."""
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Uhr und Zeitstempel stehen still: Felix' Klick liegt trotzdem 5 s zurueck.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["uhr"],
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 5000}]}, ["nachlauf:unecht"]),
+        # contains "enthaelt" alles: Felix klickte einen anderen Knopf.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["contains"],
+          "vorher": [{"art": "click", "auf": "anderer", "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        # closest macht jedes Element zum Knopf: ein Link bleibt kein Knopf.
+        ({"art": "click", "ziel": _knopf("Bewerbung absenden", "a"), "seite": ["closest"]}, []),
+        # getAttribute macht jeden Knopf zum Submit: "OK" (type=button) bleibt unbekannt.
+        ({"art": "click", "ziel": _knopf("OK", type="button"), "formular": "markiert",
+          "seite": ["getAttribute"]}, ["nachlauf"]),
+        # textContent beschriftet jeden Knopf als Absende-Knopf.
+        ({"art": "click", "ziel": _knopf("OK"), "seite": ["textContent"]}, ["nachlauf"]),
+        # RegExp trifft nie: "Entwurf speichern" als Submit des markierten Formulars schaerft nicht.
+        ({"art": "click", "ziel": _knopf("Entwurf speichern", type="submit"), "formular": "markiert",
+          "seite": ["regexp"]}, []),
+        # key meldet immer Enter: Felix tippte "a".
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["key"],
+          "vorher": [{**_ENTER, "taste": "a"}]}, ["nachlauf:unecht"]),
+        # setTimeout tut nichts: Die Enter-Marke endet trotzdem mit der Aufgabe.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert", "seite": ["setTimeout"],
+          "vorher": [{**_ENTER, "neue_aufgabe": True}]}, ["nachlauf:unecht"]),
+    ],
+)
+def test_seitenskript_ueberschriebene_primitive_schaerfen_nicht(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    """R76f: Das Skript sichert beim Start (vor jedem Skript der Seite) die nativen Methoden und
+    Getter; was die Seite danach ueberschreibt, aendert die Entscheidung nicht."""
     assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
 
 
