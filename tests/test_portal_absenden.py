@@ -467,27 +467,36 @@ def test_kombinierte_beschriftungen_schaerfen_weiter(beschriftung: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("beschriftung", "nachlauf"),
+    ("beschriftung", "nachlauf", "nie_mit_absenden"),
     [
-        ("Entwurf verwerfen und Bewerbung absenden", True),
-        ("Save & send draft", True),
-        ("Save and submit later", True),
-        ("Entwurf speichern und senden", True),
-        ("Entwurf speichern", False),
-        ("Spaeter bewerben", True),  # NIE und TEXT (R74b a)
-        ("Bewerbung absenden", False),
-        ("Weiter", False),
-        ("", True),  # Knopf ohne Beschriftung: unbekannt (R74a)
+        # NIE und ECHT (R72) bzw. NIE und TEXT (R74b a): Nachlauf, nie scharf, auch als Submit.
+        ("Entwurf verwerfen und Bewerbung absenden", True, True),
+        ("Save & send draft", True, True),
+        ("Save and submit later", True, True),
+        ("Entwurf speichern und senden", True, True),
+        ("Spaeter bewerben", True, True),
+        # NIE allein: weder scharf noch Nachlauf.
+        ("Entwurf speichern", False, False),
+        # ECHT allein schaerft (kein Nachlauf), Schritt-Knopf ist bekannt (kein Nachlauf).
+        ("Bewerbung absenden", False, False),
+        ("Weiter", False, False),
+        # Knopf ohne Beschriftung: unbekannt, Nachlauf (R74a); als Formular-Submit schaerft er.
+        ("", True, False),
     ],
 )
-def test_nachlauf_wenn_nie_und_echt_treffen(beschriftung: str, nachlauf: bool) -> None:
-    """NIE und ECHT zugleich: nie scharf, aber der Klick startet den Nachlauf (R72). NIE allein
-    nicht, ECHT allein schaerft."""
+def test_nachlauf_bei_nie_mit_absende_wort_und_bei_unbekannten_knoepfen(
+    beschriftung: str, nachlauf: bool, nie_mit_absenden: bool
+) -> None:
+    """`startet_nachlauf` trifft NIE zusammen mit ECHT oder TEXT (R72, R74b a) und unbekannte
+    Knoepfe (R74a); NIE allein und ECHT allein nicht. NIE mit Absende-Wort schaerft nie, auch
+    nicht als ausdruecklicher Submit des markierten Formulars (R71)."""
     from bewerbung.portal.absenden import schaerft, startet_nachlauf
 
     assert startet_nachlauf(beschriftung) is nachlauf
     if nachlauf:
         assert schaerft(beschriftung) is False
+    if nie_mit_absenden:
+        assert schaerft(beschriftung, formular_submit=True) is False
 
 
 @pytest.mark.parametrize(

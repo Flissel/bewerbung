@@ -296,6 +296,17 @@ class FakeRahmen:
         self.parent_frame = eltern
 
 
+class KaputterRahmen:
+    """Ein Rahmen, dessen Eltern sich nicht lesen lassen (etwa schon abgeloest)."""
+
+    @property
+    def parent_frame(self):
+        raise RuntimeError("Frame was detached")
+
+
+_EIGENE_QUELLE = object()  # FakeKontext.binding: die Quelle aus offener Seite und Rahmen
+
+
 class FakeKontext:
     def __init__(self, welt):
         self.welt = welt
@@ -357,13 +368,15 @@ class FakeKontext:
         """Die Anfrage bricht ab (etwa beim Seitenwechsel): Playwright meldet `requestfailed`."""
         self.emit("requestfailed", anfrage)
 
-    def binding(self, name, *args, unterrahmen=False):
+    def binding(self, name, *args, unterrahmen=False, quelle=_EIGENE_QUELLE):
         """Das Seitenskript ruft ein Binding; Playwright gibt als erstes Argument die Quelle mit
-        dem Rahmen, danach die Argumente aus der Seite. `unterrahmen`: aus einem iframe (Captcha,
-        Zahlung, Anmeldung)."""
-        offen = self.offene_seiten()
-        rahmen = FakeRahmen(FakeRahmen(None)) if unterrahmen else FakeRahmen(None)
-        quelle = {"context": self, "page": offen[-1] if offen else None, "frame": rahmen}
+        Seite und Rahmen, danach die Argumente aus der Seite. Die Seite ist die zuletzt geoeffnete.
+        `unterrahmen`: aus einem iframe (Captcha, Zahlung, Anmeldung). `quelle`: eine andere
+        (etwa unlesbare) Quelle statt der echten."""
+        if quelle is _EIGENE_QUELLE:
+            offen = self.offene_seiten()
+            rahmen = FakeRahmen(FakeRahmen(None)) if unterrahmen else FakeRahmen(None)
+            quelle = {"context": self, "page": offen[-1] if offen else None, "frame": rahmen}
         return self.bindings[name](quelle, *args)
 
     def klick(self, beschriftung, formular_submit=False, unterrahmen=False):
@@ -1931,6 +1944,123 @@ def test_klick_aus_unterrahmen_beim_fuellen_ist_zweifel(u):
 
     assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
     _beenden_ist_unklar(u, w)
+
+
+@pytest.mark.parametrize(
+    "quelle",
+    [None, {}, {"page": None, "frame": None}, "kaputt"],
+    ids=["ohne_quelle", "leer", "ohne_seite_und_rahmen", "rahmen_wirft"],
+)
+def test_klick_ohne_lesbare_quelle_schaerft_nie_und_startet_den_nachlauf(u, quelle):
+    """Laesst sich die Quelle eines Bindings nicht lesen (fehlt, Ausnahme), gilt sie wie ein
+    Unterrahmen: Ein Absende-Klick daraus schaerft nie und startet den Nachlauf (R76e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    if quelle == "kaputt":
+        quelle = {"context": k, "page": k.offene_seiten()[-1], "frame": KaputterRahmen()}
+    k.binding("__bewerbung_absenden", quelle=quelle)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_ohne_lesbare_quelle_wandelt_den_klick_in_einen_nachlauf(u):
+    """Eine Eingabe ohne lesbare Quelle zaehlt wie eine aus einem Unterrahmen (R76e, R76a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.binding("__bewerbung_eingabe", quelle=None)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_aus_einer_anderen_seite_schaerft_nicht(u):
+    """Bindings aus einer anderen Seite als der der Sitzung zaehlen nicht, wie Adresswechsel und
+    neue Dokumente dort (R76e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.new_page()
+    k.klick("Bewerbung absenden")  # kommt aus der zuletzt geoeffneten, also der anderen Seite
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+
+
+def test_eingabe_aus_einer_anderen_seite_entschaerft_nicht(u):
+    """Eine Eingabe in einer anderen Seite aendert an Felix' scharfem Klick nichts (R76e)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 5.0
+    k.new_page()
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+
+
+def test_klick_aus_einer_anderen_seite_beim_fuellen_ist_kein_zweifel(u):
+    """Vor der Uebergabe weckt ein Klick in einer anderen Seite keinen Zweifel (R76e)."""
+    w = _zum_oeffnen(u)
+    entwurf = []
+
+    def andere_seite_und_autosave():
+        if not entwurf:
+            k = u.kontext
+            andere = k.new_page()
+            k.klick("Bewerbung absenden")  # aus der anderen Seite
+            andere.geschlossen = True
+            entwurf.append(k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1"))
+
+    u.welt.beim_felder_lesen = andere_seite_und_autosave
+    w.schritt()  # oeffnen
+
+    assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    _normales_ende(u, w)
+
+
+@pytest.mark.parametrize(
+    ("klick", "anlass"),
+    [
+        ({"beschriftung": "Bewerbung absenden"}, "Absende-Klick"),
+        ({"beschriftung": "Fertig"}, "Nachlauf-Klick"),
+        ({"beschriftung": "Bewerbung absenden", "unterrahmen": True}, "Unterrahmen-Klick"),
+    ],
+)
+def test_zweifel_beim_fuellen_nennt_den_anlass_im_log(u, caplog, klick, anlass):
+    """Das Log zum Klick vor der Uebergabe nennt den Anlass, nie die Beschriftung (R76e)."""
+    caplog.set_level(logging.WARNING)
+    w = _zum_oeffnen(u)
+    _klickt_beim_fuellen(u, **klick)
+    w.schritt()  # oeffnen
+
+    zweifel = [r.getMessage() for r in caplog.records if "vor der Uebergabe" in r.getMessage()]
+    assert zweifel == [f"Worker: {anlass} in Lauf {LAUF_A} vor der Uebergabe"]
+    assert klick["beschriftung"] not in caplog.text
 
 
 def test_adresswechsel_bei_offener_gruppe_schliesst_sie_nicht(u):

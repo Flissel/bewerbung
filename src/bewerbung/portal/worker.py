@@ -330,16 +330,31 @@ def _ressource(anfrage: object) -> str:
     return art if isinstance(art, str) else ""
 
 
-def _aus_unterrahmen(quelle: object) -> bool:
-    """Das Binding kam aus einem Unterrahmen (iframe: Captcha, Zahlung, Anmeldung). Playwright
-    gibt als erstes Argument die Quelle `{"context", "page", "frame"}`; der Hauptrahmen hat keinen
-    `parent_frame`. Das Init-Skript laeuft in jedem Rahmen, darum prueft der Worker das (R74b e)."""
+Herkunft = Literal["haupt", "unterrahmen", "fremd"]
+
+
+def _herkunft(quelle: object, seite: object) -> Herkunft:
+    """Woher ein Binding kam. Playwright gibt als erstes Argument die Quelle `{"context", "page",
+    "frame"}`; das Init-Skript laeuft in jedem Rahmen jeder Seite des Kontexts.
+
+    - "fremd": eine andere Seite als die der Sitzung; der Worker ignoriert sie wie Adresswechsel
+      und neue Dokumente dort (R76e).
+    - "unterrahmen": ein iframe (Captcha, Upload, Zahlung, Anmeldung; R74b e). Ebenso eine
+      Quelle, die sich nicht lesen laesst (fehlt, Ausnahme): Ein Klick daraus schaerft nie und
+      startet den Nachlauf (R76e).
+    - "haupt": der Hauptrahmen der Sitzungsseite (kein `parent_frame`)."""
     if not isinstance(quelle, dict):
-        return False
+        return "unterrahmen"
     try:
-        return getattr(quelle.get("frame"), "parent_frame", None) is not None
-    except Exception:  # noqa: BLE001 - ohne lesbaren Rahmen wie bisher: Hauptrahmen
-        return False
+        herkunftsseite = quelle.get("page")
+        if herkunftsseite is not None and herkunftsseite is not seite:
+            return "fremd"
+        rahmen = quelle.get("frame")
+        if herkunftsseite is None or rahmen is None:
+            return "unterrahmen"
+        return "haupt" if rahmen.parent_frame is None else "unterrahmen"
+    except Exception:  # noqa: BLE001 - unlesbar heisst: wie ein Unterrahmen (R76e)
+        return "unterrahmen"
 
 
 def _mtime(pfad: Path) -> float:
@@ -700,6 +715,9 @@ class Worker:
         # weckt Zweifel und kann die Marke setzen (R26.1, R28).
         sitzung.erkennung = AbsendeErkennung(formular_host=_host(adresse), portal=art, uhr=self._uhr)
         sitzung.letzte_eingabe = self._uhr()
+        # Bewusst erst nach `_zum_formular`: Der Cookie-Klick des Bots ("Alle ablehnen") ist ein
+        # echter Klick auf einen unbekannten Knopf. Mit gesetzter Sitzung weckte er Zweifel (und
+        # nach der Uebergabe einen Nachlauf); ohne Sitzung ignorieren ihn alle Bindings (R76e).
         self._sitzung = sitzung
         # Erst die Freigabe, dann fuellen: Ein Upload bei der Dateiauswahl darf jetzt raus.
         self.sperre.oeffnen()
@@ -881,17 +899,22 @@ class Worker:
         """Absende-Klick (Positivliste). Vor der Uebergabe Zweifel (R28), danach schaerft er, aber
         nur aus dem Hauptrahmen: Ein Klick in einem iframe ist nie das Bewerbungsformular (R74b e).
         Er kann dort aber das Absenden ausloesen (Captcha "Verify", danach sendet das Portal
-        selbst): Er startet ab jetzt den Nachlauf und zaehlt als Klick (R76d)."""
+        selbst): Er startet ab jetzt den Nachlauf und zaehlt als Klick (R76d). Eine unlesbare
+        Quelle zaehlt wie ein Unterrahmen, eine andere Seite gar nicht (R76e)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
                 return
+            herkunft = _herkunft(quelle, s.seite)
+            if herkunft == "fremd":
+                return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
-                self._zweifeln(s, jetzt)
+                anlass = "Unterrahmen-Klick" if herkunft == "unterrahmen" else "Absende-Klick"
+                self._zweifeln(s, jetzt, anlass)
                 return
-            if _aus_unterrahmen(quelle):
+            if herkunft == "unterrahmen":
                 self._nachlauf_klick(s, jetzt)
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
@@ -919,10 +942,14 @@ class Worker:
 
         Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
         Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
-        den Zweifel (`_bei_eingabe`). Aus einem iframe gilt nach der Uebergabe dasselbe (R76d)."""
+        den Zweifel (`_bei_eingabe`). Aus einem iframe (oder mit unlesbarer Quelle) gilt nach der
+        Uebergabe dasselbe (R76d, R76e); aus einer anderen Seite zaehlt er nicht (R76e)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
+                return
+            herkunft = _herkunft(quelle, s.seite)
+            if herkunft == "fremd":
                 return
             unecht = art == "unecht"
             if unecht and not s.uebergeben:
@@ -930,7 +957,8 @@ class Worker:
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
-                self._zweifeln(s, jetzt)
+                anlass = "Unterrahmen-Klick" if herkunft == "unterrahmen" else "Nachlauf-Klick"
+                self._zweifeln(s, jetzt, anlass)
                 return
             self._nachlauf_klick(s, jetzt)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
@@ -999,13 +1027,14 @@ class Worker:
             _LOG.warning("Worker: Absende-Marke fuer Lauf %s nicht gespeichert (%s)",
                          lauf_id, type(fehler).__name__)
 
-    def _zweifeln(self, s: _Sitzung, jetzt: float) -> None:
+    def _zweifeln(self, s: _Sitzung, jetzt: float, anlass: str = "Absende-Klick") -> None:
         """Absende-Klick vor der Uebergabe: Der Bot fuellt noch, seine Anfragen (Upload,
         Autosave) sind vom Absenden nicht zu unterscheiden. Darum nicht scharf, nur Zweifel.
         Eine Nicht-GET-Anfrage an den Formular-Host im selben Paket (davor) oder danach setzt
-        die Marke, bis Felix nach der Uebergabe selbst etwas tut (R28)."""
+        die Marke, bis Felix nach der Uebergabe selbst etwas tut (R28). Das Log nennt den Anlass
+        (Absende-, Nachlauf- oder Unterrahmen-Klick), nie die Beschriftung (R76e)."""
         if not s.zweifel:
-            _LOG.warning("Worker: Absende-Klick in Lauf %s vor der Uebergabe", s.auftrag.lauf_id)
+            _LOG.warning("Worker: %s in Lauf %s vor der Uebergabe", anlass, s.auftrag.lauf_id)
         s.zweifel = True
         if any(jetzt - k.seit <= _NACHZUEGLER_S for k in s.kandidaten):
             self._marke_setzen(s)
@@ -1058,14 +1087,18 @@ class Worker:
         sie darum in einen Nachlauf, also Marke statt Gruppe, nie `abgeschickt` (R76a). Der
         Nachlauf zaehlt ab dieser Eingabe, und jede weitere im Unterrahmen haelt ihn offen: Ein
         Captcha kann laenger dauern als SCHARF_S (Leitregel: ein verpasstes Absenden nie
-        `bereit`)."""
+        `bereit`). Eine unlesbare Quelle zaehlt wie ein Unterrahmen, eine andere Seite gar nicht
+        (R76e)."""
         try:
             s = self._sitzung
             if s is None:
                 return
+            herkunft = _herkunft(quelle, s.seite)
+            if herkunft == "fremd":
+                return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
-            if _aus_unterrahmen(quelle):
+            if herkunft == "unterrahmen":
                 self._eingabe_im_unterrahmen(s, jetzt)
                 return
             if s.uebergeben:
