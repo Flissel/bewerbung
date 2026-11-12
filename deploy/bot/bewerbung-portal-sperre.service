@@ -1,0 +1,14 @@
+[Unit]
+Description=Bewerbungs-Bot: Netzsperre fuer den Portal-Browser (Subnetz bewerbung-portal-aus)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Skript aus deploy/bot/portal-sperre.sh, auf der VM nach /usr/local/sbin kopiert.
+ExecStart=/usr/local/sbin/bewerbung-portal-sperre add
+ExecStop=/usr/local/sbin/bewerbung-portal-sperre del
+
+[Install]
+WantedBy=multi-user.target
