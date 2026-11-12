@@ -1131,7 +1131,9 @@ def test_abgebrochene_anfrage_vor_dem_fehlschlag_haelt_die_marke(u):
 def test_felix_eingabe_nach_fehlschlag_schliesst_die_gruppe(u):
     """Nach dem Fehlschlag korrigiert Felix ein Feld (Eingabe); die Seite schickt danach einen
     POST an denselben Host (Autocomplete, 200). Ohne neues Schaerfen gehoert er nicht mehr zur
-    Gruppe: kein `abgeschickt`, die Gruppe ist rein fehlgeschlagen, die Marke faellt (R58)."""
+    Gruppe: kein `abgeschickt`, die Gruppe ist rein fehlgeschlagen (R58). Der POST kommt nach
+    dem sichtbaren Fehlschlag und ist vom Neusenden des Portals nicht zu unterscheiden: Er setzt
+    die Marke, das Ende ist `absenden_unklar` (R76d, ab dem Schliessen der Gruppe: R77a)."""
     w = _im_fenster(u)
     k = u.kontext
     anfrage = _felix_schickt_ab(u)
@@ -1148,11 +1150,8 @@ def test_felix_eingabe_nach_fehlschlag_schliesst_die_gruppe(u):
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler, meldung.status_code) == ("fehlgeschlagen", "http_422", 422)
     assert "abgeschickt" not in u.arten()
-    assert _zustand(u)["absendung_offen"] is False
-    u.befehl(LAUF_A, 2, "beenden")
-    w.schritt()
-    meldung, _, _ = u.letzte()
-    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "http_422")
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
 def test_felix_eingabe_nach_erfolg_laesst_spaeteren_fehlschlag_zaehlen(u):
@@ -1926,6 +1925,66 @@ def test_nach_fehlschlag_bleibt_erneutes_reines_absenden_abgeschickt(u):
 
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+
+
+def test_nach_fehlschlag_zaehlt_die_marke_ab_der_ruhe_vor_dem_takt(u):
+    """Ablauf aus dem Nachreview: 422, Felix loest das Captcha im iframe, die Ruhe ist erreicht,
+    aber noch kein Takt hat die Gruppe bewertet. Das Portal sendet selbst neu (POST 201): Die
+    Anfrage schliesst die ruhende Gruppe mit sichtbarem Fehlschlag, ab da gilt die Regel nach
+    einem Fehlschlag. Marke, nie `bereit` (R77a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    erste = _felix_schickt_ab(u)
+    k.antworten(erste, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    u.uhr.t += 1.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)  # Captcha
+    u.uhr.t += SAMMEL_S  # Ruhe erreicht, der Takt kommt erst danach
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(zweite, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()  # bewertet erst jetzt die 422-Gruppe
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nach_fehlschlag_zaehlt_die_marke_ab_felix_eingabe_im_selben_takt(u):
+    """Ablauf aus dem Nachreview: 422, Felix klickt ins Formular (die Eingabe im Hauptrahmen
+    schliesst die Gruppe mit sichtbarem Fehlschlag), das Portal sendet im selben Takt neu, ohne
+    Absende-Klick. Marke, nie `bereit` (R77a)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    erste = _felix_schickt_ab(u)
+    k.antworten(erste, 422, "application/json", b'{"errors": ["Captcha fehlt"]}')
+    u.uhr.t += 0.5
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 0.3
+    zweite = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=2")
+    k.antworten(zweite, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_nach_erfolg_im_selben_takt_setzt_eine_anfrage_keine_marke(u):
+    """Gegenprobe zu R77a: Die geschlossene Gruppe hatte Erfolg (201), kein sichtbarer Fehlschlag.
+    Ein Autosave danach gehoert nicht zur Regel nach einem Fehlschlag: `abgeschickt` (R58)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    erste = _felix_schickt_ab(u)
+    k.antworten(erste, 201, "application/json", b'{"ok": true}')
+    u.uhr.t += SAMMEL_S + 0.5
+    autosave = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=2")
+    k.antworten(autosave, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
 
 
 def test_klick_aus_unterrahmen_beim_fuellen_ist_zweifel(u):

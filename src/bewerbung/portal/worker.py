@@ -25,7 +25,7 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   ein Klick dort startet den Nachlauf ab jetzt (R76d), eine Eingabe dort wandelt einen scharfen
   Klick ohne Anfrage in einen Nachlauf und haelt einen laufenden offen (R76a). Nach einem
   Fehlschlag setzt jede Nicht-GET-Anfrage an den Formular-Host ohne scharfe Gruppe die Marke
-  (R76d). Eine Gruppe
+  (R76d), schon ab dem Schliessen der Gruppe mit sichtbarem Fehlschlag (R77a). Eine Gruppe
   ist `abgeschickt` nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt
   die Marke, und die Sitzung endet ohne spaeteren Erfolg `absenden_unklar` (R58). Die Sperre
   schliesst erst, wenn ein Takt den Erfolg bewertet (`nach_erfolg`), und bleibt danach zu, auch
@@ -285,6 +285,9 @@ class _Sitzung:
     erkennung: AbsendeErkennung | None = None
     letzte_eingabe: float = 0.0
     letzter_fehler: str | None = None
+    # Eine Gruppe mit sichtbarem Fehlschlag (Status ab 400 oder Abbruch) ist geschlossen, auch wenn
+    # noch kein Takt sie bewertet hat: Ab hier gilt die Regel nach einem Fehlschlag (R77a).
+    fehlschlag_geschlossen: bool = False
     erfolg: bool = False
     schliessen_um: float | None = None
     geschlossen: bool = False
@@ -832,7 +835,11 @@ class Worker:
         return all(a.fertig for a in s.gruppe) and self._uhr() - seit > SAMMEL_S
 
     def _gruppe_schliessen(self, s: _Sitzung) -> None:
-        """Die offene Gruppe geht ganz in die Bewertung (R58); die Erkennung sammelt nicht mehr."""
+        """Die offene Gruppe geht ganz in die Bewertung (R58); die Erkennung sammelt nicht mehr.
+        Ist ein Fehlschlag schon sichtbar, gilt die Regel nach einem Fehlschlag ab jetzt, nicht
+        erst ab dem Takt, der die Gruppe bewertet (R77a)."""
+        if self._fehlschlag_erkennbar(s.gruppe):
+            s.fehlschlag_geschlossen = True
         s.zu_bewerten.append(s.gruppe)
         s.gruppe = []
         if s.erkennung is not None:
@@ -1183,11 +1190,12 @@ class Worker:
                 elif (
                     ans_formular
                     and not ist_beacon(_ressource(anfrage))
-                    and s.letzter_fehler is not None
+                    and (s.letzter_fehler is not None or s.fehlschlag_geschlossen)
                 ):
                     # Nach einem Fehlschlag kann das Portal selbst neu senden (Captcha geloest,
                     # Wiederholung ohne Klick): Marke, nie `abgeschickt`. Ein spaeteres reines
-                    # Erfolgsabsenden bleibt `abgeschickt` (R58, R76d).
+                    # Erfolgsabsenden bleibt `abgeschickt` (R58, R76d). Der Fehlschlag zaehlt ab
+                    # dem Schliessen seiner Gruppe, nicht erst ab dem Takt (R77a).
                     self._marke_setzen(s, "Anfrage nach Fehlschlag ohne scharfen Klick")
                 elif s.erkennung.geht_an_den_endpunkt(
                     anfrage.method, anfrage.url, _ressource(anfrage)
