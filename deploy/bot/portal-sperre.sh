@@ -82,23 +82,65 @@ entfernen() {
     $IPT -D "$@" 2>/dev/null || true
 }
 
-# Alle Regeln einer Kette, die an $SUBNETZ haengen, entfernen (auch Reste aus einer
-# frueheren resolv.conf). `-S` liefert "-A KETTE regel...".
-aufraeumen() {
+# Ist das eine Regel dieses Skripts? $1 Kette, $2 Regel aus `-S` (nach "-A KETTE").
+# Nur die vier eigenen Formen, jeweils mit `-s $SUBNETZ` (nicht `! -s`). Fremde Regeln
+# im selben Subnetz (z. B. ein ACCEPT fuer Port 22) bleiben unberuehrt. iptables-nft
+# gibt normalisiert aus (`-d 1.2.3.4/32`, `-p udp -m udp`); das nehmen die Muster hin.
+eigene_regel() {
+    _kette=$1
+    _regel=$2
+    _rest=${_regel#"-s $SUBNETZ "}
+    [ "$_rest" != "$_regel" ] || return 1
+    case "$_kette" in
+        DOCKER-USER)
+            # -d ZIEL -j REJECT ...
+            _ziel=${_rest#"-d "}
+            [ "$_ziel" != "$_rest" ] || return 1
+            _dst=${_ziel%" $REJECT"}
+            if [ "$_dst" != "$_ziel" ]; then
+                case "$_dst" in *" "*) return 1 ;; esac
+                return 0
+            fi
+            _dst=${_ziel%" --dport 53 -j RETURN"}
+            ;;
+        INPUT)
+            [ "$_rest" = "$REJECT" ] && return 0
+            _ziel=${_rest#"-d "}
+            [ "$_ziel" != "$_rest" ] || return 1
+            _dst=${_ziel%" --dport 53 -j ACCEPT"}
+            ;;
+        *) return 1 ;;
+    esac
+    # DNS-Ausnahme: "ADRESSE -p PROTO [-m PROTO]" vor "--dport 53 ...".
+    [ "$_dst" != "$_ziel" ] || return 1
+    _adresse=${_dst%% *}
+    case "${_dst#"$_adresse"}" in
+        " -p udp" | " -p udp -m udp" | " -p tcp" | " -p tcp -m tcp") return 0 ;;
+    esac
+    return 1
+}
+
+# Eigene Regeln einer Kette aus `-S` ("-A KETTE regel...") auflisten.
+eigene_regeln() {
     $IPT -S "$1" 2>/dev/null | while read -r aktion kette regel; do
         [ "$aktion" = "-A" ] || continue
-        case " $regel " in
-            *" -s $SUBNETZ "*)
-                # shellcheck disable=SC2086
-                $IPT -D "$kette" $regel 2>/dev/null || true
-                ;;
-        esac
+        if eigene_regel "$kette" "$regel"; then
+            echo "$aktion $kette $regel"
+        fi
+    done
+}
+
+# Alle eigenen Regeln einer Kette entfernen (auch Reste aus einer frueheren resolv.conf).
+aufraeumen() {
+    eigene_regeln "$1" | while read -r _aktion kette regel; do
+        # shellcheck disable=SC2086
+        $IPT -D "$kette" $regel 2>/dev/null || true
     done
 }
 
 zeigen() {
     for kette in DOCKER-USER INPUT; do
-        $IPT -S "$kette" 2>/dev/null | grep -F -- "$SUBNETZ" || true
+        eigene_regeln "$kette"
     done
 }
 

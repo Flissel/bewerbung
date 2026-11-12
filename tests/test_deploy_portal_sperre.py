@@ -42,36 +42,33 @@ braucht_shell = pytest.mark.skipif(SHELL is None, reason="keine Shell (sh/bash) 
 # Treffer, wie das echte), -S listet eine Kette als "-A KETTE ...".
 FALSCHES_IPTABLES = """\
 #!/bin/sh
+# Wie iptables-nft: -S gibt Regeln normalisiert aus (-d mit /32, -m udp/-m tcp nach -p);
+# -C und -D erkennen die normalisierte wie die kurze Schreibweise als dieselbe Regel.
 speicher="$FAKE_IPTABLES_SPEICHER"
+normdatei() {
+  sed -e 's/ -m \\(udp\\|tcp\\)//' \\
+    -e 's/ -d \\([0-9][0-9.]*\\) / -d \\1\\/32 /' \\
+    -e 's/ -p \\(udp\\|tcp\\) / -p \\1 -m \\1 /'
+}
 aktion="$1"
 shift
+gesucht=$(printf '%s\\n' "$*" | normdatei)
 case "$aktion" in
   -C)
-    grep -Fxq -- "$*" "$speicher" 2>/dev/null
+    normdatei < "$speicher" | grep -Fxq -- "$gesucht"
     ;;
   -I)
     { echo "$*"; cat "$speicher" 2>/dev/null || true; } > "$speicher.neu"
     mv "$speicher.neu" "$speicher"
     ;;
   -D)
-    grep -Fxq -- "$*" "$speicher" 2>/dev/null || exit 1
-    gefunden=0
-    : > "$speicher.neu"
-    while IFS= read -r zeile; do
-      if [ "$gefunden" = 0 ] && [ "$zeile" = "$*" ]; then
-        gefunden=1
-      else
-        printf '%s\\n' "$zeile" >> "$speicher.neu"
-      fi
-    done < "$speicher"
+    nummer=$(normdatei < "$speicher" | grep -nFx -- "$gesucht" | head -n 1 | cut -d: -f1)
+    [ -n "$nummer" ] || exit 1
+    sed "${nummer}d" "$speicher" > "$speicher.neu"
     mv "$speicher.neu" "$speicher"
     ;;
   -S)
-    while IFS= read -r zeile; do
-      case "$zeile" in
-        "$1 "*) printf '%s\\n' "-A $zeile" ;;
-      esac
-    done < "$speicher"
+    normdatei < "$speicher" | sed -n "s/^$1 /-A $1 /p"
     ;;
   *)
     echo "falsches iptables: unbekannte Aktion $aktion" >&2
@@ -308,3 +305,37 @@ def test_unbekannter_aufruf_endet_mit_exit_2_und_aendert_nichts(
     assert lauf.returncode == 2
     assert lauf.stderr.strip()
     assert umgebung.regeln() == []
+
+
+FREMD_IM_SUBNETZ = [
+    "INPUT -s 10.231.42.0/24 -p tcp --dport 22 -j ACCEPT",
+    "DOCKER-USER -s 10.231.42.0/24 -d 1.2.3.4 -j DROP",
+    "DOCKER-USER ! -s 10.231.42.0/24 -d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited",
+    "INPUT -s 10.231.42.0/24 -p tcp --dport 53 -j RETURN",
+    "DOCKER-USER -s 10.231.42.0/24 -d 8.8.8.8 -p udp --dport 53 -j ACCEPT",
+    "DOCKER-USER -s 10.231.42.0/24 -d 10.0.0.0/8 -p tcp --dport 443 -j REJECT --reject-with icmp-admin-prohibited",
+]
+
+
+@braucht_shell
+def test_fremde_regeln_im_subnetz_bleiben_bei_del_und_fehlen_in_zeigen(
+    umgebung: _Umgebung,
+) -> None:
+    umgebung.speicher.write_text(
+        "\n".join(FREMD_IM_SUBNETZ) + "\n", encoding="utf-8", newline="\n"
+    )
+    assert umgebung.lauf("add").returncode == 0
+    zeigen = umgebung.lauf("zeigen")
+    assert zeigen.returncode == 0, zeigen.stderr
+    zeilen = zeigen.stdout.splitlines()
+    assert len(zeilen) == len(ZIELE) + 1 + 4
+    for fremd in FREMD_IM_SUBNETZ:
+        kette, regel = fremd.split(" ", 1)
+        assert f"-A {kette} {regel}" not in zeilen, fremd
+    assert umgebung.lauf("del").returncode == 0
+    assert umgebung.regeln() == FREMD_IM_SUBNETZ
+    # Auch das Aufraeumen nach geaendertem Nameserver laesst Fremdes stehen.
+    assert umgebung.lauf("add").returncode == 0
+    umgebung.resolv.write_text("nameserver 8.8.8.8\n", encoding="utf-8", newline="\n")
+    assert umgebung.lauf("del").returncode == 0
+    assert umgebung.regeln() == FREMD_IM_SUBNETZ
