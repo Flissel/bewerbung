@@ -20,7 +20,11 @@ Binding ``__bewerbung_nachlauf``): NIE mit ECHT oder TEXT und jeder unbekannte K
 bekannten Nicht-Absende-Klasse angehoert (R72, R74). Nicht-GET an den Formular-Host setzt dann
 die Marke, nie `abgeschickt`. Ein Klick, den die Seite per Skript ausloest (``isTrusted`` false),
 schaerft nie; auf einen Knopf, der schaerfen oder den Nachlauf starten wuerde, startet er den
-Nachlauf mit dem Argument ``"unecht"`` (vor der Uebergabe kein Zweifel, R76b). Offen bleibt
+Nachlauf mit dem Argument ``"unecht"`` (vor der Uebergabe kein Zweifel, R76b). Ein
+Submit-Ereignis ist in Chromium auch dann echt, wenn ein Skript der Seite es ausloest: Ohne Knopf
+(``submitter``) schaerft es nie und startet den Nachlauf als ``"unecht"``; mit Knopf schaerft es
+nur binnen 1000 ms nach Felix' echtem Klick auf diesen Knopf oder seinem Enter, sonst zaehlt es
+wie ein unechter Klick auf den Knopf (R76c). Offen bleibt
 Absenden ueber Elemente, die nicht knopf-artig sind (``<a>``, ``<div>`` mit Skript), ohne
 Seitenwechsel und ohne Skript-Klick auf einen Knopf (T13).
 """
@@ -239,38 +243,59 @@ ABSENDE_SKRIPT = r"""
     else if (startetNachlauf(k)) { aufNachlauf(); }
   };
   // Dasselbe fuer einen Klick, den die Seite per Skript ausloest (kein echtes Ereignis): Er
-  // schaerft nie.
-  // Wuerde der Knopf schaerfen oder den Nachlauf starten, startet er den Nachlauf als "unecht"
-  // (Felix klickte vielleicht ein <div>, dessen Skript den Knopf klickt); Knoepfe der
-  // Ausschlussklassen melden nichts (R76b).
+  // schaerft nie. Wuerde der Knopf schaerfen oder den Nachlauf starten, startet er den Nachlauf
+  // als "unecht" (Felix klickte vielleicht ein <div>, dessen Skript den Knopf klickt); Knoepfe
+  // der Ausschlussklassen melden nichts (R76b).
   const unechtMelden = (k) => {
     if (schaerft(k) || startetNachlauf(k)) { aufNachlauf("unecht"); }
   };
   // Nur echte Ereignisse (isTrusted) zaehlen als Felix: Eingabe und Dateiauswahl, die das Portal
   // selbst ausloest, entschaerfen nicht und beenden keinen Nachlauf (R74b f).
   const echt = (ev) => !!ev && ev.isTrusted === true;
+  // Felix' letzte echte Geste (R76c): Klick (mit Ziel) und Enter, Zeit aus performance.now. Ein
+  // Submit-Ereignis ist auch dann echt, wenn ein Skript der Seite es ausloest; es schaerft darum
+  // nur binnen GESTE_MS nach Felix' Klick auf genau diesen Knopf oder nach seinem Enter.
+  const GESTE_MS = 1000;
+  const uhr = () => { try { return performance.now(); } catch (e) { return NaN; } };
+  let klickZiel = null;
+  let klickUm = -Infinity;
+  let enterUm = -Infinity;
+  const nachGeste = (k) => {
+    const t = uhr();
+    let aufKnopf = false;
+    try {
+      aufKnopf = !!klickZiel && (k === klickZiel
+        || (typeof k.contains === "function" && k.contains(klickZiel)));
+    } catch (e) { aufKnopf = false; }
+    return (aufKnopf && t - klickUm <= GESTE_MS) || t - enterUm <= GESTE_MS;
+  };
   document.addEventListener("submit", (ev) => {
     try {
       if (!ev) { return; }
-      // Das Portal sendet per Skript (kein echtes Ereignis): nie scharf, aber Nachlauf (R74b f).
-      if (!echt(ev)) { aufNachlauf(); return; }
       const k = ev.submitter;
-      if (k) { knopfMelden(k); }
-      // Ohne Knopf (Enter im Feld) schaerft nur das erkannte Formular; jedes andere startet den
-      // Nachlauf (R74a).
-      else if (erkannt(ev.target)) { aufAbsenden(); }
-      else { aufNachlauf(); }
+      // Ohne Knopf kommt der Submit von einem Skript der Seite (Felix' Enter laeuft ueber den
+      // Standardknopf): nie scharf, auch im markierten Formular nicht; Nachlauf als "unecht".
+      if (!k) { aufNachlauf("unecht"); return; }
+      // Mit Knopf nur nach Felix' Geste wie der Klick, sonst wie ein unechter Klick (R76c).
+      if (echt(ev) && nachGeste(k)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
   document.addEventListener("click", (ev) => {
     try {
       if (!ev) { return; }
+      if (echt(ev)) { klickZiel = ev.target || null; klickUm = uhr(); }
       const k = knopfVon(ev.target);
       if (!k) { return; }
       if (echt(ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
   }, true);
-  document.addEventListener("keydown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
+  document.addEventListener("keydown", (ev) => {
+    try {
+      if (!echt(ev)) { return; }
+      if (ev.key === "Enter") { enterUm = uhr(); }
+      aufEingabe();
+    } catch (e) {}
+  }, true);
   document.addEventListener("pointerdown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);
   // Der native Dateidialog erzeugt kein pointerdown/keydown in der Seite: Die Auswahl selbst
   // meldet Eingabe und entschaerft so einen offenen Klick ohne Anfrage.

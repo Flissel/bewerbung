@@ -590,17 +590,36 @@ class El {
     for (let e = this; e; e = e.parent) { if (e.matches(waehler)) { return e; } }
     return null;
   }
+  contains(anderes) {
+    for (let e = anderes; e; e = e.parent) { if (e === this) { return true; } }
+    return false;
+  }
 }
+// Die Uhr des Skripts (performance.now) stellt der Fall: Gesten davor mit Abstand (R76c).
+let uhr = 0;
+Object.defineProperty(globalThis, "performance", {
+  value: { now: () => uhr }, configurable: true, writable: true,
+});
 eval(daten.skript);  // ABSENDE_SKRIPT aus dem Repo, kein fremder Code
+const ausloesen = (art, ev) => { for (const fn of handler[art] || []) { fn(ev); } };
 const ergebnisse = daten.faelle.map((f) => {
-  gemeldet.length = 0;
+  uhr += 100000;  // weit weg von den Gesten des vorigen Falls
   const formular = f.formular ? new El("form", {}, "", null) : null;
   if (formular && f.formular === "markiert") { formular[daten.marke] = true; }
   const knopf = f.ziel ? new El(f.ziel.tag, f.ziel.attrs, f.ziel.text, formular) : null;
   const ziel = knopf && f.kind ? new El(f.kind, {}, "", knopf) : knopf;
-  const ev = { isTrusted: f.echt !== false, target: ziel };
+  // Gesten vor dem Ereignis ("vorher"): Klick auf den Knopf, ein Kind darin oder einen anderen
+  // Knopf, Taste; ihre Meldungen zaehlen nicht mit.
+  for (const g of f.vorher || []) {
+    const auf = { knopf: knopf, kind: knopf ? new El("span", {}, "", knopf) : null,
+                  anderer: new El("button", {}, "Anderer Knopf", formular) }[g.auf] || null;
+    ausloesen(g.art, { isTrusted: g.echt !== false, target: auf, key: g.taste });
+    uhr += g.danach_ms || 0;
+  }
+  gemeldet.length = 0;
+  const ev = { isTrusted: f.echt !== false, target: ziel, key: f.taste };
   if (f.art === "submit") { ev.target = formular; ev.submitter = knopf; }
-  for (const fn of handler[f.art] || []) { fn(ev); }
+  ausloesen(f.art, ev);
   return gemeldet.slice();
 });
 process.stdout.write(JSON.stringify(ergebnisse));
@@ -660,10 +679,24 @@ def _erwartet(beschriftung: str, *, formular_submit: bool) -> list[str]:
     return ["nachlauf"] if startet_nachlauf(beschriftung) else []
 
 
+def _erwartet_unecht(beschriftung: str, *, formular_submit: bool) -> list[str]:
+    """Ein unechter Klick (oder ein Submit ohne Felix' Geste) auf diesen Knopf (R76b, R76c)."""
+    from bewerbung.portal.absenden import schaerft, startet_nachlauf
+
+    if schaerft(beschriftung, formular_submit=formular_submit) or startet_nachlauf(beschriftung):
+        return ["nachlauf:unecht"]
+    return []
+
+
+# Felix klickt den Knopf, 5 ms spaeter kommt das Submit-Ereignis (R76c).
+_KLICK_DAVOR = [{"art": "click", "auf": "knopf", "danach_ms": 5}]
+
+
 @_OHNE_NODE
 def test_seitenskript_und_python_entscheiden_gleich(tmp_path: Path) -> None:
-    """Gleichstand Python <-> Seitenskript (R74): dieselben Beschriftungen als typloser Knopf, als
-    input[type=button], als Submit-Knopf des markierten Formulars (Klick und submit-Ereignis)."""
+    """Gleichstand Python <-> Seitenskript (R74, R76): dieselben Beschriftungen als typloser Knopf,
+    als input[type=button], als Submit-Knopf des markierten Formulars (Klick und submit-Ereignis
+    nach Felix' Klick), dazu ohne Felix: Submit ohne Geste und unechter Klick."""
     beschriftungen = _BISHER + _NEU
     assert len(_BISHER) == 31 and len(set(beschriftungen)) == len(beschriftungen)
     faelle: list[dict] = []
@@ -674,9 +707,12 @@ def test_seitenskript_und_python_entscheiden_gleich(tmp_path: Path) -> None:
             {"art": "click", "ziel": _knopf(b)},
             {"art": "click", "ziel": _knopf(b, "input", type="button")},
             {"art": "click", "ziel": submit, "formular": "markiert"},
+            {"art": "submit", "ziel": submit, "formular": "markiert", "vorher": _KLICK_DAVOR},
             {"art": "submit", "ziel": submit, "formular": "markiert"},
+            {"art": "click", "ziel": _knopf(b), "echt": False},
         ]
         erwartet += [_erwartet(b, formular_submit=False)] * 2 + [_erwartet(b, formular_submit=True)] * 2
+        erwartet += [_erwartet_unecht(b, formular_submit=True), _erwartet_unecht(b, formular_submit=False)]
     ergebnisse = _im_seitenskript(tmp_path, faelle)
     abweichungen = [
         (f["art"], f["ziel"], e, js) for f, e, js in zip(faelle, erwartet, ergebnisse) if e != js
@@ -704,15 +740,20 @@ def test_seitenskript_und_python_entscheiden_gleich(tmp_path: Path) -> None:
         # Nicht knopf-artig: bleibt offen (V7-Restluecke, T13).
         ({"art": "click", "ziel": _knopf("Bewerbung absenden", "a")}, []),
         ({"art": "click", "ziel": _knopf("Fertig", "div")}, []),
-        # Submit ohne Knopf: das markierte Formular schaerft, jedes andere startet den Nachlauf.
-        ({"art": "submit", "formular": "markiert"}, ["absenden"]),
-        ({"art": "submit", "formular": "anders"}, ["nachlauf"]),
-        # Submit mit Knopf wie der Klick.
-        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "anders"}, []),
-        ({"art": "submit", "ziel": _knopf("Fertig", type="submit"), "formular": "anders"}, ["nachlauf"]),
-        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert"}, ["absenden"]),
-        ({"art": "submit", "ziel": _knopf("Absenden", "input", type="image"), "formular": "anders"},
-         ["absenden"]),
+        # Submit ohne Knopf kommt von einem Skript der Seite (Felix' Enter laeuft ueber den
+        # Standardknopf): nie scharf, auch im markierten Formular nicht; Nachlauf als "unecht"
+        # (R76c). Das Ereignis ist dabei echt (isTrusted), wie in Chromium.
+        ({"art": "submit", "formular": "markiert"}, ["nachlauf:unecht"]),
+        ({"art": "submit", "formular": "anders"}, ["nachlauf:unecht"]),
+        # Submit mit Knopf nach Felix' Klick auf diesen Knopf wie der Klick.
+        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "anders",
+          "vorher": _KLICK_DAVOR}, []),
+        ({"art": "submit", "ziel": _knopf("Fertig", type="submit"), "formular": "anders",
+          "vorher": _KLICK_DAVOR}, ["nachlauf"]),
+        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert",
+          "vorher": _KLICK_DAVOR}, ["absenden"]),
+        ({"art": "submit", "ziel": _knopf("Absenden", "input", type="image"), "formular": "anders",
+          "vorher": _KLICK_DAVOR}, ["absenden"]),
     ],
 )
 def test_seitenskript_klassen_im_dom(tmp_path: Path, fall: dict, gemeldet: list[str]) -> None:
@@ -746,17 +787,67 @@ _DATEI = {"tag": "input", "attrs": {"type": "file"}}
         ({"art": "keydown", "ziel": {"tag": "input", "attrs": {"type": "text"}}, "echt": False}, []),
         ({"art": "change", "ziel": _DATEI}, ["eingabe"]),
         ({"art": "change", "ziel": _DATEI, "echt": False}, []),
-        # ... ein submit ohne isTrusted (das Portal sendet per Skript) schaerft nie, startet aber
-        # den Nachlauf, mit oder ohne Knopf, auch im markierten Formular.
-        ({"art": "submit", "formular": "markiert", "echt": False}, ["nachlauf"]),
-        ({"art": "submit", "formular": "anders", "echt": False}, ["nachlauf"]),
+        # ... ein submit ohne isTrusted (dispatchEvent der Seite) schaerft nie, auch nach Felix'
+        # Klick nicht: ohne Knopf Nachlauf als "unecht", mit Knopf wie ein unechter Klick auf ihn
+        # (R76c).
+        ({"art": "submit", "formular": "markiert", "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "submit", "formular": "anders", "echt": False}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _knopf("Bewerbung absenden", type="submit"), "formular": "markiert",
-          "echt": False}, ["nachlauf"]),
+          "echt": False}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _knopf("Bewerbung absenden", type="submit"), "formular": "markiert",
+          "echt": False, "vorher": _KLICK_DAVOR}, ["nachlauf:unecht"]),
         ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "markiert",
-          "echt": False}, ["nachlauf"]),
+          "echt": False}, []),
     ],
 )
 def test_seitenskript_zaehlt_nur_echte_ereignisse(tmp_path: Path, fall: dict, gemeldet: list[str]) -> None:
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+_ABSENDEN = _knopf("Bewerbung absenden", type="submit")
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Ein Submit mit Knopf schaerft nur nach Felix' echter Geste binnen 1000 ms: Klick auf genau
+        # diesen Knopf (oder ein Element darin) oder Enter (R76c). Sonst kam er von einem Skript
+        # (`.click()` auf den Knopf, Submit mit Knopf) und zaehlt wie ein unechter Klick.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert"}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 500}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "kind", "danach_ms": 500}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 1000}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "danach_ms": 1001}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "anderer", "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "knopf", "echt": False, "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 200}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 1500}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "keydown", "taste": "a", "danach_ms": 5}]}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "keydown", "taste": "Enter", "echt": False, "danach_ms": 5}]},
+         ["nachlauf:unecht"]),
+        # Andere Klassen: mit Geste wie der Klick, ohne wie ein unechter Klick.
+        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert"}, ["nachlauf:unecht"]),
+        ({"art": "submit", "ziel": _knopf("OK", type="submit"), "formular": "markiert",
+          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 5}]}, ["absenden"]),
+        ({"art": "submit", "ziel": _knopf("Fertig", type="submit"), "formular": "anders",
+          "vorher": [{"art": "keydown", "taste": "Enter", "danach_ms": 5}]}, ["nachlauf"]),
+        ({"art": "submit", "ziel": _knopf("Weiter", type="submit"), "formular": "anders"}, []),
+    ],
+)
+def test_seitenskript_submit_schaerft_nur_nach_felix_geste(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
     assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
 
 
