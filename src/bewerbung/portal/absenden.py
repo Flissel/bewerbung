@@ -23,12 +23,13 @@ schaerft nie; auf einen Knopf, der schaerfen oder den Nachlauf starten wuerde, s
 Nachlauf mit dem Argument ``"unecht"`` (vor der Uebergabe kein Zweifel, R76b). Ein
 Submit-Ereignis ist in Chromium auch dann echt, wenn ein Skript der Seite es ausloest: Ohne Knopf
 (``submitter``) schaerft es nie und startet den Nachlauf als ``"unecht"``; mit Knopf schaerft es
-nur binnen 1000 ms nach Felix' echtem Klick auf diesen Knopf (oder ein Element darin) oder nach
-seinem Enter in einem textartigen Feld desselben Formulars, wenn der Knopf dessen Standardknopf
-ist und der Submit noch in derselben Aufgabe kommt; sonst zaehlt es wie ein unechter Klick auf
-den Knopf (R76c, R76f). Das Skript sichert beim Start, vor jedem Skript der Seite, die nativen
-Methoden und Getter, die es braucht; was die Seite danach ueberschreibt, aendert keine
-Entscheidung (R76f). Offen bleibt
+nur binnen 1000 ms nach Felix' echtem Klick auf diesen Knopf oder nach seinem Enter in einem
+textartigen Feld, wenn der Knopf der Standardknopf dessen Formulars ist, dieses Formular sendet
+und der Submit noch in derselben Aufgabe kommt; sonst zaehlt es wie ein unechter Klick auf den
+Knopf (R76c, R76f). Knopf des Klicks sowie Formular und Standardknopf des Enter stehen beim Klick
+bzw. keydown fest; ein spaeterer Umbau der Seite aendert sie nicht (R76g). Das Skript sichert
+beim Start, vor jedem Skript der Seite, die nativen Methoden und Getter, die es braucht; was die
+Seite danach ueberschreibt, aendert keine Entscheidung (R76f). Offen bleibt
 Absenden ueber Elemente, die nicht knopf-artig sind (``<a>``, ``<div>`` mit Skript), ohne
 Seitenwechsel und ohne Skript-Klick auf einen Knopf (T13).
 """
@@ -177,14 +178,15 @@ ABSENDE_SKRIPT = r"""
       ziel: lies(Event.prototype, "target"),
       taste: lies(KeyboardEvent.prototype, "key"),
       submitter: lies(SubmitEvent.prototype, "submitter"),
-      enthaelt: binde(Node.prototype.contains),
       text: lies(Node.prototype, "textContent"),
       attr: binde(Element.prototype.getAttribute),
       naechstes: binde(Element.prototype.closest),
-      passt: binde(Element.prototype.matches),
+      alle: binde(Document.prototype.querySelectorAll),
+      anzahl: lies(NodeList.prototype, "length"),
       eingabeTyp: lies(HTMLInputElement.prototype, "type"),
       eingabeWert: lies(HTMLInputElement.prototype, "value"),
       eingabeFormular: lies(HTMLInputElement.prototype, "form"),
+      knopfTyp: lies(HTMLButtonElement.prototype, "type"),
       knopfFormular: lies(HTMLButtonElement.prototype, "form"),
       klein: binde(String.prototype.toLowerCase),
       spaeter: Function.prototype.bind.call(setTimeout, window),
@@ -310,34 +312,54 @@ ABSENDE_SKRIPT = r"""
   // selbst ausloest, entschaerfen nicht und beenden keinen Nachlauf (R74b f). isTrusted ist eine
   // eigene, unveraenderliche Eigenschaft jedes Ereignisses; die Seite kann sie nicht ueberschreiben.
   const echt = (ev) => !!ev && ev.isTrusted === true;
-  // Felix' letzte echte Geste (R76c, R76f). Ein Submit-Ereignis ist auch dann echt, wenn ein
-  // Skript der Seite es ausloest; es schaerft darum nur
-  // - binnen GESTE_MS nach Felix' Klick auf genau diesen Knopf oder ein Element darin (Zeit aus
-  //   den Zeitstempeln der Ereignisse), oder
-  // - nach Enter in einem textartigen input desselben Formulars, wenn der Knopf dessen
-  //   Standardknopf ist, und nur bis zum Ende dieser Aufgabe: keydown merkt das Feld, keypress
-  //   setzt die Marke (darin loest Chromium den impliziten Submit synchron aus; keydown und
-  //   keypress kommen von einer echten Tastatur in getrennten Aufgaben), setTimeout(0) loescht sie.
+  // Felix' letzte echte Geste (R76c, R76f, R76g). Ein Submit-Ereignis ist auch dann echt, wenn
+  // ein Skript der Seite es ausloest; es schaerft darum nur
+  // - binnen GESTE_MS nach Felix' Klick auf genau diesen Knopf (Zeit aus den Zeitstempeln der
+  //   Ereignisse), oder
+  // - nach Enter in einem textartigen input, wenn der Knopf der Standardknopf dessen Formulars
+  //   ist und dieses Formular sendet, und nur bis zum Ende dieser Aufgabe: keydown merkt Feld,
+  //   Formular und Standardknopf, keypress setzt die Marke (darin loest Chromium den impliziten
+  //   Submit synchron aus; keydown und keypress kommen von einer echten Tastatur in getrennten
+  //   Aufgaben), setTimeout(0) loescht sie.
+  // Der Knopf des Klicks und Formular und Standardknopf des Enter stehen beim Klick bzw. keydown
+  // fest (R76g): Baut die Seite danach um (Element in den Absende-Knopf umhaengen, form-Attribut,
+  // Reihenfolge der Knoepfe), zaehlt beim Submit nur noch die Identitaet.
   const GESTE_MS = 1000;
-  let klickZiel = null;
+  const DOK = document;
+  let klickKnopf = null;
   let klickUm = -Infinity;
-  let enterFeld = null;
+  let enterGeste = null;
   let enterMarke = null;
   const TEXTARTIG = N.leer(null);
   for (const typ of ["text", "search", "url", "tel", "email", "password", "number", "date",
                      "month", "week", "time", "datetime-local"]) { TEXTARTIG[typ] = true; }
   const textfeld = (el) => { try { return TEXTARTIG[N.eingabeTyp(el)] === true; } catch (e) { return false; } };
-  const nachEnter = (k) => {
+  const sendeKnopf = (el) => {
+    try { const typ = N.eingabeTyp(el); return typ === "submit" || typ === "image"; } catch (e) { /* kein input */ }
+    try { return N.knopfTyp(el) === "submit"; } catch (e) { return false; }
+  };
+  // Der Standardknopf von f: der Submit-Knopf, den der Browser als :default fuehrt und dessen
+  // Formular f ist (auch ueber das form-Attribut ausserhalb von f).
+  const standardknopf = (f) => {
     try {
-      const f = enterMarke ? formularVon(enterMarke) : null;
-      return !!f && formularVon(k) === f && N.passt(k, ":default");
-    } catch (e) { return false; }
+      const liste = N.alle(DOK, "button:default, input:default");
+      const n = N.anzahl(liste);
+      for (let i = 0; i < n; i += 1) {
+        const el = liste[i];
+        if (sendeKnopf(el) && formularVon(el) === f) { return el; }
+      }
+    } catch (e) { /* keiner */ }
+    return null;
+  };
+  const enterGesteVon = (feld) => {
+    if (!feld || !textfeld(feld)) { return null; }
+    const formular = formularVon(feld);
+    const knopf = formular ? standardknopf(formular) : null;
+    return knopf ? { feld: feld, formular: formular, knopf: knopf } : null;
   };
   const nachGeste = (k, ev) => {
-    let aufKnopf = false;
-    try { aufKnopf = !!klickZiel && (k === klickZiel || N.enthaelt(k, klickZiel)); } catch (e) { aufKnopf = false; }
-    if (aufKnopf && N.zeit(ev) - klickUm <= GESTE_MS) { return true; }
-    return nachEnter(k);
+    if (klickKnopf !== null && k === klickKnopf && N.zeit(ev) - klickUm <= GESTE_MS) { return true; }
+    return enterMarke !== null && k === enterMarke.knopf && N.ziel(ev) === enterMarke.formular;
   };
   document.addEventListener("submit", (ev) => {
     try {
@@ -354,9 +376,8 @@ ABSENDE_SKRIPT = r"""
   document.addEventListener("click", (ev) => {
     try {
       if (!ev) { return; }
-      const ziel = N.ziel(ev);
-      if (echt(ev)) { klickZiel = ziel || null; klickUm = N.zeit(ev); }
-      const k = knopfVon(ziel);
+      const k = knopfVon(N.ziel(ev));
+      if (echt(ev)) { klickKnopf = k; klickUm = N.zeit(ev); }
       if (!k) { return; }
       if (echt(ev)) { knopfMelden(k); } else { unechtMelden(k); }
     } catch (e) {}
@@ -364,17 +385,18 @@ ABSENDE_SKRIPT = r"""
   document.addEventListener("keydown", (ev) => {
     try {
       if (!echt(ev)) { return; }
-      enterFeld = N.taste(ev) === "Enter" ? N.ziel(ev) : null;
+      enterGeste = null;
+      if (N.taste(ev) === "Enter") { enterGeste = enterGesteVon(N.ziel(ev)); }
       aufEingabe();
     } catch (e) {}
   }, true);
   document.addEventListener("keypress", (ev) => {
     try {
       if (!echt(ev) || N.taste(ev) !== "Enter") { return; }
-      const feld = N.ziel(ev);
-      if (!feld || feld !== enterFeld || !textfeld(feld)) { return; }
-      enterMarke = feld;
-      N.spaeter(() => { if (enterMarke === feld) { enterMarke = null; } }, 0);
+      const geste = enterGeste;
+      if (geste === null || N.ziel(ev) !== geste.feld) { return; }
+      enterMarke = geste;
+      N.spaeter(() => { if (enterMarke === geste) { enterMarke = null; } }, 0);
     } catch (e) {}
   }, true);
   document.addEventListener("pointerdown", (ev) => { try { if (echt(ev)) { aufEingabe(); } } catch (e) {} }, true);

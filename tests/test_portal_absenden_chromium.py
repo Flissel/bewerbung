@@ -33,12 +33,15 @@ ADRESSE = "http://probe.test/"
 
 SEITE = """<!doctype html>
 <html><body>
+<form id="andere" action="/anders" method="post"></form>
+<button type="submit" id="frueh" form="andere">Bewerbung absenden</button>
 <form id="f" action="/senden" method="post">
   <input id="vorname" name="vorname" value="a">
   <input id="nachname" name="nachname" value="b">
   <textarea id="anschreiben" name="anschreiben"></textarea>
   <button type="button" id="versteckt">Bewerbung absenden</button>
   <button type="button" id="ok">OK</button>
+  <button type="button" id="weiter"><span id="weiter_text">Weiter</span></button>
   <button type="submit" id="sub">Absenden</button>
   <button type="submit" id="zweiter">Bewerbung absenden</button>
   <button type="submit" id="entwurf">Entwurf speichern</button>
@@ -229,6 +232,55 @@ def test_chromium_sendet_implizit_erst_im_keypress(seite: Any) -> None:
     assert page.evaluate("window.__beim_submit") == {"keydown": False, "keypress": True}
     assert ("absenden",) in meldungen
     assert all(m[0] == "absenden" for m in meldungen)
+
+
+# --- R76g: Die Geste steht beim Ereignis fest, nicht erst beim Submit ------------------------------
+
+
+def test_klick_neben_dem_knopf_und_umhaengen_startet_nur_den_nachlauf(seite: Any) -> None:
+    """Felix klickt den Text im Weiter-Knopf. Danach haengt die Seite das geklickte Element in den
+    Absende-Knopf um und sendet ueber ihn. Der Knopf des Klicks steht beim Klick fest: Weiter."""
+    page, gemeldet = seite
+
+    def los() -> None:
+        page.click("#weiter_text")
+        page.evaluate("""() => {
+          const sub = document.getElementById('sub');
+          sub.appendChild(document.getElementById('weiter_text'));
+          document.getElementById('f').requestSubmit(sub);
+        }""")
+
+    assert _nach(page, gemeldet, los) == [("nachlauf", "unecht")]
+
+
+@pytest.mark.parametrize(
+    "umbau",
+    [
+        # Ein Knopf vor dem Formular gehoert per form-Attribut zu f und wird dessen Standardknopf.
+        "const neu = document.getElementById('frueh'); neu.setAttribute('form', 'f');",
+        # Ein spaeterer Submit-Knopf rueckt vor den bisherigen Standardknopf.
+        "const neu = document.getElementById('zweiter');"
+        " f.insertBefore(neu, document.getElementById('sub'));",
+    ],
+    ids=["form-attribut", "vorgezogen"],
+)
+def test_enter_und_danach_neuer_standardknopf_startet_nur_den_nachlauf(seite: Any, umbau: str) -> None:
+    """Felix drueckt Enter im Feld von f. Die Seite faengt den impliziten Submit ab, macht einen
+    anderen Knopf zum Standardknopf und sendet ueber ihn. Formular und Standardknopf stehen beim
+    keydown fest."""
+    page, gemeldet = seite
+    page.evaluate(f"""() => {{
+      const f = document.getElementById('f');
+      document.getElementById('vorname').addEventListener('keypress', (e) => {{
+        e.preventDefault();
+        {umbau}
+        window.__neu_ist_standard = neu.matches(':default');
+        f.requestSubmit(neu);
+      }});
+    }}""")
+    meldungen = _nach(page, gemeldet, lambda: page.press("#vorname", "Enter"))
+    assert page.evaluate("window.__neu_ist_standard") is True
+    assert meldungen == [("nachlauf", "unecht")]
 
 
 # --- R76f: Primitive, die die Seite ueberschreibt ---------------------------------------------------

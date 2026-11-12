@@ -578,9 +578,7 @@ for (const name of ["absenden", "nachlauf", "eingabe"]) {
   window["__bewerbung_" + name] = (...args) => { gemeldet.push([name, ...args].join(":")); };
 }
 const handler = {};
-global.document = {
-  addEventListener: (art, fn) => { (handler[art] = handler[art] || []).push(fn); },
-};
+let alleElemente = [];  // je Fall neu; Reihenfolge = Baumreihenfolge
 // Die Zeit der Ereignisse (timeStamp) stellt der Fall: Gesten davor mit Abstand (R76c).
 // performance.now gibt es wie im Browser; das Skript nutzt es nicht mehr (R76f).
 let uhr = 0;
@@ -606,6 +604,7 @@ class FElement extends FNode {
     this._formular = null;
     for (let e = this._eltern; e; e = e._eltern) { if (e._tag === "form") { this._formular = e; break; } }
     if (this._formular) { this._formular._elemente.push(this); }
+    alleElemente.push(this);
   }
   get tagName() { return this._tag.toUpperCase(); }
   getAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n) ? this._attrs[n] : null; }
@@ -613,14 +612,12 @@ class FElement extends FNode {
   matches(waehler) {
     return waehler.split(",").some((teil) => {
       const w = teil.trim();
-      // :default ist der Standardknopf: der erste Submit-Knopf des Formulars.
-      if (w === ":default") {
-        return !!this._formular && this._formular._elemente.find((e) => e._sendet()) === this;
-      }
-      const m = hexec(/^([a-z]*)(?:\[([a-z]+)=([a-z]+)\])?$/, w);
+      const m = hexec(/^([a-z]*)(?:\[([a-z]+)=([a-z]+)\])?(:default)?$/, w);
       if (!m) { throw new Error("Waehler " + w); }
       if (m[1] && m[1] !== this._tag) { return false; }
-      return !m[2] || String(this._attrs[m[2]] || "").toLowerCase() === m[3];
+      if (m[2] && String(this._attrs[m[2]] || "").toLowerCase() !== m[3]) { return false; }
+      // :default ist der Standardknopf: der erste Submit-Knopf des Formulars.
+      return !m[4] || (!!this._formular && this._formular._elemente.find((e) => e._sendet()) === this);
     });
   }
   closest(waehler) {
@@ -684,11 +681,21 @@ class FSubmitEvent extends FEvent {
   constructor(echt, ziel, knopf) { super(echt, ziel); this._knopf = knopf; }
   get submitter() { return this._knopf; }
 }
+class FNodeList {
+  constructor(liste) { liste.forEach((el, i) => { this[i] = el; }); this._anzahl = liste.length; }
+  get length() { return this._anzahl; }
+}
+class FDocument {
+  addEventListener(art, fn) { (handler[art] = handler[art] || []).push(fn); }
+  querySelectorAll(waehler) { return new FNodeList(alleElemente.filter((el) => passt(el, waehler))); }
+}
 Object.assign(globalThis, {
   Node: FNode, Element: FElement, HTMLElement: FHTMLElement, HTMLFormElement: FForm,
   HTMLInputElement: FInput, HTMLButtonElement: FButton, HTMLTextAreaElement: FTextArea,
   Event: FEvent, MouseEvent: FMouseEvent, KeyboardEvent: FKeyboardEvent, SubmitEvent: FSubmitEvent,
+  Document: FDocument, NodeList: FNodeList,
 });
+global.document = new FDocument();
 const KLASSEN = { form: FForm, input: FInput, button: FButton, textarea: FTextArea };
 const neu = (tag, attrs, text, eltern) => new (KLASSEN[tag] || FHTMLElement)(tag, attrs, text, eltern);
 const ereignis = (art, echt, ziel, extra) => {
@@ -722,8 +729,26 @@ const ausloesen = (art, ev) => { for (const fn of handler[art] || []) { fn(ev); 
 // Eine Geste vor dem Ereignis ("vorher"): Klick auf den Knopf, ein Kind darin oder einen anderen
 // Knopf; Taste; oder "enter": keydown und keypress in einem Feld im Formular, draussen oder in
 // einem anderen Formular, auf Wunsch getrennt (eigene Aufgabe dazwischen) oder ohne keypress.
+// Umbau durch die Seite danach (R76g): "umhaengen" haengt das zuletzt geklickte Element in den
+// Knopf, "vorziehen" macht den Knopf zum ersten Submit-Knopf seines Formulars, "umziehen" bringt
+// ihn in ein neues Formular (form-Attribut).
+let zuletzt = null;
 const geste = async (g, formular, knopf) => {
   const echt = g.echt !== false;
+  if (g.art === "umhaengen") { zuletzt._eltern = knopf; return; }
+  if (g.art === "vorziehen") {
+    const liste = knopf._formular._elemente;
+    liste.splice(liste.indexOf(knopf), 1);
+    liste.unshift(knopf);
+    return;
+  }
+  if (g.art === "umziehen") {
+    const alt = knopf._formular._elemente;
+    alt.splice(alt.indexOf(knopf), 1);
+    knopf._formular = neu("form", {}, "", null);
+    knopf._formular._elemente.push(knopf);
+    return;
+  }
   if (g.art === "enter") {
     const eltern = g.wo === "draussen" ? null : g.wo === "anders" ? neu("form", {}, "", null) : formular;
     const feld = neu(g.feld.tag, g.feld.attrs, "", eltern);
@@ -737,6 +762,8 @@ const geste = async (g, formular, knopf) => {
   if (g.auf === "knopf") { auf = knopf; }
   if (g.auf === "kind") { auf = knopf ? neu("span", {}, "", knopf) : null; }
   if (g.auf === "anderer") { auf = neu("button", {}, "Anderer Knopf", formular); }
+  if (g.auf === "kind_anderer") { auf = neu("span", {}, "", neu("button", { type: "button" }, "Weiter", formular)); }
+  zuletzt = auf;
   ausloesen(g.art, ereignis(g.art, echt, auf, g.taste));
 };
 (async () => {
@@ -744,6 +771,7 @@ const geste = async (g, formular, knopf) => {
   for (const f of daten.faelle) {
     await warte();  // jeder Fall ist eine eigene Aufgabe (Enter-Marke, R76f)
     uhr += 100000;  // weit weg von den Gesten des vorigen Falls
+    alleElemente = [];
     const formular = f.formular ? neu("form", {}, "", null) : null;
     if (formular && f.formular === "markiert") { formular[daten.marke] = true; }
     if (f.davor) { neu(f.davor.tag, f.davor.attrs, f.davor.text, formular); }
@@ -758,8 +786,9 @@ const geste = async (g, formular, knopf) => {
       }
       gemeldet.length = 0;  // Meldungen der Gesten zaehlen nicht mit
       const echt = f.echt !== false;
+      // Ziel des Submits ist das Formular, zu dem der Knopf jetzt gehoert.
       const ev = f.art === "submit"
-        ? ereignis("submit", echt, formular, knopf)
+        ? ereignis("submit", echt, (knopf && knopf._formular) || formular, knopf)
         : ereignis(f.art, echt, ziel, f.taste);
       ausloesen(f.art, ev);
     } finally {
@@ -1083,6 +1112,37 @@ def test_seitenskript_ueberschriebene_primitive_schaerfen_nicht(
 ) -> None:
     """R76f: Das Skript sichert beim Start (vor jedem Skript der Seite) die nativen Methoden und
     Getter; was die Seite danach ueberschreibt, aendert die Entscheidung nicht."""
+    assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
+
+
+@_OHNE_NODE
+@pytest.mark.parametrize(
+    ("fall", "gemeldet"),
+    [
+        # Felix klickt in einen Weiter-Knopf; die Seite haengt das geklickte Element danach in den
+        # Absende-Knopf um. Der Knopf des Klicks stand beim Klick fest.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "kind_anderer"}, {"art": "umhaengen"}]},
+         ["nachlauf:unecht"]),
+        # Gegenprobe: Klick in den Absende-Knopf selbst.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [{"art": "click", "auf": "kind"}]}, ["absenden"]),
+        # Felix drueckt Enter (Standardknopf: "Weiter"); danach zieht die Seite den Absende-Knopf
+        # vor und sendet ueber ihn.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "davor": _knopf("Weiter", type="submit"), "vorher": [_ENTER, {"art": "vorziehen"}]},
+         ["nachlauf:unecht"]),
+        # Felix drueckt Enter (Standardknopf: der Absende-Knopf); danach haengt die Seite ihn an ein
+        # anderes Formular und sendet dieses ueber ihn.
+        ({"art": "submit", "ziel": _ABSENDEN, "formular": "markiert",
+          "vorher": [_ENTER, {"art": "umziehen"}]}, ["nachlauf:unecht"]),
+    ],
+)
+def test_seitenskript_geste_steht_beim_ereignis_fest(
+    tmp_path: Path, fall: dict, gemeldet: list[str]
+) -> None:
+    """R76g: Knopf des Klicks sowie Formular und Standardknopf des Enter stehen beim Klick bzw.
+    keydown fest. Was die Seite danach umbaut, macht keinen anderen Knopf zu Felix' Geste."""
     assert _im_seitenskript(tmp_path, [fall]) == [gemeldet]
 
 
