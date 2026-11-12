@@ -574,16 +574,21 @@ def _zum_oeffnen(u: Umgebung) -> Worker:
 
 
 def _klickt_beim_fuellen(
-    u: Umgebung, beschriftung: str = "Bewerbung absenden", unterrahmen: bool = False
+    u: Umgebung, beschriftung: str = "Bewerbung absenden", unterrahmen: bool = False,
+    fremd: bool = False,
 ) -> None:
     """Felix klickt beim Fuellen auf Absenden; die Pruefung im Browser haelt den Klick auf
-    (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter."""
+    (Pflichtfeld noch leer): keine Anfrage. Eine Sekunde spaeter fuellt der Bot weiter.
+    `fremd`: der Klick kommt aus einer anderen Seite (Popup), die danach zugeht."""
     geklickt: list[bool] = []
 
     def klickt():
         if not geklickt:
             geklickt.append(True)
+            andere = u.kontext.new_page() if fremd else None
             u.kontext.klick(beschriftung, unterrahmen=unterrahmen)
+            if andere is not None:
+                andere.geschlossen = True
             u.uhr.t += 1.0
 
     u.welt.beim_felder_lesen = klickt
@@ -2047,42 +2052,52 @@ def test_eingabe_ohne_lesbare_quelle_wandelt_den_klick_in_einen_nachlauf(u):
     _beenden_ist_unklar(u, w)
 
 
-def test_klick_aus_einer_anderen_seite_schaerft_nicht(u):
-    """Bindings aus einer anderen Seite als der der Sitzung zaehlen nicht, wie Adresswechsel und
-    neue Dokumente dort (R76e)."""
+def test_absenden_im_popup_nach_der_uebergabe_endet_nie_bereit(u):
+    """Das Portal oeffnet den letzten Schritt in einem neuen Fenster (target=_blank, eine andere
+    Seite als die der Sitzung). Felix klickt dort Absenden, POST 201 an den Formular-Host. Eine
+    fremde Seite zaehlt wie ein Unterrahmen: Der Klick schaerft nie, startet aber den Nachlauf;
+    die Anfrage setzt die Marke, Ende `absenden_unklar`, nie `bereit` (R77b, statt R76e)."""
     w = _im_fenster(u)
     k = u.kontext
     k.new_page()
     k.klick("Bewerbung absenden")  # kommt aus der zuletzt geoeffneten, also der anderen Seite
-    u.uhr.t += 1.0
+    u.uhr.t += 0.5
     anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
-    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
     _ruhe(u)
     w.schritt()
 
     assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
-def test_eingabe_aus_einer_anderen_seite_entschaerft_nicht(u):
-    """Eine Eingabe in einer anderen Seite aendert an Felix' scharfem Klick nichts (R76e)."""
+def test_upload_im_popup_nach_aufgehaltenem_klick_ist_nie_abgeschickt(u):
+    """Ablauf aus dem Nachreview: Felix klickt Absenden im Hauptrahmen, die Pruefung haelt den
+    Klick auf (keine Anfrage). Er waehlt in einem Upload-Fenster des Portals (eigene Seite) eine
+    Datei, das Fenster laedt sie per POST 201 an den Formular-Host. Die Eingabe dort wandelt den
+    scharfen Klick in einen Nachlauf wie eine im iframe: Marke, nie `abgeschickt` (R77b, R76a;
+    vorher hielt R76e hier ein falsches `abgeschickt` fest)."""
     w = _im_fenster(u)
     k = u.kontext
     k.klick("Bewerbung absenden")
     u.uhr.t += 5.0
     k.new_page()
-    k.binding("__bewerbung_eingabe")
-    u.uhr.t += 1.0
-    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
-    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    k.binding("__bewerbung_eingabe")  # aus der anderen Seite
+    u.uhr.t += 2.0
+    upload = k.anfrage("POST", f"https://{HOST}/upload", post_data=b"pdf")
+    k.antworten(upload, 201, "application/json", b'{"id": 7}')
     _ruhe(u)
     w.schritt()
 
-    meldung, _, _ = u.letzte()
-    assert (meldung.art, meldung.status_code) == ("abgeschickt", 200)
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
 
 
-def test_klick_aus_einer_anderen_seite_beim_fuellen_ist_kein_zweifel(u):
-    """Vor der Uebergabe weckt ein Klick in einer anderen Seite keinen Zweifel (R76e)."""
+def test_klick_aus_einer_anderen_seite_beim_fuellen_ist_zweifel(u):
+    """Vor der Uebergabe weckt ein Klick in einer anderen Seite Zweifel wie einer im iframe: Der
+    Autosave danach setzt die Marke, Ende `absenden_unklar` (R77b, R28; statt R76e)."""
     w = _zum_oeffnen(u)
     entwurf = []
 
@@ -2098,8 +2113,39 @@ def test_klick_aus_einer_anderen_seite_beim_fuellen_ist_kein_zweifel(u):
     w.schritt()  # oeffnen
 
     assert entwurf and u.arten() == ["vorbereitet", "im_fenster"]
-    assert _zustand(u)["absendung_offen"] is False
-    _normales_ende(u, w)
+    _beenden_ist_unklar(u, w)
+
+
+def test_klick_im_popup_nach_fehlschlag_ohne_ergebnis_endet_unklar(u):
+    """Nach `fehlgeschlagen` klickt Felix in einem Popup des Portals, keine Anfrage folgt. Der
+    Klick zaehlt wie einer im iframe fuer `nachgeklickt`: Ende `absenden_unklar`, nicht der alte
+    Fehler (R48, R77b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _fehlschlag_422(u, w)
+    u.uhr.t += 5
+    k.new_page()
+    k.klick("Bestätigen")
+    u.uhr.t += 1
+    _beenden_ist_unklar(u, w)
+
+
+def test_eingabe_im_popup_haelt_die_sitzung_offen(u):
+    """Felix arbeitet laenger in einem Popup des Portals (Upload, Anmeldung): Seine Eingaben dort
+    frischen die Ruhe auf wie Eingaben im iframe, die Sitzung endet nicht `ruhe` (R77b)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    k.new_page()
+    u.uhr.t += 800
+    k.binding("__bewerbung_eingabe")  # aus dem Popup
+    u.uhr.t += 800
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+
+    u.uhr.t += SITZUNG_RUHE_S + 1 - 800  # 901 s seit der letzten Eingabe
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "ruhe")
 
 
 @pytest.mark.parametrize(
@@ -2108,6 +2154,7 @@ def test_klick_aus_einer_anderen_seite_beim_fuellen_ist_kein_zweifel(u):
         ({"beschriftung": "Bewerbung absenden"}, "Absende-Klick"),
         ({"beschriftung": "Fertig"}, "Nachlauf-Klick"),
         ({"beschriftung": "Bewerbung absenden", "unterrahmen": True}, "Unterrahmen-Klick"),
+        ({"beschriftung": "Bewerbung absenden", "fremd": True}, "Fremdseiten-Klick"),
     ],
 )
 def test_zweifel_beim_fuellen_nennt_den_anlass_im_log(u, caplog, klick, anlass):

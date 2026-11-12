@@ -21,9 +21,10 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   entschaerft (R68); bis SCHARF_S nach dem Klick setzt dann Nicht-GET an den Formular-Host ohne
   Eingabe dazwischen die Marke (Nachlauf, R70). Denselben Nachlauf startet ein Knopf, der nicht
   schaerft, aber absenden koennte (Binding `__bewerbung_nachlauf`: unbekannter Knopf, NIE mit
-  ECHT oder TEXT; R72, R74a). Bindings aus Unterrahmen (Captcha, Zahlung, Login) schaerfen nie;
-  ein Klick dort startet den Nachlauf ab jetzt (R76d), eine Eingabe dort wandelt einen scharfen
-  Klick ohne Anfrage in einen Nachlauf und haelt einen laufenden offen (R76a). Nach einem
+  ECHT oder TEXT; R72, R74a). Bindings aus Unterrahmen (Captcha, Zahlung, Login) und aus
+  anderen Seiten des Kontexts (Popups des Portals; R77b) schaerfen nie; ein Klick dort startet
+  den Nachlauf ab jetzt (R76d), eine Eingabe dort wandelt einen scharfen Klick ohne Anfrage in
+  einen Nachlauf und haelt einen laufenden offen (R76a). Nach einem
   Fehlschlag setzt jede Nicht-GET-Anfrage an den Formular-Host ohne scharfe Gruppe die Marke
   (R76d), schon ab dem Schliessen der Gruppe mit sichtbarem Fehlschlag (R77a). Eine Gruppe
   ist `abgeschickt` nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt
@@ -340,12 +341,16 @@ def _herkunft(quelle: object, seite: object) -> Herkunft:
     """Woher ein Binding kam. Playwright gibt als erstes Argument die Quelle `{"context", "page",
     "frame"}`; das Init-Skript laeuft in jedem Rahmen jeder Seite des Kontexts.
 
-    - "fremd": eine andere Seite als die der Sitzung; der Worker ignoriert sie wie Adresswechsel
-      und neue Dokumente dort (R76e).
+    - "fremd": eine andere Seite als die der Sitzung (Popup des Portals, target=_blank). Ihre
+      Bindings zaehlen wie aus einem Unterrahmen (R77b, statt R76e); getrennt bleibt die
+      Herkunft nur fuer das Log.
     - "unterrahmen": ein iframe (Captcha, Upload, Zahlung, Anmeldung; R74b e). Ebenso eine
       Quelle, die sich nicht lesen laesst (fehlt, Ausnahme): Ein Klick daraus schaerft nie und
       startet den Nachlauf (R76e).
-    - "haupt": der Hauptrahmen der Sitzungsseite (kein `parent_frame`)."""
+    - "haupt": der Hauptrahmen der Sitzungsseite (kein `parent_frame`).
+
+    Adresswechsel und neue Dokumente einer fremden Seite zaehlen weiter nicht
+    (`_bei_navigation`, `_bei_dokument`): Sie entschaerfen nur Felix' Klick im Hauptrahmen."""
     if not isinstance(quelle, dict):
         return "unterrahmen"
     try:
@@ -358,6 +363,15 @@ def _herkunft(quelle: object, seite: object) -> Herkunft:
         return "haupt" if rahmen.parent_frame is None else "unterrahmen"
     except Exception:  # noqa: BLE001 - unlesbar heisst: wie ein Unterrahmen (R76e)
         return "unterrahmen"
+
+
+def _anlass(herkunft: Herkunft, haupt: str) -> str:
+    """Anlass fuer das Log beim Klick vor der Uebergabe (R76e, R77b), nie die Beschriftung."""
+    if herkunft == "unterrahmen":
+        return "Unterrahmen-Klick"
+    if herkunft == "fremd":
+        return "Fremdseiten-Klick"
+    return haupt
 
 
 def _mtime(pfad: Path) -> float:
@@ -907,21 +921,19 @@ class Worker:
         nur aus dem Hauptrahmen: Ein Klick in einem iframe ist nie das Bewerbungsformular (R74b e).
         Er kann dort aber das Absenden ausloesen (Captcha "Verify", danach sendet das Portal
         selbst): Er startet ab jetzt den Nachlauf und zaehlt als Klick (R76d). Eine unlesbare
-        Quelle zaehlt wie ein Unterrahmen, eine andere Seite gar nicht (R76e)."""
+        Quelle (R76e) und eine andere Seite des Kontexts (Popup, R77b) zaehlen wie ein
+        Unterrahmen."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
                 return
             herkunft = _herkunft(quelle, s.seite)
-            if herkunft == "fremd":
-                return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
-                anlass = "Unterrahmen-Klick" if herkunft == "unterrahmen" else "Absende-Klick"
-                self._zweifeln(s, jetzt, anlass)
+                self._zweifeln(s, jetzt, _anlass(herkunft, "Absende-Klick"))
                 return
-            if herkunft == "unterrahmen":
+            if herkunft != "haupt":
                 self._nachlauf_klick(s, jetzt)
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
@@ -949,23 +961,20 @@ class Worker:
 
         Den Zweifel aus der Fuellzeit beendet er nicht: Das kann das Portal gewesen sein, nicht
         Felix; Felix' eigener Klick kommt mit pointerdown oder keydown, und die Eingabe beendet
-        den Zweifel (`_bei_eingabe`). Aus einem iframe (oder mit unlesbarer Quelle) gilt nach der
-        Uebergabe dasselbe (R76d, R76e); aus einer anderen Seite zaehlt er nicht (R76e)."""
+        den Zweifel (`_bei_eingabe`). Aus einem iframe, mit unlesbarer Quelle oder aus einer
+        anderen Seite gilt nach der Uebergabe dasselbe (R76d, R76e, R77b)."""
         try:
             s = self._sitzung
             if s is None or s.erfolg or s.erkennung is None:
                 return
             herkunft = _herkunft(quelle, s.seite)
-            if herkunft == "fremd":
-                return
             unecht = art == "unecht"
             if unecht and not s.uebergeben:
                 return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
             if not s.uebergeben:
-                anlass = "Unterrahmen-Klick" if herkunft == "unterrahmen" else "Nachlauf-Klick"
-                self._zweifeln(s, jetzt, anlass)
+                self._zweifeln(s, jetzt, _anlass(herkunft, "Nachlauf-Klick"))
                 return
             self._nachlauf_klick(s, jetzt)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
@@ -1039,7 +1048,8 @@ class Worker:
         Autosave) sind vom Absenden nicht zu unterscheiden. Darum nicht scharf, nur Zweifel.
         Eine Nicht-GET-Anfrage an den Formular-Host im selben Paket (davor) oder danach setzt
         die Marke, bis Felix nach der Uebergabe selbst etwas tut (R28). Das Log nennt den Anlass
-        (Absende-, Nachlauf- oder Unterrahmen-Klick), nie die Beschriftung (R76e)."""
+        (Absende-, Nachlauf-, Unterrahmen- oder Fremdseiten-Klick), nie die Beschriftung (R76e,
+        R77b)."""
         if not s.zweifel:
             _LOG.warning("Worker: %s in Lauf %s vor der Uebergabe", anlass, s.auftrag.lauf_id)
         s.zweifel = True
@@ -1094,18 +1104,16 @@ class Worker:
         sie darum in einen Nachlauf, also Marke statt Gruppe, nie `abgeschickt` (R76a). Der
         Nachlauf zaehlt ab dieser Eingabe, und jede weitere im Unterrahmen haelt ihn offen: Ein
         Captcha kann laenger dauern als SCHARF_S (Leitregel: ein verpasstes Absenden nie
-        `bereit`). Eine unlesbare Quelle zaehlt wie ein Unterrahmen, eine andere Seite gar nicht
-        (R76e)."""
+        `bereit`). Eine unlesbare Quelle (R76e) und eine andere Seite des Kontexts (Popup des
+        Portals, R77b) zaehlen wie ein Unterrahmen; auch ihre Eingaben halten die Sitzung offen."""
         try:
             s = self._sitzung
             if s is None:
                 return
             herkunft = _herkunft(quelle, s.seite)
-            if herkunft == "fremd":
-                return
             jetzt = self._uhr()
             s.letzte_eingabe = jetzt
-            if herkunft == "unterrahmen":
+            if herkunft != "haupt":
                 self._eingabe_im_unterrahmen(s, jetzt)
                 return
             if s.uebergeben:
@@ -1129,9 +1137,9 @@ class Worker:
             _LOG.warning("Worker: Eingabe nicht bewertet (%s)", type(fehler).__name__)
 
     def _eingabe_im_unterrahmen(self, s: _Sitzung, jetzt: float) -> None:
-        """Eingabe in einem iframe nach der Uebergabe (R76a): Ein laufender Nachlauf zaehlt ab
-        jetzt neu; ein scharfer Klick ohne zugeordnete Anfrage (dieselbe Bedingung wie beim
-        R24-Entschaerfen) wird zum Nachlauf ab jetzt."""
+        """Eingabe in einem iframe oder einer anderen Seite (R77b) nach der Uebergabe (R76a): Ein
+        laufender Nachlauf zaehlt ab jetzt neu; ein scharfer Klick ohne zugeordnete Anfrage
+        (dieselbe Bedingung wie beim R24-Entschaerfen) wird zum Nachlauf ab jetzt."""
         if not s.uebergeben:
             return
         if self._im_nachlauf(s, jetzt):
