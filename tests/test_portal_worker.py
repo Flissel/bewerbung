@@ -1740,6 +1740,152 @@ def test_langes_captcha_im_unterrahmen_haelt_den_nachlauf(u):
     _beenden_ist_unklar(u, w)
 
 
+def _captcha_nach_dem_klick(u: Umgebung, herkunft: str) -> None:
+    """Felix klickt Absenden, die Pruefung haelt den Klick auf (keine Anfrage); ein Captcha
+    erscheint im iframe oder in einem Popup des Portals, Felix gibt dort etwas ein (R76a, R77b)."""
+    k = u.kontext
+    k.klick("Bewerbung absenden")
+    u.uhr.t += 3.0
+    if herkunft == "fremd":
+        k.new_page()
+    k.binding("__bewerbung_eingabe", unterrahmen=herkunft == "unterrahmen")
+
+
+@pytest.mark.parametrize("herkunft", ["unterrahmen", "fremd"])
+def test_captcha_nachlauf_laeuft_nicht_nach_scharf_s_ab(u, herkunft):
+    """Das Captcha dauert: Zwischen Felix' Eingabe im iframe (oder Popup) und dem Absende-POST des
+    Portals liegen mehr als SCHARF_S. Der so entstandene Nachlauf laeuft nicht ab: Marke, Ende
+    `absenden_unklar`, nie `bereit` (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, herkunft)
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    assert _zustand(u)["absendung_offen"] is True
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_pause_zwischen_zwei_eingaben_laenger_als_scharf_s_haelt_den_nachlauf(u):
+    """Ablauf aus dem Nachreview: Klick, Captcha-Eingabe im iframe, dann laenger als SCHARF_S
+    nichts, dann wieder eine Eingabe im iframe, und das Portal sendet. Marke (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += SCHARF_S + 5.0
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_nachlauf_ueberdauert_den_bestaetigen_klick_im_iframe(u):
+    """Felix bestaetigt im iframe ("Bestätigen" startet als unbekannter Knopf einen Nachlauf), das
+    Captcha stellt eine neue Aufgabe, er braucht laenger als SCHARF_S. Der Klick im iframe gehoert
+    zum selben Captcha: Der Nachlauf bleibt ohne Ablauf, der spaete POST setzt die Marke (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += 10.0
+    k.klick("Bestätigen", unterrahmen=True)
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_nachlauf_ueberdauert_ein_neues_dokument_ohne_felix(u):
+    """Nach dem Captcha laedt das Portal selbst die Seite neu (neues Dokument im Hauptrahmen, ohne
+    Felix' Eingabe) und sendet erst spaeter. Ein neues Dokument beendet keinen Nachlauf (wie
+    bisher): Marke, nie `bereit` (R77c)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    seite = k.offene_seiten()[-1]
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += 5.0
+    seite.navigiert()
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert "abgeschickt" not in u.arten()
+    _beenden_ist_unklar(u, w)
+
+
+def test_captcha_nachlauf_endet_mit_felix_eingabe_im_hauptrahmen(u):
+    """Gegentest zu R77c: Nach dem Captcha bearbeitet Felix wieder das Formular (Eingabe im
+    Hauptrahmen). Der Nachlauf ist beendet; ein POST ohne neuen Klick bleibt Kandidat."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += SCHARF_S + 30
+    k.binding("__bewerbung_eingabe")
+    u.uhr.t += 1.0
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    _normales_ende(u, w)
+
+
+def test_captcha_nachlauf_endet_mit_einem_neuen_scharfen_klick(u):
+    """Gegentest zu R77c: Nach dem Captcha klickt Felix noch einmal Absenden. Der Klick schaerft
+    wie immer, seine Anfrage wird bewertet: `abgeschickt`."""
+    w = _im_fenster(u)
+    k = u.kontext
+    _captcha_nach_dem_klick(u, "unterrahmen")
+    u.uhr.t += SCHARF_S + 30
+    anfrage = _felix_schickt_ab(u)
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+@pytest.mark.parametrize("klick", ["unbekannt", "nie_echt", "unecht", "unterrahmen"])
+def test_andere_nachlaeufe_enden_weiter_nach_scharf_s(u, klick):
+    """Gegenprobe zu R77c: Nur der Nachlauf aus einer Eingabe im iframe oder Popup laeuft nicht ab.
+    Unbekannter Knopf, NIE mit ECHT, Skript-Klick und Klick im iframe behalten SCHARF_S (R70, R72,
+    R76b, R76d)."""
+    w = _im_fenster(u)
+    k = u.kontext
+    if klick == "unbekannt":
+        k.klick("Fertig")
+    elif klick == "nie_echt":
+        k.klick("Entwurf verwerfen und Bewerbung absenden", formular_submit=True)
+    elif klick == "unecht":
+        k.skript_klick("Bewerbung absenden")
+    else:
+        k.klick("Bewerbung absenden", unterrahmen=True)
+    u.uhr.t += SCHARF_S + 30
+    anfrage = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=1")
+    k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+
+    assert u.arten()[-1] == "im_fenster"
+    assert _zustand(u)["absendung_offen"] is False
+
+
 def test_eingabe_im_hauptrahmen_entschaerft_den_klick_weiter(u):
     """Gegenstueck: Eine Eingabe im Hauptrahmen nach _NACHZUEGLER_S entschaerft den Klick wie
     bisher, der POST danach ist kein Absenden (R24)."""
@@ -1975,9 +2121,11 @@ def test_nach_fehlschlag_zaehlt_die_marke_ab_felix_eingabe_im_selben_takt(u):
     _beenden_ist_unklar(u, w)
 
 
-def test_nach_erfolg_im_selben_takt_setzt_eine_anfrage_keine_marke(u):
+def test_nach_erfolg_im_selben_takt_setzt_eine_anfrage_keine_marke(u, caplog):
     """Gegenprobe zu R77a: Die geschlossene Gruppe hatte Erfolg (201), kein sichtbarer Fehlschlag.
-    Ein Autosave danach gehoert nicht zur Regel nach einem Fehlschlag: `abgeschickt` (R58)."""
+    Ein Autosave danach gehoert nicht zur Regel nach einem Fehlschlag: keine Marke, `abgeschickt`
+    (R58)."""
+    caplog.set_level(logging.WARNING)
     w = _im_fenster(u)
     k = u.kontext
     erste = _felix_schickt_ab(u)
@@ -1985,6 +2133,7 @@ def test_nach_erfolg_im_selben_takt_setzt_eine_anfrage_keine_marke(u):
     u.uhr.t += SAMMEL_S + 0.5
     autosave = k.anfrage("POST", f"https://{HOST}/bewerbung/entwurf", post_data=b"x=2")
     k.antworten(autosave, 200, "application/json", b'{"ok": true}')
+    assert "Fehlschlag ohne scharfen Klick" not in caplog.text
     _ruhe(u)
     w.schritt()
 

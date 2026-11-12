@@ -24,7 +24,8 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   ECHT oder TEXT; R72, R74a). Bindings aus Unterrahmen (Captcha, Zahlung, Login) und aus
   anderen Seiten des Kontexts (Popups des Portals; R77b) schaerfen nie; ein Klick dort startet
   den Nachlauf ab jetzt (R76d), eine Eingabe dort wandelt einen scharfen Klick ohne Anfrage in
-  einen Nachlauf und haelt einen laufenden offen (R76a). Nach einem
+  einen Nachlauf und haelt einen laufenden offen (R76a). Dieser Nachlauf laeuft nicht nach
+  SCHARF_S ab; ihn beendet Felix' Eingabe oder ein neuer Klick im Hauptrahmen (R77c). Nach einem
   Fehlschlag setzt jede Nicht-GET-Anfrage an den Formular-Host ohne scharfe Gruppe die Marke
   (R76d), schon ab dem Schliessen der Gruppe mit sichtbarem Fehlschlag (R77a). Eine Gruppe
   ist `abgeschickt` nur, wenn alle Mitglieder Erfolg hatten; gemischt oder abgebrochen bleibt
@@ -303,6 +304,10 @@ class _Sitzung:
     # Ein Seitenwechsel hat diesen Klick entschaerft; bis SCHARF_S danach setzt Nicht-GET an den
     # Formular-Host die Marke (Nachlauf, R70).
     nachlauf_klick: float | None = None
+    # Der Nachlauf entstand aus einer Eingabe im Unterrahmen oder in einer anderen Seite nach
+    # einem scharfen Klick ohne Anfrage (Captcha, R76a, R77b): Er laeuft nicht nach SCHARF_S ab,
+    # nur Felix' Eingabe im Hauptrahmen oder ein neuer Klick dort beendet ihn (R77c).
+    nachlauf_dauerhaft: bool = False
     uebergeben: bool = False  # `im_fenster` ist geschrieben; erst ab hier schaerft ein Klick
     zweifel: bool = False  # Absende-Klick vor der Uebergabe (R28)
     marke: bool = False  # nach dem Zweifel ging Nicht-GET an den Formular-Host: Absenden unklar
@@ -934,7 +939,7 @@ class Worker:
                 self._zweifeln(s, jetzt, _anlass(herkunft, "Absende-Klick"))
                 return
             if herkunft != "haupt":
-                self._nachlauf_klick(s, jetzt)
+                self._nachlauf_klick(s, jetzt, herkunft)
                 return
             s.zweifel = False  # Felix handelt nach der Uebergabe: ab hier zaehlt nur sein Klick
             self._nachzuegler_der_fuellzeit(s, jetzt)
@@ -944,6 +949,7 @@ class Worker:
             s.erkennung.scharf()
             s.scharf_um = jetzt
             s.nachlauf_klick = None  # ein neuer Klick schaerft wie immer (R70)
+            s.nachlauf_dauerhaft = False
             self._nachziehen(s, s.erkennung)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Klick nicht bewertet (%s)", type(fehler).__name__)
@@ -976,16 +982,21 @@ class Worker:
             if not s.uebergeben:
                 self._zweifeln(s, jetzt, _anlass(herkunft, "Nachlauf-Klick"))
                 return
-            self._nachlauf_klick(s, jetzt)
+            self._nachlauf_klick(s, jetzt, herkunft)
         except Exception as fehler:  # noqa: BLE001 - nie in Playwright hinein werfen
             _LOG.warning("Worker: Nachlauf-Klick nicht bewertet (%s)", type(fehler).__name__)
 
-    def _nachlauf_klick(self, s: _Sitzung, jetzt: float) -> None:
+    def _nachlauf_klick(self, s: _Sitzung, jetzt: float, herkunft: Herkunft) -> None:
         """Ein Klick nach der Uebergabe, der nie schaerft, aber abgesendet haben koennte: Er startet
         ab jetzt den Nachlauf (R70, R72) und zaehlt wie ein Absende-Klick fuer `nachgeklickt`
-        (R48, R74b f). Kam die Anfrage im selben Paket davor, setzt sie gleich die Marke."""
+        (R48, R74b f). Kam die Anfrage im selben Paket davor, setzt sie gleich die Marke.
+
+        Sein Nachlauf endet nach SCHARF_S. Laeuft schon ein Nachlauf aus einem Captcha ohne Ablauf
+        (R77c), beendet ihn nur ein Klick im Hauptrahmen; ein Klick im iframe oder Popup
+        ("Bestätigen", "Verify") gehoert zum selben Captcha und laesst ihn ohne Ablauf."""
         self._nachzuegler_der_fuellzeit(s, jetzt)  # wie beim Absende-Klick (R48, R74b b)
         s.klicks += 1  # wie ein Absende-Klick: danach ohne Ergebnis ist das Ende unklar (R48)
+        s.nachlauf_dauerhaft = s.nachlauf_dauerhaft and herkunft != "haupt"
         s.nachlauf_klick = jetzt
         erkennung = s.erkennung
         if erkennung is not None and any(
@@ -1073,14 +1084,16 @@ class Worker:
         der Nachlauf, in dem Nicht-GET an den Formular-Host die Marke setzt (R70)."""
         if s.scharf_um is not None:
             s.nachlauf_klick = s.scharf_um
+            s.nachlauf_dauerhaft = False
         if s.erkennung is not None:
             s.erkennung.entschaerfen()
         s.scharf_um = None
 
     def _im_nachlauf(self, s: _Sitzung, jetzt: float) -> bool:
+        """Laeuft ein Nachlauf? Nach SCHARF_S endet er, ausser er kam aus einem Captcha (R77c)."""
         if s.nachlauf_klick is None:
             return False
-        if jetzt - s.nachlauf_klick > SCHARF_S:
+        if not s.nachlauf_dauerhaft and jetzt - s.nachlauf_klick > SCHARF_S:
             s.nachlauf_klick = None
             return False
         return True
@@ -1121,8 +1134,10 @@ class Worker:
                 # es Felix: Der Zweifel aus der Fuellzeit endet (die Marke bleibt, R28).
                 s.zweifel = False
             if s.nachlauf_klick is not None and jetzt - s.nachlauf_klick > _NACHZUEGLER_S:
-                # Felix bearbeitet wieder: Der Nachlauf des entschaerften Klicks endet (R70).
+                # Felix bearbeitet wieder: Der Nachlauf des entschaerften Klicks endet (R70), auch
+                # einer aus einem Captcha (R77c).
                 s.nachlauf_klick = None
+                s.nachlauf_dauerhaft = False
             if s.gruppe and self._fehlschlag_erkennbar(s.gruppe):
                 self._gruppe_schliessen(s)
             if (
@@ -1139,7 +1154,8 @@ class Worker:
     def _eingabe_im_unterrahmen(self, s: _Sitzung, jetzt: float) -> None:
         """Eingabe in einem iframe oder einer anderen Seite (R77b) nach der Uebergabe (R76a): Ein
         laufender Nachlauf zaehlt ab jetzt neu; ein scharfer Klick ohne zugeordnete Anfrage
-        (dieselbe Bedingung wie beim R24-Entschaerfen) wird zum Nachlauf ab jetzt."""
+        (dieselbe Bedingung wie beim R24-Entschaerfen) wird zum Nachlauf ab jetzt, der nicht nach
+        SCHARF_S ablaeuft (R77c)."""
         if not s.uebergeben:
             return
         if self._im_nachlauf(s, jetzt):
@@ -1151,6 +1167,7 @@ class Worker:
         ):
             self._nach_seitenwechsel_entschaerfen(s)
             s.nachlauf_klick = jetzt
+            s.nachlauf_dauerhaft = True  # das Captcha darf dauern (R77c)
 
     def _balken_holen(self, *_args: object) -> str:
         return self._balken
