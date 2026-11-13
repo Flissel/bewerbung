@@ -450,14 +450,22 @@ class Worker:
 
     def warten(self, sekunden: float) -> None:
         """Wartet einen Takt. Mit offenem Fenster ueber Playwright, damit Sperre, Bindings und
-        Ereignisse in der Zeit laufen (sync-API: nur waehrend eines Playwright-Aufrufs)."""
+        Ereignisse in der Zeit laufen (sync-API: nur waehrend eines Playwright-Aufrufs).
+
+        Wirft das Warten, obwohl die Seite nicht zu ist, ist der Browser weg, auch ohne `close`
+        des Kontexts oder `crash` der Seite (Abnahme 13.11.2026: Chrome per kill beendet, kein
+        Ereignis kam an). Das gilt als Absturz: Der naechste Schritt startet neu (§8). Schloss
+        Felix den Reiter, kam `close` der Seite vor dem Fehler: Die Sitzung endet `beendet`."""
         s = self._sitzung
         if s is not None and not s.geschlossen and not self._absturz:
             try:
                 s.seite.wait_for_timeout(sekunden * 1000)
                 return
-            except Exception:  # noqa: BLE001 - Seite zu oder Browser weg: der naechste Schritt sieht es
-                pass
+            except Exception as fehler:  # noqa: BLE001 - nur der Typname ins Log
+                if not s.geschlossen:
+                    _LOG.warning("Worker: Seite von Lauf %s antwortet nicht (%s), Browser gilt als "
+                                 "abgestuerzt", s.auftrag.lauf_id, type(fehler).__name__)
+                    self._absturz = True
         time.sleep(sekunden)
 
     def schliessen(self) -> None:

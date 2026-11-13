@@ -3079,6 +3079,56 @@ def test_absturz_oeffnet_lauf_ohne_erfolg_neu(u):
     assert len(u.kontext.offene_seiten()) == 1
 
 
+def _seite_tot_beim_warten(u: Umgebung) -> None:
+    """Der Browser ist weg, ohne dass `close` des Kontexts oder `crash` der Seite ankam (Abnahme
+    13.11.2026: alle Chrome-Prozesse per kill beendet). Jeder Playwright-Aufruf der Seite wirft."""
+
+    def tot(ms):
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_warten = tot
+
+
+def test_tote_seite_beim_warten_ist_ein_absturz(u, monkeypatch):
+    """Ohne Ereignis blieb die Sitzung mit totem Browser `im_fenster`, bis SITZUNG_RUHE_S ablief
+    (Felix saehe ein leeres Fenster). Wirft das Warten auf der Seite, gilt das als Absturz: Der
+    naechste Schritt startet neu, und der Lauf wird wieder gefuellt (§8)."""
+    monkeypatch.setattr(worker_modul.time, "sleep", lambda s: None)
+    w = _im_fenster(u)
+    _seite_tot_beim_warten(u)
+
+    w.warten(1.0)
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+
+    neu = u.neustart()
+    neu.schritt()
+    meldung, nr, _ = u.letzte()
+    assert (meldung.art, nr) == ("im_fenster", 3)
+    assert len(u.kontext.offene_seiten()) == 1
+
+
+def test_fenster_zu_waehrend_des_wartens_ist_kein_absturz(u, monkeypatch):
+    """Gegenprobe: Felix schliesst den Reiter, waehrend der Worker auf der Seite wartet. Playwright
+    meldet `close` der Seite vor dem Fehler des Wartens; die Sitzung endet `beendet`, ohne Neustart
+    und ohne neues Fuellen."""
+    monkeypatch.setattr(worker_modul.time, "sleep", lambda s: None)
+    w = _im_fenster(u)
+    seite = u.kontext.offene_seiten()[0]
+
+    def felix_schliesst(ms):
+        seite.felix_schliesst()
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_warten = felix_schliesst
+    w.warten(1.0)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert len(u.fabrik.kontexte) == 1  # kein neuer Browser
+
+
 def test_absturz_und_neues_fuellen_scheitert_beendet_die_sitzung(u):
     """`abgelehnt` gilt in der Zentrale nur vor dem Fenster; nach einem Absturz steht der Lauf
     dort schon im Fenster und bliebe haengen. Darum endet die Sitzung."""
