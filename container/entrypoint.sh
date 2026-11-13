@@ -43,9 +43,10 @@ warte_auf() {
 Xvfb "$DISPLAY" -screen 0 1280x900x24 -nolisten tcp &
 warte_auf "$socket" Xvfb
 
-# Kein TCP-Port (-rfbport 0), nur der Unix-Socket; -localhost bleibt als zweite
-# Sicherung, falls -rfbport 0 TCP nicht ganz abschaltet.
-x11vnc -display "$DISPLAY" -rfbport 0 -unixsock /tmp/vnc.sock -localhost -forever -shared -nopw -quiet &
+# Kein TCP-Port (-rfbport 0), nur der Unix-Socket. Kein -localhost: damit weist x11vnc
+# Clients am Unix-Socket nach dem Protokoll-Gruss ab (kein Peer 127.0.0.1), und das Fenster
+# bliebe "getrennt" (gemessen 13.11.2026).
+x11vnc -display "$DISPLAY" -rfbport 0 -unixsock /tmp/vnc.sock -forever -shared -nopw -quiet &
 warte_auf "$vnc_sock" x11vnc
 
 # Ohne statische Webseite: Die Bruecke liefert nur den WebSocket.
