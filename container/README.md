@@ -45,6 +45,12 @@ ins Repo geschrieben; dieselbe Zeichenfolge bekommt die sales-ui als
 ab, bevor etwas startet. Es wird nirgends ausgegeben. Veroeffentlicht ist kein
 Port; erreichbar ist 6080 nur im Netz `bewerbung-fenster` (Relay der sales-ui).
 
+Das Geheimnis steht in keiner Befehlszeile (`/proc/<pid>/cmdline` ist fuer jeden Prozess
+und per `ps` auf dem Host lesbar). Nur websockify bekommt es, ueber seine Umgebung;
+`--auth-source` nennt nur den Variablennamen, und das Plugin
+`bewerbung.portal.fenster_auth.BasicAusUmgebung` liest den Wert dort. Xvfb, x11vnc,
+Worker und Browser erben es nicht.
+
 ## Auflage: keine Fehlerberichterstattung mit Frame-Locals
 
 Task 7 hat nachgewiesen, dass `TELEGRAM_BOT_TOKEN` als Funktionsparameter

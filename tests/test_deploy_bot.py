@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -1290,7 +1291,7 @@ def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
         "-rfbport 0",
         "-unixsock /tmp/vnc.sock",
         "--unix-target /tmp/vnc.sock",
-        "--auth-plugin websockify.auth_plugins.BasicHTTPAuth",
+        "--auth-plugin bewerbung.portal.fenster_auth.BasicAusUmgebung",
         "--auth-source",
         "PORTAL_FENSTER_SCHLUESSEL",
     ):
@@ -1305,6 +1306,63 @@ def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
     assert "set -x" not in text and "set -o xtrace" not in text
     assert not [z for z in text.splitlines() if "echo" in z and "SCHLUESSEL}" in z]
     assert b"\r" not in ENTRYPOINT.read_bytes()
+
+
+def _logische_zeilen(pfad: Path) -> list[str]:
+    """Befehlszeilen des Skripts ohne Kommentare; Fortsetzungen (`\\` am Zeilenende) zusammengefuegt."""
+    zeilen: list[str] = []
+    offen = ""
+    for zeile in pfad.read_text(encoding="utf-8").splitlines():
+        if not offen and zeile.lstrip().startswith("#"):
+            continue
+        if zeile.rstrip().endswith("\\"):
+            offen += zeile.rstrip()[:-1] + " "
+            continue
+        zeilen.append(offen + zeile)
+        offen = ""
+    return zeilen
+
+
+def test_entrypoint_geheimnis_nie_in_der_befehlszeile_von_x11vnc_und_websockify() -> None:
+    """Abnahme 13.11.2026: `--auth-source "portal:${PORTAL_FENSTER_SCHLUESSEL}"` stand in
+    /proc/<pid>/cmdline von websockify, lesbar fuer jeden Prozess im Container und per `ps` auf
+    dem Host. Weder x11vnc noch websockify bekommt das Geheimnis oder eine Variable, die es haelt,
+    als Argument; eine Zuweisung vor dem Befehl (Umgebung des Prozesses) ist kein Argument."""
+    zeilen = _logische_zeilen(ENTRYPOINT)
+    traeger = {"PORTAL_FENSTER_SCHLUESSEL"}  # und jede Variable, die daraus zugewiesen wird
+    for zeile in zeilen:
+        zuweisung = re.match(r"\s*(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)=(.*)", zeile)
+        if zuweisung and any(re.search(rf"\$\{{?{t}\b", zuweisung.group(2)) for t in traeger):
+            traeger.add(zuweisung.group(1))
+    praefix = r"\s*(?:[A-Za-z_]\w*=\S*\s+)*"  # VAR=wert vor dem Befehl
+    for programm in ("x11vnc", "websockify"):
+        befehle = [z for z in zeilen if re.match(rf"{praefix}{programm}\s", z)]
+        assert len(befehle) == 1, (programm, befehle)
+        argv = re.sub(rf"^{praefix}", "", befehle[0])
+        for name in traeger:
+            assert not re.search(rf"\$\{{?{name}\b", argv), (programm, name, argv)
+    assert len(traeger) > 1, "das Skript haelt das Geheimnis in keiner eigenen Variable?"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
+def test_entrypoint_geheimnis_nur_in_der_umgebung_von_websockify(tmp_path: Path) -> None:
+    """Kein Programm bekommt das Geheimnis als Argument. Nur websockify bekommt es, ueber seine
+    Umgebung, und nennt in `--auth-source` nur den Namen der Variable; das Plugin liest es dort.
+    Xvfb, x11vnc und der Worker (und damit der Browser) erben es nicht."""
+    schluessel = "fenster-geheimnis-" + "k" * 24
+    aufrufe = _entrypoint_mit_attrappen(tmp_path, schluessel=schluessel)
+
+    for programm, aufruf in aufrufe.items():
+        assert not any(schluessel in a for a in aufruf.argv), programm
+    assert aufrufe["websockify"].umgebung.get("PORTAL_FENSTER_SCHLUESSEL") == schluessel
+    for programm in ("Xvfb", "x11vnc", "python"):
+        assert schluessel not in "\n".join(aufrufe[programm].umgebung.values()), programm
+    argv = aufrufe["websockify"].argv
+    assert argv[argv.index("--auth-source") + 1] == "PORTAL_FENSTER_SCHLUESSEL"
+    modul, klasse = argv[argv.index("--auth-plugin") + 1].rsplit(".", 1)
+    assert hasattr(importlib.import_module(modul), klasse)
+    assert "--unix-target" in argv and "/tmp/vnc.sock" in argv
+    assert aufrufe["x11vnc"].argv[aufrufe["x11vnc"].argv.index("-rfbport") + 1] == "0"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")

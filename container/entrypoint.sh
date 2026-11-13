@@ -15,8 +15,10 @@ if [ -z "${PORTAL_FENSTER_SCHLUESSEL:-}" ]; then
     echo "entrypoint: PORTAL_FENSTER_SCHLUESSEL fehlt oder ist leer, Start abgebrochen" >&2
     exit 1
 fi
-# Nur websockify bekommt das Geheimnis; Worker und Browser erben es nicht.
-auth="portal:${PORTAL_FENSTER_SCHLUESSEL}"
+# Nur websockify bekommt das Geheimnis, und nur ueber seine Umgebung: Als Argument stuende
+# es in /proc/<pid>/cmdline, lesbar fuer jeden Prozess und per `ps` auf dem Host (Abnahme
+# 13.11.2026). Worker und Browser erben es nicht.
+schluessel="$PORTAL_FENSTER_SCHLUESSEL"
 unset PORTAL_FENSTER_SCHLUESSEL
 
 # DISPLAY kommt aus dem Dockerfile (ENV DISPLAY=:99).
@@ -56,11 +58,12 @@ warte_auf "$socket" Xvfb
 x11vnc -display "$DISPLAY" -rfbport 0 -unixsock /tmp/vnc.sock -forever -shared -nopw -quiet &
 warte_auf "$vnc_sock" x11vnc
 
-# Ohne statische Webseite: Die Bruecke liefert nur den WebSocket.
-websockify --unix-target /tmp/vnc.sock \
-    --auth-plugin websockify.auth_plugins.BasicHTTPAuth \
-    --auth-source "$auth" 0.0.0.0:6080 &
-unset auth
+# Ohne statische Webseite: Die Bruecke liefert nur den WebSocket. --auth-source ist nur der
+# Name der Variable; das Plugin (src/bewerbung/portal/fenster_auth.py) liest den Wert dort.
+PORTAL_FENSTER_SCHLUESSEL="$schluessel" websockify --unix-target /tmp/vnc.sock \
+    --auth-plugin bewerbung.portal.fenster_auth.BasicAusUmgebung \
+    --auth-source PORTAL_FENSTER_SCHLUESSEL 0.0.0.0:6080 &
+unset schluessel
 
 python -m bewerbung.portal.worker &
 
