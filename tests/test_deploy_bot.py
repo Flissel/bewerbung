@@ -1287,7 +1287,6 @@ def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
     for teil in (
         "-rfbport 0",
         "-unixsock /tmp/vnc.sock",
-        "-localhost",
         "--unix-target /tmp/vnc.sock",
         "--auth-plugin websockify.auth_plugins.BasicHTTPAuth",
         "--auth-source",
@@ -1295,6 +1294,12 @@ def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
     ):
         assert teil in text, teil
     assert "localhost:5900" not in text and "-rfbport 5900" not in text
+    # x11vnc mit -localhost weist Clients am Unix-Socket nach dem Protokoll-Gruss ab (kein
+    # Peer 127.0.0.1): websockify bekommt "RFB 003.008", dann EPIPE, das Fenster zeigt
+    # "getrennt" (gemessen 13.11.2026 auf offload-vm). TCP bleibt durch -rfbport 0 zu.
+    x11vnc = [z for z in text.splitlines() if z.lstrip().startswith("x11vnc ")]
+    assert len(x11vnc) == 1, x11vnc
+    assert "-localhost" not in x11vnc[0]
     assert "set -x" not in text and "set -o xtrace" not in text
     assert not [z for z in text.splitlines() if "echo" in z and "SCHLUESSEL}" in z]
     assert b"\r" not in ENTRYPOINT.read_bytes()
