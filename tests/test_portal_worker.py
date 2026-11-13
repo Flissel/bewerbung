@@ -825,6 +825,35 @@ def test_absenden_erfolg_meldet_abgeschickt_und_sperrt(u):
     assert u.arten() == ["vorbereitet", "im_fenster", "abgeschickt"]
 
 
+def test_abgeschickt_loggt_art_laenge_und_pfad_der_antwort_nie_den_inhalt(u, caplog):
+    """Plan Task 13 Schritt 7 (Abnahme 13.11.2026): Fuer einen Testfall aus der echten
+    Absende-Antwort fehlten Content-Type und Laenge im Log, dort stand nur der Status. Beim
+    Abschicken stehen jetzt Status, Content-Type, Laenge des Inhalts, Methode und Pfad der
+    Anfrage auf INFO; nie der Inhalt, nie die Query."""
+    caplog.set_level(logging.INFO, logger=worker_modul.__name__)
+    w = _im_fenster(u)
+    k = u.kontext
+    k.binding("__bewerbung_eingabe")
+    k.binding("__bewerbung_absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/api/bewerbung/senden?sitzung=geheim", post_data=b"x=1")
+    assert anfrage.route_ergebnis == "continue"
+    inhalt = b'{"ok": true, "name": "Felix Baumann", "mail": "felix@example.org"}'
+    k.antworten(anfrage, 201, "application/json; charset=utf-8", inhalt)
+    _ruhe(u)
+
+    w.schritt()
+
+    assert u.arten()[-1] == "abgeschickt"
+    zeilen = [r.getMessage() for r in caplog.records if "Absende-Antwort" in r.getMessage()]
+    assert zeilen == [
+        f"Worker: Absende-Antwort von Lauf {LAUF_A}: Status 201, application/json; charset=utf-8,"
+        f" {len(inhalt)} Bytes, POST /api/bewerbung/senden"
+    ]
+    assert all(r.levelno == logging.INFO for r in caplog.records if "Absende-Antwort" in r.getMessage())
+    for geheim in ("Felix", "felix@example.org", "geheim", '"ok"'):
+        assert geheim not in caplog.text, geheim
+
+
 def test_fehlschlag_bleibt_offen_und_meldet_fehler(u):
     w = _im_fenster(u)
     k = u.kontext
