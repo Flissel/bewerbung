@@ -27,6 +27,13 @@ einmalig ein `chown` auf diese Kennung (z. B.
 `docker run --rm -v <volume>:/v alpine chown -R 1000:1000 /v`). Sonst meldet der Tick
 einmal "Auftragsordner (BEWERBUNG_PORTAL_AUFTRAEGE) nicht beschreibbar".
 
+Das Browserprofil im Volume `bewerbung-portal-profil` ueberlebt den Container. Chromium
+traegt in `SingletonLock` den Hostnamen ein; ein neu erzeugter Container (`up -d` nach
+einer Aenderung) hat einen anderen, und Chromium verweigerte das Profil
+(`TargetClosedError` in Schleife). Darum entfernt `entrypoint.sh` beim Start genau
+`SingletonLock`, `SingletonCookie` und `SingletonSocket` im Profil, bevor der Worker
+startet; sonst wird im Profil nichts angefasst.
+
 ## Das Fenster
 
 x11vnc lauscht nur auf dem Unix-Socket `/tmp/vnc.sock` (kein TCP-Port).

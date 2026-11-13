@@ -27,6 +27,13 @@ vnc_sock="/tmp/vnc.sock"
 # Ein Neustart des Containers behaelt das Dateisystem: Reste weg.
 rm -f "$socket" "/tmp/.X${disp_num}-lock" "$vnc_sock"
 
+# Das Browserprofil liegt im Volume und ueberlebt den Container. Chromium schreibt in
+# SingletonLock `<hostname>-<pid>`; ein neu erzeugter Container hat einen neuen Hostnamen,
+# und Chromium verweigert das Profil (Abnahme 13.11.2026: TargetClosedError in Schleife).
+# Hier laeuft noch kein Browser: genau diese drei Sperren weg, nie ein Glob ueber das Profil.
+profil="${PORTAL_PROFIL:?PORTAL_PROFIL fehlt}"
+rm -f -- "$profil/SingletonLock" "$profil/SingletonCookie" "$profil/SingletonSocket"
+
 warte_auf() {
     # warte_auf <Pfad> <Name>: bis zu 10 s auf Socket warten.
     local n=0
