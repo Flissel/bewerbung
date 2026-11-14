@@ -1,4 +1,4 @@
-"""Portal-Lauf (Portal-Abgabe, Schema 10): der Zustand eines Formularlaufs je Bewerbung.
+"""Portal-Lauf (Portal-Abgabe, Schema 11): der Zustand eines Formularlaufs je Bewerbung.
 
 Ein Lauf durchlaeuft eine feste Zustandsmaschine (`UEBERGAENGE`). Jede Aenderung
 laeuft in einer `BEGIN IMMEDIATE`-Transaktion mit Vergleich auf den erwarteten
@@ -48,10 +48,13 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
         {"fenster_angefragt", "selbst_bewerben", "verworfen", "abgeschickt", "unklar"}
     ),
     # -> unklar: Der Worker fuellt einen Lauf mit unklarem Absenden nie neu (Ruling R30a).
-    "fenster_angefragt": frozenset({"im_fenster", "bereit", "unklar", "verworfen"}),
-    "im_fenster": frozenset({"abgeschickt", "bereit", "unklar", "verworfen"}),
-    "unklar": frozenset({"abgeschickt", "bereit", "verworfen"}),
-    "selbst_bewerben": frozenset({"abgeschickt", "verworfen"}),
+    # -> selbst_bewerben: Zurueck aus dem Selbst-Fenster (Modus `selbst`).
+    "fenster_angefragt": frozenset(
+        {"im_fenster", "bereit", "selbst_bewerben", "unklar", "verworfen"}
+    ),
+    "im_fenster": frozenset({"abgeschickt", "bereit", "selbst_bewerben", "unklar", "verworfen"}),
+    "unklar": frozenset({"abgeschickt", "bereit", "selbst_bewerben", "verworfen"}),
+    "selbst_bewerben": frozenset({"abgeschickt", "fenster_angefragt", "unklar", "verworfen"}),
     "offline": frozenset({"verworfen"}),
     "abgeschickt": frozenset(),
     "verworfen": frozenset(),
@@ -62,7 +65,7 @@ _SPALTEN = (
     "lauf_id, application_id, artifact_version, formular_url, zustand, hindernis, "
     "feldtabelle, feldtabelle_sha256, fragen, antworten, fehler, status_code, "
     "rest_nach_freigabe, am_pc, bild_version, letzte_meldung, letzter_befehl, "
-    "freigabe_von, erstellt, geaendert"
+    "freigabe_von, erstellt, geaendert, modus, fenster_phase, selbst_grund, fuell_fehler"
 )
 _SETZBAR = frozenset(
     {
@@ -78,9 +81,15 @@ _SETZBAR = frozenset(
         "bild_version",
         "letzte_meldung",
         "freigabe_von",
+        "modus",
+        "fenster_phase",
+        "selbst_grund",
+        "fuell_fehler",
     }
 )
 _AKTIV_INDEX = "portal_laeufe_ein_aktiver"
+_FENSTER_ZUSTAENDE: frozenset[Zustand] = frozenset({"fenster_angefragt", "im_fenster"})
+_SELBST_FENSTER_GRUND = "formular_nicht_gefunden"
 
 
 class PortalLaufFehler(Exception):
@@ -113,6 +122,25 @@ class PortalLauf:
     freigabe_von: str | None
     erstellt: str
     geaendert: str
+    modus: Literal["formular", "selbst"]
+    fenster_phase: Literal["seite", "fuellt", "gefuellt"] | None
+    selbst_grund: str | None
+    fuell_fehler: str | None
+
+
+def rueckfall(lauf: PortalLauf) -> Zustand:
+    """Zustand, in den ein Lauf nach dem Fenster oder einem Fehlschlag zurueckfaellt."""
+    return "selbst_bewerben" if lauf.modus == "selbst" else "bereit"
+
+
+def vor_dem_ausfuellen(lauf: PortalLauf) -> bool:
+    """Ein Selbst-Lauf, den der Bot noch nicht gefuellt hat."""
+    return lauf.modus == "selbst" and lauf.fenster_phase != "gefuellt"
+
+
+def selbst_fenster_erlaubt(lauf: PortalLauf) -> bool:
+    """Das Selbst-Fenster gibt es nur, wenn der Bot das Formular nicht gefunden hat."""
+    return lauf.zustand == "selbst_bewerben" and lauf.selbst_grund == _SELBST_FENSTER_GRUND
 
 
 def feldtabelle_sha256(zeilen: Sequence[FeldZeileV1], antworten: Mapping[str, str]) -> str:
@@ -159,6 +187,10 @@ def _aus_zeile(zeile: sqlite3.Row) -> PortalLauf:
         freigabe_von=zeile["freigabe_von"],
         erstellt=zeile["erstellt"],
         geaendert=zeile["geaendert"],
+        modus=cast('Literal["formular", "selbst"]', zeile["modus"]),
+        fenster_phase=cast('Literal["seite", "fuellt", "gefuellt"] | None', zeile["fenster_phase"]),
+        selbst_grund=zeile["selbst_grund"],
+        fuell_fehler=zeile["fuell_fehler"],
     )
 
 
@@ -275,6 +307,11 @@ def _schreiben(
             raise PortalLaufFehler("nicht_erlaubt", "Zustandswechsel nicht erlaubt")
         zuweisungen = ["zustand = ?", "geaendert = ?"]
         werte: list[object] = [ziel, zeit]
+        if ziel not in _FENSTER_ZUSTAENDE:
+            # Phase und Fuellfehler gehoeren nur zum offenen Fenster; Modus und Grund bleiben.
+            for name in ("fenster_phase", "fuell_fehler"):
+                if name not in felder:
+                    zuweisungen.append(f"{name} = NULL")
         for name, wert in felder.items():
             zuweisungen.append(f"{name} = ?")
             werte.append(_json_wert(wert))

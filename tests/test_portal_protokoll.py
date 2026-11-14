@@ -345,3 +345,21 @@ def test_meldungen_stand_unlesbar(tmp_path, monkeypatch):
 def test_meldungen_stand_ungueltige_lauf_id(tmp_path):
     with pytest.raises(ValueError):
         protokoll.meldungen_stand(tmp_path, "../x", 0)
+
+
+def test_neue_befehle_und_meldungen() -> None:
+    am = datetime(2026, 11, 14, tzinfo=timezone.utc)
+    befehl = BefehlV1(schema_version="1", lauf_id=LAUF, nr=1, art="fuellen", antworten={})
+    assert befehl.art == "fuellen"
+    assert BefehlV1(
+        schema_version="1", lauf_id=LAUF, nr=2, art="selbst_oeffnen", antworten={}
+    ).art == "selbst_oeffnen"
+    meldung = MeldungV1(
+        schema_version="1", lauf_id=LAUF, nr=1, art="gefuellt", feldtabelle=(), am=am
+    )
+    assert meldung.art == "gefuellt"
+    assert MeldungV1(schema_version="1", lauf_id=LAUF, nr=2, art="nicht_gefuellt", am=am).art == (
+        "nicht_gefuellt"
+    )
+    with pytest.raises(ValidationError):
+        BefehlV1(schema_version="1", lauf_id=LAUF, nr=3, art="weiter", antworten={})

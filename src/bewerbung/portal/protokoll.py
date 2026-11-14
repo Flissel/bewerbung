@@ -111,7 +111,7 @@ class BefehlV1(_Basis):
     schema_version: Literal["1"]
     lauf_id: str
     nr: int = Field(ge=1)
-    art: Literal["oeffnen", "beenden"]
+    art: Literal["oeffnen", "beenden", "selbst_oeffnen", "fuellen"]
     feldtabelle_sha256: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     antworten: dict[Annotated[str, Field(max_length=40)], _Text2000]
 
@@ -132,6 +132,8 @@ class MeldungV1(_Basis):
         "fehlgeschlagen",
         "abgeschickt",
         "sitzung_ende",
+        "gefuellt",
+        "nicht_gefuellt",
     ]
     hindernis: Hindernis | None = None
     feldtabelle: tuple[FeldZeileV1, ...] = Field(default=(), max_length=200)

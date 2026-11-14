@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -441,6 +441,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v8(connection)
     _initialize_v9(connection)
     _initialize_v10(connection)
+    _initialize_v11(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -605,6 +606,42 @@ def _initialize_v10(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (10,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+# Selbst-Fenster: Modus des Laufs, Phase des Fensters, Grund fuers Selbst-Bewerben und
+# Fehlercode des letzten Fuellversuchs. Nur ADD COLUMN, nie Umbau.
+_MIGRATION_11_SPALTEN: tuple[tuple[str, str], ...] = (
+    (
+        "modus",
+        "TEXT NOT NULL DEFAULT 'formular' CHECK (modus IN ('formular', 'selbst'))",
+    ),
+    (
+        "fenster_phase",
+        "TEXT CHECK (fenster_phase IS NULL OR fenster_phase IN ('seite', 'fuellt', 'gefuellt'))",
+    ),
+    ("selbst_grund", "TEXT"),
+    ("fuell_fehler", "TEXT"),
+)
+
+
+def _initialize_v11(connection: sqlite3.Connection) -> None:
+    """Spalten fuer das Selbst-Fenster an `portal_laeufe`, atomar und wiederholbar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        vorhanden = {row["name"] for row in connection.execute("PRAGMA table_info(portal_laeufe)")}
+        for name, definition in _MIGRATION_11_SPALTEN:
+            if name not in vorhanden:
+                connection.execute(f"ALTER TABLE portal_laeufe ADD COLUMN {name} {definition}")
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (11,),
         )
         connection.commit()
     except BaseException:
