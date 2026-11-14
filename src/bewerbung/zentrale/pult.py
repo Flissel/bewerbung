@@ -59,9 +59,10 @@ Selbst-Fenster: `fenster-selbst` oeffnet aus `selbst_bewerben` das Fenster ohne 
 (Befehl `selbst_oeffnen`, nur wenn der Bot das Formular nicht fand, sonst 409
 `kein_selbst_fenster`); `fuellen` (Befehl `fuellen`) gilt nur im Selbst-Fenster in der Phase
 `seite` (409 `fuellen_laeuft` | `schon_gefuellt`); `selbst` vermerkt den Grund `felix`.
-Liegt fuer den Lauf eine Meldung des Workers, die der Tick noch nicht verarbeitet hat, antwortet
-`fenster` 409 `zustand_veraltet`, geprueft vor und nach dem Uebergang (R61, R69; das Pult liest
-dafuer nur die Dateinamen in `portal_meldungen`, ihre Unsichtbarkeit warnt einmal je Ursache).
+Liegt fuer den Lauf eine Meldung des Workers, die der Tick noch nicht verarbeitet hat, antworten
+`fenster` und `fenster-selbst` 409 `zustand_veraltet`, geprueft vor und nach dem Uebergang, und
+`fuellen` ebenso, geprueft vor dem Setzen der Phase (R61, R69; das Pult liest dafuer nur die
+Dateinamen in `portal_meldungen`, ihre Unsichtbarkeit warnt einmal je Ursache).
 Zusaetzliche Codes: 409 `portal_aus` |
 `not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet` | `kein_selbst_fenster` |
 `fuellen_laeuft` | `schon_gefuellt`, 503
@@ -784,7 +785,10 @@ def pult_router(
             fuell_fehler=None,
         )
         try:
-            befehl_ablegen(repository, lauf, art="fuellen", hash_hex=None, antworten_={})
+            # Der Worker fuellt mit den Antworten dieses Befehls, wie bei `fenster-selbst`.
+            befehl_ablegen(
+                repository, lauf, art="fuellen", hash_hex=None, antworten_=dict(lauf.antworten)
+            )
         except Exception as fehler:  # noqa: BLE001 - jede Ursache heisst: kein Befehl
             _LOG.warning(
                 "Pult: Befehl fuellen fuer Lauf %s nicht geschrieben (%s)",

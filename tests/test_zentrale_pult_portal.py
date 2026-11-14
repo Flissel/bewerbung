@@ -991,6 +991,20 @@ def test_fuellen_schreibt_befehl_und_setzt_phase(portal) -> None:
     assert (lauf.zustand, lauf.fenster_phase, lauf.fuell_fehler) == ("im_fenster", "fuellt", None)
 
 
+def test_fuellen_befehl_traegt_die_antworten_des_laufs(portal) -> None:
+    """Der Worker fuellt mit den Antworten des `fuellen`-Befehls: dieselben wie bei `fenster-selbst`."""
+    p = portal()
+    _im_selbst_fenster(p)
+    aktualisieren(p.repository, p.lauf_id, zustand="im_fenster", akteur="sales-ui:felix",
+                  jetzt=JETZT, art="test", antworten={"gehalt-1": "65000"})
+
+    antwort = _fuellen(p)
+
+    assert antwort.status_code == 200
+    (befehl,) = _befehle(p)
+    assert (befehl.art, befehl.antworten) == ("fuellen", {"gehalt-1": "65000"})
+
+
 def test_fuellen_befehl_nicht_geschrieben_setzt_phase_zurueck(portal, monkeypatch) -> None:
     p = portal()
     _im_selbst_fenster(p)

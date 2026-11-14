@@ -3949,6 +3949,52 @@ def test_absturz_in_selbst_sitzung_oeffnet_nie_neu(u, phase, fehler):
     assert u.fabrik.kontexte == []
 
 
+@pytest.mark.parametrize("zwischen", [(), ("beenden",)], ids=["direkt", "nach_worker_weg"])
+def test_absturz_in_selbst_sitzung_mit_neuerem_oeffnen_meldet_kein_altes_ende(u, zwischen):
+    """Nach dem Absturz fiel die Zentrale schon zurueck (etwa `worker_weg`, der `beenden`
+    schreibt) und Felix forderte das Selbst-Fenster neu an: Ein spaetes `sitzung_ende` mit
+    `browser_absturz` fuer die alte Sitzung schoebe die neue Anforderung zurueck. Der Neustart
+    meldet es nicht; der neue Befehl oeffnet normal."""
+    w = _selbst_im_fenster(u)
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster"]
+    nr = 1
+    for art in (*zwischen, "selbst_oeffnen"):
+        nr += 1
+        u.befehl(LAUF_A, nr, art)
+    neu = u.neustart()
+    u.welt.html = CAPTCHA_HTML  # das CAPTCHA steht wieder vor dem Formular
+    u.welt.eintraege = []
+
+    neu.schritt()
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "im_fenster"]
+    assert all(m.art != "sitzung_ende" for m, _, _ in u.meldungen_von())
+    assert len(u.kontext.offene_seiten()) == 1
+    assert neu.sperre.offen is True
+    assert _zustand(u)["letzter_befehl"] == nr
+
+
+def test_absturz_beim_absenden_in_selbst_sitzung_meldet_trotz_neuerem_oeffnen(u):
+    """Gegenprobe: Steht die Absende-Marke, bleibt `sitzung_ende` mit `absturz_beim_absenden`
+    Pflicht, auch wenn schon ein neueres `selbst_oeffnen` liegt (R30a)."""
+    w = _selbst_im_fenster(u, formular=True)
+    _felix_schickt_ab(u)  # noch keine Antwort
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+    vorher = len(u.arten())
+    u.befehl(LAUF_A, 2, "selbst_oeffnen")
+    neu = u.neustart()
+
+    neu.schritt()
+
+    meldung, _, _ = u.meldungen_von()[vorher]
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+
+
 def test_fuellen_ohne_sitzung_oeffnet_nichts(u):
     """Review Focus 4: Ein `fuellen` ohne laufende Sitzung (etwa nach Absturz oder Ende) oeffnet
     keine Seite und startet keinen Browser: `sitzung_ende` mit `keine_sitzung`, erledigt."""

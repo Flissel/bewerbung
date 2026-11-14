@@ -619,7 +619,9 @@ class Worker:
           "Lauf neu fuellen" ab. Kam der Absturz vor `im_fenster`, sperrt `_oeffnen` (R30b).
         - Eine Selbst-Sitzung (`selbst_oeffnen`, `fuellen`) wird nie neu geoeffnet oder gefuellt:
           Das Formular stuende wieder hinter CAPTCHA oder Anmeldung. Ohne Marke endet sie mit
-          `browser_absturz`, Felix fordert das Fenster neu an.
+          `browser_absturz`, Felix fordert das Fenster neu an. Liegt dafuer schon ein neueres
+          `oeffnen`/`selbst_oeffnen`, meldet die alte Sitzung nichts mehr (die Zentrale war schon
+          zurueckgefallen); der neue Befehl wird normal bearbeitet.
         """
         wieder: tuple[AuftragV1, BefehlV1] | None = None
         for auftrag in auftraege:
@@ -648,6 +650,14 @@ class Worker:
                 self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
                 continue
             if befehl.art != "oeffnen":
+                neuer = self._hoechster_befehl(lauf)
+                if neuer is not None and neuer.art in ("oeffnen", "selbst_oeffnen"):
+                    # Die Zentrale fiel schon zurueck (etwa `worker_weg`) und Felix forderte neu
+                    # an: Ein spaetes Ende der alten Sitzung schoebe die neue Anforderung zurueck.
+                    # Der neue Befehl wird normal bearbeitet.
+                    _LOG.info("Worker: Selbst-Fenster von Lauf %s stuerzte ab, Befehl %d liegt neu vor",
+                              lauf, neuer.nr)
+                    continue
                 _LOG.warning("Worker: Selbst-Fenster von Lauf %s stuerzte ab, kein neues Oeffnen", lauf)
                 self._melden(lauf, "sitzung_ende", fehler="browser_absturz")
                 continue

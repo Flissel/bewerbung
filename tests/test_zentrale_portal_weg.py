@@ -1757,6 +1757,62 @@ def test_spaetes_unklares_ende_nach_rueckfall_macht_unklar(portal, code: str) ->
     assert _ereignisse(p)[-1] == (f"sitzung_ende:{code}", "selbst_bewerben", "unklar", "portal-worker")
 
 
+def _formular_lauf_felix_waehlt_selbst(p: Portal) -> None:
+    """Formular-Lauf: Das Fenster kam nicht binnen der Zeitgrenze (`bereit`), Felix waehlt "Selbst
+    bewerben" (Pult-Route `selbst`, Grund `felix`), dann oeffnet der Worker das Fenster doch noch."""
+    _zurueckgefallen(p)
+    uebergang(p.repository, p.lauf_id, von="bereit", nach="selbst_bewerben", akteur=PULT,
+              jetzt=p.uhr(), art="selbst_bewerben", selbst_grund="felix")
+    p.melden("im_fenster", bild=PNG)  # spaet: nur Ereignis
+    p.tick()
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.selbst_grund) == ("selbst_bewerben", "formular", "felix")
+
+
+def test_formular_lauf_auf_selbst_bewerben_verbucht_spaetes_abgeschickt(portal) -> None:
+    """`abgeschickt` wirkt auch aus `selbst_bewerben`, wenn Felix den Formular-Lauf dorthin stellte
+    (`_QUELLEN`): Felix schickte im spaet geoeffneten Fenster ab."""
+    p = portal()
+    _formular_lauf_felix_waehlt_selbst(p)
+    p.melden("abgeschickt")
+
+    bericht = p.tick()
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert bericht.portal is not None and bericht.portal.verbucht == 1
+    assert p.kommandos().count("send.approve") == 1
+    assert ("abgeschickt", "selbst_bewerben", "abgeschickt", "portal-worker") in _ereignisse(p)
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
+@pytest.mark.parametrize("code", ["absturz_beim_absenden", "absenden_unklar"])
+def test_formular_lauf_auf_selbst_bewerben_unklares_ende_macht_unklar(portal, code: str) -> None:
+    p = portal()
+    _formular_lauf_felix_waehlt_selbst(p)
+    p.melden("sitzung_ende", fehler=code)
+
+    p.tick()
+
+    assert p.lauf().zustand == "unklar"
+    assert _ereignisse(p)[-1] == (f"sitzung_ende:{code}", "selbst_bewerben", "unklar", "portal-worker")
+
+
+def test_formular_lauf_auf_selbst_bewerben_bleibt_bei_beendet(portal) -> None:
+    p = portal()
+    _formular_lauf_felix_waehlt_selbst(p)
+    nr = p.melden("sitzung_ende", fehler="beendet")
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.selbst_grund, lauf.fehler, lauf.letzte_meldung) == (
+        "selbst_bewerben", "felix", "fenster_zeitueberschreitung", nr
+    )
+    assert _ereignisse(p)[-1][0] == "uebersprungen:sitzung_ende"
+    assert p.kommandos().count("send.approve") == 0
+
+
 @pytest.mark.parametrize("woher", ["meldung", "felix"])
 def test_selbst_grund_wird_aus_meldung_nachgetragen(portal, woher: str) -> None:
     """Laeufe von vor dem Nachtrag (etwa BJAK) haben keinen Grund: Der Tick liest ihn aus der
