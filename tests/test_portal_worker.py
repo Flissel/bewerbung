@@ -825,6 +825,35 @@ def test_absenden_erfolg_meldet_abgeschickt_und_sperrt(u):
     assert u.arten() == ["vorbereitet", "im_fenster", "abgeschickt"]
 
 
+def test_abgeschickt_loggt_art_laenge_und_pfad_der_antwort_nie_den_inhalt(u, caplog):
+    """Plan Task 13 Schritt 7 (Abnahme 13.11.2026): Fuer einen Testfall aus der echten
+    Absende-Antwort fehlten Content-Type und Laenge im Log, dort stand nur der Status. Beim
+    Abschicken stehen jetzt Status, Content-Type, Laenge des Inhalts, Methode und Pfad der
+    Anfrage auf INFO; nie der Inhalt, nie die Query."""
+    caplog.set_level(logging.INFO, logger=worker_modul.__name__)
+    w = _im_fenster(u)
+    k = u.kontext
+    k.binding("__bewerbung_eingabe")
+    k.binding("__bewerbung_absenden")
+    anfrage = k.anfrage("POST", f"https://{HOST}/api/bewerbung/senden?sitzung=geheim", post_data=b"x=1")
+    assert anfrage.route_ergebnis == "continue"
+    inhalt = b'{"ok": true, "name": "Felix Baumann", "mail": "felix@example.org"}'
+    k.antworten(anfrage, 201, "application/json; charset=utf-8", inhalt)
+    _ruhe(u)
+
+    w.schritt()
+
+    assert u.arten()[-1] == "abgeschickt"
+    zeilen = [r.getMessage() for r in caplog.records if "Absende-Antwort" in r.getMessage()]
+    assert zeilen == [
+        f"Worker: Absende-Antwort von Lauf {LAUF_A}: Status 201, application/json; charset=utf-8,"
+        f" {len(inhalt)} Bytes, POST /api/bewerbung/senden"
+    ]
+    assert all(r.levelno == logging.INFO for r in caplog.records if "Absende-Antwort" in r.getMessage())
+    for geheim in ("Felix", "felix@example.org", "geheim", '"ok"'):
+        assert geheim not in caplog.text, geheim
+
+
 def test_fehlschlag_bleibt_offen_und_meldet_fehler(u):
     w = _im_fenster(u)
     k = u.kontext
@@ -3077,6 +3106,56 @@ def test_absturz_oeffnet_lauf_ohne_erfolg_neu(u):
     assert ("fill", "[id='gehalt']", "60000") in u.welt.aufrufe  # wieder mit Felix' Antwort
     assert neu.sperre.offen is True
     assert len(u.kontext.offene_seiten()) == 1
+
+
+def _seite_tot_beim_warten(u: Umgebung) -> None:
+    """Der Browser ist weg, ohne dass `close` des Kontexts oder `crash` der Seite ankam (Abnahme
+    13.11.2026: alle Chrome-Prozesse per kill beendet). Jeder Playwright-Aufruf der Seite wirft."""
+
+    def tot(ms):
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_warten = tot
+
+
+def test_tote_seite_beim_warten_ist_ein_absturz(u, monkeypatch):
+    """Ohne Ereignis blieb die Sitzung mit totem Browser `im_fenster`, bis SITZUNG_RUHE_S ablief
+    (Felix saehe ein leeres Fenster). Wirft das Warten auf der Seite, gilt das als Absturz: Der
+    naechste Schritt startet neu, und der Lauf wird wieder gefuellt (§8)."""
+    monkeypatch.setattr(worker_modul.time, "sleep", lambda s: None)
+    w = _im_fenster(u)
+    _seite_tot_beim_warten(u)
+
+    w.warten(1.0)
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+
+    neu = u.neustart()
+    neu.schritt()
+    meldung, nr, _ = u.letzte()
+    assert (meldung.art, nr) == ("im_fenster", 3)
+    assert len(u.kontext.offene_seiten()) == 1
+
+
+def test_fenster_zu_waehrend_des_wartens_ist_kein_absturz(u, monkeypatch):
+    """Gegenprobe: Felix schliesst den Reiter, waehrend der Worker auf der Seite wartet. Playwright
+    meldet `close` der Seite vor dem Fehler des Wartens; die Sitzung endet `beendet`, ohne Neustart
+    und ohne neues Fuellen."""
+    monkeypatch.setattr(worker_modul.time, "sleep", lambda s: None)
+    w = _im_fenster(u)
+    seite = u.kontext.offene_seiten()[0]
+
+    def felix_schliesst(ms):
+        seite.felix_schliesst()
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_warten = felix_schliesst
+    w.warten(1.0)
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert len(u.fabrik.kontexte) == 1  # kein neuer Browser
 
 
 def test_absturz_und_neues_fuellen_scheitert_beendet_die_sitzung(u):

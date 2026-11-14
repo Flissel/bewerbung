@@ -57,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import urlsplit
 
 from .absenden import (
@@ -277,6 +277,15 @@ class _Absendung:
     klick: int = 0  # der Absende-Klick (Zaehler der Sitzung), zu dem die Anfrage gehoert
 
 
+class _Bewertung(NamedTuple):
+    """Ergebnis einer Anfrage der Absende-Gruppe. `art` und `laenge` nur fuers Log (nie der Inhalt)."""
+
+    status: int | None
+    fehler: str | None  # None heisst Erfolg
+    art: str
+    laenge: int
+
+
 @dataclass
 class _Sitzung:
     """Ein Lauf im Fenster. Gilt ab dem Fuellen (R26.1); Felix ist ab `uebergeben` dran."""
@@ -324,6 +333,14 @@ def _host(url: str) -> str:
         return (urlsplit(url).hostname or "").lower().rstrip(".")
     except ValueError:
         return ""
+
+
+def _pfad(url: str) -> str:
+    """Nur der Pfad, nie Query oder Fragment (Logs ohne Werte)."""
+    try:
+        return urlsplit(url).path or "/"
+    except ValueError:
+        return "?"
 
 
 def _status(wert: object) -> int | None:
@@ -450,14 +467,22 @@ class Worker:
 
     def warten(self, sekunden: float) -> None:
         """Wartet einen Takt. Mit offenem Fenster ueber Playwright, damit Sperre, Bindings und
-        Ereignisse in der Zeit laufen (sync-API: nur waehrend eines Playwright-Aufrufs)."""
+        Ereignisse in der Zeit laufen (sync-API: nur waehrend eines Playwright-Aufrufs).
+
+        Wirft das Warten, obwohl die Seite nicht zu ist, ist der Browser weg, auch ohne `close`
+        des Kontexts oder `crash` der Seite (Abnahme 13.11.2026: Chrome per kill beendet, kein
+        Ereignis kam an). Das gilt als Absturz: Der naechste Schritt startet neu (§8). Schloss
+        Felix den Reiter, kam `close` der Seite vor dem Fehler: Die Sitzung endet `beendet`."""
         s = self._sitzung
         if s is not None and not s.geschlossen and not self._absturz:
             try:
                 s.seite.wait_for_timeout(sekunden * 1000)
                 return
-            except Exception:  # noqa: BLE001 - Seite zu oder Browser weg: der naechste Schritt sieht es
-                pass
+            except Exception as fehler:  # noqa: BLE001 - nur der Typname ins Log
+                if not s.geschlossen:
+                    _LOG.warning("Worker: Seite von Lauf %s antwortet nicht (%s), Browser gilt als "
+                                 "abgestuerzt", s.auftrag.lauf_id, type(fehler).__name__)
+                    self._absturz = True
         time.sleep(sekunden)
 
     def schliessen(self) -> None:
@@ -808,12 +833,13 @@ class Worker:
         while not s.erfolg and s.zu_bewerten and all(a.fertig for a in s.zu_bewerten[0]):
             gruppe = s.zu_bewerten.pop(0)
             ergebnisse = [self._mitglied_bewerten(s.erkennung, a) for a in gruppe]
-            fehlschlaege = [e for e in ergebnisse if e[1] is not None]
+            fehlschlaege = [e for e in ergebnisse if e.fehler is not None]
             lauf = s.auftrag.lauf_id
             if not fehlschlaege:
-                self._erfolg(s, ergebnisse[-1][0], warten=not beim_beenden)
+                self._erfolg(s, ergebnisse[-1].status, warten=not beim_beenden)
+                self._antworten_loggen(lauf, gruppe, ergebnisse)
                 return
-            status, code = fehlschlaege[-1]
+            status, code = fehlschlaege[-1].status, fehlschlaege[-1].fehler
             s.letzter_fehler = code
             s.fehler_klick = max(s.fehler_klick, *(a.klick for a in gruppe))
             rein = len(fehlschlaege) == len(gruppe) and not any(a.abgebrochen for a in gruppe)
@@ -830,18 +856,32 @@ class Worker:
             self._melden(lauf, "fehlgeschlagen", fehler=code, status_code=_status(status))
             _LOG.info("Worker: Absenden von Lauf %s fehlgeschlagen (%s)", lauf, code)
 
-    def _mitglied_bewerten(
-        self, erkennung: AbsendeErkennung, absendung: _Absendung
-    ) -> tuple[int | None, str | None]:
-        """(Status, Fehlercode) einer Anfrage der Gruppe; Code None heisst Erfolg. Eine
+    def _mitglied_bewerten(self, erkennung: AbsendeErkennung, absendung: _Absendung) -> _Bewertung:
+        """Status und Fehlercode einer Anfrage der Gruppe; Code None heisst Erfolg. Eine
         abgebrochene Anfrage ist nie Erfolg, auch wenn ihr Kopf (2xx) noch ankam (R58)."""
         status, art, inhalt = self._antwort_lesen(absendung)
         ausgang, code = erkennung.ergebnis(status, art, inhalt)
         if ausgang != "abgeschickt":
-            return status, code or "fehlgeschlagen"
+            return _Bewertung(status, code or "fehlgeschlagen", art, len(inhalt))
         if absendung.abgebrochen:
-            return None, "abgebrochen"
-        return status, None
+            return _Bewertung(None, "abgebrochen", art, len(inhalt))
+        return _Bewertung(status, None, art, len(inhalt))
+
+    @staticmethod
+    def _antworten_loggen(lauf: str, gruppe: list[_Absendung], ergebnisse: list[_Bewertung]) -> None:
+        """Nach `abgeschickt`: je Anfrage der Gruppe Status, Content-Type, Laenge des Inhalts,
+        Methode und Pfad, damit eine echte Antwort ein Testfall werden kann (Plan Task 13
+        Schritt 7). Nie der Inhalt, nie die Query; wirft nie."""
+        try:
+            for absendung, e in zip(gruppe, ergebnisse):
+                anfrage = absendung.anfrage
+                _LOG.info(
+                    "Worker: Absende-Antwort von Lauf %s: Status %s, %.100s, %d Bytes, %.10s %.200s",
+                    lauf, e.status, e.art or "-", e.laenge, getattr(anfrage, "method", "?"),
+                    _pfad(str(getattr(anfrage, "url", ""))),
+                )
+        except Exception as fehler:  # noqa: BLE001 - das Log ist Beiwerk, die Meldung steht schon
+            _LOG.warning("Worker: Absende-Antwort von Lauf %s nicht geloggt (%s)", lauf, type(fehler).__name__)
 
     def _gruppe_ruht(self, s: _Sitzung) -> bool:
         """Alle Anfragen der offenen Gruppe sind fertig, und seit SAMMEL_S kam keine neue (R42).

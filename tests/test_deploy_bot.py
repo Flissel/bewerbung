@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -1288,7 +1291,7 @@ def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
         "-rfbport 0",
         "-unixsock /tmp/vnc.sock",
         "--unix-target /tmp/vnc.sock",
-        "--auth-plugin websockify.auth_plugins.BasicHTTPAuth",
+        "--auth-plugin bewerbung.portal.fenster_auth.BasicAusUmgebung",
         "--auth-source",
         "PORTAL_FENSTER_SCHLUESSEL",
     ):
@@ -1303,6 +1306,63 @@ def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
     assert "set -x" not in text and "set -o xtrace" not in text
     assert not [z for z in text.splitlines() if "echo" in z and "SCHLUESSEL}" in z]
     assert b"\r" not in ENTRYPOINT.read_bytes()
+
+
+def _logische_zeilen(pfad: Path) -> list[str]:
+    """Befehlszeilen des Skripts ohne Kommentare; Fortsetzungen (`\\` am Zeilenende) zusammengefuegt."""
+    zeilen: list[str] = []
+    offen = ""
+    for zeile in pfad.read_text(encoding="utf-8").splitlines():
+        if not offen and zeile.lstrip().startswith("#"):
+            continue
+        if zeile.rstrip().endswith("\\"):
+            offen += zeile.rstrip()[:-1] + " "
+            continue
+        zeilen.append(offen + zeile)
+        offen = ""
+    return zeilen
+
+
+def test_entrypoint_geheimnis_nie_in_der_befehlszeile_von_x11vnc_und_websockify() -> None:
+    """Abnahme 13.11.2026: `--auth-source "portal:${PORTAL_FENSTER_SCHLUESSEL}"` stand in
+    /proc/<pid>/cmdline von websockify, lesbar fuer jeden Prozess im Container und per `ps` auf
+    dem Host. Weder x11vnc noch websockify bekommt das Geheimnis oder eine Variable, die es haelt,
+    als Argument; eine Zuweisung vor dem Befehl (Umgebung des Prozesses) ist kein Argument."""
+    zeilen = _logische_zeilen(ENTRYPOINT)
+    traeger = {"PORTAL_FENSTER_SCHLUESSEL"}  # und jede Variable, die daraus zugewiesen wird
+    for zeile in zeilen:
+        zuweisung = re.match(r"\s*(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)=(.*)", zeile)
+        if zuweisung and any(re.search(rf"\$\{{?{t}\b", zuweisung.group(2)) for t in traeger):
+            traeger.add(zuweisung.group(1))
+    praefix = r"\s*(?:[A-Za-z_]\w*=\S*\s+)*"  # VAR=wert vor dem Befehl
+    for programm in ("x11vnc", "websockify"):
+        befehle = [z for z in zeilen if re.match(rf"{praefix}{programm}\s", z)]
+        assert len(befehle) == 1, (programm, befehle)
+        argv = re.sub(rf"^{praefix}", "", befehle[0])
+        for name in traeger:
+            assert not re.search(rf"\$\{{?{name}\b", argv), (programm, name, argv)
+    assert len(traeger) > 1, "das Skript haelt das Geheimnis in keiner eigenen Variable?"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
+def test_entrypoint_geheimnis_nur_in_der_umgebung_von_websockify(tmp_path: Path) -> None:
+    """Kein Programm bekommt das Geheimnis als Argument. Nur websockify bekommt es, ueber seine
+    Umgebung, und nennt in `--auth-source` nur den Namen der Variable; das Plugin liest es dort.
+    Xvfb, x11vnc und der Worker (und damit der Browser) erben es nicht."""
+    schluessel = "fenster-geheimnis-" + "k" * 24
+    aufrufe = _entrypoint_mit_attrappen(tmp_path, schluessel=schluessel)
+
+    for programm, aufruf in aufrufe.items():
+        assert not any(schluessel in a for a in aufruf.argv), programm
+    assert aufrufe["websockify"].umgebung.get("PORTAL_FENSTER_SCHLUESSEL") == schluessel
+    for programm in ("Xvfb", "x11vnc", "python"):
+        assert schluessel not in "\n".join(aufrufe[programm].umgebung.values()), programm
+    argv = aufrufe["websockify"].argv
+    assert argv[argv.index("--auth-source") + 1] == "PORTAL_FENSTER_SCHLUESSEL"
+    modul, klasse = argv[argv.index("--auth-plugin") + 1].rsplit(".", 1)
+    assert hasattr(importlib.import_module(modul), klasse)
+    assert "--unix-target" in argv and "/tmp/vnc.sock" in argv
+    assert aufrufe["x11vnc"].argv[aufrufe["x11vnc"].argv.index("-rfbport") + 1] == "0"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
@@ -1326,6 +1386,110 @@ def test_entrypoint_syntax_und_leerer_schluessel_schlaegt_zu(tmp_path: Path) -> 
         assert lauf.returncode == 1
         assert "PORTAL_FENSTER_SCHLUESSEL" in lauf.stderr
         assert not marke.exists()
+
+
+@dataclass
+class _Aufruf:
+    argv: list[str]
+    umgebung: dict[str, str]
+    profil_beim_start: list[str]  # Eintraege von PORTAL_PROFIL, als das Programm startete
+
+
+_ATTRAPPEN = ("Xvfb", "x11vnc", "websockify", "python")
+
+
+def _entrypoint_mit_attrappen(
+    tmp_path: Path, *, schluessel: str = "geheim-fenster-123", profil: Path | None = None
+) -> dict[str, _Aufruf]:
+    """Laesst entrypoint.sh wirklich laufen, mit Attrappen fuer Xvfb, x11vnc, websockify und den
+    Worker (`python`) im PATH. Jede Attrappe schreibt Argumente, Umgebung und den Inhalt des
+    Profils beim Start auf und endet; Xvfb und x11vnc legen vorher ihren Socket an. Danach endet
+    der Entrypoint (`wait -n`). Gibt je Programm, was es bekam."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    bin_ = tmp_path / "bin"
+    log = tmp_path / "log"
+    bin_.mkdir()
+    log.mkdir()
+    if profil is None:
+        profil = tmp_path / "profil"
+        profil.mkdir()
+    sockets = {
+        "Xvfb": 'mkdir -p /tmp/.X11-unix && : > "/tmp/.X11-unix/X${1#:}"\n',
+        "x11vnc": ": > /tmp/vnc.sock\n",
+    }
+    for name in _ATTRAPPEN:
+        ziel = (log / name).as_posix()
+        skript = bin_ / name
+        skript.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$@\" > '{ziel}.argv'\n"
+            f"env > '{ziel}.env'\n"
+            f"ls -A \"$PORTAL_PROFIL\" > '{ziel}.profil'\n" + sockets.get(name, ""),
+            encoding="utf-8",
+            newline="\n",
+        )
+        skript.chmod(0o755)
+    pfad = [str(bin_), str(Path(bash).parent)] + (["/usr/bin", "/bin"] if os.name != "nt" else [])
+    anzeige = f":{4000 + os.getpid() % 5000}"  # nie die Anzeige eines echten X-Servers
+    env = {
+        "PATH": os.pathsep.join(pfad),
+        "DISPLAY": anzeige,
+        "PORTAL_FENSTER_SCHLUESSEL": schluessel,
+        "PORTAL_PROFIL": profil.as_posix(),
+    }
+    try:
+        lauf = subprocess.run(
+            [bash, str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=60
+        )
+    finally:
+        subprocess.run(
+            [bash, "-c", f'rm -f /tmp/vnc.sock "/tmp/.X11-unix/X{anzeige[1:]}" "/tmp/.X{anzeige[1:]}-lock"'],
+            env={"PATH": os.pathsep.join(pfad[1:])},
+            capture_output=True,
+        )
+    assert lauf.returncode == 1, lauf.stderr  # eine Attrappe endete, also endet der Container
+    assert "ein Prozess ist beendet" in lauf.stderr, lauf.stderr
+    aufrufe: dict[str, _Aufruf] = {}
+    for name in _ATTRAPPEN:
+        argv = (log / f"{name}.argv").read_text(encoding="utf-8").splitlines()
+        umgebung = dict(
+            z.split("=", 1) for z in (log / f"{name}.env").read_text(encoding="utf-8").splitlines() if "=" in z
+        )
+        beim_start = (log / f"{name}.profil").read_text(encoding="utf-8").splitlines()
+        aufrufe[name] = _Aufruf(argv, umgebung, beim_start)
+    return aufrufe
+
+
+def _sperre_anlegen(pfad: Path) -> None:
+    """Chromium legt SingletonLock als Symlink auf `<hostname>-<pid>` an (das Ziel gibt es nicht).
+    Ohne Recht auf Symlinks (Windows) eine gewoehnliche Datei."""
+    try:
+        os.symlink("alter-container-4711", pfad)
+    except OSError:
+        pfad.write_text("alter-container-4711", encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
+def test_entrypoint_entfernt_alte_singleton_sperren_vor_dem_worker(tmp_path: Path) -> None:
+    """Abnahme 13.11.2026: Nach `docker compose up` (neuer Container, neuer Hostname) verweigerte
+    Chromium das Profil im Volume, denn SingletonLock nennt `<alter-hostname>-<pid>`; der Worker
+    meldete in Schleife "Browser fuer Lauf ... nicht gestartet (TargetClosedError)". Der
+    Entrypoint entfernt genau SingletonLock, SingletonCookie und SingletonSocket, bevor der Worker
+    startet. Alles andere im Profil bleibt (kein Glob ueber /profil)."""
+    profil = tmp_path / "profil"
+    (profil / "Default").mkdir(parents=True)
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        _sperre_anlegen(profil / name)
+    (profil / "SingletonAnders").write_text("bleibt", encoding="utf-8")
+    (profil / "Local State").write_text("{}", encoding="utf-8")
+    (profil / "Default" / "Cookies").write_text("felix", encoding="utf-8")
+
+    aufrufe = _entrypoint_mit_attrappen(tmp_path, profil=profil)
+
+    assert sorted(p.name for p in profil.iterdir()) == ["Default", "Local State", "SingletonAnders"]
+    assert (profil / "Default" / "Cookies").read_text(encoding="utf-8") == "felix"
+    assert sorted(aufrufe["python"].profil_beim_start) == ["Default", "Local State", "SingletonAnders"]
 
 
 def test_dockerfile_portal_legt_mountpunkte_fuer_den_portal_nutzer_an() -> None:

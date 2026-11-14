@@ -27,6 +27,13 @@ einmalig ein `chown` auf diese Kennung (z. B.
 `docker run --rm -v <volume>:/v alpine chown -R 1000:1000 /v`). Sonst meldet der Tick
 einmal "Auftragsordner (BEWERBUNG_PORTAL_AUFTRAEGE) nicht beschreibbar".
 
+Das Browserprofil im Volume `bewerbung-portal-profil` ueberlebt den Container. Chromium
+traegt in `SingletonLock` den Hostnamen ein; ein neu erzeugter Container (`up -d` nach
+einer Aenderung) hat einen anderen, und Chromium verweigerte das Profil
+(`TargetClosedError` in Schleife). Darum entfernt `entrypoint.sh` beim Start genau
+`SingletonLock`, `SingletonCookie` und `SingletonSocket` im Profil, bevor der Worker
+startet; sonst wird im Profil nichts angefasst.
+
 ## Das Fenster
 
 x11vnc lauscht nur auf dem Unix-Socket `/tmp/vnc.sock` (kein TCP-Port).
@@ -37,6 +44,12 @@ ins Repo geschrieben; dieselbe Zeichenfolge bekommt die sales-ui als
 `BEWERBUNG_FENSTER_SCHLUESSEL`. Ist es leer, bricht `entrypoint.sh` mit Exit 1
 ab, bevor etwas startet. Es wird nirgends ausgegeben. Veroeffentlicht ist kein
 Port; erreichbar ist 6080 nur im Netz `bewerbung-fenster` (Relay der sales-ui).
+
+Das Geheimnis steht in keiner Befehlszeile (`/proc/<pid>/cmdline` ist fuer jeden Prozess
+und per `ps` auf dem Host lesbar). Nur websockify bekommt es, ueber seine Umgebung;
+`--auth-source` nennt nur den Variablennamen, und das Plugin
+`bewerbung.portal.fenster_auth.BasicAusUmgebung` liest den Wert dort. Xvfb, x11vnc,
+Worker und Browser erben es nicht.
 
 ## Auflage: keine Fehlerberichterstattung mit Frame-Locals
 
