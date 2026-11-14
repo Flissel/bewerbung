@@ -642,6 +642,8 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         # das Absenden; `nicht-bewerben` archiviert). Sie senden nie selbst: Felix sendet im
         # Fenster. Gebunden an Fassung, Lauf und Feldtabelle (§13 Nr. 9).
         "/api/pult/bewerbungen/{application_id}/portal/fenster",
+        "/api/pult/bewerbungen/{application_id}/portal/fenster-selbst",
+        "/api/pult/bewerbungen/{application_id}/portal/fuellen",
         "/api/pult/bewerbungen/{application_id}/portal/beenden",
         "/api/pult/bewerbungen/{application_id}/portal/antworten",
         "/api/pult/bewerbungen/{application_id}/portal/ausgang",

@@ -495,6 +495,10 @@ def portal_darstellung(
         "am_pc": lauf.am_pc,
         "briefdatum_alter_tage": briefdatum_alter_tage,
         "fenster_belegt_von": fenster_belegt_von,
+        "modus": lauf.modus,
+        "fenster_phase": lauf.fenster_phase,
+        "fuell_fehler": lauf.fuell_fehler,
+        "selbst_fenster": portal_laeufe.selbst_fenster_erlaubt(lauf),
     }
 
 
