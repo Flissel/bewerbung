@@ -638,9 +638,10 @@ def test_route_contract_has_no_issuance_transition_or_execution_endpoint(
         # keine Bewerbung.
         "/api/pult/not-aus",
         # Portal-Abgabe: Anders als H1/A2 aendern diese Routen den Zustand eines Portal-Laufs
-        # und loesen den Worker aus (`fenster`, `beenden` schreiben Befehle; `ausgang` verbucht
-        # das Absenden; `nicht-bewerben` archiviert). Sie senden nie selbst: Felix sendet im
-        # Fenster. Gebunden an Fassung, Lauf und Feldtabelle (§13 Nr. 9).
+        # und loesen den Worker aus (`fenster`, `fenster-selbst`, `fuellen`, `beenden` schreiben
+        # Befehle; `ausgang` verbucht das Absenden; `nicht-bewerben` archiviert). Sie senden nie
+        # selbst: Felix sendet im Fenster. Nur `fenster` ist an die Feldtabelle gebunden (dazu
+        # Fassung und Lauf, §13 Nr. 9).
         "/api/pult/bewerbungen/{application_id}/portal/fenster",
         "/api/pult/bewerbungen/{application_id}/portal/fenster-selbst",
         "/api/pult/bewerbungen/{application_id}/portal/fuellen",

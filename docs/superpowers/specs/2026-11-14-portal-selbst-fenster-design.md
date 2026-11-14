@@ -1,6 +1,6 @@
 # Nachtrag zur Portal-Abgabe: Fenster auch bei „Selbst bewerben“
 
-**Stand:** 14.11.2026, Entwurf zur Freigabe durch Felix.
+**Stand:** 14.11.2026, freigegeben von Felix am 14.11.2026.
 **Basis:** `docs/superpowers/specs/2026-11-09-portal-abgabe-design.md` (freigegeben 09.11.2026). Alles, was hier nicht steht, gilt dort unverändert.
 
 ## 1. Anlass und Entscheidung
