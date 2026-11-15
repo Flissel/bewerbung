@@ -119,7 +119,8 @@ class PultKarte:
     `fragen[].antwort` (None, solange er nicht geantwortet hat); None ohne Notiz.
     `autonom` ist der Stand der Fassung auf dem Weg zum autonomen Versand
     (A2, `autonomie.bereitschaft`): {stand, grund, faellig_am, verfaellt_am}.
-    `stand` ist `bereit`, `offene_fragen`, `empfaenger_pruefen` oder `feedback_offen`;
+    `stand` ist `bereit`, `offene_fragen`, `empfaenger_pruefen`, `feedback_offen` oder
+    `nach_feedback`;
     `grund` ist bei `empfaenger_pruefen` der Grund der Empfaenger-Regel (etwa
     `domain_unbelegt`), sonst None; `faellig_am` ist bei `bereit` der Moment, ab dem die
     Unterlagen autonom freigegeben werden duerfen (None, solange der Tick noch keinen
