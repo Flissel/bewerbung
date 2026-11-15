@@ -5,16 +5,21 @@ Feedback ist das Ereignis `feedback.erfasst` ({fassung, kommentar, text, von}, g
 `pult_daten.feedback_erfassen`). Angenommen wird es zur aktuellen Fassung in zwei Lagen:
 
   vor_freigabe   die Bewerbung wartet auf die Unterlagenfreigabe (wie bisher)
-  nach_freigabe  eine Portal-Bewerbung wartet auf die Absendefreigabe, ihr aktiver Portal-Lauf
-                 gehoert zur aktuellen Fassung und steht in `PORTAL_UEBERARBEITBAR`
+  nach_freigabe  sie wartet auf die Absendefreigabe, ihr Versandziel ist das Portal (wie
+                 `portal_weg.ist_portal_bewerbung`, nicht der Kanal der Aufnahme), ihr aktiver
+                 Portal-Lauf gehoert zur aktuellen Fassung und steht in `PORTAL_UEBERARBEITBAR`
 
 Offen ist das neueste Feedback zur aktuellen Fassung, solange die Lage besteht, kein
 Abschluss-Ereignis (`ABSCHLUSS`, Bezug `feedback_event_id`) es beendet hat und nach ihm keine
 documents- oder send-Freigabe der Fassung verbraucht wurde (Felix' Entscheidung gewinnt, §7.8).
+"Nach ihm" heisst: in der Reihenfolge der Ereignisse (`event_id`), nie nach der Uhr. Jeder
+Verbrauch (`freigaben._verbrauchen`) schreibt `approval.consumed` in derselben Transaktion.
 Solange eines offen ist, nimmt die Zentrale kein weiteres an (`ueberarbeitung_laeuft`).
 
-Dieses Modul importiert nie `laeufe`, `autonomie` oder `pult_daten`: die importieren es.
-Abschluss-Ereignisse tragen nie Brieftext, nur Bezug, Fassung und einen kurzen Grund.
+Dieses Modul importiert nur aus `freigaben`, `portal_laeufe`, `entwuerfe`, `aenderungen`,
+`datenbank`, `modelle`, `versandziel` und `control.approvals`, nie aus `laeufe`, `autonomie`
+oder `pult_daten`: die importieren es. Abschluss-Ereignisse tragen nie Brieftext, nur Bezug,
+Fassung und einen kurzen Grund.
 """
 
 from __future__ import annotations
@@ -22,13 +27,13 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Literal
 
 from bewerbung.zentrale import portal_laeufe
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import PultAblehnung, _schon_entschieden
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus
+from bewerbung.zentrale.versandziel import versandziel_lesen
 
 FEEDBACK_ERFASST = "feedback.erfasst"
 FEEDBACK_UMGESETZT = "feedback.umgesetzt"
@@ -81,17 +86,18 @@ def lage(repository: ZentraleRepository, application_id: str) -> Lage | None:
 
 
 def offenes_feedback_lesen(repository: ZentraleRepository, application_id: str) -> Feedback | None:
-    """Das neueste `feedback.erfasst` der Bewerbung zur aktuellen Fassung, wenn es noch offen ist:
-    kein Abschluss-Ereignis bezieht sich darauf, die Bewerbung ist in einer Lage und nach ihm
-    wurde keine documents- oder send-Freigabe desselben Laufs und derselben Fassung verbraucht.
-    Sonst None (auch fuer eine unbekannte Bewerbung). Nur lesend."""
+    """Das neueste `feedback.erfasst` der Bewerbung zur aktuellen Fassung (nach `event_id`), wenn
+    es noch offen ist: kein Abschluss-Ereignis bezieht sich darauf, die Bewerbung ist in einer
+    Lage und nach ihm (Reihenfolge der Ereignisse) wurde keine documents- oder send-Freigabe
+    desselben Laufs und derselben Fassung verbraucht. Sonst None (auch fuer eine unbekannte
+    Bewerbung). Nur lesend."""
     bewerbung = repository.get_application(application_id)
     if bewerbung is None or _lage(repository, bewerbung) is None:
         return None
     feedback = _neuestes_feedback(repository, bewerbung)
     if feedback is None or _abgeschlossen(repository, feedback):
         return None
-    if _danach_entschieden(repository, bewerbung, feedback.am):
+    if _danach_entschieden(repository, bewerbung, feedback):
         return None
     return feedback
 
@@ -199,7 +205,15 @@ def je_feedback(repository: ZentraleRepository, application_id: str) -> bool:
 def _lage(repository: ZentraleRepository, bewerbung: ApplicationRecord) -> Lage | None:
     if bewerbung.status is _WARTET_UNTERLAGEN:
         return "vor_freigabe"
-    if bewerbung.status is not _WARTET_VERSAND or bewerbung.channel != "portal":
+    if bewerbung.status is not _WARTET_VERSAND:
+        return None
+    # Das Versandziel, nicht der Kanal der Aufnahme (`applications.channel` aendert sich nie):
+    # dieselbe Regel wie `portal_weg.ist_portal_bewerbung`. Ein unlesbares Ziel ist keine Lage;
+    # dann wird nichts zurueckgeholt.
+    try:
+        if versandziel_lesen(repository, bewerbung.application_id).kanal != "portal":
+            return None
+    except ValueError:
         return None
     lauf = portal_laeufe.aktiver_lauf(repository, bewerbung.application_id)
     if (
@@ -268,27 +282,34 @@ def _abgeschlossen(repository: ZentraleRepository, feedback: Feedback) -> bool:
 
 
 def _danach_entschieden(
-    repository: ZentraleRepository, bewerbung: ApplicationRecord, am: str
+    repository: ZentraleRepository, bewerbung: ApplicationRecord, feedback: Feedback
 ) -> bool:
-    """Ob nach `am` eine documents- oder send-Freigabe desselben Laufs und derselben Fassung
-    verbraucht wurde. Eine documents-Freigabe von vor dem Feedback (der Weg in `nach_freigabe`)
-    zaehlt nicht."""
+    """Ob nach dem Feedback eine documents- oder send-Freigabe desselben Laufs und derselben
+    Fassung verbraucht wurde: ein `approval.consumed` dieser Freigaben mit groesserer `event_id`
+    als das `feedback.erfasst`. Die Reihenfolge der Ereignisse ist exakt; die Uhr (`consumed_at`
+    gegen `created_at`) ist es nicht, unter Windows tickt sie in 15,6 ms. Eine documents-Freigabe
+    von vor dem Feedback (der Weg in `nach_freigabe`) zaehlt nicht."""
+    verbraucht = {
+        zeile["approval_id"]
+        for zeile in repository.connection.execute(
+            """
+            SELECT approval_id FROM approvals
+            WHERE application_id = ?
+              AND stage IN ('documents', 'send')
+              AND run_id = ?
+              AND artifact_version = ?
+              AND consumed_at IS NOT NULL
+            """,
+            (bewerbung.application_id, bewerbung.run_id, feedback.fassung),
+        )
+    }
+    if not verbraucht:
+        return False
     zeilen = repository.connection.execute(
-        """
-        SELECT consumed_at FROM approvals
-        WHERE application_id = ?
-          AND stage IN ('documents', 'send')
-          AND run_id = ?
-          AND artifact_version = ?
-          AND consumed_at IS NOT NULL
-        """,
-        (bewerbung.application_id, bewerbung.run_id, bewerbung.artifact_version),
+        "SELECT payload_json FROM events "
+        "WHERE application_id = ? AND event_type = 'approval.consumed' AND event_id > ?",
+        (bewerbung.application_id, feedback.event_id),
     )
-    return any(_zeitpunkt(zeile["consumed_at"]) > _zeitpunkt(am) for zeile in zeilen)
-
-
-def _zeitpunkt(wert: str) -> datetime:
-    """Beide Zeiten kommen aus `_utc_now` (`isoformat`). Das laesst die Mikrosekunden weg, wenn
-    sie null sind; darum werden sie als Zeitpunkte verglichen, nicht als Text."""
-    zeitpunkt = datetime.fromisoformat(wert)
-    return zeitpunkt if zeitpunkt.tzinfo is not None else zeitpunkt.replace(tzinfo=timezone.utc)
+    return any(
+        _nutzlast(zeile["payload_json"]).get("approval_id") in verbraucht for zeile in zeilen
+    )
