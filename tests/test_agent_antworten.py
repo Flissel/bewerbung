@@ -760,7 +760,7 @@ def test_einordnen_ohne_schritt_aendert_nichts(
 # --- Zahl der Werkzeuge ---------------------------------------------------------------
 
 
-def test_werkzeuge_jetzt_dreizehn() -> None:
+def test_werkzeuge_jetzt_fuenfzehn() -> None:
     pytest.importorskip("mcp")
     from bewerbung.zentrale.agent_dienst import WERKZEUGE
 
@@ -768,7 +768,7 @@ def test_werkzeuge_jetzt_dreizehn() -> None:
         encoding="utf-8"
     )
 
-    assert len(WERKZEUGE) == 13 and len(set(WERKZEUGE)) == 13
+    assert len(WERKZEUGE) == 15 and len(set(WERKZEUGE)) == 15
     assert {"antworten_lesen", "antwort_einordnen", "bewertung_einreichen"} <= set(WERKZEUGE)
     for name in WERKZEUGE:
         assert callable(getattr(agent_werkzeuge, name)), name

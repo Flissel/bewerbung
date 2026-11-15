@@ -1152,17 +1152,17 @@ def test_skill_hat_die_abschnitte_auf_die_die_auftraege_verweisen() -> None:
     assert "name: bewerbung-lauf" in kopf and "description:" in kopf
 
 
-def test_skill_beschreibt_alle_dreizehn_werkzeuge_einmal() -> None:
+def test_skill_beschreibt_alle_fuenfzehn_werkzeuge_einmal() -> None:
     pytest.importorskip("mcp")
     from bewerbung.zentrale.agent_dienst import WERKZEUGE
 
     tabelle = _abschnitt(_skill(), "Werkzeuge")
 
-    assert len(WERKZEUGE) == 13
+    assert len(WERKZEUGE) == 15
     for name in WERKZEUGE:
         assert len(re.findall(rf"^\| `{name}\(", tabelle, re.M)) == 1, name
     # Die Zahl in Kopf und Beschreibung stimmt mit der Tabelle ueberein.
-    assert "dreizehn Werkzeugen" in _skill().split("---")[1]
+    assert "fünfzehn Werkzeugen" in _skill().split("---")[1]
 
 
 def _flach(text: str) -> str:
