@@ -21,9 +21,9 @@ from autonomie_hilfen import (
 )
 from bot_hilfen import BRIEF, KORPUS, TEXT_ZWEI, VERBOTEN, ZAHL_KONTEXTE, tick, werkstatt_runtime
 
-from bewerbung.zentrale import freigaben, hinweis, pruefnotiz, versand
+from bewerbung.zentrale import freigaben, hinweis, pruefnotiz, ueberarbeitung, versand
 from bewerbung.zentrale.antworten import AKTEUR_HERMES
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.pult_daten import FEEDBACK_ERFASST, feedback_erfassen
@@ -298,6 +298,13 @@ def test_kommentar_und_text_in_getrennten_ereignissen(
     Ereignissen (und zu verschiedenen Fassungen) stehen."""
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback(repo, application_id, kommentar=None, text="Sehr geehrte Damen, ...")
+    # Ein zweites Feedback nimmt die Zentrale erst an, wenn das erste beendet ist.
+    offen = ueberarbeitung.offenes_feedback_lesen(repo, application_id)
+    assert offen is not None
+    with schreibtransaktion(repo):
+        ueberarbeitung.abschliessen(
+            repo, offen, ueberarbeitung.FEEDBACK_GESCHEITERT, akteur="zentrale"
+        )
     _feedback(repo, application_id)
     _autonom_frei(repo, application_id)
 

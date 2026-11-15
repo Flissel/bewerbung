@@ -1188,10 +1188,13 @@ def test_offenes_feedback_endet_mit_der_entscheidung_oder_der_neuen_fassung(pult
     feedback_erfassen(
         pult.repository, pult.application_id, fassung=1, kommentar="eins", text=None, von="felix"
     )
-    feedback_erfassen(
-        pult.repository, pult.application_id, fassung=1, kommentar="zwei", text=None, von="mira"
-    )
-    assert [e["kommentar"] for e in offenes_feedback(pult.repository)] == ["eins", "zwei"]
+    # Solange es offen ist, nimmt die Zentrale kein weiteres zur Fassung an (Spec §7.2).
+    with pytest.raises(PultAblehnung) as fehler:
+        feedback_erfassen(
+            pult.repository, pult.application_id, fassung=1, kommentar="zwei", text=None, von="mira"
+        )
+    assert fehler.value.grund == "ueberarbeitung_laeuft"
+    assert [e["kommentar"] for e in offenes_feedback(pult.repository)] == ["eins"]
 
     # Die Sitzung setzt es um: Entwurf, "Ueberarbeiten" - verbucht, noch vor Fassung 2.
     entwurf_einreichen(
@@ -1273,15 +1276,9 @@ def test_karte_zeigt_seit_wann_feedback_offen_ist(pult: _Pult) -> None:
     Fassung der Karte (dieselbe Regel wie `offenes_feedback`), sonst None."""
     assert _karte(pult).feedback_offen_seit is None
 
-    for kommentar in ("eins", "zwei"):
-        feedback_erfassen(
-            pult.repository,
-            pult.application_id,
-            fassung=1,
-            kommentar=kommentar,
-            text=None,
-            von="felix",
-        )
+    feedback_erfassen(
+        pult.repository, pult.application_id, fassung=1, kommentar="eins", text=None, von="felix"
+    )
     neuestes = _ereignisse(pult, "feedback.erfasst")[-1]
     assert _karte(pult).feedback_offen_seit == neuestes.created_at
     assert _karte(pult).als_dict()["feedback_offen_seit"] == neuestes.created_at

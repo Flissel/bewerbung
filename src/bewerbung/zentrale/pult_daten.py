@@ -41,6 +41,7 @@ from bewerbung.zentrale import (
     laeufe,
     portal_laeufe,
     pruefnotiz,
+    ueberarbeitung,
     zustellung,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
@@ -65,7 +66,8 @@ from bewerbung.zentrale.versandziel import (
 
 _LOG = logging.getLogger(__name__)
 
-FEEDBACK_ERFASST = "feedback.erfasst"
+# Der Name gehoert `ueberarbeitung`; hier bleibt er fuer `hinweis` und `bewerbungsfakten`.
+FEEDBACK_ERFASST = ueberarbeitung.FEEDBACK_ERFASST
 QUELLE_PULT = "pult"
 MAX_KOMMENTAR = 2000
 MAX_TEXT = 15_000
@@ -751,16 +753,18 @@ def feedback_erfassen(
 ) -> None:
     """Haelt Felix' Feedback zu einer Fassung fest: das Ereignis `feedback.erfasst`
     mit {fassung, kommentar, text, von} und Akteur `sales-ui:<von>`. Kein Kommando,
-    kein Zustandswechsel; die Durchsicht-Sitzung setzt es um (`offenes_feedback`).
+    kein Zustandswechsel; umgesetzt wird es aus `offenes_feedback`.
 
     ValueError, bevor etwas gelesen wird: `von` passt nicht auf
     `[A-Za-z0-9_.@-]{1,60}`, `fassung` ist keine ganze Zahl, weder `kommentar`
     (hoechstens 2000 Zeichen) noch `text` (das geaenderte Anschreiben, hoechstens
-    15000) ist angegeben oder einer ist zu lang. Dann KeyError fuer eine
-    unbekannte Bewerbung und PultAblehnung mit `nicht_offen` (nicht in
-    `wartet_auf_unterlagenfreigabe`), `fassung_veraltet` (nicht die aktuelle
-    Fassung) oder `schon_entschieden` (die Fassung ist verbucht oder ein
-    Kommando steht an: das Feedback ginge verloren). Feedback ist Datum, keine
+    15000) ist angegeben oder einer ist zu lang. Dann prueft
+    `ueberarbeitung.annahme_pruefen`: KeyError fuer eine unbekannte Bewerbung und
+    PultAblehnung mit `nicht_offen` (weder vor der Unterlagenfreigabe noch eine
+    freigegebene Portal-Bewerbung in einem ueberarbeitbaren Lauf), `fassung_veraltet`
+    (nicht die aktuelle Fassung), `schon_entschieden` (die Fassung ist verbucht oder
+    ein Kommando steht an: das Feedback ginge verloren) oder `ueberarbeitung_laeuft`
+    (ein Feedback zur Fassung ist noch offen). Feedback ist Datum, keine
     Entscheidung: Auch eine Fassung, die auf das GO der Durchsicht wartet,
     nimmt es an. Pruefen und Schreiben laufen unter einer Schreibsperre."""
     if not isinstance(von, str) or _VON.fullmatch(von) is None:
@@ -776,15 +780,10 @@ def feedback_erfassen(
         raise RuntimeError("Feedback erfassen braucht eine freie Verbindung")
     try:
         verbindung.execute("BEGIN IMMEDIATE")
+        ueberarbeitung.annahme_pruefen(repository, application_id, fassung)
         bewerbung = repository.get_application(application_id)
-        if bewerbung is None:
+        if bewerbung is None:  # pragma: no cover - annahme_pruefen wirft vorher KeyError
             raise KeyError(application_id)
-        if bewerbung.status is not _WARTET:
-            raise PultAblehnung("nicht_offen")
-        if fassung != bewerbung.artifact_version:
-            raise PultAblehnung("fassung_veraltet")
-        if _schon_entschieden(repository, application_id) is not None:
-            raise PultAblehnung("schon_entschieden")
         repository._insert_event(
             application_id,
             bewerbung.run_id,
@@ -862,55 +861,37 @@ def versandziel_im_pult_setzen(
 def offenes_feedback(
     repository: ZentraleRepository, *, application_id: str | None = None
 ) -> list[dict[str, object]]:
-    """Das Feedback, das noch umzusetzen ist, das aelteste zuerst: `feedback.erfasst`
-    zur aktuellen Fassung einer Bewerbung, die noch auf die Unterlagenfreigabe
-    wartet und ueber deren Fassung noch nichts verbucht ist (weder Freigeben,
-    Ablehnen noch die Ueberarbeitung, die das Feedback umsetzt). Eine neue Fassung
-    oder eine Entscheidung beendet es. Je Eintrag application_id, firma, rolle,
+    """Das Feedback, das noch umzusetzen ist, das aelteste zuerst: je Bewerbung
+    hoechstens das eine offene (`ueberarbeitung.offenes_feedback_lesen`: das neueste
+    zur aktuellen Fassung, vor der Unterlagenfreigabe oder bei einer freigegebenen
+    Portal-Bewerbung in einem ueberarbeitbaren Lauf, solange kein Abschluss und keine
+    spaetere Entscheidung es beendet hat). Je Eintrag application_id, firma, rolle,
     fassung, kommentar, text (voll, oder None), von und am. Mit `application_id` nur
     das dieser einen Bewerbung (dieselbe Regel; `autonomie.bereitschaft` fragt so).
     Nur lesend."""
-    zeilen = repository.connection.execute(
-        """
-        SELECT e.payload_json, e.created_at,
-               a.application_id, a.company, a.role, a.artifact_version
-        FROM events AS e
-        JOIN applications AS a ON a.application_id = e.application_id
-        WHERE e.event_type = ?
-          AND a.status = ?
-          AND (? IS NULL OR a.application_id = ?)
-          AND NOT EXISTS (
-              SELECT 1 FROM approvals
-              WHERE approvals.application_id = a.application_id
-                AND approvals.stage = 'documents'
-                AND approvals.run_id = a.run_id
-                AND approvals.artifact_version = a.artifact_version
-                AND approvals.consumed_at IS NOT NULL
-          )
-        ORDER BY e.event_id
-        """,
-        (FEEDBACK_ERFASST, _WARTET, application_id, application_id),
-    ).fetchall()
-    offen: list[dict[str, object]] = []
-    for zeile in zeilen:
-        nutzlast = durchsicht._nutzlast(zeile["payload_json"])
-        fassung = nutzlast.get("fassung")
-        if type(fassung) is not int or fassung != zeile["artifact_version"]:
+    if application_id is None:
+        offen = ueberarbeitung.offene_feedbacks(repository)
+    else:
+        eines = ueberarbeitung.offenes_feedback_lesen(repository, application_id)
+        offen = [] if eines is None else [eines]
+    eintraege: list[dict[str, object]] = []
+    for feedback in offen:
+        bewerbung = repository.get_application(feedback.application_id)
+        if bewerbung is None:  # pragma: no cover - offenes Feedback hat eine Bewerbung
             continue
-        kommentar, text, von = (nutzlast.get(name) for name in ("kommentar", "text", "von"))
-        offen.append(
+        eintraege.append(
             {
-                "application_id": zeile["application_id"],
-                "firma": _einzeilig(zeile["company"]),
-                "rolle": _einzeilig(zeile["role"]),
-                "fassung": fassung,
-                "kommentar": kommentar if isinstance(kommentar, str) else None,
-                "text": text if isinstance(text, str) else None,
-                "von": _einzeilig(von),
-                "am": zeile["created_at"],
+                "application_id": feedback.application_id,
+                "firma": _einzeilig(bewerbung.company),
+                "rolle": _einzeilig(bewerbung.role),
+                "fassung": feedback.fassung,
+                "kommentar": feedback.kommentar,
+                "text": feedback.text,
+                "von": _einzeilig(feedback.von),
+                "am": feedback.am,
             }
         )
-    return offen
+    return eintraege
 
 
 def _eingerueckt(text: str, einzug: str) -> str:

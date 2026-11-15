@@ -78,6 +78,10 @@ PultGrund = Literal[
     "wartet_auf_durchsicht",
     "nicht_offen",
     "versandziel_geaendert",
+    # Feedback-Schleife (`ueberarbeitung`): ein Feedback zur Fassung ist noch offen; das
+    # Feedback einer Ueberarbeitung ist inzwischen erledigt (entschieden oder abgeschickt).
+    "ueberarbeitung_laeuft",
+    "nicht_mehr_offen",
 ]
 _PULT_ENTSCHEIDUNGEN: tuple[PultEntscheidung, ...] = ("approve", "reject")
 # Der einzige Grund, aus dem die Autonomie eine Bewerbung ablehnt.
