@@ -7,14 +7,31 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from bot_hilfen import entwurf_ablegen, neue_bewerbung
-from bewerbung.zentrale import antworten, laeufe
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bot_hilfen import (
+    BRIEF,
+    KORPUS,
+    TEXT_GUT,
+    VERBOTEN,
+    ZAHL_KONTEXTE,
+    bis_zur_unterlagenfreigabe,
+    entwurf_ablegen,
+    neue_bewerbung,
+    profil_anlegen,
+    tick,
+    umschlag,
+    werkstatt_runtime,
+)
+from bewerbung.control.runtime import TickResult
+from bewerbung.zentrale import antworten, laeufe, pult_daten
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
+from bewerbung.zentrale.entwuerfe import entwurf_einreichen
+from bewerbung.zentrale.freigaben import entscheiden_ohne_token
 from bewerbung.zentrale.laeufe import (
     AKTEUR_ZENTRALE,
     AUFGEGEBEN,
@@ -46,6 +63,14 @@ from bewerbung.zentrale.laeufe import (
     taeglicher_lauf,
 )
 from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.ueberarbeitung import (
+    FEEDBACK_ABGELEHNT,
+    FEEDBACK_GESCHEITERT,
+    FEEDBACK_UMGESETZT,
+    Feedback,
+    abschliessen,
+    offenes_feedback_lesen,
+)
 
 
 @pytest.fixture
@@ -1920,3 +1945,316 @@ def test_lauf_anfordern_ohne_jetzt_nimmt_die_wanduhr(repo: ZentraleRepository) -
     lauf = lauf_anfordern(repo, von="felix")
 
     assert vorher <= datetime.fromisoformat(lauf.angefordert_am) <= datetime.now(timezone.utc)
+
+
+# --- H3 Task 3: Ueberarbeiten nach Feedback (Spec §7.3, §7.8) ------------------------------
+
+
+@dataclass(frozen=True)
+class _MitFeedback:
+    application_id: str
+    feedback: Feedback
+    ergebnis: TickResult
+
+
+def _vorgelegt(repo: ZentraleRepository, tmp_path: Path, *, nr: int = 1) -> tuple[str, TickResult]:
+    """Fassung 1 einer E-Mail-Bewerbung wartet auf die Unterlagenfreigabe. Die erste kommt wie im
+    Betrieb zustande (`bis_zur_unterlagenfreigabe`), jede weitere bei einer anderen Firma in
+    derselben Datenbank."""
+    profil = profil_anlegen(tmp_path / "profil")
+    artefakte = tmp_path / "applications"
+    if nr == 1:
+        return bis_zur_unterlagenfreigabe(repo, artefakte, profil)
+    application_id = neue_bewerbung(
+        repo, url=f"https://jobs.example.test/stelle/feedback-{nr}", firma=f"Feedback{nr} AG"
+    )
+    assert entwurf_einreichen(
+        repo,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    ergebnis = tick(werkstatt_runtime(repo, artefakte, profil))
+    assert ergebnis.code == "awaiting_documents_approval", ergebnis
+    return application_id, ergebnis
+
+
+def _feedback_geben(
+    repo: ZentraleRepository, application_id: str, *, kommentar: str = "Bitte kürzer"
+) -> Feedback:
+    """Felix gibt im Pult Feedback zu Fassung 1; es ist danach offen."""
+    pult_daten.feedback_erfassen(
+        repo, application_id, fassung=1, kommentar=kommentar, text=None, von="felix"
+    )
+    feedback = offenes_feedback_lesen(repo, application_id)
+    assert feedback is not None and feedback.kommentar == kommentar
+    return feedback
+
+
+def _mit_feedback(repo: ZentraleRepository, tmp_path: Path) -> _MitFeedback:
+    application_id, ergebnis = _vorgelegt(repo, tmp_path)
+    return _MitFeedback(application_id, _feedback_geben(repo, application_id), ergebnis)
+
+
+def test_feedback_kommt_vor_auswerten_und_lauf(repo: ZentraleRepository, tmp_path: Path) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    mail = _mail_melden(repo, 1, gemeldet=_MORGENS)
+    mit = _mit_feedback(repo, tmp_path)
+
+    aufgabe = aufgabe_holen(repo, jetzt=_ABEND)  # die Auswertung waere faellig
+
+    assert aufgabe.art == "ueberarbeiten"
+    assert aufgabe == Aufgabe("ueberarbeiten", None, aufgabe.schritt_id, mit.application_id)
+    # Weder die Auswertung noch der Lauf haben begonnen.
+    assert offener_auswertungsschritt(repo) is None
+    offen = offener_lauf(repo)
+    assert offen is not None
+    assert (offen.lauf_id, offen.status, offen.gestartet_am) == (lauf.lauf_id, "angefordert", None)
+
+    # Ist das Feedback umgesetzt, geht es weiter wie ohne: erst die Auswertung, dann der Lauf.
+    with schreibtransaktion(repo):
+        abschliessen(repo, mit.feedback, FEEDBACK_UMGESETZT, akteur="hermes")
+    assert _beenden(repo, aufgabe.schritt_id) == "ok"
+    auswerten = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=1))
+    assert auswerten.art == "auswerten"
+    schritt = schritt_lesen(repo, auswerten.schritt_id)  # type: ignore[arg-type]
+    assert schritt is not None and schritt.feedback_event_id is None
+    _mail_einordnen(repo, mail)
+    assert _beenden(repo, auswerten.schritt_id) == "ok"
+    weiter = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=2))
+    assert (weiter.art, weiter.lauf_id) == ("auswahl", lauf.lauf_id)
+
+
+def test_ueberarbeiten_ohne_offenen_lauf(repo: ZentraleRepository, tmp_path: Path) -> None:
+    mit = _mit_feedback(repo, tmp_path)
+    assert offener_lauf(repo) is None
+    assert laeufe.offener_ueberarbeiten_schritt(repo, mit.application_id) is None
+
+    aufgabe = aufgabe_holen(repo, jetzt=_ABEND)
+
+    assert aufgabe.art == "ueberarbeiten"
+    assert (aufgabe.lauf_id, aufgabe.application_id, aufgabe.ziel) == (
+        None,
+        mit.application_id,
+        None,
+    )
+    assert isinstance(aufgabe.schritt_id, int)
+    schritt = schritt_lesen(repo, aufgabe.schritt_id)
+    assert schritt is not None
+    assert (schritt.lauf_id, schritt.art, schritt.application_id, schritt.feedback_event_id) == (
+        None,
+        "ueberarbeiten",
+        mit.application_id,
+        mit.feedback.event_id,
+    )
+    assert (schritt.begonnen_am, schritt.beendet_am, schritt.ausgang) == (
+        _ABEND.isoformat(),
+        None,
+        None,
+    )
+    assert laeufe.offener_ueberarbeiten_schritt(repo, mit.application_id) == aufgabe.schritt_id
+    assert laeufe.offener_ueberarbeiten_schritt(repo, "bw-xx-unbekannt") is None
+    assert offener_auswertungsschritt(repo) is None
+    assert offener_lauf(repo) is None
+    assert not repo.connection.in_transaction
+
+    _beenden(repo, aufgabe.schritt_id)
+    assert laeufe.offener_ueberarbeiten_schritt(repo, mit.application_id) is None
+
+
+def test_frischer_ueberarbeiten_schritt_sperrt_alles(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    lauf = lauf_anfordern(repo, von="felix")
+    _mail_melden(repo, 1, gemeldet=_MORGENS)
+    _mit_feedback(repo, tmp_path)
+    assert aufgabe_holen(repo, jetzt=_ABEND).art == "ueberarbeiten"
+
+    # Bis zum Verfall: weder ein zweites Ueberarbeiten noch die Auswertung noch der Lauf.
+    for jetzt in (_ABEND + timedelta(minutes=1), _ABEND + SCHRITT_VERFALL):
+        assert aufgabe_holen(repo, jetzt=jetzt) == Aufgabe("nichts"), jetzt
+    assert _schritte(repo) == 1
+    offen = offener_lauf(repo)
+    assert offen is not None and (offen.lauf_id, offen.status) == (lauf.lauf_id, "angefordert")
+
+
+def test_laufender_schritt_des_laufs_sperrt_auch_ueberarbeiten(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    lauf_anfordern(repo, von="felix")
+    auswahl = aufgabe_holen(repo, jetzt=_ABEND - timedelta(minutes=20))
+    assert auswahl.art == "auswahl"
+    mit = _mit_feedback(repo, tmp_path)
+
+    assert aufgabe_holen(repo, jetzt=_ABEND) == Aufgabe("nichts")
+    assert _beenden(repo, auswahl.schritt_id, exit_code=1) == "fehler"
+
+    danach = aufgabe_holen(repo, jetzt=_ABEND + timedelta(minutes=1))
+    assert danach == Aufgabe("ueberarbeiten", None, danach.schritt_id, mit.application_id)
+
+
+def test_ueberarbeiten_verfaellt_nach_45_min(repo: ZentraleRepository, tmp_path: Path) -> None:
+    mit = _mit_feedback(repo, tmp_path)
+    erste = aufgabe_holen(repo, jetzt=_ABEND)
+    assert erste.art == "ueberarbeiten"
+
+    # Genau an der Grenze ist der Schritt noch nicht verfallen.
+    assert aufgabe_holen(repo, jetzt=_ABEND + SCHRITT_VERFALL) == Aufgabe("nichts")
+    spaeter = _ABEND + timedelta(minutes=46)
+    zweite = aufgabe_holen(repo, jetzt=spaeter)
+
+    alt = schritt_lesen(repo, erste.schritt_id)  # type: ignore[arg-type]
+    assert alt is not None
+    assert (alt.ausgang, alt.beendet_am) == ("zeitlimit", spaeter.isoformat())
+    # Ein Fehlversuch von zweien: dasselbe Feedback kommt noch einmal.
+    assert zweite == Aufgabe("ueberarbeiten", None, zweite.schritt_id, mit.application_id)
+    assert zweite.schritt_id != erste.schritt_id
+    assert laeufe.offener_ueberarbeiten_schritt(repo, mit.application_id) == zweite.schritt_id
+
+    # Verfaellt auch der zweite, ist das Feedback gescheitert.
+    assert aufgabe_holen(repo, jetzt=spaeter + timedelta(minutes=46)) == Aufgabe("nichts")
+    assert offenes_feedback_lesen(repo, mit.application_id) is None
+    (gescheitert,) = _ereignisse(repo, mit.application_id, FEEDBACK_GESCHEITERT)
+    assert gescheitert.payload["grund"] == "hermes_fehlversuche"
+
+
+def test_zwei_fehlversuche_schreiben_gescheitert(repo: ZentraleRepository, tmp_path: Path) -> None:
+    mit = _mit_feedback(repo, tmp_path)
+    lauf = lauf_anfordern(repo, von="felix")
+    for _ in range(MAX_FEHLVERSUCHE):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe == Aufgabe("ueberarbeiten", None, aufgabe.schritt_id, mit.application_id)
+        assert _fehlschlag(repo, aufgabe) == "fehler"
+
+    dritte = aufgabe_holen(repo)
+
+    # Kein drittes Ueberarbeiten: Es geht weiter wie ohne Feedback.
+    assert (dritte.art, dritte.lauf_id) == ("auswahl", lauf.lauf_id)
+    assert offenes_feedback_lesen(repo, mit.application_id) is None
+    (gescheitert,) = _ereignisse(repo, mit.application_id, FEEDBACK_GESCHEITERT)
+    assert gescheitert.actor == AKTEUR_ZENTRALE
+    assert gescheitert.payload == {
+        "feedback_event_id": mit.feedback.event_id,
+        "fassung": 1,
+        "grund": "hermes_fehlversuche",
+    }
+    assert laeufe.GRUND_FEHLVERSUCHE == "hermes_fehlversuche"
+    # Dabei bleibt es: kein zweites `feedback.gescheitert`, kein Ueberarbeiten mehr.
+    _fehlschlag(repo, dritte)
+    assert aufgabe_holen(repo).art == "auswahl"
+    assert len(_ereignisse(repo, mit.application_id, FEEDBACK_GESCHEITERT)) == 1
+
+
+def test_ueberarbeiten_aeltestes_feedback_zuerst_nach_dem_scheitern_das_naechste(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    frueh, _ = _vorgelegt(repo, tmp_path)
+    spaet, _ = _vorgelegt(repo, tmp_path, nr=2)
+    # Das Feedback zur spaeter angelegten Bewerbung kommt zuerst: Es zaehlt das Feedback.
+    aelteres = _feedback_geben(repo, spaet)
+    neueres = _feedback_geben(repo, frueh)
+    assert aelteres.event_id < neueres.event_id
+
+    for _ in range(MAX_FEHLVERSUCHE):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe == Aufgabe("ueberarbeiten", None, aufgabe.schritt_id, spaet)
+        assert _fehlschlag(repo, aufgabe) == "fehler"
+
+    naechste = aufgabe_holen(repo)
+
+    assert naechste == Aufgabe("ueberarbeiten", None, naechste.schritt_id, frueh)
+    schritt = schritt_lesen(repo, naechste.schritt_id)  # type: ignore[arg-type]
+    assert schritt is not None and schritt.feedback_event_id == neueres.event_id
+    assert offenes_feedback_lesen(repo, spaet) is None
+    assert offenes_feedback_lesen(repo, frueh) == neueres
+    assert len(_ereignisse(repo, spaet, FEEDBACK_GESCHEITERT)) == 1
+    assert _ereignisse(repo, frueh, FEEDBACK_GESCHEITERT) == []
+
+
+def test_ueberarbeiten_gescheitert_und_naechste_aufgabe_in_einer_transaktion(
+    repo: ZentraleRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mit = _mit_feedback(repo, tmp_path)
+    lauf_anfordern(repo, von="felix")
+    for _ in range(MAX_FEHLVERSUCHE):
+        _fehlschlag(repo, aufgabe_holen(repo))
+
+    def kaputt(*_args: object, **_kwargs: object) -> int:
+        raise sqlite3.OperationalError("kaputt")
+
+    monkeypatch.setattr(laeufe, "_schritt_anlegen", kaputt)
+    with pytest.raises(sqlite3.OperationalError):
+        aufgabe_holen(repo)
+
+    # `feedback.gescheitert` ist mit zurueckgenommen: Das Feedback ist noch offen.
+    assert not repo.connection.in_transaction
+    assert _ereignisse(repo, mit.application_id, FEEDBACK_GESCHEITERT) == []
+    assert offenes_feedback_lesen(repo, mit.application_id) == mit.feedback
+
+
+def test_kontingent_zaehlt_nicht(repo: ZentraleRepository, tmp_path: Path) -> None:
+    mit = _mit_feedback(repo, tmp_path)
+    lauf = lauf_anfordern(repo, von="felix")
+    for nr in range(MAX_KONTINGENT_SCHRITTE):
+        aufgabe = aufgabe_holen(repo)
+        assert aufgabe.art == "ueberarbeiten", nr
+        assert _beenden(repo, aufgabe.schritt_id, exit_code=1, kontingent=True) == "kontingent"
+
+    # Nach den Kontingent-Enden ist ein Fehlversuch der erste, nicht der dritte.
+    aufgabe = aufgabe_holen(repo)
+    assert aufgabe.art == "ueberarbeiten"
+    assert _fehlschlag(repo, aufgabe) == "fehler"
+    letzte = aufgabe_holen(repo)
+    assert letzte.art == "ueberarbeiten"
+    assert _ereignisse(repo, mit.application_id, FEEDBACK_GESCHEITERT) == []
+    assert offenes_feedback_lesen(repo, mit.application_id) == mit.feedback
+
+    # Die Kontingent-Enden gehoeren auch nicht zum Lauf: Er endet nicht.
+    with schreibtransaktion(repo):
+        abschliessen(
+            repo, mit.feedback, FEEDBACK_ABGELEHNT, akteur="hermes", grund="nicht belegbar"
+        )
+    assert _beenden(repo, letzte.schritt_id) == "ok"
+    weiter = aufgabe_holen(repo)
+    assert (weiter.art, weiter.lauf_id) == ("auswahl", lauf.lauf_id)
+    offen = offener_lauf(repo)
+    assert offen is not None and offen.lauf_id == lauf.lauf_id
+
+
+@pytest.mark.parametrize(
+    "erledigung", ["umgesetzt", "abgelehnt", "approve", "reject", "neues_feedback"]
+)
+def test_schritt_ok_wenn_feedback_abgeschlossen_oder_entschieden(
+    repo: ZentraleRepository, tmp_path: Path, erledigung: str
+) -> None:
+    mit = _mit_feedback(repo, tmp_path)
+    erster = aufgabe_holen(repo)
+    # Solange das Feedback offen ist, ist das Ziel nicht erreicht; der Exit-Code allein
+    # entscheidet nichts.
+    assert _beenden(repo, erster.schritt_id, exit_code=0) == "fehler"
+    zweiter = aufgabe_holen(repo)
+    assert zweiter.art == "ueberarbeiten"
+
+    if erledigung in ("approve", "reject"):
+        # Felix' Entscheidung gewinnt (Spec §7.8).
+        entscheiden_ohne_token(
+            repo,
+            mit.application_id,
+            entscheidung=erledigung,  # type: ignore[arg-type]
+            artifact_version=1,
+            binding_sha256=umschlag(mit.ergebnis, "approve").binding_sha256,
+            actor="sales-ui:felix",
+        )
+    else:
+        art = FEEDBACK_UMGESETZT if erledigung == "umgesetzt" else FEEDBACK_ABGELEHNT
+        with schreibtransaktion(repo):
+            abschliessen(repo, mit.feedback, art, akteur="hermes", grund="nicht belegbar")
+        if erledigung == "neues_feedback":
+            # Danach gibt Felix neues Feedback: Das des Schritts ist trotzdem erledigt.
+            neues = _feedback_geben(repo, mit.application_id, kommentar="Dann anders")
+            assert neues.event_id != mit.feedback.event_id
+
+    assert _beenden(repo, zweiter.schritt_id, exit_code=1) == "ok"

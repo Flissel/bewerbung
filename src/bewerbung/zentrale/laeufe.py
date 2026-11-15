@@ -24,6 +24,13 @@ Ortszeit bekommt der Treiber einen Schritt `auswerten`, solange gemeldete Mails
 gehoert. Er sperrt und verfaellt wie jeder Schritt; scheitern an einem Berliner Kalendertag
 `MAX_FEHLVERSUCHE` Auswertungen (`fehler`, `zeitlimit`), ruht sie bis zum naechsten Tag.
 
+Vor allem anderen steht das Ueberarbeiten nach Felix' Feedback (H3, Spec §7.3): Solange ein
+Feedback offen ist (`ueberarbeitung`), bekommt der Treiber einen Schritt `ueberarbeiten` fuer
+dessen Bewerbung, das aelteste Feedback zuerst. Wie `auswerten` gehoert er zu keinem Lauf; er
+traegt das Feedback-Ereignis (`feedback_event_id`), auf das er antwortet. Fehlversuche zaehlen je
+Feedback; nach `MAX_FEHLVERSUCHE` gibt die Zentrale es auf (`feedback.gescheitert`, Grund
+`GRUND_FEHLVERSUCHE`).
+
 Der Tick fordert mit eingeschalteter Autonomie (A2) jeden Tag einen Lauf an (`taeglicher_lauf`):
 ab `LAUF_AB` Berliner Ortszeit, `ziel` 5, hoechstens einen je Berliner Kalendertag und nie neben
 einem offenen Lauf. Der Akteur ist `AKTEUR_ZENTRALE`.
@@ -51,7 +58,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal, cast
 
-from bewerbung.zentrale import antworten
+from bewerbung.zentrale import antworten, ueberarbeitung
 from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.durchsicht import berliner_zeit
 from bewerbung.zentrale.entwuerfe import EINGEREICHT
@@ -69,6 +76,9 @@ AUSWERTUNG_AB = time(20, 0)
 # (`taeglicher_lauf`), im Namen von `AKTEUR_ZENTRALE`.
 LAUF_AB = time(7, 0)
 AKTEUR_ZENTRALE = "zentrale"
+# Der Grund in `feedback.gescheitert`, wenn `MAX_FEHLVERSUCHE` Schritte `ueberarbeiten` zu einem
+# Feedback gescheitert sind (`aufgabe_holen`).
+GRUND_FEHLVERSUCHE = "hermes_fehlversuche"
 AUFGEGEBEN = "hermes.aufgegeben"
 # Unter diesem Namen meldet der Treiber seinen Puls; das Pult liest ihn von dort.
 PULS_AGENT = "bewerbung-claw"
@@ -77,7 +87,7 @@ PULS_AGENT = "bewerbung-claw"
 PULS_VERALTET = timedelta(minutes=5)
 
 LaufStatus = Literal["angefordert", "laeuft", "fertig", "abgebrochen"]
-SchrittArt = Literal["auswahl", "schreiben", "auswerten"]
+SchrittArt = Literal["auswahl", "schreiben", "auswerten", "ueberarbeiten"]
 Ergebnis = Literal["angelegt", "unter_schwelle", "sperrfrist", "bewerbung_existiert", "lauf_voll"]
 PulsZustand = Literal["bereit", "arbeitet", "pausiert"]
 
@@ -115,7 +125,7 @@ class Lauf:
 @dataclass(frozen=True)
 class Schritt:
     schritt_id: int
-    lauf_id: str | None  # None bei `auswerten`: Die Auswertung gehoert zu keinem Lauf
+    lauf_id: str | None  # None bei `auswerten` und `ueberarbeiten`: Sie gehoeren zu keinem Lauf
     art: SchrittArt
     application_id: str | None
     begonnen_am: str
@@ -125,6 +135,7 @@ class Schritt:
     dauer_s: float | None
     modellaufrufe: int | None
     pruefrunden: int
+    feedback_event_id: int | None  # nur bei `ueberarbeiten`: das Feedback, auf das er antwortet
 
 
 @dataclass(frozen=True)
@@ -132,9 +143,10 @@ class Aufgabe:
     """Was der Treiber als Naechstes tut. `nichts`: warten und spaeter wieder
     fragen. `auswahl` kommt mit `ziel`, `schreiben` mit `application_id`; `auswerten`
     gehoert zu keinem Lauf und hat nur den Schritt (`lauf_id`, `application_id` und `ziel`
-    sind None)."""
+    sind None); `ueberarbeiten` gehoert auch zu keinem Lauf und kommt mit `application_id`
+    (`lauf_id` und `ziel` sind None)."""
 
-    art: Literal["nichts", "auswahl", "schreiben", "auswerten"]
+    art: Literal["nichts", "auswahl", "schreiben", "auswerten", "ueberarbeiten"]
     lauf_id: str | None = None
     schritt_id: int | None = None
     application_id: str | None = None
@@ -197,6 +209,7 @@ def _schritt(zeile: sqlite3.Row) -> Schritt:
         dauer_s=zeile["dauer_s"],
         modellaufrufe=zeile["modellaufrufe"],
         pruefrunden=zeile["pruefrunden"],
+        feedback_event_id=zeile["feedback_event_id"],
     )
 
 
@@ -232,11 +245,12 @@ def _schritt_anlegen(
     art: SchrittArt,
     application_id: str | None,
     stempel: str,
+    feedback_event_id: int | None = None,
 ) -> int:
     cursor = verbindung.execute(
-        "INSERT INTO lauf_schritte (lauf_id, art, application_id, begonnen_am) "
-        "VALUES (?, ?, ?, ?)",
-        (lauf_id, art, application_id, stempel),
+        "INSERT INTO lauf_schritte (lauf_id, art, application_id, begonnen_am, feedback_event_id) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (lauf_id, art, application_id, stempel, feedback_event_id),
     )
     assert cursor.lastrowid is not None
     return cursor.lastrowid
@@ -256,6 +270,20 @@ def _fehlversuche(
           AND ausgang IN ('fehler', 'zeitlimit')
         """,
         (lauf_id, art, application_id),
+    ).fetchone()
+    return int(zeile[0])
+
+
+def _ueberarbeiten_fehlversuche(verbindung: sqlite3.Connection, feedback_event_id: int) -> int:
+    """Beendete Schritte `ueberarbeiten` zu diesem Feedback mit `fehler` oder `zeitlimit`;
+    `kontingent` zaehlt nie."""
+    zeile = verbindung.execute(
+        """
+        SELECT COUNT(*) FROM lauf_schritte
+        WHERE art = 'ueberarbeiten' AND feedback_event_id = ?
+          AND ausgang IN ('fehler', 'zeitlimit')
+        """,
+        (feedback_event_id,),
     ).fetchone()
     return int(zeile[0])
 
@@ -576,6 +604,19 @@ def offener_auswertungsschritt(repository: ZentraleRepository) -> tuple[int, str
     return None if zeile is None else (int(zeile["schritt_id"]), str(zeile["begonnen_am"]))
 
 
+def offener_ueberarbeiten_schritt(repository: ZentraleRepository, application_id: str) -> int | None:
+    """Der noch nicht beendete Schritt `ueberarbeiten` zu dieser Bewerbung, sonst None. Die
+    Werkzeuge des Ueberarbeitens gelten nur fuer seine Bewerbung; ob er verfallen ist, prueft
+    der Aufrufer (`begonnen_am` ueber `schritt_lesen`)."""
+    zeile = repository.connection.execute(
+        "SELECT schritt_id FROM lauf_schritte "
+        "WHERE art = 'ueberarbeiten' AND application_id = ? AND beendet_am IS NULL "
+        "ORDER BY schritt_id DESC LIMIT 1",
+        (application_id,),
+    ).fetchone()
+    return None if zeile is None else int(zeile["schritt_id"])
+
+
 def pruefrunde_zaehlen(
     repository: ZentraleRepository, schritt_id: int, *, hoechstens: int | None = None
 ) -> int:
@@ -603,24 +644,27 @@ def pruefrunde_zaehlen(
 
 
 def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = None) -> Aufgabe:
-    """Die naechste Aufgabe, in einer Transaktion: die Auswertung der Antworten oder die
-    des offenen Laufs.
+    """Die naechste Aufgabe, in einer Transaktion: das Ueberarbeiten nach Feedback, die
+    Auswertung der Antworten oder die des offenen Laufs.
 
     Reihenfolge: (1) ein offener Schritt verfaellt nach `SCHRITT_VERFALL` (Ausgang
     `zeitlimit`), ein frischer sperrt alles Weitere; das gilt fuer die Schritte des
-    offenen Laufs und fuer die der Auswertung, die zu keinem Lauf gehoeren; (2) ab
-    `AUSWERTUNG_AB` (Berliner Ortszeit) kommt `auswerten`, solange bis jetzt gemeldete
-    Mails uneingeordnet sind und heute weniger als `MAX_FEHLVERSUCHE` Auswertungen
-    scheiterten - auch ohne offenen Lauf und vor allem, was zum Lauf gehoert; (3) ohne
-    offenen Lauf nichts; (4) hat der Lauf `MAX_KONTINGENT_SCHRITTE` Schritte mit Ausgang
-    `kontingent`, endet er als `abgebrochen` (`kontingent_erschoepft`) und archiviert
-    seine Bewerbungen ohne eingereichten Entwurf wie ein Abbruch; (5) `angefordert`
-    wird `laeuft`; (6) solange die Auswahl nicht fertig ist, kommt sie (nach
-    `MAX_FEHLVERSUCHE` Fehlversuchen endet der Lauf, oder die Auswahl gilt mit dem,
-    was da ist, als abgeschlossen); (7) ohne angelegte Bewerbung ist der Lauf
-    fertig; (8) die angelegten Bewerbungen kommen nach Score zum Schreiben, ausser
-    sie sind vorgelegt oder nicht mehr `neu`; nach `MAX_FEHLVERSUCHE` Fehlversuchen
-    gibt die Zentrale die Bewerbung auf; (9) bleibt nichts offen, ist der Lauf fertig."""
+    offenen Laufs und fuer die von Auswertung und Ueberarbeiten, die zu keinem Lauf
+    gehoeren; (2) solange Feedback offen ist, kommt `ueberarbeiten` fuer das aelteste
+    (`ueberarbeitung.naechstes_feedback`) - auch ohne offenen Lauf und vor allem anderen;
+    hat es schon `MAX_FEHLVERSUCHE` Fehlversuche, schreibt die Zentrale `feedback.gescheitert`
+    (Grund `GRUND_FEHLVERSUCHE`) und nimmt das naechste; (3) ab `AUSWERTUNG_AB` (Berliner
+    Ortszeit) kommt `auswerten`, solange bis jetzt gemeldete Mails uneingeordnet sind und
+    heute weniger als `MAX_FEHLVERSUCHE` Auswertungen scheiterten - auch ohne offenen Lauf
+    und vor allem, was zum Lauf gehoert; (4) ohne offenen Lauf nichts; (5) hat der Lauf
+    `MAX_KONTINGENT_SCHRITTE` Schritte mit Ausgang `kontingent`, endet er als `abgebrochen`
+    (`kontingent_erschoepft`) und archiviert seine Bewerbungen ohne eingereichten Entwurf
+    wie ein Abbruch; (6) `angefordert` wird `laeuft`; (7) solange die Auswahl nicht fertig
+    ist, kommt sie (nach `MAX_FEHLVERSUCHE` Fehlversuchen endet der Lauf, oder die Auswahl
+    gilt mit dem, was da ist, als abgeschlossen); (8) ohne angelegte Bewerbung ist der Lauf
+    fertig; (9) die angelegten Bewerbungen kommen nach Score zum Schreiben, ausser sie sind
+    vorgelegt oder nicht mehr `neu`; nach `MAX_FEHLVERSUCHE` Fehlversuchen gibt die Zentrale
+    die Bewerbung auf; (10) bleibt nichts offen, ist der Lauf fertig."""
     zeitpunkt = _zeitpunkt(jetzt)
     stempel = zeitpunkt.isoformat()
     with schreibtransaktion(repository) as verbindung:
@@ -629,7 +673,8 @@ def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = No
         frischer_schritt = False
         for offen in verbindung.execute(
             "SELECT schritt_id, begonnen_am FROM lauf_schritte "
-            "WHERE beendet_am IS NULL AND (art = 'auswerten' OR lauf_id = ?) ORDER BY schritt_id",
+            "WHERE beendet_am IS NULL AND (art IN ('auswerten', 'ueberarbeiten') OR lauf_id = ?) "
+            "ORDER BY schritt_id",
             (None if lauf is None else lauf.lauf_id,),
         ).fetchall():
             if zeitpunkt - datetime.fromisoformat(offen["begonnen_am"]) > SCHRITT_VERFALL:
@@ -642,6 +687,28 @@ def aufgabe_holen(repository: ZentraleRepository, *, jetzt: datetime | None = No
                 frischer_schritt = True
         if frischer_schritt:
             return _NICHTS
+
+        feedback = ueberarbeitung.naechstes_feedback(repository)
+        while feedback is not None:
+            if _ueberarbeiten_fehlversuche(verbindung, feedback.event_id) < MAX_FEHLVERSUCHE:
+                schritt_id = _schritt_anlegen(
+                    verbindung,
+                    None,
+                    "ueberarbeiten",
+                    feedback.application_id,
+                    stempel,
+                    feedback_event_id=feedback.event_id,
+                )
+                return Aufgabe("ueberarbeiten", None, schritt_id, feedback.application_id)
+            # Der Abschluss beendet das Feedback: `naechstes_feedback` liefert es nicht wieder.
+            ueberarbeitung.abschliessen(
+                repository,
+                feedback,
+                ueberarbeitung.FEEDBACK_GESCHEITERT,
+                akteur=AKTEUR_ZENTRALE,
+                grund=GRUND_FEHLVERSUCHE,
+            )
+            feedback = ueberarbeitung.naechstes_feedback(repository)
 
         if _auswertung_faellig(repository, zeitpunkt):
             schritt_id = _schritt_anlegen(verbindung, None, "auswerten", None, stempel)
@@ -723,8 +790,10 @@ def schritt_beenden(
     `zeitlimit`, sonst `ok`, wenn das Ziel des Schritts erreicht ist (Auswahl:
     `auswahl_fertig_am` gesetzt; Schreiben: `entwurf.eingereicht` liegt vor oder
     die Bewerbung ist archiviert; Auswerten: keine Mail, die bis zum Beginn des
-    Schritts gemeldet war, ist noch uneingeordnet), sonst `fehler`. Der Exit-Code
-    allein entscheidet nichts. Ein schon beendeter Schritt bleibt, wie er ist."""
+    Schritts gemeldet war, ist noch uneingeordnet; Ueberarbeiten: sein Feedback ist
+    nicht mehr offen - umgesetzt, abgelehnt, gescheitert oder durch Felix' Entscheidung
+    erledigt, Spec §7.8), sonst `fehler`. Der Exit-Code allein entscheidet nichts. Ein
+    schon beendeter Schritt bleibt, wie er ist."""
     stempel = _zeitpunkt(None).isoformat()
     with schreibtransaktion(repository) as verbindung:
         schritt = verbindung.execute(
@@ -758,6 +827,11 @@ def _ziel_erreicht(repository: ZentraleRepository, schritt: sqlite3.Row) -> bool
     if schritt["art"] == "auswerten":
         # Was nach dem Beginn gemeldet wurde, hat der Schritt nie gesehen: Es ist Sache des naechsten.
         return not antworten.uneingeordnet(repository, bis=schritt["begonnen_am"])
+    if schritt["art"] == "ueberarbeiten":
+        # Offen ist hoechstens das neueste Feedback der Bewerbung; ist es ein anderes, ist das
+        # des Schritts erledigt.
+        offen = ueberarbeitung.offenes_feedback_lesen(repository, schritt["application_id"])
+        return offen is None or offen.event_id != schritt["feedback_event_id"]
     if schritt["art"] == "auswahl":
         zeile = verbindung.execute(
             "SELECT auswahl_fertig_am FROM laeufe WHERE lauf_id = ?", (schritt["lauf_id"],)
@@ -906,8 +980,8 @@ def lauf_zusammenfassung(repository: ZentraleRepository, lauf: Lauf) -> dict[str
 
 def _schritt_laeuft(repository: ZentraleRepository, jetzt: datetime) -> bool:
     """Gibt es einen offenen Schritt, der juenger ist als `SCHRITT_VERFALL`? Egal in
-    welchem Lauf und auch ohne Lauf (die Auswertung der Antworten): Ein Abbruch laesst
-    den Schritt offen, und Hermes rechnet weiter."""
+    welchem Lauf und auch ohne Lauf (die Auswertung der Antworten, das Ueberarbeiten): Ein
+    Abbruch laesst den Schritt offen, und Hermes rechnet weiter."""
     return any(
         jetzt - datetime.fromisoformat(zeile["begonnen_am"]) < SCHRITT_VERFALL
         for zeile in repository.connection.execute(
