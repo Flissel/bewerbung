@@ -88,7 +88,7 @@ def test_schema_10_legt_tabellen_an_und_ist_wiederholbar(tmp_path: Path) -> None
     zweites = ZentraleRepository.open(pfad)
     try:
         verbindung = zweites.connection
-        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 11
+        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 12
         for name in ("portal_laeufe", "portal_ereignisse"):
             assert verbindung.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
