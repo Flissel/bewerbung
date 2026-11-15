@@ -132,12 +132,13 @@ def _auswahl_schritt(datenbank: Path, ziel: int = 2) -> laeufe.Lauf:
     return lauf
 
 
-def test_tools_list_genau_die_dreizehn_werkzeuge(client: TestClient) -> None:
+def test_tools_list_genau_die_fuenfzehn_werkzeuge(client: TestClient) -> None:
     werkzeuge = _werkzeuge(client)
     namen = set(werkzeuge)
     assert namen == set(WERKZEUGE)
-    assert len(WERKZEUGE) == 13 and len(namen) == 13
+    assert len(WERKZEUGE) == 15 and len(namen) == 15
     assert {"antworten_lesen", "antwort_einordnen"} <= namen
+    assert {"ueberarbeitung_vorlegen", "feedback_nicht_umsetzbar"} <= namen
     # Nichts, was freigibt, versendet oder benachrichtigt.
     assert not any(re.search(r"freigeb|versend|approve|send|token", name) for name in namen)
 

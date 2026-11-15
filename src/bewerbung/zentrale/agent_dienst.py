@@ -6,9 +6,9 @@ Container `claw` fragt ueber schlichtes HTTP nach der naechsten Aufgabe.
 
 Routen:
 
-- `POST /mcp`: MCP (Streamable HTTP, zustandslos, JSON-Antworten) mit genau den dreizehn
+- `POST /mcp`: MCP (Streamable HTTP, zustandslos, JSON-Antworten) mit genau den fuenfzehn
   Werkzeugen aus `agent_werkzeuge` (`WERKZEUGE`). Der Dienst verpackt sie nur. Welches Werkzeug
-  wann gilt, bestimmt der offene Schritt (Auswahl, Schreiben, Auswerten): siehe `agent_werkzeuge`.
+  wann gilt, bestimmt der offene Schritt (Auswahl, Schreiben, Auswerten, Ueberarbeiten): siehe `agent_werkzeuge`.
 - `POST /treiber/aufgabe`, `POST /treiber/schritt/{id}/ende`, `POST /treiber/puls`:
   die naechste Aufgabe holen, einen Schritt beenden, den Puls des Treibers melden.
   Die Aufgabe ist `asdict(Aufgabe)`: `art`, `lauf_id`, `schritt_id`, `application_id`, `ziel`;
@@ -85,6 +85,8 @@ WERKZEUGE: tuple[str, ...] = (
     "impressum_holen",
     "entwurf_pruefen",
     "entwurf_vorlegen",
+    "ueberarbeitung_vorlegen",
+    "feedback_nicht_umsetzbar",
     "bewerbung_aufgeben",
     "antworten_lesen",
     "antwort_einordnen",
@@ -163,7 +165,7 @@ class _Zugang:
         return len(gesendet) == 1 and hmac.compare_digest(gesendet[0], self.schluessel)
 
 
-# --- MCP: die dreizehn Werkzeuge -------------------------------------------------------------
+# --- MCP: die fuenfzehn Werkzeuge -------------------------------------------------------------
 
 _Ergebnis = dict[str, Any]
 _Aufruf = Callable[..., Awaitable[_Ergebnis]]
@@ -272,7 +274,7 @@ _BRIEF = Annotated[
 
 
 def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
-    """Der MCP-Server mit den dreizehn Werkzeugen. Zustandslos mit JSON-Antworten: jeder Aufruf
+    """Der MCP-Server mit den fuenfzehn Werkzeugen. Zustandslos mit JSON-Antworten: jeder Aufruf
     steht fuer sich, es gibt keine Sitzung und keinen Ereignisstrom."""
     mcp = FastMCP(
         "bewerbung",
@@ -498,6 +500,63 @@ def _baue_mcp(datenbank: Path, umgebung: AgentUmgebung) -> FastMCP:
             brief=brief,
             pruefnotiz=pruefnotiz,
             bewerbungsadresse=bewerbungsadresse,
+        )
+
+    @mcp.tool(
+        name="ueberarbeitung_vorlegen",
+        description=(
+            "Nur im Schritt Überarbeiten: Legt die überarbeitete Fassung zum Feedback des Bewerbers "
+            "vor, wenn sie dieselbe Prüfung wie entwurf_vorlegen besteht (Pflichtprüfung, Prüfnotiz, "
+            "`sichten` in `geprueft` abgehakt). Ein durchgefallener Entwurf wird nicht gespeichert "
+            "und zählt als Prüfrunde. Hat der Bewerber inzwischen entschieden, antwortet das "
+            "Werkzeug mit nicht_mehr_offen: dann ist nichts mehr zu tun. "
+            "Geht das Feedback nur mit einer unbelegten Angabe, nimm feedback_nicht_umsetzbar. "
+            "Prüfen und freigeben kann nur der Bewerber."
+        ),
+    )
+    async def ueberarbeitung_vorlegen(
+        application_id: _BEWERBUNG_ID,
+        anschreiben: _ANSCHREIBEN,
+        brief: _BRIEF,
+        pruefnotiz: Annotated[
+            dict[str, Any],
+            _beschreibung(
+                "Deine Prüfnotiz als Objekt: zusammenfassung (Pflicht), geprueft, geaendert und "
+                "quellen (je eine Liste kurzer Texte) und fragen (Liste offener Fragen an den "
+                "Bewerber). In geaendert steht, was du wegen des Feedbacks geändert hast; in "
+                "geprueft jedes Wort aus `sichten` als ganzes Wort, so geschrieben wie im Brief."
+            ),
+        ],
+    ) -> _Ergebnis:
+        return await aufruf(
+            agent_werkzeuge.ueberarbeitung_vorlegen,
+            application_id=application_id,
+            anschreiben=anschreiben,
+            brief=brief,
+            pruefnotiz=pruefnotiz,
+        )
+
+    @mcp.tool(
+        name="feedback_nicht_umsetzbar",
+        description=(
+            "Nur im Schritt Überarbeiten: Meldet das Feedback als nicht umsetzbar, wenn es nur mit "
+            "einer unbelegten Angabe oder einem Regelbruch ginge und ohne sie keine sinnvolle neue "
+            "Fassung entsteht. Sonst nimm ueberarbeitung_vorlegen. Die Begründung sieht der "
+            "Bewerber auf der Karte."
+        ),
+    )
+    async def feedback_nicht_umsetzbar(
+        application_id: _BEWERBUNG_ID,
+        grund: Annotated[
+            str,
+            _beschreibung(
+                "Warum das Feedback nicht umsetzbar ist, 1 bis 500 Zeichen, in deinen Worten; "
+                "ohne den Text des Bewerbers wiederzugeben."
+            ),
+        ],
+    ) -> _Ergebnis:
+        return await aufruf(
+            agent_werkzeuge.feedback_nicht_umsetzbar, application_id=application_id, grund=grund
         )
 
     @mcp.tool(
