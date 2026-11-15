@@ -1,5 +1,7 @@
-"""Feedback-Schleife fuer das Anschreiben, Task 2: wann Feedback angenommen wird und offen ist
-(`zentrale/ueberarbeitung.py`, Spec §7.2, §7.6, §7.8).
+"""Feedback-Schleife fuer das Anschreiben (`zentrale/ueberarbeitung.py`): wann Feedback
+angenommen wird und offen ist (Task 2, Spec §7.2, §7.6, §7.8) und wie Hermes' Ueberarbeitung
+eingereicht wird, vor und nach der Freigabe (Task 5, Spec §7.5, §7.8). Die neue Fassung baut die
+Runtime im Tick.
 
 Vor der Freigabe kommt die Bewerbung wie im Betrieb zustande (`bot_hilfen`), nach der Freigabe
 ueber die Fixture `portal` (Karte, Freigabe im Pult, Uebergabe an den Worker; der Worker ist durch
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -22,6 +25,7 @@ import pytest
 from bot_hilfen import (
     BRIEF,
     KORPUS,
+    TEXT_ERFUNDEN,
     TEXT_GUT,
     TEXT_ZWEI,
     VERBOTEN,
@@ -35,12 +39,12 @@ from bot_hilfen import (
     werkstatt_runtime,
 )
 import test_zentrale_portal_weg
-from test_zentrale_portal_weg import FRAGE, PULT, Portal, portal  # noqa: F401  (Fixture)
+from test_zentrale_portal_weg import FRAGE, JETZT, PULT, Portal, portal  # noqa: F401  (Fixture)
 from test_zentrale_pult_portal import _bereit, _selbst_bewerben
 
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
 from bewerbung.control.runtime import ControlRuntime, TickResult
-from bewerbung.zentrale import betrieb, freigaben, pult_daten, ueberarbeitung
+from bewerbung.zentrale import betrieb, freigaben, portal_laeufe, pult_daten, ueberarbeitung
 from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import (
@@ -59,9 +63,13 @@ from bewerbung.zentrale.ueberarbeitung import (
     FEEDBACK_UMGESETZT,
     MAX_BEGRUENDUNG,
     PORTAL_UEBERARBEITBAR,
+    Einreichung,
     Feedback,
+    NichtMehrOffen,
     abschliessen,
     annahme_pruefen,
+    aus_feedback_ueberarbeiten,
+    feedback_ablehnen,
     feedback_lesen,
     je_feedback,
     lage,
@@ -156,8 +164,8 @@ class _VersandBereit:
         return ExecutionReceiptV1(outcome="blocked_before_effect", receipt_ref=None)
 
 
-def _bis_zur_absendefreigabe(v: _Vor) -> None:
-    """Felix gibt die Unterlagen per Mail-Link frei, die Runtime fuehrt bis zur Absendefreigabe."""
+def _per_mail_freigeben(v: _Vor) -> None:
+    """Felix klickt in der Unterlagen-Mail auf Freigeben (Link-Weg, Akteur `user`)."""
     geklickt = umschlag(v.ergebnis, "approve")
     consume_approval(
         v.repository,
@@ -166,6 +174,17 @@ def _bis_zur_absendefreigabe(v: _Vor) -> None:
         approval_binding_by_id(v.repository, geklickt.approval_id),  # type: ignore[arg-type]
         "approve",
     )
+
+
+def _bis_zur_absendefreigabe(v: _Vor) -> None:
+    """Felix gibt die Unterlagen per Mail-Link frei, die Runtime fuehrt bis zur Absendefreigabe."""
+    _per_mail_freigeben(v)
+    ergebnis = _versand_tick(v)
+    assert ergebnis.code == "awaiting_send_approval", ergebnis
+
+
+def _versand_tick(v: _Vor) -> TickResult:
+    """Ein Tick einer Runtime, deren Vorbereiten gelingt und deren Versand gesperrt bleibt."""
     port = _VersandBereit()
     runtime = ControlRuntime(
         repository=v.repository,
@@ -177,8 +196,7 @@ def _bis_zur_absendefreigabe(v: _Vor) -> None:
         processing_input_provider=eingabe_anbieter(v.repository, v.profil),
         portal_binding_provider=betrieb.gesperrte_portalbindung,
     )
-    ergebnis = tick(runtime)
-    assert ergebnis.code == "awaiting_send_approval", ergebnis
+    return tick(runtime)
 
 
 def _lauf_in(p: Portal, zustand: str) -> None:
@@ -688,3 +706,575 @@ def test_neue_ereignisse_tragen_keinen_brieftext(vor: _Vor) -> None:
 
     (abschluss,) = _ereignisse(vor.repository, vor.application_id, FEEDBACK_GESCHEITERT)
     assert "eigener Brief" not in json.dumps(abschluss.payload, ensure_ascii=False)
+
+
+# --- Ueberarbeitung aus Feedback einreichen (Task 5) -----------------------------------------
+
+_WARTET_UNTERLAGEN = ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+_WARTET_VERSAND = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+
+
+def _einreichen(
+    repository: ZentraleRepository,
+    application_id: str,
+    feedback_event_id: int,
+    *,
+    text: str = TEXT_ZWEI,
+) -> Einreichung:
+    """Hermes reicht die Ueberarbeitung ein (Akteur wie im Betrieb: `hermes`)."""
+    return aus_feedback_ueberarbeiten(
+        repository,
+        application_id,
+        text,
+        BRIEF,
+        feedback_event_id=feedback_event_id,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    )
+
+
+def _offen(repository: ZentraleRepository, application_id: str) -> Feedback:
+    offen = offenes_feedback_lesen(repository, application_id)
+    assert offen is not None
+    return offen
+
+
+def _alles(repository: ZentraleRepository) -> dict[str, list[tuple[object, ...]]]:
+    """Jede Zeile jeder Tabelle (auch `sqlite_sequence`): daran zeigt sich, dass nichts
+    geschrieben wurde."""
+    tabellen = [
+        zeile[0]
+        for zeile in repository.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+        )
+    ]
+    return {
+        tabelle: sorted(
+            (tuple(zeile) for zeile in repository.connection.execute(f'SELECT * FROM "{tabelle}"')),
+            key=repr,
+        )
+        for tabelle in tabellen
+    }
+
+
+def _letztes_ereignis(repository: ZentraleRepository) -> int:
+    (nummer,) = repository.connection.execute("SELECT MAX(event_id) FROM events").fetchone()
+    return int(nummer)
+
+
+def _ereignisse_seit(repository: ZentraleRepository, event_id: int) -> list[str]:
+    return [
+        zeile[0]
+        for zeile in repository.connection.execute(
+            "SELECT event_type FROM events WHERE event_id > ? ORDER BY event_id", (event_id,)
+        )
+    ]
+
+
+def _freigaben(
+    repository: ZentraleRepository, application_id: str, *, stage: str
+) -> list[sqlite3.Row]:
+    return repository.connection.execute(
+        "SELECT * FROM approvals WHERE application_id = ? AND stage = ? "
+        "ORDER BY created_at, approval_id",
+        (application_id, stage),
+    ).fetchall()
+
+
+def _lebend(zeilen: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    return [z for z in zeilen if z["consumed_at"] is None and z["revoked_at"] is None]
+
+
+def _kommando(repository: ZentraleRepository, command_id: str) -> sqlite3.Row:
+    zeile = repository.connection.execute(
+        "SELECT command_type, payload_json, consumed_at, result_code FROM commands "
+        "WHERE command_id = ?",
+        (command_id,),
+    ).fetchone()
+    assert zeile is not None
+    return zeile
+
+
+def _kommandos(repository: ZentraleRepository, application_id: str) -> list[str]:
+    return [
+        zeile[0]
+        for zeile in repository.connection.execute(
+            "SELECT command_type FROM commands WHERE application_id = ? ORDER BY created_at, rowid",
+            (application_id,),
+        )
+    ]
+
+
+def _gescheitert_entschieden(
+    repository: ZentraleRepository, application_id: str, feedback: Feedback
+) -> None:
+    (gescheitert,) = _ereignisse(repository, application_id, FEEDBACK_GESCHEITERT)
+    assert gescheitert.actor == "hermes"
+    assert gescheitert.payload == {
+        "feedback_event_id": feedback.event_id,
+        "fassung": feedback.fassung,
+        "grund": "entschieden",
+    }
+
+
+def test_vor_freigabe_neue_fassung_mit_was_ist_neu(vor: _Vor) -> None:
+    _erfassen(vor.repository, vor.application_id, kommentar="Schluss weniger förmlich")
+    feedback = _offen(vor.repository, vor.application_id)
+
+    ergebnis = _einreichen(vor.repository, vor.application_id, feedback.event_id)
+
+    assert ergebnis.angenommen is True and ergebnis.meldungen == ()
+    assert ergebnis.command_id is not None
+    assert vor.repository.connection.in_transaction is False
+    # Wie `freigaben.ueberarbeitung_ausloesen`: die lebendige revise-Freigabe verbraucht (Akteur
+    # hermes), Freigeben und Ablehnen derselben Fassung widerrufen (Grund `ueberarbeitung`).
+    kommando = _kommando(vor.repository, ergebnis.command_id)
+    assert kommando["command_type"] == "documents.revise"
+    revise = umschlag(vor.ergebnis, "revise")
+    assert json.loads(kommando["payload_json"])["approval_id"] == revise.approval_id
+    zeilen = {
+        z["approved_decision"]: z
+        for z in _freigaben(vor.repository, vor.application_id, stage="documents")
+    }
+    assert (zeilen["revise"]["decision"], zeilen["revise"]["revoked_at"]) == ("revise", None)
+    assert [
+        (zeilen[d]["consumed_at"], zeilen[d]["revocation_reason"]) for d in ("approve", "reject")
+    ] == [(None, "ueberarbeitung")] * 2
+    (verbraucht,) = _ereignisse(vor.repository, vor.application_id, "approval.consumed")
+    assert (verbraucht.actor, verbraucht.payload["command_id"]) == ("hermes", ergebnis.command_id)
+    (umgesetzt,) = _ereignisse(vor.repository, vor.application_id, FEEDBACK_UMGESETZT)
+    assert umgesetzt.actor == "hermes"
+    assert umgesetzt.payload == {
+        "feedback_event_id": feedback.event_id,
+        "fassung": 1,
+        "grund": None,
+    }
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) is None
+
+    assert tick(werkstatt_runtime(vor.repository, vor.artefakte, vor.profil)).code == (
+        "awaiting_documents_approval"
+    )
+
+    bewerbung = vor.repository.get_application(vor.application_id)
+    assert bewerbung is not None
+    assert (bewerbung.status, bewerbung.artifact_version) == (_WARTET_UNTERLAGEN, 2)
+    assert _kommando(vor.repository, ergebnis.command_id)["result_code"] == "ok"
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) is None
+    (karte,) = pult_daten.offene_bewerbungen(vor.repository, artifact_root=vor.artefakte)
+    assert (karte.fassung, karte.feedback_offen_seit) == (2, None)
+    assert karte.was_neu is not None
+    assert any("Kennenlernen" in zeile for zeile in karte.was_neu), karte.was_neu
+
+
+def test_vor_freigabe_abgelehnter_entwurf_aendert_nichts(vor: _Vor) -> None:
+    """Besteht der Entwurf die Pflichtpruefung nicht, rollt alles zurueck, auch der
+    Ablehnungszaehler (anders als `entwurf_einreichen`): Hermes bekommt die Meldungen, und
+    keine Zahl von Versuchen fuehrt zur Frage an den Nutzer."""
+    _erfassen(vor.repository, vor.application_id)
+    feedback = _offen(vor.repository, vor.application_id)
+    vorher = _alles(vor.repository)
+
+    ergebnis = _einreichen(
+        vor.repository, vor.application_id, feedback.event_id, text=TEXT_ERFUNDEN
+    )
+
+    assert (ergebnis.angenommen, ergebnis.command_id) == (False, None)
+    assert ergebnis.meldungen
+    assert vor.repository.connection.in_transaction is False
+    assert _alles(vor.repository) == vorher
+    for _ in range(4):
+        wieder = _einreichen(
+            vor.repository, vor.application_id, feedback.event_id, text=TEXT_ERFUNDEN
+        )
+        assert wieder == ergebnis
+    assert _alles(vor.repository) == vorher
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) == feedback
+
+
+def test_nach_freigabe_portal_holt_zurueck(portal) -> None:
+    p = portal()
+    _selbst_bewerben(p)
+    alter_lauf = p.lauf()
+    vorher_documents = {
+        z["approval_id"] for z in _freigaben(p.repository, p.application_id, stage="documents")
+    }
+    send = _freigaben(p.repository, p.application_id, stage="send")
+    assert send and _lebend(send) == send
+    _erfassen(p.repository, p.application_id, fassung=1)
+    feedback = _offen(p.repository, p.application_id)
+
+    ergebnis = _einreichen(p.repository, p.application_id, feedback.event_id)
+
+    assert ergebnis.angenommen is True and ergebnis.command_id is not None
+    assert p.repository.connection.in_transaction is False
+    # 1. Die lebenden send-Freigaben der Fassung sind widerrufen.
+    assert [
+        (z["consumed_at"], z["revocation_reason"])
+        for z in _freigaben(p.repository, p.application_id, stage="send")
+    ] == [(None, "ueberarbeitung")] * len(send)
+    assert sorted(
+        e.payload["approval_id"]
+        for e in _ereignisse(p.repository, p.application_id, "approval.revoked")
+        if e.payload["reason"] == "ueberarbeitung"
+    ) == sorted(z["approval_id"] for z in send)
+    # 2. Der Lauf ist verworfen.
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler) == ("verworfen", "ueberarbeitet")
+    assert portal_laeufe.aktiver_lauf(p.repository, p.application_id) is None
+    letztes = p.repository.connection.execute(
+        "SELECT art, von, nach, akteur FROM portal_ereignisse WHERE lauf_id = ? "
+        "ORDER BY rowid DESC LIMIT 1",
+        (lauf.lauf_id,),
+    ).fetchone()
+    assert tuple(letztes) == ("ueberarbeitet", "selbst_bewerben", "verworfen", "hermes")
+    # 3. Der Status ist zurueck vor der Unterlagenfreigabe.
+    (wechsel,) = [
+        e
+        for e in _ereignisse(p.repository, p.application_id, "status.changed")
+        if e.payload["reason"] == "ueberarbeitung_nach_feedback"
+    ]
+    assert wechsel.actor == "hermes"
+    assert (wechsel.payload["from"], wechsel.payload["to"]) == (_WARTET_VERSAND, _WARTET_UNTERLAGEN)
+    # 4. Eine frische revise-Freigabe der Fassung 1, sofort verbraucht; das Kommando zeigt auf
+    # genau sie, nicht auf die alte verbrauchte approve-Freigabe derselben Fassung.
+    (frisch,) = [
+        z
+        for z in _freigaben(p.repository, p.application_id, stage="documents")
+        if z["approval_id"] not in vorher_documents
+    ]
+    assert (frisch["approved_decision"], frisch["decision"], frisch["artifact_version"]) == (
+        "revise",
+        "revise",
+        1,
+    )
+    assert frisch["revoked_at"] is None and frisch["binding_sha256"] == p.bindung()
+    kommando = _kommando(p.repository, ergebnis.command_id)
+    assert kommando["command_type"] == "documents.revise" and kommando["consumed_at"] is None
+    assert json.loads(kommando["payload_json"]) == {
+        "approval_id": frisch["approval_id"],
+        "decision": "revise",
+        "artifact_version": 1,
+        "binding_sha256": frisch["binding_sha256"],
+    }
+    (ausgestellt,) = [
+        e
+        for e in _ereignisse(p.repository, p.application_id, "approval.issued")
+        if e.payload["approval_id"] == frisch["approval_id"]
+    ]
+    assert "token" not in ausgestellt.payload
+    assert p.verbucht()[-1] == ("documents.revise", "hermes")
+    assert _lebend(_freigaben(p.repository, p.application_id, stage="documents")) == []
+    (umgesetzt,) = _ereignisse(p.repository, p.application_id, FEEDBACK_UMGESETZT)
+    assert umgesetzt.payload == {
+        "feedback_event_id": feedback.event_id,
+        "fassung": 1,
+        "grund": None,
+    }
+    assert offenes_feedback_lesen(p.repository, p.application_id) is None
+
+    # Die Runtime nimmt documents.revise an und baut Fassung 2.
+    assert p.tick().code == "awaiting_documents_approval"
+    assert (p.status(), p.fassung()) == (_WARTET_UNTERLAGEN, 2)
+    assert _kommando(p.repository, ergebnis.command_id)["result_code"] == "ok"
+    assert len(p.mails("Unterlagen")) == 2
+
+    # Nach Felix' Freigabe beginnt der Portal-Weg fuer Fassung 2 von vorn (neuer Lauf).
+    p.im_pult_freigeben()
+    assert p.tick().code == "awaiting_send_approval"
+    neuer = portal_laeufe.aktiver_lauf(p.repository, p.application_id)
+    assert neuer is not None
+    assert (neuer.artifact_version, neuer.zustand) == (2, "wartet_auf_worker")
+    assert neuer.lauf_id != alter_lauf.lauf_id
+
+
+def test_nach_freigabe_abgelehnter_entwurf_aendert_nichts(portal) -> None:
+    p = portal()
+    _selbst_bewerben(p)
+    _erfassen(p.repository, p.application_id, fassung=1)
+    feedback = _offen(p.repository, p.application_id)
+    vorher = _alles(p.repository)
+
+    ergebnis = _einreichen(p.repository, p.application_id, feedback.event_id, text=TEXT_ERFUNDEN)
+
+    assert (ergebnis.angenommen, ergebnis.command_id) == (False, None)
+    assert ergebnis.meldungen
+    assert p.repository.connection.in_transaction is False
+    # Lauf, Freigaben, Status, Ereignisse und Ablehnungszaehler: alles wie vorher.
+    assert _alles(p.repository) == vorher
+    assert (p.lauf().zustand, p.status()) == ("selbst_bewerben", _WARTET_VERSAND)
+    assert offenes_feedback_lesen(p.repository, p.application_id) == feedback
+
+
+def test_mail_freigabe_waehrend_ueberarbeitung_gewinnt(vor: _Vor) -> None:
+    """Review Focus 1: Felix gibt Fassung 1 per Mail-Link frei, waehrend Hermes ueberarbeitet.
+    Seine Entscheidung gewinnt (Spec §7.8): nichts wird eingereicht, Fassung 1 bleibt
+    freigegeben, das Feedback endet als gescheitert mit Grund `entschieden`."""
+    _erfassen(vor.repository, vor.application_id)
+    feedback = _offen(vor.repository, vor.application_id)
+    _per_mail_freigeben(vor)
+
+    with pytest.raises(NichtMehrOffen) as fehler:
+        _einreichen(vor.repository, vor.application_id, feedback.event_id)
+
+    assert fehler.value.code == "nicht_mehr_offen"
+    assert vor.repository.connection.in_transaction is False
+    _gescheitert_entschieden(vor.repository, vor.application_id, feedback)
+    assert _kommandos(vor.repository, vor.application_id) == [
+        "processing.start",
+        "documents.approve",
+    ]
+    assert not [
+        e
+        for e in _ereignisse(vor.repository, vor.application_id, "entwurf.eingereicht")
+        if e.payload["basis_version"] == 1
+    ]
+    # Ein zweiter Versuch: wieder NichtMehrOffen, kein zweiter Abschluss.
+    with pytest.raises(NichtMehrOffen):
+        _einreichen(vor.repository, vor.application_id, feedback.event_id)
+    _gescheitert_entschieden(vor.repository, vor.application_id, feedback)
+
+    # Fassung 1 bleibt freigegeben: Die Runtime fuehrt sie bis zur Absendefreigabe.
+    assert _versand_tick(vor).code == "awaiting_send_approval"
+    bewerbung = vor.repository.get_application(vor.application_id)
+    assert bewerbung is not None
+    assert (bewerbung.status, bewerbung.artifact_version) == (_WARTET_VERSAND, 1)
+
+
+def test_selbst_abgeschickt_waehrend_ueberarbeitung(portal) -> None:
+    """Felix klickt „Habe ich selbst abgeschickt“, waehrend Hermes ueberarbeitet: nichts wird
+    zurueckgeholt, der Lauf bleibt abgeschickt."""
+    p = portal()
+    _selbst_bewerben(p)
+    _erfassen(p.repository, p.application_id, fassung=1)
+    feedback = _offen(p.repository, p.application_id)
+    abgeschickt_verbuchen(p.repository, p.lauf(), akteur=PULT, jetzt=p.uhr())
+    vorher = _alles(p.repository)
+    letztes = _letztes_ereignis(p.repository)
+
+    with pytest.raises(NichtMehrOffen):
+        _einreichen(p.repository, p.application_id, feedback.event_id)
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert p.status() is _WARTET_VERSAND and p.fassung() == 1
+    assert "documents.revise" not in p.kommandos()
+    assert _ereignisse_seit(p.repository, letztes) == [FEEDBACK_GESCHEITERT]
+    nachher = _alles(p.repository)
+    for tabelle in set(vorher) - {"events", "sqlite_sequence"}:
+        assert nachher[tabelle] == vorher[tabelle], tabelle
+    _gescheitert_entschieden(p.repository, p.application_id, feedback)
+
+
+def test_nach_freigabe_kommando_offen_wie_entschieden(portal) -> None:
+    """Steht fuer die Bewerbung ein Kommando an (`_schon_entschieden` der Stufe send), endet es
+    wie eine Entscheidung: NichtMehrOffen, nichts wird zurueckgeholt."""
+    p = portal()
+    _selbst_bewerben(p)
+    _erfassen(p.repository, p.application_id, fassung=1)
+    feedback = _offen(p.repository, p.application_id)
+    bewerbung = p.repository.get_application(p.application_id)
+    assert bewerbung is not None
+    with schreibtransaktion(p.repository):
+        p.repository._enqueue_command(
+            p.application_id, bewerbung.run_id, "application.archive", {}, "test"
+        )
+    assert offenes_feedback_lesen(p.repository, p.application_id) == feedback
+    vorher = _alles(p.repository)
+    letztes = _letztes_ereignis(p.repository)
+
+    with pytest.raises(NichtMehrOffen):
+        _einreichen(p.repository, p.application_id, feedback.event_id)
+
+    assert _ereignisse_seit(p.repository, letztes) == [FEEDBACK_GESCHEITERT]
+    nachher = _alles(p.repository)
+    for tabelle in set(vorher) - {"events", "sqlite_sequence"}:
+        assert nachher[tabelle] == vorher[tabelle], tabelle
+    assert (p.lauf().zustand, p.status()) == ("selbst_bewerben", _WARTET_VERSAND)
+    _gescheitert_entschieden(p.repository, p.application_id, feedback)
+
+
+def test_worker_meldung_fuer_verworfenen_lauf_scheitert(portal) -> None:
+    """Review Focus 2: Der Worker meldet sich fuer den Lauf, der beim Zurueckholen verworfen
+    wurde. Der Uebergang scheitert mit `zustand_veraltet`, fuer die alte Fassung entsteht keine
+    Karte."""
+    p = portal()
+    _selbst_bewerben(p)
+    _erfassen(p.repository, p.application_id, fassung=1)
+    feedback = _offen(p.repository, p.application_id)
+    assert _einreichen(p.repository, p.application_id, feedback.event_id).angenommen
+
+    with pytest.raises(portal_laeufe.PortalLaufFehler) as fehler:
+        portal_laeufe.uebergang(
+            p.repository,
+            p.lauf_id,
+            von="selbst_bewerben",
+            nach="abgeschickt",
+            akteur="portal-worker",
+            jetzt=p.uhr(),
+            art="abgeschickt",
+        )
+
+    assert fehler.value.grund == "zustand_veraltet"
+    assert p.lauf().zustand == "verworfen"
+    karten = pult_daten.portal_karten(p.repository, artifact_root=p.umgebung.artefakte, jetzt=JETZT)
+    assert p.application_id not in [k.application_id for k in karten]
+    # Auch eine echte Meldung des Workers zum alten Lauf aendert nichts: Der Tick liest nur
+    # Meldungen aktiver Laeufe und baut Fassung 2.
+    p.melden("abgeschickt")
+    assert p.tick().code == "awaiting_documents_approval"
+    assert p.lauf().zustand == "verworfen"
+    assert portal_laeufe.aktiver_lauf(p.repository, p.application_id) is None
+    karten = pult_daten.portal_karten(p.repository, artifact_root=p.umgebung.artefakte, jetzt=JETZT)
+    assert p.application_id not in [k.application_id for k in karten]
+
+
+def test_feedback_ablehnen_grenzen_und_abschluss(vor: _Vor) -> None:
+    _erfassen(vor.repository, vor.application_id)
+    feedback = _offen(vor.repository, vor.application_id)
+    vorher = _alles(vor.repository)
+
+    for falsch in ("", "  \n ", "x" * (MAX_BEGRUENDUNG + 1)):
+        with pytest.raises(ValueError):
+            feedback_ablehnen(
+                vor.repository,
+                vor.application_id,
+                feedback_event_id=feedback.event_id,
+                begruendung=falsch,
+            )
+    assert _alles(vor.repository) == vorher
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) == feedback
+
+    begruendung = "Die gewünschte Zertifizierung steht nicht im Profil."
+    feedback_ablehnen(
+        vor.repository,
+        vor.application_id,
+        feedback_event_id=feedback.event_id,
+        begruendung=begruendung,
+    )
+
+    assert vor.repository.connection.in_transaction is False
+    (abgelehnt,) = _ereignisse(vor.repository, vor.application_id, FEEDBACK_ABGELEHNT)
+    assert abgelehnt.actor == "hermes"
+    assert abgelehnt.payload == {
+        "feedback_event_id": feedback.event_id,
+        "fassung": 1,
+        "grund": begruendung,
+    }
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) is None
+    # Nicht mehr offen: NichtMehrOffen, kein zweiter Abschluss.
+    with pytest.raises(NichtMehrOffen):
+        feedback_ablehnen(
+            vor.repository,
+            vor.application_id,
+            feedback_event_id=feedback.event_id,
+            begruendung="noch einmal",
+        )
+    assert [
+        e.event_type
+        for e in vor.repository.list_events(vor.application_id)
+        if e.event_type in ABSCHLUSS
+    ] == [FEEDBACK_ABGELEHNT]
+    # Genau MAX_BEGRUENDUNG Zeichen sind erlaubt.
+    _erfassen(vor.repository, vor.application_id, kommentar="zweites")
+    zweites = _offen(vor.repository, vor.application_id)
+    feedback_ablehnen(
+        vor.repository,
+        vor.application_id,
+        feedback_event_id=zweites.event_id,
+        begruendung="x" * MAX_BEGRUENDUNG,
+    )
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) is None
+
+
+def test_feedback_ablehnen_nach_entscheidung_wie_einreichen(vor: _Vor) -> None:
+    """Felix' Entscheidung gewinnt auch gegen Hermes' Ablehnung: NichtMehrOffen und
+    `feedback.gescheitert` mit Grund `entschieden`, wie beim Einreichen."""
+    _erfassen(vor.repository, vor.application_id)
+    feedback = _offen(vor.repository, vor.application_id)
+    _per_mail_freigeben(vor)
+
+    with pytest.raises(NichtMehrOffen):
+        feedback_ablehnen(
+            vor.repository,
+            vor.application_id,
+            feedback_event_id=feedback.event_id,
+            begruendung="nicht belegt",
+        )
+
+    _gescheitert_entschieden(vor.repository, vor.application_id, feedback)
+    assert _ereignisse(vor.repository, vor.application_id, FEEDBACK_ABGELEHNT) == []
+
+
+def test_feedback_einer_anderen_bewerbung_ist_nicht_offen(vor: _Vor) -> None:
+    """Die Feedback-ID einer anderen Bewerbung: NichtMehrOffen, und nichts wird geschrieben,
+    auch kein Abschluss des fremden Feedbacks."""
+    andere = _weitere_bewerbung(vor.repository, vor.artefakte, vor.profil)
+    _erfassen(vor.repository, andere, kommentar="zur anderen")
+    fremd = _offen(vor.repository, andere)
+    vorher = _alles(vor.repository)
+
+    with pytest.raises(NichtMehrOffen):
+        _einreichen(vor.repository, vor.application_id, fremd.event_id)
+    with pytest.raises(NichtMehrOffen):
+        feedback_ablehnen(
+            vor.repository,
+            vor.application_id,
+            feedback_event_id=fremd.event_id,
+            begruendung="passt nicht",
+        )
+
+    assert _alles(vor.repository) == vorher
+    assert offenes_feedback_lesen(vor.repository, andere) == fremd
+
+
+def test_frueheres_feedback_derselben_bewerbung_ist_nicht_offen(vor: _Vor) -> None:
+    """Ein schon abgeschlossenes Feedback, waehrend ein neueres offen ist: NichtMehrOffen, das
+    neuere bleibt offen, und nichts wird geschrieben (der Abschluss des alten bleibt)."""
+    _erfassen(vor.repository, vor.application_id, kommentar="eins")
+    erstes = _offen(vor.repository, vor.application_id)
+    _gescheitert(vor.repository, erstes)
+    _erfassen(vor.repository, vor.application_id, kommentar="zwei")
+    zweites = _offen(vor.repository, vor.application_id)
+    vorher = _alles(vor.repository)
+
+    with pytest.raises(NichtMehrOffen):
+        _einreichen(vor.repository, vor.application_id, erstes.event_id)
+    with pytest.raises(NichtMehrOffen):
+        feedback_ablehnen(
+            vor.repository,
+            vor.application_id,
+            feedback_event_id=erstes.event_id,
+            begruendung="zu alt",
+        )
+
+    assert _alles(vor.repository) == vorher
+    assert offenes_feedback_lesen(vor.repository, vor.application_id) == zweites
+
+
+def test_einreichen_neue_ereignisse_ohne_brieftext(portal) -> None:
+    """Neue Ereignisse tragen keinen Brieftext (Spec §5); nur `entwurf.eingereicht` traegt den
+    Entwurf, wie bisher."""
+    p = portal()
+    _selbst_bewerben(p)
+    _erfassen(p.repository, p.application_id, fassung=1)
+    feedback = _offen(p.repository, p.application_id)
+    letztes = _letztes_ereignis(p.repository)
+
+    assert _einreichen(p.repository, p.application_id, feedback.event_id).angenommen
+
+    neu = p.repository.connection.execute(
+        "SELECT event_type, payload_json FROM events WHERE event_id > ? ORDER BY event_id",
+        (letztes,),
+    ).fetchall()
+    assert {zeile["event_type"] for zeile in neu} == {
+        "approval.revoked",
+        "status.changed",
+        "entwurf.eingereicht",
+        "approval.issued",
+        "approval.consumed",
+        "command.queued",
+        FEEDBACK_UMGESETZT,
+    }
+    for zeile in neu:
+        if zeile["event_type"] != "entwurf.eingereicht":
+            assert "Kennenlernen" not in zeile["payload_json"], zeile["event_type"]
