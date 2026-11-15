@@ -33,6 +33,7 @@ from bewerbung.portal.worker import (
     BALKEN_BOT,
     BALKEN_FELIX,
     BALKEN_FERTIG,
+    BALKEN_SELBST,
     BALKEN_SKRIPT,
     CHROMIUM_ARGS,
     ERFOLG_ZEIGEN_S,
@@ -599,9 +600,9 @@ def _zustand(u: Umgebung, lauf_id: str = LAUF_A) -> dict:
     return json.loads(pfad.read_text(encoding="utf-8")) if pfad.exists() else {}
 
 
-def _beenden_ist_unklar(u: Umgebung, w: Worker) -> None:
+def _beenden_ist_unklar(u: Umgebung, w: Worker, nr: int = 2) -> None:
     """Felix beendet das Fenster im Pult: Die Sitzung endet als `absenden_unklar` (R28)."""
-    u.befehl(LAUF_A, 2, "beenden")
+    u.befehl(LAUF_A, nr, "beenden")
     w.schritt()
     meldung, _, _ = u.letzte()
     assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absenden_unklar")
@@ -3704,3 +3705,748 @@ def test_chromium_fabrik_blockiert_service_worker(tmp_path):
         "args": list(CHROMIUM_ARGS),
         "service_workers": "block",
     }
+
+
+# --- Selbst-Fenster ----------------------------------------------------------------------------
+
+CAPTCHA_HTML = (
+    '<html><body><div class="cf-turnstile" data-sitekey="0x4AAAAAAA"></div>'
+    "<p>Bitte bestätigen Sie, dass Sie ein Mensch sind.</p></body></html>"
+)
+_FUELL_AUFRUFE = ("fill", "auswahl", "dateien", "mitte", "formular_markiert")
+
+
+def _selbst_bewerben(u: Umgebung) -> Worker:
+    """Lauf A steht hinter einem CAPTCHA: Das Vorbereiten fand kein Formular (`selbst_bewerben`)."""
+    u.welt.html = CAPTCHA_HTML
+    u.welt.eintraege = []
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, meldung.hindernis) == (
+        "selbst_bewerben",
+        "formular_nicht_gefunden",
+        "captcha",
+    )
+    u.welt.aufrufe.clear()
+    return w
+
+
+def _selbst_im_fenster(u: Umgebung, formular: bool = False, antworten=None) -> Worker:
+    """Felix fordert das Selbst-Fenster an (`selbst_oeffnen`), der naechste Takt oeffnet es.
+    `formular`: Diesmal steht das Formular gleich da (etwa ohne CAPTCHA)."""
+    w = _selbst_bewerben(u)
+    if formular:
+        u.welt.html = FORMULAR_HTML
+        u.welt.eintraege = EINTRAEGE
+    u.befehl(LAUF_A, 1, "selbst_oeffnen", antworten=antworten)
+    w.schritt()
+    return w
+
+
+def test_selbst_oeffnen_hinter_captcha_uebergibt_ohne_erkennung(u):
+    """Steht das Formular weiter hinter dem CAPTCHA, fuellt der Bot nichts: Er laedt, lehnt die
+    Cookies ab, oeffnet die Sperre (CAPTCHA und Anmeldung brauchen Nicht-GET) und uebergibt mit
+    BALKEN_SELBST, ohne Absende-Erkennung (Nachtrag §2)."""
+    w = _selbst_im_fenster(u)
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster"]
+    meldung, nr, bild = u.letzte()
+    assert (meldung.art, nr, bild, meldung.feldtabelle) == ("im_fenster", 2, PNG, ())
+    aufrufe = u.welt.aufrufe
+    assert [a for a in aufrufe if a[0] == "goto"] == [("goto", URL)]
+    assert [a for a in aufrufe if a[0] in ("klick", "seitenklick")] == [("klick", "Alle ablehnen")]
+    assert not any(a[0] in _FUELL_AUFRUFE for a in aufrufe)
+    assert [a for a in aufrufe if a[0] == "balken"][-1] == ("balken", BALKEN_SELBST)
+    k = u.kontext
+    assert k.binding("__bewerbung_balken_holen") == BALKEN_SELBST  # auch nach einer Navigation
+    assert w.sperre.offen is True
+    assert len(k.offene_seiten()) == 1
+    # Die offene Sperre laesst CAPTCHA und Anmeldung durch (bei geschlossener braeche sie ab).
+    captcha = k.anfrage("POST", "https://www.google.com/recaptcha/api2/userverify", post_data=b"x")
+    anmeldung = k.anfrage("POST", f"https://{HOST}/login", post_data=b"x")
+    assert (captcha.route_ergebnis, anmeldung.route_ergebnis) == ("continue", "continue")
+    assert _zustand(u)["letzter_befehl"] == 1
+
+    w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster"]  # das Fenster bleibt, nichts Neues
+
+
+def test_selbst_oeffnen_mit_formular_fuellt_sofort(u):
+    """Steht das Formular diesmal gleich da, fuellt der Bot wie im gewoehnlichen Fenster (mit
+    Felix' Antworten aus dem Befehl) und uebergibt mit Absende-Erkennung: `im_fenster`, dann
+    `gefuellt` mit Feldtabelle und Bild."""
+    w = _selbst_im_fenster(u, formular=True, antworten={GEHALT_FRAGE: "60000"})
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    meldung, nr, bild = u.letzte()
+    assert (meldung.art, nr, bild) == ("gefuellt", 3, PNG)
+    zeilen = {z.feld: (z.wert, z.quelle) for z in meldung.feldtabelle}
+    assert zeilen["Vorname"] == ("Felix", "profil")
+    assert zeilen["Lebenslauf"] == ("Felix_Baumann_Bewerbung.pdf", "datei")
+    assert zeilen["Ich akzeptiere die Datenschutzerklärung"] == ("", "leer")
+    aufrufe = u.welt.aufrufe
+    assert ("fill", "[id='gehalt']", "60000") in aufrufe
+    pdf = str(u.auftraege / LAUF_A / "Felix_Baumann_Bewerbung.pdf")
+    assert ("dateien", "[id='cv']", pdf) in aufrufe
+    assert not any("agb" in str(a) for a in aufrufe)
+    assert _index(aufrufe, "fill") < _index(aufrufe, "formular_markiert")
+    assert [a for a in aufrufe if a[0] == "balken"][-1] == ("balken", BALKEN_FELIX)
+    assert w.sperre.offen is True
+
+    # Die Erkennung ist an wie im gewoehnlichen Fenster: Felix' Absenden wird erkannt.
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_selbst_oeffnen_fuellfehler_nach_felix_absenden_meldet_gefuellt_ohne_feldtabelle(u):
+    """Wie im gewoehnlichen Fenster (R27b): Schickte Felix beim sofortigen Fuellen ab (Marke) und
+    bricht das Fuellen dann, bleibt das Fenster offen. Der Bot hat begonnen, darum folgt
+    `gefuellt` (ohne Feldtabelle), und das Ende ist unklar (R28)."""
+    w = _selbst_bewerben(u)
+    u.welt.html = FORMULAR_HTML
+    u.welt.eintraege = EINTRAEGE
+    geschickt = _fuellen_bricht(u, felix_schickt_vorher_ab=True)
+    u.befehl(LAUF_A, 1, "selbst_oeffnen")
+
+    w.schritt()
+
+    assert geschickt
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    meldung, _, _ = u.letzte()
+    assert meldung.feldtabelle == ()
+    assert [a for a in u.welt.aufrufe if a[0] == "balken"][-1] == ("balken", BALKEN_FELIX)
+    assert w.sperre.offen is True
+    assert len(u.kontext.offene_seiten()) == 1
+    _beenden_ist_unklar(u, w)
+
+
+@pytest.mark.parametrize(
+    ("status", "laden_fehler", "fehler"),
+    [
+        (403, None, "sperre_beim_laden"),
+        (429, None, "sperre_beim_laden"),
+        (404, None, "http_404"),
+        (410, None, "http_410"),
+        (200, "net::ERR_NAME_NOT_RESOLVED at https://jobs.beispiel.de/stelle/42", "dns_fehler"),
+    ],
+)
+def test_selbst_oeffnen_403_lehnt_ab_sperre_bleibt_zu(u, status, laden_fehler, fehler):
+    """Sperre beim Laden, Anzeige weg oder Name unaufloesbar: kein Fenster, kein zweiter Versuch
+    mit anderen Mitteln (Spec §8). Die Fehlerfelder gehen wie beim gewoehnlichen Fenster als
+    `abgelehnt` an die Zentrale, die Sperre bleibt zu."""
+    w = _selbst_bewerben(u)
+    u.welt.status = status
+    u.welt.laden_fehler = laden_fehler
+    u.befehl(LAUF_A, 1, "selbst_oeffnen")
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    status_code = None if laden_fehler else status
+    assert (meldung.art, meldung.fehler, meldung.status_code) == ("abgelehnt", fehler, status_code)
+    assert w.sperre.offen is False
+    assert u.kontext.offene_seiten() == []
+    aufrufe = u.welt.aufrufe
+    assert [a for a in aufrufe if a[0] == "goto"] == [("goto", URL)]
+    assert not any(a[0] in ("klick", "balken", *_FUELL_AUFRUFE) for a in aufrufe)
+    w.schritt()
+    assert u.arten() == ["selbst_bewerben", "abgelehnt"]
+
+
+def test_selbst_phase_wertet_klicks_nicht_als_absenden(u):
+    """Review Focus 2: Beim Loesen von CAPTCHA und Anmeldung klickt Felix "Verify" (im iframe),
+    "Anmelden" und "Bestätigen" (unbekannt); Nicht-GET-Anfragen gehen an den Seiten-Host und
+    kommen an. Ohne Erkennung ist nichts davon Absenden, auch ein Klick auf "Bewerbung absenden"
+    nicht: keine Marke, kein `abgeschickt`, das Ende meldet `beendet` (nicht `absenden_unklar`).
+    Was Felix hier selbst abschickt, meldet er in der Karte ("Habe ich selbst abgeschickt")."""
+    w = _selbst_im_fenster(u)
+    k = u.kontext
+
+    k.klick("Verify", unterrahmen=True)
+    pruefung = k.anfrage("POST", "https://www.google.com/recaptcha/api2/userverify", post_data=b"x")
+    k.klick("Anmelden")
+    anmeldung = k.anfrage("POST", f"https://{HOST}/login", post_data=b"x")
+    k.klick("Bestätigen")
+    weiter = k.anfrage("POST", f"https://{HOST}/weiter", post_data=b"x")
+    for anfrage in (pruefung, anmeldung, weiter):
+        assert anfrage.route_ergebnis == "continue"
+        k.antworten(anfrage, 200, "application/json", b'{"ok": true}')
+    w.schritt()
+    absenden = _felix_schickt_ab(u)
+    k.antworten(absenden, 201, "application/json", b'{"ok": true}')
+    for _ in range(3):
+        _ruhe(u)
+        w.schritt()
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster"]
+    assert _zustand(u)["absendung_offen"] is False
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert _zustand(u)["absendung_offen"] is False
+    assert w.sperre.offen is False
+    assert k.offene_seiten() == []
+
+
+def test_selbst_phase_ruhe_beendet_nach_15_min_mit_ruhe(u):
+    """Ohne Erkennung laeuft nur die Ruhe-Uhr: Felix' Eingabe (auch im CAPTCHA-iframe) haelt das
+    Fenster offen; SITZUNG_RUHE_S ohne Eingabe beendet die Sitzung mit `ruhe`."""
+    w = _selbst_im_fenster(u)
+    k = u.kontext
+    u.uhr.t += 800
+    k.binding("__bewerbung_eingabe", unterrahmen=True)
+    u.uhr.t += 800
+    w.schritt()
+    assert u.arten()[-1] == "im_fenster"
+
+    u.uhr.t += SITZUNG_RUHE_S + 1 - 800  # 901 s seit der letzten Eingabe
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "ruhe")
+    assert w.sperre.offen is False
+    assert k.offene_seiten() == []
+
+
+@pytest.mark.parametrize(
+    ("phase", "fehler"),
+    [
+        ("seite", "browser_absturz"),
+        ("gefuellt", "browser_absturz"),
+        ("abgesendet", "absturz_beim_absenden"),
+    ],
+)
+def test_absturz_in_selbst_sitzung_oeffnet_nie_neu(u, phase, fehler):
+    """Review Focus 4: Stuerzt der Browser in einer Selbst-Sitzung ab, vor oder nach dem
+    Fuellen, oeffnet und fuellt der neue Prozess nichts neu (das gewoehnliche Neu-Fuellen
+    stuende wieder vor dem CAPTCHA): `sitzung_ende` mit `browser_absturz`, bei offener
+    Absende-Marke `absturz_beim_absenden`."""
+    w = _selbst_im_fenster(u, formular=phase != "seite")
+    if phase == "abgesendet":
+        _felix_schickt_ab(u)  # noch keine Antwort
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+    vorher = u.arten()
+    assert vorher[-1] == ("im_fenster" if phase == "seite" else "gefuellt")
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", fehler)
+    assert u.fabrik.kontexte == []  # kein Browser: nichts neu geoeffnet oder gefuellt
+    neu.schritt()
+    neu.schritt()
+    assert u.arten() == [*vorher, "sitzung_ende"]
+    assert u.fabrik.kontexte == []
+
+
+@pytest.mark.parametrize("zwischen", [(), ("beenden",)], ids=["direkt", "nach_worker_weg"])
+def test_absturz_in_selbst_sitzung_mit_neuerem_oeffnen_meldet_kein_altes_ende(u, zwischen):
+    """Nach dem Absturz fiel die Zentrale schon zurueck (etwa `worker_weg`, der `beenden`
+    schreibt) und Felix forderte das Selbst-Fenster neu an: Ein spaetes `sitzung_ende` mit
+    `browser_absturz` fuer die alte Sitzung schoebe die neue Anforderung zurueck. Der Neustart
+    meldet es nicht; der neue Befehl oeffnet normal."""
+    w = _selbst_im_fenster(u)
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster"]
+    nr = 1
+    for art in (*zwischen, "selbst_oeffnen"):
+        nr += 1
+        u.befehl(LAUF_A, nr, art)
+    neu = u.neustart()
+    u.welt.html = CAPTCHA_HTML  # das CAPTCHA steht wieder vor dem Formular
+    u.welt.eintraege = []
+
+    neu.schritt()
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "im_fenster"]
+    assert all(m.art != "sitzung_ende" for m, _, _ in u.meldungen_von())
+    assert len(u.kontext.offene_seiten()) == 1
+    assert neu.sperre.offen is True
+    assert _zustand(u)["letzter_befehl"] == nr
+
+
+def test_absturz_beim_absenden_in_selbst_sitzung_meldet_trotz_neuerem_oeffnen(u):
+    """Gegenprobe: Steht die Absende-Marke, bleibt `sitzung_ende` mit `absturz_beim_absenden`
+    Pflicht, auch wenn schon ein neueres `selbst_oeffnen` liegt (R30a)."""
+    w = _selbst_im_fenster(u, formular=True)
+    _felix_schickt_ab(u)  # noch keine Antwort
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+    vorher = len(u.arten())
+    u.befehl(LAUF_A, 2, "selbst_oeffnen")
+    neu = u.neustart()
+
+    neu.schritt()
+
+    meldung, _, _ = u.meldungen_von()[vorher]
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "absturz_beim_absenden")
+
+
+def test_fuellen_ohne_sitzung_oeffnet_nichts(u):
+    """Review Focus 4: Ein `fuellen` ohne laufende Sitzung (etwa nach Absturz oder Ende) oeffnet
+    keine Seite und startet keinen Browser: `sitzung_ende` mit `keine_sitzung`, erledigt."""
+    _selbst_bewerben(u)
+    neu = u.neustart()
+    u.befehl(LAUF_A, 1, "fuellen")
+
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "keine_sitzung")
+    assert u.fabrik.kontexte == []
+    assert _zustand(u)["letzter_befehl"] == 1
+    neu.schritt()
+    assert u.arten() == ["selbst_bewerben", "sitzung_ende"]
+    assert u.fabrik.kontexte == []
+
+
+def test_kaputter_zustand_beantwortet_offenes_selbst_oeffnen(u):
+    """Wie ein offenes `oeffnen` (R45): Ist zustand.json unlesbar, waehrend `selbst_oeffnen` noch
+    offen ist, antwortet der Worker `abgelehnt` mit `zustand_unlesbar`, ohne Browser; sonst
+    hinge der Lauf in der Zentrale in `fenster_angefragt`."""
+    _selbst_bewerben(u)
+    u.befehl(LAUF_A, 1, "selbst_oeffnen")
+    (u.meldungen / LAUF_A / "zustand.json").write_bytes(b"{kaputt")
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("abgelehnt", "zustand_unlesbar")
+    assert u.fabrik.kontexte == []
+    neu.schritt()
+    assert u.arten() == ["selbst_bewerben", "abgelehnt"]
+
+
+def test_absturz_mit_neuerem_selbst_oeffnen_oeffnet_das_selbst_fenster(u):
+    """Stuerzt ein gewoehnliches Fenster ab und liegt fuer denselben Lauf schon ein neueres
+    `selbst_oeffnen`, nimmt der Neustart es als Selbst-Fenster (ohne Erkennung, BALKEN_SELBST),
+    nie als gewoehnliches Fenster (das endete vor dem CAPTCHA mit `formular_nicht_gefunden`)."""
+    w = _im_fenster(u)
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+    u.befehl(LAUF_A, 2, "selbst_oeffnen")
+    neu = u.neustart()
+    u.welt.html = CAPTCHA_HTML
+    u.welt.eintraege = []
+
+    neu.schritt()
+
+    meldung, nr, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, nr) == ("im_fenster", None, 3)
+    aufrufe = u.welt.aufrufe
+    assert not any(a[0] in _FUELL_AUFRUFE for a in aufrufe)
+    assert [a for a in aufrufe if a[0] == "balken"][-1] == ("balken", BALKEN_SELBST)
+    assert neu.sperre.offen is True
+    assert len(u.kontext.offene_seiten()) == 1
+    assert _zustand(u)["letzter_befehl"] == 2
+
+
+# --- Selbst-Fenster: Jetzt ausfuellen ----------------------------------------------------------
+
+FORMULAR_HOST = "bewerbung.portal-beispiel.de"
+CAPTCHA_MIT_LINK_HTML = (
+    '<html><body><div class="cf-turnstile" data-sitekey="0x4AAAAAAA"></div>'
+    '<a href="https://karriere.beispiel.de/bewerben">Jetzt bewerben</a></body></html>'
+)
+
+
+def _hindernis_geloest(u: Umgebung, url: str | None = None) -> None:
+    """Felix hat CAPTCHA oder Anmeldung geloest: Im Fenster steht das Formular, auf Wunsch unter
+    einer anderen Adresse (etwa nach der Anmeldung auf dem Bewerbungs-Host)."""
+    u.welt.html = FORMULAR_HTML
+    u.welt.eintraege = EINTRAEGE
+    if url is not None:
+        u.kontext.offene_seiten()[0].url = url
+    u.welt.aufrufe.clear()
+
+
+def _jetzt_ausfuellen(u: Umgebung, w: Worker, nr: int = 2) -> None:
+    """Felix klickt in der Karte "Jetzt ausfuellen": Die Zentrale legt `fuellen` ab (ohne
+    Antworten), der naechste Takt fuellt in der laufenden Sitzung."""
+    u.befehl(LAUF_A, nr, "fuellen")
+    w.schritt()
+
+
+def test_jetzt_ausfuellen_fuellt_und_uebergibt(u, monkeypatch):
+    """Nachtrag §4 Schritt 4: Nach dem Hindernis sucht der Bot das Formular auf der aktuellen
+    Seite, schaltet die Erkennung fuer deren Host ein, fuellt (Text, Lebenslauf aus dem
+    Auftragsordner; gesperrte Felder nur mit Standardwert, AGB nie), markiert und uebergibt mit
+    "Du bist dran": `gefuellt` mit Feldtabelle und Bild. Kein Laden, kein Cookie-Klick, kein
+    neuer Lauf der Sperre. Danach wird Felix' Absenden an den Formular-Host erkannt."""
+    w = _selbst_im_fenster(u)
+    monkeypatch.setattr(w.sperre, "neuer_lauf", lambda: pytest.fail("neuer_lauf mitten in der Sitzung"))
+    _hindernis_geloest(u, url=f"https://{FORMULAR_HOST}/bewerben/42")
+
+    _jetzt_ausfuellen(u, w)
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    meldung, nr, bild = u.letzte()
+    assert (meldung.art, nr, meldung.fehler, bild) == ("gefuellt", 3, None, PNG)
+    zeilen = {z.feld: (z.wert, z.quelle) for z in meldung.feldtabelle}
+    assert zeilen["Vorname"] == ("Felix", "profil")
+    assert zeilen["Lebenslauf"] == ("Felix_Baumann_Bewerbung.pdf", "datei")
+    assert zeilen["Ich akzeptiere die Datenschutzerklärung"] == ("", "leer")
+    aufrufe = u.welt.aufrufe
+    assert ("fill", "[id='vn']", "Felix") in aufrufe
+    pdf = str(u.auftraege / LAUF_A / "Felix_Baumann_Bewerbung.pdf")
+    assert ("dateien", "[id='cv']", pdf) in aufrufe
+    assert not any("agb" in str(a) or "gehalt" in str(a) for a in aufrufe)
+    assert not any(a[0] in ("goto", "klick", "seitenklick") for a in aufrufe)
+    assert [a[1] for a in aufrufe if a[0] == "balken"] == [BALKEN_BOT, BALKEN_FELIX]
+    assert aufrufe.index(("balken", BALKEN_BOT)) < _index(aufrufe, "fill")
+    assert _index(aufrufe, "fill") < aufrufe.index(("warten", 5000)) < _index(aufrufe, "formular_markiert")
+    assert _index(aufrufe, "formular_markiert") < aufrufe.index(("balken", BALKEN_FELIX))
+    k = u.kontext
+    assert k.binding("__bewerbung_balken_holen") == BALKEN_FELIX
+    assert w.sperre.offen is True
+    assert len(k.offene_seiten()) == 1
+    assert _zustand(u)["letzter_befehl"] == 2
+    w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+
+    # Felix schickt auf dem Formular-Host ab: erkannt wie im gewoehnlichen Fenster.
+    k.binding("__bewerbung_eingabe")
+    k.binding("__bewerbung_absenden")
+    anfrage = k.anfrage("POST", f"https://{FORMULAR_HOST}/bewerbung/senden", post_data=b"x=1")
+    assert anfrage.route_ergebnis == "continue"
+    k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_fuellen_nach_klick_in_selbst_phase_ist_kein_absenden(u):
+    """Review Focus 3: In der Selbst-Phase klickt Felix "Bewerbung absenden", seine Anfrage geht an
+    den Formular-Host; gleich danach "Jetzt ausfuellen". Der Bot setzt den Lebenslauf, die Seite
+    laedt ihn per POST an den Formular-Host hoch, beide Antworten sind 201. Weder der Klick noch
+    die Anfrage von vor der Bot-Phase gelangen in die neue Erkennung: kein `abgeschickt`, keine
+    Marke, das Ende meldet `beendet`."""
+    w = _selbst_im_fenster(u)
+    k = u.kontext
+    _hindernis_geloest(u)
+    k.klick("Bewerbung absenden", formular_submit=True)
+    vorher = k.anfrage("POST", f"https://{HOST}/bewerbung/senden", post_data=b"x=1")
+    assert vorher.route_ergebnis == "continue"
+    u.welt.upload_post = True
+    u.welt.datei_eingabe = "nach"
+
+    _jetzt_ausfuellen(u, w)
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    assert u.welt.uploads and all(a.route_ergebnis == "continue" for a in u.welt.uploads)
+    for anfrage in (vorher, *u.welt.uploads):
+        k.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    for _ in range(3):
+        _ruhe(u)
+        w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    assert _zustand(u)["absendung_offen"] is False
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+
+    u.befehl(LAUF_A, 3, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert _zustand(u)["absendung_offen"] is False
+
+
+def test_felix_klickt_waehrend_des_fuellens_macht_zweifel(u):
+    """Wie beim gewoehnlichen Fuellen (R26.1, R28): Klickt Felix waehrend der Bot-Phase auf
+    Absenden, geht der Klick nicht verloren. Er weckt Zweifel, die Nicht-GET-Anfrage an den
+    Formular-Host setzt die Marke (zum Befehl `fuellen`). Bewertet wird nichts, das Ende ist
+    `absenden_unklar`."""
+    w = _selbst_im_fenster(u)
+    _hindernis_geloest(u)
+    geschickt = []
+
+    def felix_schickt_ab(ms):
+        if ms == 5000 and not geschickt:
+            geschickt.append(_felix_schickt_ab(u))
+            u.kontext.antworten(geschickt[0], 201, "application/json", b'{"ok": true}')
+
+    u.welt.beim_warten = felix_schickt_ab
+    _jetzt_ausfuellen(u, w)
+
+    assert geschickt and u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    z = _zustand(u)
+    assert (z["absendung_offen"], z["marke_befehl"]) == (True, 2)
+
+    w.schritt()
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]  # nichts bewertet
+    assert (w.sperre.offen, w.sperre.erfolg) == (True, False)
+    _beenden_ist_unklar(u, w, nr=3)
+
+
+def test_fuellen_ohne_formular_meldet_nicht_gefuellt_und_bleibt_offen(u):
+    """Steht Felix noch nicht beim Formular, fuellt der Bot nichts: hoechstens ein Sprung ueber den
+    Bewerbungslink, dann `nicht_gefuellt` mit `formular_nicht_gefunden` und zurueck in die
+    Selbst-Phase (BALKEN_SELBST, Sperre und Seite offen, keine Erkennung). Felix klickt weiter
+    und versucht es noch einmal."""
+    w = _selbst_im_fenster(u)
+    u.welt.html = CAPTCHA_MIT_LINK_HTML
+    u.welt.aufrufe.clear()
+
+    _jetzt_ausfuellen(u, w)
+
+    meldung, nr, _ = u.letzte()
+    assert (meldung.art, meldung.fehler, nr) == ("nicht_gefuellt", "formular_nicht_gefunden", 3)
+    aufrufe = u.welt.aufrufe
+    assert [a for a in aufrufe if a[0] == "goto"] == [("goto", "https://karriere.beispiel.de/bewerben")]
+    assert not any(a[0] in ("klick", "seitenklick", *_FUELL_AUFRUFE) for a in aufrufe)
+    assert [a[1] for a in aufrufe if a[0] == "balken"] == [BALKEN_BOT, BALKEN_SELBST]
+    k = u.kontext
+    assert k.binding("__bewerbung_balken_holen") == BALKEN_SELBST
+    assert w.sperre.offen is True
+    assert len(k.offene_seiten()) == 1
+    assert _zustand(u)["letzter_befehl"] == 2
+    # Ohne Erkennung zaehlt ein Absenden in der Selbst-Phase weiter nicht.
+    absenden = _felix_schickt_ab(u)
+    k.antworten(absenden, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "nicht_gefuellt"]
+    assert _zustand(u)["absendung_offen"] is False
+
+    _hindernis_geloest(u)
+    _jetzt_ausfuellen(u, w, nr=3)
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "nicht_gefuellt", "gefuellt"]
+
+
+def test_zweites_fuellen_meldet_schon_gefuellt(u):
+    """Je Sitzung fuellt der Bot hoechstens einmal erfolgreich (Nachtrag §4 Schritt 4), danach
+    ruehrt er die Seite nicht mehr an (§13 Nr. 9): Ein zweites `fuellen` meldet nur
+    `nicht_gefuellt` mit `schon_gefuellt`. Die Erkennung bleibt an."""
+    w = _selbst_im_fenster(u)
+    _hindernis_geloest(u)
+    _jetzt_ausfuellen(u, w)
+    assert u.arten()[-1] == "gefuellt"
+    u.welt.aufrufe.clear()
+
+    _jetzt_ausfuellen(u, w, nr=3)
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("nicht_gefuellt", "schon_gefuellt")
+    assert u.welt.aufrufe == []
+    assert _zustand(u)["letzter_befehl"] == 3
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+def test_fuellfehler_setzt_zurueck_auf_selbst_phase(u):
+    """Bricht das Fuellen (etwa weil die Seite navigiert), ohne dass Felix abgeschickt haben
+    koennte: `nicht_gefuellt` mit `fuellen_fehlgeschlagen`, zurueck in die Selbst-Phase (keine
+    Erkennung, BALKEN_SELBST, Sperre und Seite offen). Ein neues "Jetzt ausfuellen" fuellt."""
+    w = _selbst_im_fenster(u)
+    _hindernis_geloest(u)
+    _fuellen_bricht(u, felix_schickt_vorher_ab=False)
+
+    _jetzt_ausfuellen(u, w)
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("nicht_gefuellt", "fuellen_fehlgeschlagen")
+    assert [a for a in u.welt.aufrufe if a[0] == "balken"][-1] == ("balken", BALKEN_SELBST)
+    k = u.kontext
+    assert k.binding("__bewerbung_balken_holen") == BALKEN_SELBST
+    assert w.sperre.offen is True
+    assert len(k.offene_seiten()) == 1
+    # Ohne Erkennung zaehlt ein Absenden in der Selbst-Phase wieder nicht.
+    absenden = _felix_schickt_ab(u)
+    k.antworten(absenden, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "nicht_gefuellt"]
+    assert _zustand(u)["absendung_offen"] is False
+
+    u.welt.beim_felder_lesen = None
+    _jetzt_ausfuellen(u, w, nr=3)
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "nicht_gefuellt", "gefuellt"]
+
+
+def test_zweifel_aus_gescheitertem_fuellen_gilt_nicht_beim_naechsten(u):
+    """Klickte Felix beim gescheiterten Fuellen auf Absenden (ohne Anfrage, nur Zweifel), gehoert
+    der Klick zu der alten Bot-Phase: Beim naechsten "Jetzt ausfuellen" setzt der Upload des Bots
+    an den Formular-Host keine Marke, das Ende meldet `beendet`."""
+    w = _selbst_im_fenster(u)
+    _hindernis_geloest(u)
+
+    def klickt_und_bricht():
+        u.kontext.klick("Bewerbung absenden")
+        raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+
+    u.welt.beim_felder_lesen = klickt_und_bricht
+    _jetzt_ausfuellen(u, w)
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("nicht_gefuellt", "fuellen_fehlgeschlagen")
+
+    u.welt.beim_felder_lesen = None
+    u.welt.upload_post = True
+    _jetzt_ausfuellen(u, w, nr=3)
+
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "nicht_gefuellt", "gefuellt"]
+    assert u.welt.uploads and all(a.route_ergebnis == "continue" for a in u.welt.uploads)
+    assert _zustand(u)["absendung_offen"] is False
+    u.befehl(LAUF_A, 4, "beenden")
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+
+
+def test_jetzt_ausfuellen_fuellfehler_nach_felix_absenden_meldet_gefuellt_ohne_feldtabelle(u):
+    """Wie R27b: Schickte Felix beim Fuellen ab (Marke) und bricht das Fuellen dann, faellt die
+    Sitzung nicht in die Selbst-Phase zurueck: `gefuellt` ohne Feldtabelle, Balken "Du bist
+    dran", kein weiteres Fuellen, das Ende ist unklar (R28)."""
+    w = _selbst_im_fenster(u)
+    _hindernis_geloest(u)
+    geschickt = _fuellen_bricht(u, felix_schickt_vorher_ab=True)
+
+    _jetzt_ausfuellen(u, w)
+
+    assert geschickt
+    assert u.arten() == ["selbst_bewerben", "im_fenster", "gefuellt"]
+    meldung, _, bild = u.letzte()
+    assert (meldung.feldtabelle, bild) == ((), PNG)
+    assert [a for a in u.welt.aufrufe if a[0] == "balken"][-1] == ("balken", BALKEN_FELIX)
+    assert w.sperre.offen is True
+    assert len(u.kontext.offene_seiten()) == 1
+    _jetzt_ausfuellen(u, w, nr=3)
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("nicht_gefuellt", "schon_gefuellt")
+    _beenden_ist_unklar(u, w, nr=4)
+
+
+def test_fuellen_in_formular_sitzung_meldet_keine_selbst_sitzung(u):
+    """`fuellen` gilt nur im Selbst-Fenster. Im gewoehnlichen Fenster ruehrt der Bot die Seite nach
+    der Uebergabe nicht mehr an: `nicht_gefuellt` mit `keine_selbst_sitzung`, kein zweites
+    `im_fenster`; die Erkennung laeuft weiter."""
+    w = _im_fenster(u)
+    u.welt.aufrufe.clear()
+
+    _jetzt_ausfuellen(u, w)
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("nicht_gefuellt", "keine_selbst_sitzung")
+    assert u.arten() == ["vorbereitet", "im_fenster", "nicht_gefuellt"]
+    assert u.welt.aufrufe == []
+    assert _zustand(u)["letzter_befehl"] == 2
+    anfrage = _felix_schickt_ab(u)
+    u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+    _ruhe(u)
+    w.schritt()
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.status_code) == ("abgeschickt", 201)
+
+
+@pytest.mark.parametrize(
+    ("fall", "fehler"), [("abgeschickt", "schon_abgeschickt"), ("marke", "absenden_offen")]
+)
+def test_fuellen_nach_erfolg_oder_bei_offener_marke_fuellt_nicht(u, fall, fehler):
+    """Ohne Seitenzugriff abgelehnt: nach dem Erfolg (`schon_abgeschickt`) und bei offener
+    Absende-Marke im Zustand (`absenden_offen`; etwa aus einem unlesbaren zustand.json
+    abgeleitet, im Zweifel gesperrt)."""
+    w = _selbst_im_fenster(u, formular=fall == "abgeschickt")
+    if fall == "abgeschickt":
+        anfrage = _felix_schickt_ab(u)
+        u.kontext.antworten(anfrage, 201, "application/json", b'{"ok": true}')
+        _ruhe(u)
+        w.schritt()
+        assert u.arten()[-1] == "abgeschickt"
+    else:
+        pfad = u.meldungen / LAUF_A / "zustand.json"
+        zustand = json.loads(pfad.read_text(encoding="utf-8"))
+        pfad.write_text(json.dumps({**zustand, "absendung_offen": True}), encoding="utf-8")
+        _hindernis_geloest(u)
+    u.welt.aufrufe.clear()
+
+    _jetzt_ausfuellen(u, w)
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("nicht_gefuellt", fehler)
+    assert u.welt.aufrufe == []
+    assert _zustand(u)["letzter_befehl"] == 2
+
+
+@pytest.mark.parametrize(
+    ("phase", "fehler"),
+    [
+        ("nicht_gefuellt", "browser_absturz"),
+        ("gefuellt", "browser_absturz"),
+        ("abgesendet", "absturz_beim_absenden"),
+    ],
+)
+def test_absturz_nach_jetzt_ausfuellen_oeffnet_und_fuellt_nie_neu(u, phase, fehler):
+    """Nachtrag §4 Schritt 6, ein Absturz oeffnet und fuellt nie von selbst neu, auch wenn der
+    letzte Befehl `fuellen` war (danach `nicht_gefuellt` oder `gefuellt`): `sitzung_ende` mit
+    `browser_absturz`, bei offener Absende-Marke `absturz_beim_absenden`. Die neue Welt hat ein
+    Formular: Ein Neu-Fuellen waere sichtbar."""
+    w = _selbst_im_fenster(u)
+    if phase != "nicht_gefuellt":
+        _hindernis_geloest(u)
+    _jetzt_ausfuellen(u, w)
+    if phase == "abgesendet":
+        _felix_schickt_ab(u)  # noch keine Antwort
+    vorher = u.arten()
+    assert vorher[-1] == ("nicht_gefuellt" if phase == "nicht_gefuellt" else "gefuellt")
+    assert _zustand(u)["letzter_befehl"] == 2
+    u.kontext.emit("close", u.kontext)  # der Browser ist weg
+    with pytest.raises(BrowserAbsturz):
+        w.schritt()
+
+    neu = u.neustart()
+    neu.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", fehler)
+    assert u.fabrik.kontexte == []  # kein Browser: nichts neu geoeffnet oder gefuellt
+    neu.schritt()
+    neu.schritt()
+    assert u.arten() == [*vorher, "sitzung_ende"]
+    assert u.fabrik.kontexte == []
+
+
+def test_absturz_beim_jetzt_ausfuellen_fuellt_nie_neu(u):
+    """Stirbt der Browser mitten im Fuellen, wirft der Worker weiter (Neustart), `fuellen` bleibt
+    unerledigt. Der neue Prozess oeffnet und fuellt nichts neu (Nachtrag §4 Schritt 6): Die
+    Sitzung endet mit `browser_absturz`, das offene `fuellen` findet keine Sitzung."""
+    w = _selbst_im_fenster(u)
+    _hindernis_geloest(u)
+
+    def browser_weg():
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_felder_lesen = browser_weg
+    with pytest.raises(TargetClosedError):
+        _jetzt_ausfuellen(u, w)
+    assert u.arten() == ["selbst_bewerben", "im_fenster"]
+    assert _zustand(u)["letzter_befehl"] == 1
+
+    neu = u.neustart()
+    neu.schritt()
+
+    ende = [(m.art, m.fehler) for m, _, _ in u.meldungen_von()[2:]]
+    assert ende == [("sitzung_ende", "browser_absturz"), ("sitzung_ende", "keine_sitzung")]
+    assert u.fabrik.kontexte == []  # kein Browser: nichts neu geoeffnet oder gefuellt
+    assert _zustand(u)["letzter_befehl"] == 2
+    neu.schritt()
+    assert len(u.arten()) == 4
+    assert u.fabrik.kontexte == []

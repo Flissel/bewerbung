@@ -39,6 +39,17 @@ Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
   gefuellt, wenn nach dieser Meldung ein neuerer `oeffnen` kommt (Felix entschied im Pult, R44).
   Ist `zustand.json` unlesbar, beantwortet der Worker ein offenes `oeffnen` mit `abgelehnt`
   (`zustand_unlesbar`, R45); die abgeleitete Marke gilt dann nicht als gemeldet (R63).
+- **Selbst-Fenster:** Fand das Vorbereiten kein Formular (etwa hinter CAPTCHA oder Anmeldung),
+  oeffnet `selbst_oeffnen` die Seite mit denselben Pruefungen beim Laden. Steht das Formular
+  da, fuellt der Bot wie oben (`im_fenster`, dann `gefuellt`). Sonst oeffnet er nur die Sperre
+  und uebergibt ohne Absende-Erkennung: Felix loest das Hindernis, kein Klick gilt als Absenden.
+  Auf `fuellen` ("Jetzt ausfuellen" in der Karte) sucht der Bot das Formular auf der aktuellen
+  Seite (hoechstens ein Sprung ueber den Bewerbungslink), schaltet die Erkennung fuer dessen Host
+  ein und fuellt wie oben, waehrend Felix' Absenden gesperrt ist (`gefuellt`). Je Sitzung fuellt
+  er hoechstens einmal erfolgreich, danach ruehrt er die Seite nicht mehr an; ohne Formular oder
+  nach einem Fuellfehler meldet er `nicht_gefuellt`, und die Selbst-Phase geht weiter.
+  Nach einem Absturz wird eine Selbst-Sitzung nie neu geoeffnet oder gefuellt; ein `fuellen`
+  ohne Sitzung oeffnet nichts (`sitzung_ende` `keine_sitzung`).
 
 Der Worker klickt nie auf Absenden, setzt nie das AGB-Haekchen und umgeht keine Bot-Falle
 und kein CAPTCHA. Die Sperre ist der einzige route-Handler am Kontext; Service Worker sind
@@ -109,6 +120,9 @@ ERFOLG_ZEIGEN_S = 30
 BALKEN_BOT = "Bot füllt aus, Absenden gesperrt"
 BALKEN_FELIX = "Du bist dran"
 BALKEN_FERTIG = "Abgeschickt – Fenster wird geschlossen"
+# Selbst-Fenster vor dem Fuellen: Felix loest CAPTCHA oder Anmeldung, der Bot fuellt erst auf
+# "Jetzt ausfuellen" in der Karte (Nachtrag §2).
+BALKEN_SELBST = "Du bist dran: Hindernis lösen, dann in der Karte auf Jetzt ausfüllen"
 CHROMIUM_ARGS = (
     "--window-position=0,0",
     "--window-size=1280,900",
@@ -130,7 +144,8 @@ _VERSUCHE_MAX = 3  # beim dritten Anlauf nach Abstuerzen: Meldung statt neuem Ve
 _ZUSTAND = "zustand.json"
 _PNG_KOPF = b"\x89PNG\r\n\x1a\n"
 _DNS_FEHLER = ("ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED")
-_IM_FENSTER = frozenset({"im_fenster", "fehlgeschlagen"})  # letzte Meldung einer offenen Sitzung
+# letzte Meldung einer offenen Sitzung (auch im Selbst-Fenster: `gefuellt`, `nicht_gefuellt`)
+_IM_FENSTER = frozenset({"im_fenster", "fehlgeschlagen", "gefuellt", "nicht_gefuellt"})
 # `sitzung_ende` mit diesen Codes macht den Lauf in der Zentrale immer `unklar` (R30a).
 _MARKE_GEMELDET = frozenset({"absenden_unklar", "absturz_beim_absenden"})
 _OFFLINE = frozenset({"dns_fehler", "http_404", "http_410"})
@@ -293,6 +308,10 @@ class _Sitzung:
     auftrag: AuftragV1
     befehl: BefehlV1
     seite: Any
+    # Selbst-Fenster (`selbst_oeffnen`): Bis der Bot fuellt, bleibt `erkennung` None, Felix'
+    # Klicks beim Loesen von CAPTCHA oder Anmeldung zaehlen nie als Absenden. Nach einem
+    # Absturz wird eine Selbst-Sitzung nie neu geoeffnet oder gefuellt.
+    selbst: bool = False
     erkennung: AbsendeErkennung | None = None
     letzte_eingabe: float = 0.0
     letzter_fehler: str | None = None
@@ -505,8 +524,10 @@ class Worker:
                 self.beenden("beendet")
                 self._befehl_erledigt(lauf, befehl.nr)
                 return
-            # `oeffnen` fuer den Lauf, der schon im Fenster ist: Das Fenster ist offen.
-            if s.erfolg:
+            if befehl.art == "fuellen":
+                self._selbst_fuellen(s, befehl)  # "Jetzt ausfuellen" (Nachtrag §4 Schritt 4)
+            # Sonst `oeffnen` fuer den Lauf, der schon im Fenster ist: Das Fenster ist offen.
+            elif s.erfolg:
                 self._melden(lauf, "abgelehnt", fehler="schon_abgeschickt")
             else:
                 self._melden(lauf, "im_fenster")
@@ -546,6 +567,14 @@ class Worker:
                 if self._wieder is not None and self._wieder[0].lauf_id == lauf:
                     self._wieder = None
                 continue
+            if befehl.art == "fuellen":
+                # "Jetzt ausfuellen" gilt nur in der laufenden Selbst-Sitzung. Ohne sie (Absturz,
+                # Ende) wird nichts geoeffnet und nichts gefuellt: Ein Absturz oeffnet und fuellt
+                # nie von selbst neu (Nachtrag §4 Schritt 6).
+                _LOG.info("Worker: Lauf %s hat keine Sitzung, nichts zu fuellen", lauf)
+                self._melden(lauf, "sitzung_ende", fehler="keine_sitzung")
+                self._befehl_erledigt(lauf, befehl.nr)
+                continue
             oeffnen.append((_mtime(self._auftraege / lauf / f"befehl-{befehl.nr}.json"), lauf, auftrag, befehl))
 
         if self._wieder is not None:
@@ -553,7 +582,8 @@ class Worker:
             auftrag, befehl = self._wieder
             self._wieder = None
             befehl = next((b for _, lauf, _, b in oeffnen if lauf == auftrag.lauf_id), befehl)
-            if self._oeffnen(auftrag, befehl, wieder=True):
+            # Ein neueres `selbst_oeffnen` desselben Laufs oeffnet nie ein gewoehnliches Fenster.
+            if self._oeffnen(auftrag, befehl, wieder=True, selbst=befehl.art == "selbst_oeffnen"):
                 self._befehl_erledigt(auftrag.lauf_id, befehl.nr)
             else:
                 self._wieder = (auftrag, befehl)  # der Browser startete nicht: naechster Takt (R29)
@@ -563,6 +593,9 @@ class Worker:
             if self._zustand(lauf).erfolg:
                 _LOG.warning("Worker: Lauf %s ist schon abgeschickt, kein Fenster", lauf)
                 self._melden(lauf, "abgelehnt", fehler="schon_abgeschickt")
+            elif befehl.art == "selbst_oeffnen":
+                if not self._oeffnen(auftrag, befehl, wieder=False, selbst=True):
+                    return  # der Browser startete nicht: Der Befehl bleibt offen (R29)
             elif not self.oeffnen(auftrag, befehl):
                 return  # der Browser startete nicht: Der Befehl bleibt offen (R29)
             self._befehl_erledigt(lauf, befehl.nr)
@@ -584,6 +617,11 @@ class Worker:
           Absenden aus der Fuellzeit), wird nicht neu gefuellt (sonst droht eine zweite
           Bewerbung): `sitzung_ende` mit `absturz_beim_absenden`. Das weicht bewusst von §8
           "Lauf neu fuellen" ab. Kam der Absturz vor `im_fenster`, sperrt `_oeffnen` (R30b).
+        - Eine Selbst-Sitzung (`selbst_oeffnen`, `fuellen`) wird nie neu geoeffnet oder gefuellt:
+          Das Formular stuende wieder hinter CAPTCHA oder Anmeldung. Ohne Marke endet sie mit
+          `browser_absturz`, Felix fordert das Fenster neu an. Liegt dafuer schon ein neueres
+          `oeffnen`/`selbst_oeffnen`, meldet die alte Sitzung nichts mehr (die Zentrale war schon
+          zurueckgefallen); der neue Befehl wird normal bearbeitet.
         """
         wieder: tuple[AuftragV1, BefehlV1] | None = None
         for auftrag in auftraege:
@@ -605,11 +643,23 @@ class Worker:
                 (b for b in befehle_lesen(self._auftraege, lauf, z.letzter_befehl) if b.nr == z.letzter_befehl),
                 None,
             )
-            if befehl is None or befehl.art != "oeffnen":
+            if befehl is None or befehl.art not in ("oeffnen", "selbst_oeffnen", "fuellen"):
                 continue
             if z.absendung_offen:
                 _LOG.warning("Worker: Lauf %s stuerzte beim Absenden ab, kein neues Fuellen", lauf)
                 self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
+                continue
+            if befehl.art != "oeffnen":
+                neuer = self._hoechster_befehl(lauf)
+                if neuer is not None and neuer.art in ("oeffnen", "selbst_oeffnen"):
+                    # Die Zentrale fiel schon zurueck (etwa `worker_weg`) und Felix forderte neu
+                    # an: Ein spaetes Ende der alten Sitzung schoebe die neue Anforderung zurueck.
+                    # Der neue Befehl wird normal bearbeitet.
+                    _LOG.info("Worker: Selbst-Fenster von Lauf %s stuerzte ab, Befehl %d liegt neu vor",
+                              lauf, neuer.nr)
+                    continue
+                _LOG.warning("Worker: Selbst-Fenster von Lauf %s stuerzte ab, kein neues Oeffnen", lauf)
+                self._melden(lauf, "sitzung_ende", fehler="browser_absturz")
                 continue
             if wieder is None:
                 _LOG.warning("Worker: Lauf %s war im Fenster und wird neu gefuellt", lauf)
@@ -681,11 +731,15 @@ class Worker:
         heisst: Der Browser startete nicht, nichts ist geschehen, der Befehl bleibt offen."""
         return self._oeffnen(auftrag, befehl, wieder=False)
 
-    def _oeffnen(self, auftrag: AuftragV1, befehl: BefehlV1, *, wieder: bool) -> bool:
+    def _oeffnen(
+        self, auftrag: AuftragV1, befehl: BefehlV1, *, wieder: bool, selbst: bool = False
+    ) -> bool:
         """`wieder`: Der Lauf war vor einem Absturz schon im Fenster. Scheitert das neue
         Fuellen, endet die Sitzung (`sitzung_ende`), denn `abgelehnt` gilt nur vor dem Fenster.
         Steht die Marke, wird nicht gefuellt (R30b), ausser ein neuerer Befehl kam, nachdem die
-        Marke gemeldet war (R44). False: Der Browser startete nicht (R29)."""
+        Marke gemeldet war (R44). `selbst`: das Selbst-Fenster (`_selbst_oeffnen_auf`); fuellt
+        der Bot dabei gleich, folgt `im_fenster` die Meldung `gefuellt`. False: Der Browser
+        startete nicht (R29)."""
         lauf = auftrag.lauf_id
         z = self._zustand(lauf)
         if z.absendung_offen:
@@ -708,10 +762,14 @@ class Worker:
         seite = self._seite_starten(lauf)
         if seite is None:
             return False
-        sitzung = _Sitzung(auftrag=auftrag, befehl=befehl, seite=seite)
+        sitzung = _Sitzung(auftrag=auftrag, befehl=befehl, seite=seite, selbst=selbst)
         seite.on("close", lambda *_: setattr(sitzung, "geschlossen", True))
+        plan: Plan | None = None
         try:
-            ablehnung, bild = self._oeffnen_auf(seite, sitzung)
+            if selbst:
+                ablehnung, bild, plan = self._selbst_oeffnen_auf(seite, sitzung)
+            else:
+                ablehnung, bild = self._oeffnen_auf(seite, sitzung)
         except Exception as fehler:
             if self._browser_weg(fehler):
                 self._sitzung = None
@@ -747,28 +805,148 @@ class Worker:
         sitzung.uebergeben = True
         sitzung.vor_uebergabe, sitzung.kandidaten = sitzung.kandidaten, []
         self._melden(lauf, "im_fenster", bild=bild)
+        if sitzung.selbst and sitzung.erkennung is not None:
+            # Das Formular stand gleich da und der Bot hat gefuellt: Die Karte zeigt die Phase
+            # `gefuellt`. Scheiterte das Fuellen mit gesetzter Marke, fehlt die Feldtabelle.
+            felder = {} if plan is None else {"feldtabelle": plan.zeilen[:200]}
+            self._melden(lauf, "gefuellt", bild=bild, **felder)
         self._zustand_aendern(lauf, vorbereitet=True)
         _LOG.info("Worker: Lauf %s im Fenster uebergeben", lauf)
         return True
 
     def _oeffnen_auf(self, seite: Any, sitzung: _Sitzung) -> tuple[dict[str, Any] | None, bytes | None]:
-        auftrag = sitzung.auftrag
-        adresse, fehler = self._zum_formular(seite, auftrag)
+        adresse, fehler = self._zum_formular(seite, sitzung.auftrag)
         if adresse is None:
             return fehler, None
+        bild, _ = self._fuellen_und_uebergeben_vorbereiten(seite, sitzung, adresse)
+        return None, bild
+
+    def _selbst_oeffnen_auf(
+        self, seite: Any, sitzung: _Sitzung
+    ) -> tuple[dict[str, Any] | None, bytes | None, Plan | None]:
+        """Selbst-Fenster: Laden und Cookie-Abfrage wie im gewoehnlichen Fenster, auch die
+        Pruefungen beim Laden (kein zweiter Versuch mit anderen Mitteln, Spec §8). Steht das
+        Formular da, fuellt der Bot gleich (Plan zurueck). Sonst fuellt er nichts und uebergibt
+        ohne Erkennung: Felix' Klicks beim Loesen von CAPTCHA oder Anmeldung sind nie Absenden,
+        nur die Ruhe-Uhr laeuft. Die Sperre ist offen, denn CAPTCHA und Anmeldung brauchen
+        Nicht-GET. Gefuellt wird erst auf `fuellen` ("Jetzt ausfuellen" in der Karte)."""
+        auftrag = sitzung.auftrag
+        fehler = self._zur_seite(seite, auftrag)
+        if fehler is not None:
+            return fehler, None, None
+        # Wie `_zum_formular` vor `self._sitzung` (R76e); der Sprung ueber den Bewerbungslink
+        # ist eine Navigation (GET).
+        adresse = finde_formular(seite, auftrag.formular_url)
+        if adresse is not None:
+            bild, plan = self._fuellen_und_uebergeben_vorbereiten(seite, sitzung, adresse)
+            return None, bild, plan
+        sitzung.letzte_eingabe = self._uhr()
+        self._sitzung = sitzung
+        self.sperre.oeffnen()
+        self._balken_setzen(seite, BALKEN_SELBST)
+        _LOG.info("Worker: Lauf %s ohne Formular im Selbst-Fenster, Absende-Erkennung aus", auftrag.lauf_id)
+        return None, self._bild(seite), None
+
+    def _selbst_fuellen(self, s: _Sitzung, befehl: BefehlV1) -> None:
+        """Befehl `fuellen` ("Jetzt ausfuellen" in der Karte) in der laufenden Selbst-Sitzung
+        (Nachtrag §4 Schritt 4). Die einzige Ausnahme von §13 Nr. 9: Auf Felix' ausdruecklichen
+        Klick fuellt der Bot einmal, danach ruehrt er die Seite nicht mehr an.
+
+        Ohne Seitenzugriff abgelehnt (`nicht_gefuellt`): keine Selbst-Sitzung, schon abgeschickt,
+        schon gefuellt (je Sitzung hoechstens einmal erfolgreich; die Erkennung ist dann an),
+        offene Absende-Marke im Zustand.
+
+        Sonst eine eigene Bot-Phase nach dem Muster von `_oeffnen_auf`: `uebergeben` aus, keine
+        Kandidaten, kein Zweifel. Klicks und Anfragen aus der Selbst-Phase (ohne Erkennung)
+        gelangen nie in die neue Erkennung. Gesucht wird auf der aktuellen Seite, hoechstens ein
+        Sprung ueber den Bewerbungslink (GET), ohne Cookie-Klick.
+        `_fuellen_und_uebergeben_vorbereiten` schaltet die Erkennung fuer den Host ein, auf dem
+        das Formular steht, bevor das erste Feld gefuellt wird: Ein Klick waehrend des Fuellens
+        weckt Zweifel und kann die Marke setzen (R26.1, R28). Danach die Uebergabe wie in
+        `_oeffnen`. Kein Formular, oder ein Fuellfehler ohne Marke: zurueck in die Selbst-Phase,
+        Felix kann es noch einmal versuchen. Die Sperre bleibt die ganze Zeit offen; `neuer_lauf`
+        nie mitten in der Sitzung."""
+        lauf = s.auftrag.lauf_id
+        if not s.selbst:
+            grund: str | None = "keine_selbst_sitzung"
+        elif s.erfolg:
+            grund = "schon_abgeschickt"
+        elif s.erkennung is not None:
+            grund = "schon_gefuellt"
+        elif self._zustand(lauf).absendung_offen:
+            grund = "absenden_offen"
+        else:
+            grund = None
+        if grund is not None:
+            _LOG.info("Worker: Lauf %s nicht gefuellt (%s)", lauf, grund)
+            self._melden(lauf, "nicht_gefuellt", fehler=grund)
+            return
+        seite = s.seite
+        s.befehl = befehl  # eine Marke aus dieser Bot-Phase gehoert zu diesem Befehl (R44)
+        s.uebergeben = False
+        s.kandidaten = []
+        s.zweifel = False
+        self._balken_setzen(seite, BALKEN_BOT)
+        fehler: str | None = None
+        bild: bytes | None = None
+        plan: Plan | None = None
+        try:
+            adresse = finde_formular(seite, seite.url)
+            if adresse is None:
+                fehler = "formular_nicht_gefunden"
+            else:
+                bild, plan = self._fuellen_und_uebergeben_vorbereiten(seite, s, adresse)
+        except Exception as ausnahme:
+            if self._browser_weg(ausnahme):
+                raise  # Neustart; danach wird nie neu gefuellt (Nachtrag §4 Schritt 6)
+            if s.marke:
+                # Felix hat beim Fuellen vielleicht abgeschickt: nicht zurueck in die Selbst-Phase,
+                # die Seite bleibt, wie sie ist (R27b). Ohne Erfolg endet die Sitzung unklar (R28).
+                _LOG.warning("Worker: Fuellen von Lauf %s gescheitert (fuellen_fehlgeschlagen, %s), "
+                             "Absenden unklar", lauf, type(ausnahme).__name__)
+                self._balken_setzen(seite, BALKEN_FELIX)
+                bild = self._bild(seite)
+            else:
+                _LOG.warning("Worker: Fuellen von Lauf %s gescheitert (%s)", lauf, type(ausnahme).__name__)
+                fehler = "fuellen_fehlgeschlagen"
+        if fehler is not None:
+            # Zurueck in die Selbst-Phase: keine Erkennung, Felix ist wieder dran.
+            s.erkennung = None
+            s.letzte_eingabe = self._uhr()
+            s.uebergeben = True
+            s.kandidaten = []
+            self._balken_setzen(seite, BALKEN_SELBST)
+            _LOG.info("Worker: Lauf %s nicht gefuellt (%s), Selbst-Phase", lauf, fehler)
+            self._melden(lauf, "nicht_gefuellt", fehler=fehler)
+            return
+        # Uebergabe wie in `_oeffnen`: Ab jetzt ruehrt der Bot die Seite nicht mehr an, und ein
+        # Absende-Klick schaerft (R28). Anfragen aus der Fuellzeit zieht kein Klick nach (R48).
+        s.letzte_eingabe = self._uhr()
+        s.uebergeben = True
+        s.vor_uebergabe, s.kandidaten = s.kandidaten, []
+        felder = {} if plan is None else {"feldtabelle": plan.zeilen[:200]}
+        self._melden(lauf, "gefuellt", bild=bild, **felder)
+        _LOG.info("Worker: Lauf %s im Selbst-Fenster gefuellt und uebergeben", lauf)
+
+    def _fuellen_und_uebergeben_vorbereiten(
+        self, seite: Any, sitzung: _Sitzung, adresse: str
+    ) -> tuple[bytes | None, Plan]:
+        """Fuellt das Formular auf `adresse` mit Felix' Antworten aus `sitzung.befehl` und macht
+        die Uebergabe bereit: Erkennung, Sitzung, Sperre offen, Formular markiert, Host
+        festgehalten, Balken fuer Felix. Uebergeben (`uebergeben`, Meldung) wird danach."""
         art = portalart(adresse)
         # Scharf macht erst Felix' Absende-Klick nach der Uebergabe (R3, R28). Die Sitzung gilt
         # ab hier, vor der Freigabe: Ein Klick waehrend des Fuellens geht nicht verloren, er
         # weckt Zweifel und kann die Marke setzen (R26.1, R28).
         sitzung.erkennung = AbsendeErkennung(formular_host=_host(adresse), portal=art, uhr=self._uhr)
         sitzung.letzte_eingabe = self._uhr()
-        # Bewusst erst nach `_zum_formular`: Der Cookie-Klick des Bots ("Alle ablehnen") ist ein
+        # Bewusst erst nach `_zur_seite`: Der Cookie-Klick des Bots ("Alle ablehnen") ist ein
         # echter Klick auf einen unbekannten Knopf. Mit gesetzter Sitzung weckte er Zweifel (und
         # nach der Uebergabe einen Nachlauf); ohne Sitzung ignorieren ihn alle Bindings (R76e).
         self._sitzung = sitzung
         # Erst die Freigabe, dann fuellen: Ein Upload bei der Dateiauswahl darf jetzt raus.
         self.sperre.oeffnen()
-        _, _, gefuellt = self._fuellen(seite, auftrag, art, antworten=sitzung.befehl.antworten)
+        plan, _, gefuellt = self._fuellen(seite, sitzung.auftrag, art, antworten=sitzung.befehl.antworten)
         seite.wait_for_timeout(_NACH_FUELLEN_MS)
         self._formular_mitte(seite)
         self._formular_markieren(seite, gefuellt)
@@ -776,7 +954,7 @@ class Worker:
         # DNS-Ausfall (R62); ein frisches `intern` sperrt trotzdem (R69).
         self.sperre.festhalten(adresse)
         self._balken_setzen(seite, BALKEN_FELIX)
-        return None, self._bild(seite)
+        return self._bild(seite), plan
 
     def beenden(self, grund: Grund) -> None:
         """Sperre zu, Seite zu, Meldung `sitzung_ende` mit dem letzten Fehler oder dem Grund."""
@@ -1421,18 +1599,26 @@ class Worker:
                 raise  # sonst ist die Seite da, nur die Werbung laedt noch
         return None, _status(getattr(antwort, "status", None))
 
-    def _zum_formular(self, seite: Any, auftrag: AuftragV1) -> tuple[str | None, dict[str, Any]]:
-        """Laden, Cookie-Abfrage, Formular finden: (Adresse, {}) oder (None, Fehlerfelder)."""
+    def _zur_seite(self, seite: Any, auftrag: AuftragV1) -> dict[str, Any] | None:
+        """Laden, Pruefungen beim Laden, Cookie-Abfrage: None, wenn die Seite da ist, sonst die
+        Fehlerfelder."""
         code, status = self._laden(seite, auftrag.formular_url)
         if code is not None:
-            return None, {"fehler": code}
+            return {"fehler": code}
         if status in (404, 410):
-            return None, {"fehler": f"http_{status}", "status_code": status}
+            return {"fehler": f"http_{status}", "status_code": status}
         if status in (403, 429) and not _ist_formular(seite.content()):
             # Sperre beim Laden: kein zweiter Versuch mit anderen Mitteln (Spec §8).
-            return None, {"fehler": "sperre_beim_laden", "status_code": status}
+            return {"fehler": "sperre_beim_laden", "status_code": status}
         self._balken_setzen(seite, BALKEN_BOT)
         cookie_sparsam(seite, portalart(auftrag.formular_url))
+        return None
+
+    def _zum_formular(self, seite: Any, auftrag: AuftragV1) -> tuple[str | None, dict[str, Any]]:
+        """Laden, Cookie-Abfrage, Formular finden: (Adresse, {}) oder (None, Fehlerfelder)."""
+        fehler = self._zur_seite(seite, auftrag)
+        if fehler is not None:
+            return None, fehler
         adresse = finde_formular(seite, auftrag.formular_url)
         if adresse is None:
             return None, {"fehler": "formular_nicht_gefunden"}
@@ -1550,7 +1736,7 @@ class Worker:
         offen = (
             not erfolg
             and bool(befehle)
-            and befehle[-1].art == "oeffnen"
+            and befehle[-1].art in ("oeffnen", "selbst_oeffnen")
             and (not meldungen or meldungen[-1].art not in _IM_FENSTER)
         )
         z = _Zustand(

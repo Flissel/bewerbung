@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import get_args
@@ -26,7 +27,10 @@ from bewerbung.zentrale.portal_laeufe import (
     laeufe_im_zustand,
     lauf_anlegen,
     lauf_lesen,
+    rueckfall,
+    selbst_fenster_erlaubt,
     uebergang,
+    vor_dem_ausfuellen,
 )
 
 JETZT = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
@@ -84,7 +88,7 @@ def test_schema_10_legt_tabellen_an_und_ist_wiederholbar(tmp_path: Path) -> None
     zweites = ZentraleRepository.open(pfad)
     try:
         verbindung = zweites.connection
-        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 10
+        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 11
         for name in ("portal_laeufe", "portal_ereignisse"):
             assert verbindung.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -291,3 +295,50 @@ def test_hash_folgt_nur_geaenderter_feldtabelle(repo: ZentraleRepository) -> Non
         art="x", fehler="e",
     )
     assert ohne.feldtabelle_sha256 == neu.feldtabelle_sha256
+
+
+def _lauf_im_fenster(repo: ZentraleRepository) -> str:
+    lauf_id = _in_zustand(repo, "im_fenster")
+    aktualisieren(
+        repo, lauf_id, zustand="im_fenster", akteur="zentrale", jetzt=JETZT, art="test",
+        modus="selbst", fenster_phase="seite", fuell_fehler="formular_nicht_gefunden",
+    )
+    return lauf_id
+
+
+def test_verlassen_des_fensters_leert_phase_und_fuellfehler(repo: ZentraleRepository) -> None:
+    lauf_id = _lauf_im_fenster(repo)
+    im_fenster = lauf_lesen(repo, lauf_id)
+    assert im_fenster is not None
+    assert (im_fenster.modus, im_fenster.fenster_phase) == ("selbst", "seite")
+    assert im_fenster.fuell_fehler == "formular_nicht_gefunden"
+
+    uebergang(
+        repo, lauf_id, von="im_fenster", nach="selbst_bewerben", akteur="zentrale",
+        jetzt=JETZT, art="test",
+    )
+
+    danach = lauf_lesen(repo, lauf_id)
+    assert danach is not None
+    assert (danach.fenster_phase, danach.fuell_fehler) == (None, None)
+    assert danach.modus == "selbst"
+
+
+def test_rueckfall_und_gate(repo: ZentraleRepository) -> None:
+    lauf = _lauf(repo)
+    assert rueckfall(lauf) == "bereit"
+    assert vor_dem_ausfuellen(lauf) is False
+    selbst = replace(lauf, modus="selbst", fenster_phase="seite")
+    assert rueckfall(selbst) == "selbst_bewerben"
+    assert vor_dem_ausfuellen(selbst) is True
+    assert vor_dem_ausfuellen(replace(selbst, fenster_phase="fuellt")) is True
+    assert vor_dem_ausfuellen(replace(selbst, fenster_phase=None)) is True
+    assert vor_dem_ausfuellen(replace(selbst, fenster_phase="gefuellt")) is False
+
+    gate = replace(lauf, zustand="selbst_bewerben", selbst_grund="formular_nicht_gefunden")
+    assert selbst_fenster_erlaubt(gate) is True
+    for grund in ("sperre_beim_laden", "felix", "unbekannt", None):
+        assert selbst_fenster_erlaubt(replace(gate, selbst_grund=grund)) is False
+    for zustand in ZUSTAENDE:
+        if zustand != "selbst_bewerben":
+            assert selbst_fenster_erlaubt(replace(gate, zustand=zustand)) is False

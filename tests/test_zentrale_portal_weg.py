@@ -68,9 +68,11 @@ from bewerbung.zentrale.portal_laeufe import (
     PortalLauf,
     Zustand,
     aktiver_lauf,
+    aktualisieren,
     feldtabelle_sha256,
     lauf_anlegen,
     lauf_lesen,
+    selbst_fenster_erlaubt,
     uebergang,
 )
 from bewerbung.zentrale.portal_weg import (
@@ -1362,6 +1364,491 @@ def test_selbst_bewerben_und_offline(portal, art: str) -> None:
     p.tick()
     lauf = p.lauf()
     assert (lauf.zustand, lauf.hindernis) == (art, "bot_falle")
+
+
+# --- Selbst-Fenster (Nachtrag 14.11.: Fenster aus "Selbst bewerben") ---------------------------
+
+ZEILEN_GEFUELLT = (
+    FeldZeileV1(feld="Nachname", wert="Muster", quelle="profil"),
+    FeldZeileV1(feld="Anschreiben", wert="Anschreiben.pdf", quelle="datei"),
+)
+
+
+def _selbst_bewerben(p: Portal, fehler: str | None = "formular_nicht_gefunden") -> PortalLauf:
+    """Der Worker fand das Formular nicht (etwa ein CAPTCHA davor): `selbst_bewerben`."""
+    p.vorbereitet()
+    p.melden("selbst_bewerben", hindernis="captcha", **({} if fehler is None else {"fehler": fehler}))
+    p.tick()
+    assert p.lauf().zustand == "selbst_bewerben"
+    return p.lauf()
+
+
+def _selbst_angefragt(p: Portal) -> PortalLauf:
+    """Steht fuer die Pult-Route `fenster-selbst` (Task 3): Modus `selbst`, Fenster angefragt."""
+    return uebergang(
+        p.repository,
+        p.lauf_id,
+        von="selbst_bewerben",
+        nach="fenster_angefragt",
+        akteur=PULT,
+        jetzt=p.uhr(),
+        art="fenster_freigabe_selbst",
+        freigabe_von=PULT,
+        modus="selbst",
+        fehler=None,
+        status_code=None,
+    )
+
+
+def _selbst_im_fenster(p: Portal) -> PortalLauf:
+    """Das Selbst-Fenster ist offen, Felix loest das Hindernis."""
+    _selbst_bewerben(p)
+    _selbst_angefragt(p)
+    p.melden("im_fenster", bild=PNG)
+    p.tick()
+    assert p.lauf().zustand == "im_fenster"
+    return p.lauf()
+
+
+def _fuellen_angefragt(p: Portal) -> PortalLauf:
+    """Steht fuer die Pult-Route `fuellen` (Task 3): Felix klickte "Jetzt ausfuellen"."""
+    return aktualisieren(
+        p.repository,
+        p.lauf_id,
+        zustand="im_fenster",
+        akteur=PULT,
+        jetzt=p.uhr(),
+        art="fuellen_angefragt",
+        fenster_phase="fuellt",
+        fuell_fehler=None,
+    )
+
+
+def _selbst_gefuellt(p: Portal) -> PortalLauf:
+    """Der Bot hat im Selbst-Fenster ausgefuellt; Felix prueft und schickt selbst ab."""
+    _selbst_im_fenster(p)
+    _fuellen_angefragt(p)
+    p.melden("gefuellt", feldtabelle=ZEILEN_GEFUELLT, bild=PNG)
+    p.tick()
+    assert p.lauf().fenster_phase == "gefuellt"
+    return p.lauf()
+
+
+def _selbst_zurueckgefallen(p: Portal) -> None:
+    """Das Selbst-Fenster kam nicht binnen der Zeitgrenze; der Lauf steht wieder auf
+    `selbst_bewerben`."""
+    from bewerbung.zentrale.portal_weg import FENSTER_ZEITGRENZE
+
+    _selbst_bewerben(p)
+    _selbst_angefragt(p)
+    p.uhr.vorstellen(seconds=FENSTER_ZEITGRENZE.total_seconds() + 1)
+    p.tick()
+    assert p.lauf().zustand == "selbst_bewerben"
+
+
+@pytest.mark.parametrize(
+    ("fehler", "grund", "fenster"),
+    [
+        ("formular_nicht_gefunden", "formular_nicht_gefunden", True),
+        ("sperre_beim_laden", "sperre_beim_laden", False),
+        (None, "unbekannt", False),
+    ],
+    ids=["formular_nicht_gefunden", "sperre", "ohne_fehler"],
+)
+def test_selbst_bewerben_merkt_den_grund(portal, fehler, grund, fenster: bool) -> None:
+    """Der Grund entscheidet ueber das Selbst-Fenster: nur `formular_nicht_gefunden`."""
+    p = portal()
+    lauf = _selbst_bewerben(p, fehler)
+    assert (lauf.selbst_grund, lauf.modus, lauf.hindernis) == (grund, "formular", "captcha")
+    assert selbst_fenster_erlaubt(lauf) is fenster
+
+
+def test_selbst_fenster_im_fenster_setzt_phase_seite(portal) -> None:
+    """Das Selbst-Fenster beginnt auf der Seite (Felix loest erst das Hindernis); ein Fuellfehler
+    gilt nur fuer seine Sitzung."""
+    p = portal()
+    _selbst_bewerben(p)
+    angefragt = _selbst_angefragt(p)
+    assert (angefragt.modus, angefragt.fenster_phase, angefragt.freigabe_von) == ("selbst", None, PULT)
+    # Reste, die es nicht geben sollte: Die neue Sitzung beginnt trotzdem sauber.
+    aktualisieren(
+        p.repository,
+        p.lauf_id,
+        zustand="fenster_angefragt",
+        akteur=PULT,
+        jetzt=p.uhr(),
+        art="test_reste",
+        fenster_phase="gefuellt",
+        fuell_fehler="fuellen_fehlgeschlagen",
+    )
+    p.melden("im_fenster", bild=PNG)
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.fenster_phase, lauf.fuell_fehler, lauf.fehler) == (
+        "im_fenster", "selbst", "seite", None, None
+    )
+    assert lauf.selbst_grund == "formular_nicht_gefunden"
+
+
+def test_gefuellt_setzt_phase_und_feldtabelle(portal) -> None:
+    p = portal()
+    _selbst_im_fenster(p)
+    _fuellen_angefragt(p)
+    nr = p.melden("gefuellt", feldtabelle=ZEILEN_GEFUELLT, bild=PNG)
+
+    bericht = p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fenster_phase, lauf.fuell_fehler, lauf.fehler) == (
+        "im_fenster", "gefuellt", None, None
+    )
+    assert lauf.feldtabelle == ZEILEN_GEFUELLT
+    assert lauf.feldtabelle_sha256 == feldtabelle_sha256(ZEILEN_GEFUELLT, {})
+    assert (lauf.bild_version, lauf.letzte_meldung) == (nr, nr)
+    assert (p.umgebung.artefakte / "portal" / p.lauf_id / f"bild-{nr}.png").read_bytes() == PNG
+    assert _ereignisse(p)[-1] == ("gefuellt", "im_fenster", "im_fenster", "portal-worker")
+    assert bericht.portal == PortalBericht(
+        meldungen=1, uebergaenge=0, verbucht=0, verworfen=0, ausschuss=0
+    )
+    assert "send.approve" not in p.kommandos()
+
+
+@pytest.mark.parametrize(
+    ("fehler", "phase", "fuell_fehler"),
+    [
+        ("formular_nicht_gefunden", "seite", "formular_nicht_gefunden"),
+        ("fuellen_fehlgeschlagen", "seite", "fuellen_fehlgeschlagen"),
+        (None, "seite", "nicht_gefuellt"),
+        ("schon_gefuellt", "gefuellt", None),
+    ],
+    ids=["kein_formular", "fehlgeschlagen", "ohne_fehler", "schon_gefuellt"],
+)
+def test_nicht_gefuellt_setzt_fuellfehler_nie_lauf_fehler(portal, fehler, phase, fuell_fehler) -> None:
+    """Ein gescheitertes Ausfuellen ist kein Fehler der Sitzung: Felix kann es noch einmal
+    versuchen; `fehler` (der den Rueckfall nach dem Sitzungsende lenkt) bleibt leer."""
+    p = portal()
+    vorher = _selbst_im_fenster(p)
+    _fuellen_angefragt(p)
+    p.melden("nicht_gefuellt", **({} if fehler is None else {"fehler": fehler}))
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fenster_phase, lauf.fuell_fehler) == ("im_fenster", phase, fuell_fehler)
+    assert (lauf.fehler, lauf.status_code) == (None, None)
+    assert lauf.feldtabelle == vorher.feldtabelle
+    assert _ereignisse(p)[-1] == ("nicht_gefuellt", "im_fenster", "im_fenster", "portal-worker")
+
+
+@pytest.mark.parametrize(
+    ("art", "felder"),
+    [("gefuellt", {"feldtabelle": ZEILEN_GEFUELLT}), ("nicht_gefuellt", {"fehler": "fuellen_fehlgeschlagen"})],
+)
+def test_gefuellt_im_formular_modus_wird_uebersprungen(portal, art: str, felder) -> None:
+    """`gefuellt` und `nicht_gefuellt` gibt es nur im Selbst-Fenster; im normalen Fenster sind sie
+    nur ein Ereignis."""
+    p = portal()
+    vorher = p.bis_im_fenster()
+    assert (vorher.modus, vorher.fenster_phase) == ("formular", None)
+    nr = p.melden(art, **felder)
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fenster_phase, lauf.fuell_fehler, lauf.letzte_meldung) == (
+        "im_fenster", None, None, nr
+    )
+    assert lauf.feldtabelle == ZEILEN
+    assert _ereignisse(p)[-1][0] == f"uebersprungen:{art}"
+
+
+@pytest.mark.parametrize(
+    ("phase", "grund"),
+    [
+        ("seite", "beendet"),
+        ("seite", "ruhe"),
+        ("seite", "not_aus"),
+        ("seite", "browser_absturz"),
+        ("seite", "keine_sitzung"),
+        ("fuellt", "beendet"),
+        ("angefragt", "beendet"),
+    ],
+)
+def test_sitzung_ende_vor_dem_ausfuellen_zurueck_auf_selbst_bewerben(portal, phase, grund) -> None:
+    """Vor dem Ausfuellen hat der Bot nichts beobachtet: Die Sitzung endet auf `selbst_bewerben`
+    (nicht `unklar`), das Selbst-Fenster bleibt erlaubt (Nachtrag §4 Schritt 6)."""
+    p = portal()
+    if phase == "angefragt":
+        _selbst_bewerben(p)
+        _selbst_angefragt(p)
+    else:
+        _selbst_im_fenster(p)
+        if phase == "fuellt":
+            _fuellen_angefragt(p)
+    von = p.lauf().zustand
+    p.melden("sitzung_ende", fehler=grund)
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.fenster_phase, lauf.fuell_fehler, lauf.fehler) == (
+        "selbst_bewerben", "selbst", None, None, None
+    )
+    assert selbst_fenster_erlaubt(lauf)
+    assert _ereignisse(p)[-1] == (f"sitzung_ende:{grund}", von, "selbst_bewerben", "portal-worker")
+    assert "send.approve" not in p.kommandos()
+
+
+def test_sitzung_ende_nach_dem_ausfuellen_unklar_nach_fehlschlag_selbst_bewerben(portal) -> None:
+    """Nach dem Ausfuellen wie im normalen Fenster: ohne erkanntes Absenden `unklar`, nach einem
+    gescheiterten Absenden zurueck auf `selbst_bewerben`."""
+    p = portal()
+    _selbst_gefuellt(p)
+    p.melden("sitzung_ende", fehler="ruhe")
+    p.tick()
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler, lauf.fenster_phase) == ("unklar", None, None)
+
+    # "Ist nicht raus", neues Selbst-Fenster, ausgefuellt, das Absenden scheitert.
+    p.pult_setzt("selbst_bewerben")
+    _selbst_angefragt(p)
+    p.melden("im_fenster")
+    p.melden("gefuellt")
+    p.melden("fehlgeschlagen", fehler="absenden_4xx", status_code=422)
+    p.tick()
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fenster_phase, lauf.fehler, lauf.status_code) == (
+        "im_fenster", "gefuellt", "absenden_4xx", 422
+    )
+    p.melden("sitzung_ende", fehler="ruhe")
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.fenster_phase, lauf.fehler, lauf.status_code) == (
+        "selbst_bewerben", "selbst", None, "absenden_4xx", 422
+    )
+    assert selbst_fenster_erlaubt(lauf)
+    assert "send.approve" not in p.kommandos()
+
+
+@pytest.mark.parametrize(
+    ("code", "grund"),
+    [
+        ("sperre_beim_laden", "sperre_beim_laden"),
+        ("http_404", "http_404"),
+        ("http_410", "http_410"),
+        ("dns_fehler", "formular_nicht_gefunden"),
+        ("browser_absturz", "formular_nicht_gefunden"),
+        ("oeffnen_fehlgeschlagen", "formular_nicht_gefunden"),
+    ],
+)
+def test_abgelehnt_im_selbst_modus_zurueck_und_sperre_schliesst_gate(portal, code, grund) -> None:
+    """Lehnt der Worker das Selbst-Fenster ab, faellt der Lauf auf `selbst_bewerben` zurueck. Bei
+    Sperre beim Laden oder Anzeige weg verschwindet der Fenster-Knopf (Nachtrag §4 Schritt 2)."""
+    p = portal()
+    _selbst_bewerben(p)
+    _selbst_angefragt(p)
+    p.melden("abgelehnt", fehler=code)
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.fehler, lauf.selbst_grund) == (
+        "selbst_bewerben", "selbst", code, grund
+    )
+    assert selbst_fenster_erlaubt(lauf) is (grund == "formular_nicht_gefunden")
+    assert _ereignisse(p)[-1] == ("abgelehnt", "fenster_angefragt", "selbst_bewerben", "portal-worker")
+
+
+def test_zeitgrenze_im_selbst_modus_zurueck_auf_selbst_bewerben(portal, caplog) -> None:
+    from bewerbung.zentrale.portal_weg import FENSTER_ZEITGRENZE
+
+    p = portal()
+    _selbst_bewerben(p)
+    _selbst_angefragt(p)
+    p.uhr.vorstellen(seconds=FENSTER_ZEITGRENZE.total_seconds() + 1)
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.fehler) == (
+        "selbst_bewerben", "selbst", "fenster_zeitueberschreitung"
+    )
+    assert selbst_fenster_erlaubt(lauf)
+    (befehl,) = befehle_lesen(p.auftraege, p.lauf_id, 1)
+    assert (befehl.nr, befehl.art) == (1, "beenden")
+    assert _ereignisse(p)[-1] == (
+        "fenster_zeitueberschreitung", "fenster_angefragt", "selbst_bewerben", "zentrale"
+    )
+    assert f"Lauf {p.lauf_id} kam nicht binnen 10 min, zurueck auf selbst_bewerben" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("phase", "ziel"),
+    [("seite", "selbst_bewerben"), ("fuellt", "selbst_bewerben"), ("gefuellt", "unklar")],
+)
+def test_worker_weg_vor_dem_ausfuellen_selbst_bewerben(portal, caplog, phase, ziel) -> None:
+    """Worker weg vor dem Ausfuellen: zurueck auf `selbst_bewerben` (der Bot hat nichts
+    beobachtet); nach dem Ausfuellen `unklar` wie im normalen Fenster (R60)."""
+    from bewerbung.zentrale.portal_weg import WORKER_WEG_GRENZE
+
+    p = portal()
+    if phase == "gefuellt":
+        _selbst_gefuellt(p)
+    else:
+        _selbst_im_fenster(p)
+        if phase == "fuellt":
+            _fuellen_angefragt(p)
+    p.uhr.vorstellen(seconds=WORKER_WEG_GRENZE.total_seconds() + 1)
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.fehler, lauf.fenster_phase) == (
+        ziel, "selbst", "worker_weg", None
+    )
+    (befehl,) = befehle_lesen(p.auftraege, p.lauf_id, 1)
+    assert (befehl.nr, befehl.art) == (1, "beenden")
+    assert _ereignisse(p)[-1] == ("worker_weg", "im_fenster", ziel, "zentrale")
+    assert p.lauf_id in caplog.text
+
+
+def test_spaetes_abgeschickt_nach_rueckfall_auf_selbst_bewerben_wird_verbucht(portal) -> None:
+    """Der Worker kam doch noch, Felix schickte im Selbst-Fenster ab: Das Absenden zaehlt (wie R45
+    fuer `bereit`)."""
+    p = portal()
+    _selbst_zurueckgefallen(p)
+    p.melden("im_fenster", bild=PNG)  # spaet: nur Ereignis
+    p.tick()
+    assert p.lauf().zustand == "selbst_bewerben"
+    p.melden("abgeschickt")
+
+    bericht = p.tick()
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert bericht.portal is not None and bericht.portal.verbucht == 1
+    assert p.kommandos().count("send.approve") == 1
+    assert ("abgeschickt", "selbst_bewerben", "abgeschickt", "portal-worker") in _ereignisse(p)
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
+@pytest.mark.parametrize("code", ["absturz_beim_absenden", "absenden_unklar"])
+def test_spaetes_unklares_ende_nach_rueckfall_macht_unklar(portal, code: str) -> None:
+    """Nach dem Rueckfall auf `selbst_bewerben` ist ein spaetes Sitzungsende nur ein Ereignis,
+    ausser das Absenden ist unklar (wie R45 fuer `bereit`)."""
+    p = portal()
+    _selbst_zurueckgefallen(p)
+    nr = p.melden("sitzung_ende", fehler="beendet")
+    p.tick()
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fehler, lauf.letzte_meldung) == (
+        "selbst_bewerben", "fenster_zeitueberschreitung", nr
+    )
+    assert _ereignisse(p)[-1][0] == "uebersprungen:sitzung_ende"
+    p.melden("sitzung_ende", fehler=code)
+
+    p.tick()
+
+    assert p.lauf().zustand == "unklar"
+    assert _ereignisse(p)[-1] == (f"sitzung_ende:{code}", "selbst_bewerben", "unklar", "portal-worker")
+
+
+def _formular_lauf_felix_waehlt_selbst(p: Portal) -> None:
+    """Formular-Lauf: Das Fenster kam nicht binnen der Zeitgrenze (`bereit`), Felix waehlt "Selbst
+    bewerben" (Pult-Route `selbst`, Grund `felix`), dann oeffnet der Worker das Fenster doch noch."""
+    _zurueckgefallen(p)
+    uebergang(p.repository, p.lauf_id, von="bereit", nach="selbst_bewerben", akteur=PULT,
+              jetzt=p.uhr(), art="selbst_bewerben", selbst_grund="felix")
+    p.melden("im_fenster", bild=PNG)  # spaet: nur Ereignis
+    p.tick()
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus, lauf.selbst_grund) == ("selbst_bewerben", "formular", "felix")
+
+
+def test_formular_lauf_auf_selbst_bewerben_verbucht_spaetes_abgeschickt(portal) -> None:
+    """`abgeschickt` wirkt auch aus `selbst_bewerben`, wenn Felix den Formular-Lauf dorthin stellte
+    (`_QUELLEN`): Felix schickte im spaet geoeffneten Fenster ab."""
+    p = portal()
+    _formular_lauf_felix_waehlt_selbst(p)
+    p.melden("abgeschickt")
+
+    bericht = p.tick()
+
+    assert p.lauf().zustand == "abgeschickt"
+    assert bericht.portal is not None and bericht.portal.verbucht == 1
+    assert p.kommandos().count("send.approve") == 1
+    assert ("abgeschickt", "selbst_bewerben", "abgeschickt", "portal-worker") in _ereignisse(p)
+    p.tick()
+    assert p.status() is ApplicationStatus.VERSENDET
+
+
+@pytest.mark.parametrize("code", ["absturz_beim_absenden", "absenden_unklar"])
+def test_formular_lauf_auf_selbst_bewerben_unklares_ende_macht_unklar(portal, code: str) -> None:
+    p = portal()
+    _formular_lauf_felix_waehlt_selbst(p)
+    p.melden("sitzung_ende", fehler=code)
+
+    p.tick()
+
+    assert p.lauf().zustand == "unklar"
+    assert _ereignisse(p)[-1] == (f"sitzung_ende:{code}", "selbst_bewerben", "unklar", "portal-worker")
+
+
+def test_formular_lauf_auf_selbst_bewerben_bleibt_bei_beendet(portal) -> None:
+    p = portal()
+    _formular_lauf_felix_waehlt_selbst(p)
+    nr = p.melden("sitzung_ende", fehler="beendet")
+
+    p.tick()
+
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.selbst_grund, lauf.fehler, lauf.letzte_meldung) == (
+        "selbst_bewerben", "felix", "fenster_zeitueberschreitung", nr
+    )
+    assert _ereignisse(p)[-1][0] == "uebersprungen:sitzung_ende"
+    assert p.kommandos().count("send.approve") == 0
+
+
+@pytest.mark.parametrize("woher", ["meldung", "felix"])
+def test_selbst_grund_wird_aus_meldung_nachgetragen(portal, woher: str) -> None:
+    """Laeufe von vor dem Nachtrag (etwa BJAK) haben keinen Grund: Der Tick liest ihn aus der
+    letzten lesbaren Meldung `selbst_bewerben` nach, ohne eine solche `unbekannt`; nur einmal."""
+    from bewerbung.zentrale.portal_weg import selbst_grund_nachtragen
+
+    p = portal()
+    if woher == "meldung":
+        _selbst_bewerben(p)
+        erwartet = "formular_nicht_gefunden"
+    else:  # Felix waehlte "Selbst bewerben" in `bereit`: keine Meldung des Workers dazu
+        p.vorbereitet()
+        p.melden("vorbereitet", feldtabelle=ZEILEN)
+        p.tick()
+        p.pult_setzt("selbst_bewerben")
+        erwartet = "unbekannt"
+    p.repository.connection.execute(
+        "UPDATE portal_laeufe SET selbst_grund = NULL WHERE lauf_id = ?", (p.lauf_id,)
+    )
+    p.repository.connection.commit()
+    # Danach eine kaputte Meldung: Es zaehlt die letzte lesbare.
+    p._nummern[p.lauf_id] += 1
+    (p.meldungen / p.lauf_id / f"meldung-{p._nummern[p.lauf_id]}.json").write_bytes(b"{kaputt")
+    # Ohne Meldungsverzeichnis bleibt der Grund offen, der naechste Tick versucht es wieder.
+    assert selbst_grund_nachtragen(p.repository, p.meldungen.parent / "fehlt") == 0
+    assert p.lauf().selbst_grund is None
+
+    p.tick()
+
+    assert p.lauf().selbst_grund == erwartet
+    nachgetragen = ("selbst_grund_nachgetragen", "selbst_bewerben", "selbst_bewerben", "zentrale")
+    assert _ereignisse(p).count(nachgetragen) == 1
+    anzahl = len(_ereignisse(p))
+    p.tick()
+    assert selbst_grund_nachtragen(p.repository, p.meldungen) == 0
+    assert len(_ereignisse(p)) == anzahl
 
 
 # --- Aufraeumen und Ablehnen --------------------------------------------------------------------

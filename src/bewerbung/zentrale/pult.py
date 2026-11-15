@@ -53,12 +53,19 @@ Portal-Routen (Portal-Abgabe Teil 1): Felix sendet im Fenster selbst; `fenster` 
 Freigabe dafuer, gebunden an Fassung, Lauf und Feldtabelle (Hash), und schreibt den Befehl
 `oeffnen` ins Auftragsverzeichnis des Workers (`portal_auftraege`; None heisst Portal aus,
 `fenster` und `beenden` antworten 409 `portal_aus`). `beenden` schreibt den Befehl `beenden`; kam
-das Fenster noch nicht (`fenster_angefragt`), geht der Lauf gleich zurueck auf `bereit` (R45).
-Liegt fuer den Lauf eine Meldung des Workers, die der Tick noch nicht verarbeitet hat, antwortet
-`fenster` 409 `zustand_veraltet`, geprueft vor und nach dem Uebergang (R61, R69; das Pult liest
-dafuer nur die Dateinamen in `portal_meldungen`, ihre Unsichtbarkeit warnt einmal je Ursache).
+das Fenster noch nicht (`fenster_angefragt`), geht der Lauf gleich zurueck (R45): auf `bereit`,
+im Selbst-Modus auf `selbst_bewerben` (`rueckfall`; ebenso `ausgang` `nicht_raus`).
+Selbst-Fenster: `fenster-selbst` oeffnet aus `selbst_bewerben` das Fenster ohne Feldtabelle
+(Befehl `selbst_oeffnen`, nur wenn der Bot das Formular nicht fand, sonst 409
+`kein_selbst_fenster`); `fuellen` (Befehl `fuellen`) gilt nur im Selbst-Fenster in der Phase
+`seite` (409 `fuellen_laeuft` | `schon_gefuellt`); `selbst` vermerkt den Grund `felix`.
+Liegt fuer den Lauf eine Meldung des Workers, die der Tick noch nicht verarbeitet hat, antworten
+`fenster` und `fenster-selbst` 409 `zustand_veraltet`, geprueft vor und nach dem Uebergang, und
+`fuellen` ebenso, geprueft vor dem Setzen der Phase (R61, R69; das Pult liest dafuer nur die
+Dateinamen in `portal_meldungen`, ihre Unsichtbarkeit warnt einmal je Ursache).
 Zusaetzliche Codes: 409 `portal_aus` |
-`not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet`, 503
+`not_aus` | `fenster_belegt` | `feldtabelle_veraltet` | `zustand_veraltet` | `kein_selbst_fenster` |
+`fuellen_laeuft` | `schon_gefuellt`, 503
 `befehl_nicht_geschrieben`.
 
 Der Router enthaelt nur Schluessel, Abbildung der Ausnahmen und Eingabemodelle;
@@ -108,6 +115,8 @@ from .portal_laeufe import (
     befehl_nummer,
     feldtabelle_sha256,
     lauf_lesen,
+    rueckfall,
+    selbst_fenster_erlaubt,
     uebergang,
 )
 from .portal_weg import abgeschickt_verbuchen
@@ -266,6 +275,10 @@ class _PortalLauf(BaseModel):
 class _PortalFenster(_PortalLauf):
     fassung: _Fassung
     feldtabelle_sha256: str = Field(max_length=128)
+
+
+class _PortalFensterSelbst(_PortalLauf):
+    fassung: _Fassung
 
 
 class _PortalAntwort(BaseModel):
@@ -536,7 +549,7 @@ def pult_router(
         repository: ZentraleRepository,
         lauf: PortalLauf,
         *,
-        art: Literal["oeffnen", "beenden"],
+        art: Literal["oeffnen", "beenden", "selbst_oeffnen", "fuellen"],
         hash_hex: str | None,
         antworten_: dict[str, str],
     ) -> None:
@@ -664,6 +677,138 @@ def pult_router(
         _LOG.info("Pult: Fenster fuer Lauf %s angefragt", lauf.lauf_id)
         return {"status": "angefragt"}
 
+    @router.post("/bewerbungen/{application_id}/portal/fenster-selbst")
+    def portal_fenster_selbst(
+        application_id: str, anfrage: _PortalFensterSelbst, repository: Repository
+    ) -> dict[str, str]:
+        if portal_auftraege is None:
+            raise _Verweigert(409, "portal_aus")
+        if not_aus_lesen(repository, umgebung=not_aus_umgebung).an:
+            raise _Verweigert(409, "not_aus")
+        bewerbung = repository.get_application(application_id)
+        if bewerbung is None:
+            raise KeyError(application_id)
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if anfrage.fassung != bewerbung.artifact_version or lauf.artifact_version != anfrage.fassung:
+            raise _Verweigert(409, "fassung_veraltet")
+        if bewerbung.status is not ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE:
+            raise _Verweigert(409, "zustand_veraltet")
+        if lauf.zustand != "selbst_bewerben":
+            raise _Verweigert(409, "zustand_veraltet")
+        if not selbst_fenster_erlaubt(lauf):
+            # Nur wo der Bot das Formular nicht fand (etwa ein CAPTCHA davor) hilft ein Fenster.
+            raise _Verweigert(409, "kein_selbst_fenster")
+        if meldungen_unverarbeitet(lauf):
+            raise _Verweigert(409, "zustand_veraltet")
+        if fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id) is not None:
+            raise _Verweigert(409, "fenster_belegt")
+        akteur = f"{AKTEUR_PRAEFIX}{anfrage.von}"
+        lauf = uebergang(
+            repository,
+            lauf.lauf_id,
+            von="selbst_bewerben",
+            nach="fenster_angefragt",
+            akteur=akteur,
+            jetzt=datetime.now(timezone.utc),
+            art="fenster_freigabe_selbst",
+            freigabe_von=akteur,
+            modus="selbst",
+            fehler=None,
+            status_code=None,
+        )
+
+        def zurueck(fehler: str) -> None:
+            uebergang(
+                repository,
+                lauf.lauf_id,
+                von="fenster_angefragt",
+                nach="selbst_bewerben",
+                akteur=akteur,
+                jetzt=datetime.now(timezone.utc),
+                art="fenster_zurueck",
+                fehler=fehler,
+            )
+
+        if fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id) is not None:
+            zurueck("fenster_belegt")
+            raise _Verweigert(409, "fenster_belegt")
+        if meldungen_unverarbeitet(lauf):
+            zurueck("zustand_veraltet")
+            raise _Verweigert(409, "zustand_veraltet")
+        try:
+            befehl_ablegen(
+                repository,
+                lauf,
+                art="selbst_oeffnen",
+                hash_hex=None,
+                antworten_=dict(lauf.antworten),
+            )
+        except Exception as fehler:  # noqa: BLE001 - jede Ursache heisst: kein Befehl, Lauf zurueck
+            _LOG.warning(
+                "Pult: Befehl selbst_oeffnen fuer Lauf %s nicht geschrieben (%s)",
+                lauf.lauf_id,
+                type(fehler).__name__,
+            )
+            zurueck("befehl_nicht_geschrieben")
+            raise _Verweigert(503, "befehl_nicht_geschrieben") from None
+        _LOG.info("Pult: Selbst-Fenster fuer Lauf %s angefragt", lauf.lauf_id)
+        return {"status": "angefragt"}
+
+    @router.post("/bewerbungen/{application_id}/portal/fuellen")
+    def portal_fuellen(
+        application_id: str, anfrage: _PortalLauf, repository: Repository
+    ) -> dict[str, str]:
+        if portal_auftraege is None:
+            raise _Verweigert(409, "portal_aus")
+        if not_aus_lesen(repository, umgebung=not_aus_umgebung).an:
+            raise _Verweigert(409, "not_aus")
+        lauf = lauf_der_bewerbung(repository, application_id, anfrage.lauf_id)
+        if lauf.zustand != "im_fenster" or lauf.modus != "selbst":
+            raise _Verweigert(409, "zustand_veraltet")
+        if lauf.fenster_phase == "fuellt":
+            raise _Verweigert(409, "fuellen_laeuft")
+        if lauf.fenster_phase == "gefuellt":
+            raise _Verweigert(409, "schon_gefuellt")
+        if lauf.fenster_phase != "seite":
+            raise _Verweigert(409, "zustand_veraltet")
+        if meldungen_unverarbeitet(lauf):
+            raise _Verweigert(409, "zustand_veraltet")
+        akteur = f"{AKTEUR_PRAEFIX}{anfrage.von}"
+        lauf = aktualisieren(
+            repository,
+            lauf.lauf_id,
+            zustand="im_fenster",
+            akteur=akteur,
+            jetzt=datetime.now(timezone.utc),
+            art="fuellen_angefragt",
+            fenster_phase="fuellt",
+            fuell_fehler=None,
+        )
+        try:
+            # Der Worker fuellt mit den Antworten dieses Befehls, wie bei `fenster-selbst`.
+            befehl_ablegen(
+                repository, lauf, art="fuellen", hash_hex=None, antworten_=dict(lauf.antworten)
+            )
+        except Exception as fehler:  # noqa: BLE001 - jede Ursache heisst: kein Befehl
+            _LOG.warning(
+                "Pult: Befehl fuellen fuer Lauf %s nicht geschrieben (%s)",
+                lauf.lauf_id,
+                type(fehler).__name__,
+            )
+            aktualisieren(
+                repository,
+                lauf.lauf_id,
+                zustand="im_fenster",
+                akteur=akteur,
+                jetzt=datetime.now(timezone.utc),
+                art="fuellen_zurueck",
+                fenster_phase="seite",
+                fuell_fehler="befehl_nicht_geschrieben",
+            )
+            raise _Verweigert(503, "befehl_nicht_geschrieben") from None
+        _LOG.info("Pult: Fuellen fuer Lauf %s angefragt", lauf.lauf_id)
+        return {"status": "angefragt"}
+
     @router.post("/bewerbungen/{application_id}/portal/beenden")
     def portal_beenden(
         application_id: str, anfrage: _PortalLauf, repository: Repository
@@ -679,14 +824,15 @@ def pult_router(
             _LOG.warning("Pult: Befehl beenden fuer Lauf %s nicht geschrieben", lauf.lauf_id)
             raise _Verweigert(503, "befehl_nicht_geschrieben") from None
         if lauf.zustand == "fenster_angefragt":
-            # Das Fenster kam (noch) nicht: gleich zurueck auf `bereit`, sonst hinge der Lauf, wenn
-            # der Worker nie antwortet. Spaete Meldungen wirkt der Tick (R45).
+            # Das Fenster kam (noch) nicht: gleich zurueck (`bereit`, im Selbst-Modus
+            # `selbst_bewerben`), sonst hinge der Lauf, wenn der Worker nie antwortet. Spaete
+            # Meldungen wirkt der Tick (R45).
             try:
                 uebergang(
                     repository,
                     lauf.lauf_id,
                     von="fenster_angefragt",
-                    nach="bereit",
+                    nach=rueckfall(lauf),
                     akteur=f"{AKTEUR_PRAEFIX}{anfrage.von}",
                     jetzt=datetime.now(timezone.utc),
                     art="fenster_beendet",
@@ -752,16 +898,17 @@ def pult_router(
             return {"status": "abgeschickt"}
         if lauf.zustand != "unklar":
             raise _Verweigert(409, "zustand_veraltet")
+        ziel = rueckfall(lauf)
         uebergang(
             repository,
             lauf.lauf_id,
             von="unklar",
-            nach="bereit",
+            nach=ziel,
             akteur=akteur,
             jetzt=jetzt,
             art="nicht_raus",
         )
-        return {"status": "bereit"}
+        return {"status": ziel}
 
     @router.post("/bewerbungen/{application_id}/portal/selbst")
     def portal_selbst(
@@ -776,6 +923,7 @@ def pult_router(
             akteur=f"{AKTEUR_PRAEFIX}{anfrage.von}",
             jetzt=datetime.now(timezone.utc),
             art="selbst_bewerben",
+            selbst_grund="felix",
         )
         return {"status": "selbst_bewerben"}
 

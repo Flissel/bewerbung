@@ -52,6 +52,15 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   (`lebenszeichen.json` im Meldungs-Verzeichnis) seit 10 min alt oder unlesbar und seit 10 min
   keine Meldung des Laufs: Befehl `beenden`, dann `unklar` mit Fehler `worker_weg`. Spaete
   Meldungen wirken wie in `unklar` sonst auch (`abgeschickt` wird verbucht).
+- **Selbst-Fenster** (Nachtrag 14.11., Modus `selbst`): Wo das normale Fenster auf `bereit`
+  zurueckfaellt (Zeitgrenze, `abgelehnt`, `sitzung_ende` vor dem Fenster), faellt es auf
+  `selbst_bewerben` zurueck (`rueckfall`); spaete Meldungen wirken dort wie in `bereit`.
+  `selbst_bewerben` merkt sich den Grund (`selbst_grund`), `abgelehnt` mit Sperre beim Laden
+  oder Anzeige weg ersetzt ihn (dann kein Selbst-Fenster mehr). Das Fenster beginnt in Phase
+  `seite`; `gefuellt` und `nicht_gefuellt` setzen Phase und `fuell_fehler`, nie `fehler`. Endet
+  die Sitzung vor dem Ausfuellen (auch Worker weg), geht der Lauf auf `selbst_bewerben`, danach
+  wie im normalen Fenster. Laeufe von vorher bekommen den Grund aus der gespeicherten Meldung
+  (`selbst_grund_nachtragen`).
 - **Auftragsordner** (R47): Ist er nicht beschreibbar (Volume root-eigen, falsche UID), ruhen
   Not-Aus-Spiegel, Aufraeumen, Zeitgrenze und Worker-weg; der Tick loggt das einmal als Fehler,
   nicht je Takt.
@@ -69,7 +78,7 @@ import sqlite3
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, get_args
@@ -107,7 +116,9 @@ from bewerbung.zentrale.portal_laeufe import (
     laeufe_im_zustand,
     lauf_anlegen,
     lauf_lesen,
+    rueckfall,
     uebergang,
+    vor_dem_ausfuellen,
 )
 from bewerbung.zentrale.versandziel import versandziel_lesen
 
@@ -148,13 +159,18 @@ _QUELLEN: Mapping[str, frozenset[Zustand]] = {
     "abgelehnt": frozenset({"fenster_angefragt"}),
     "im_fenster": frozenset({"fenster_angefragt", "im_fenster"}),
     "fehlgeschlagen": frozenset({"im_fenster"}),
-    # bereit: spaet nach dem Rueckfall des Fensters (R45); unklar: das Ergebnis kam doch (R49 M1).
-    "abgeschickt": frozenset({"im_fenster", "bereit", "unklar"}),
-    # bereit: nur ein unklares Absenden wirkt, sonst nur Ereignis (R45, `_wirkung`).
-    "sitzung_ende": frozenset({"fenster_angefragt", "im_fenster", "bereit"}),
+    # bereit, selbst_bewerben: spaet nach dem Rueckfall des Fensters (R45); unklar: das Ergebnis
+    # kam doch (R49 M1).
+    "abgeschickt": frozenset({"im_fenster", "bereit", "unklar", "selbst_bewerben"}),
+    # bereit, selbst_bewerben: nur ein unklares Absenden wirkt, sonst nur Ereignis (R45, `_wirkung`).
+    "sitzung_ende": frozenset({"fenster_angefragt", "im_fenster", "bereit", "selbst_bewerben"}),
+    # Nur im Selbst-Fenster (Modus `selbst`, `_wirkung`).
+    "gefuellt": frozenset({"im_fenster"}),
+    "nicht_gefuellt": frozenset({"im_fenster"}),
 }
 # `fenster_angefragt` ohne Meldung des Workers so lange: `beenden`, dann zurueck auf `bereit`
-# (R45). Gemessen ab der letzten Aenderung des Laufs (`geaendert`).
+# (R45; im Selbst-Fenster auf `selbst_bewerben`). Gemessen ab der letzten Aenderung des Laufs
+# (`geaendert`).
 FENSTER_ZEITGRENZE = timedelta(minutes=10)
 # `im_fenster`, Lebenszeichen des Workers so alt (oder keins) und so lange keine Meldung des Laufs:
 # `beenden`, dann `unklar` mit Fehler `worker_weg` (R60).
@@ -162,6 +178,9 @@ WORKER_WEG_GRENZE = timedelta(minutes=10)
 # `sitzung_ende` mit diesen Codes heisst: Ein Absenden ist vielleicht raus, der Worker fuellt den
 # Lauf nie neu. Der Lauf wird immer `unklar`, auch nach einem Fehler oder vor dem Fenster (R30a).
 _ABSENDEN_UNKLAR: frozenset[str] = frozenset({"absturz_beim_absenden", "absenden_unklar"})
+# `abgelehnt` im Modus `selbst` mit diesen Codes (Bot-Sperre, Anzeige weg) wird zum Grund des
+# Laufs und schliesst das Selbst-Fenster (Nachtrag §4 Schritt 2); `dns_fehler` schliesst es nicht.
+_SELBST_FENSTER_ZU: frozenset[str] = frozenset({"sperre_beim_laden", "http_404", "http_410"})
 _LOG = logging.getLogger(__name__)
 
 Bindungsanbieter = Callable[[str, str, int, str], PortalBindingV1]
@@ -754,13 +773,64 @@ def _nachbuchen(repository: ZentraleRepository) -> int:
     return verbucht
 
 
+def selbst_grund_nachtragen(
+    repository: ZentraleRepository, meldungen: Path, *, jetzt: datetime | None = None
+) -> int:
+    """Laeufe in `selbst_bewerben` ohne `selbst_grund` (von vor dem Selbst-Fenster, etwa BJAK)
+    bekommen ihn aus der letzten lesbaren Meldung `selbst_bewerben` des Workers (deren `fehler`,
+    ohne Fehler `unbekannt`); gibt es keine, `unbekannt`. Gibt die Anzahl nachgetragener Laeufe
+    zurueck. Laeuft je Tick: ohne solche Laeufe eine Abfrage, keine Datei. Fehlt das
+    Meldungsverzeichnis, bleibt der Grund offen (der naechste Tick versucht es), statt ihn fuer
+    immer auf `unbekannt` zu setzen. Ein Fehler bei einem Lauf haelt die anderen nicht auf (nur
+    der Typname im Log)."""
+    offen = [
+        zeile["lauf_id"]
+        for zeile in repository.connection.execute(
+            "SELECT lauf_id FROM portal_laeufe WHERE zustand = 'selbst_bewerben' "
+            "AND selbst_grund IS NULL ORDER BY erstellt, lauf_id"
+        )
+    ]
+    wurzel = Path(meldungen)
+    if not offen or not wurzel.is_dir():
+        return 0
+    zeit = jetzt or datetime.now(timezone.utc)
+    nachgetragen = 0
+    for lauf_id in offen:
+        try:
+            gelesen = meldungen_lesen(wurzel, lauf_id, 1)
+            letzte = next(
+                (m for m, _, _ in reversed(gelesen) if m is not None and m.art == "selbst_bewerben"),
+                None,
+            )
+            grund = "unbekannt" if letzte is None else (letzte.fehler or "unbekannt")
+            aktualisieren(
+                repository,
+                lauf_id,
+                zustand="selbst_bewerben",
+                akteur=AKTEUR_ZENTRALE,
+                jetzt=zeit,
+                art="selbst_grund_nachgetragen",
+                selbst_grund=grund,
+            )
+        except Exception as fehler:  # noqa: BLE001 - ein Lauf haelt die anderen nicht auf
+            _LOG.warning(
+                "Portal: Grund von Lauf %s nicht nachgetragen (%s)", lauf_id, type(fehler).__name__
+            )
+            continue
+        nachgetragen += 1
+        _LOG.info("Portal: Lauf %s, Grund fuer Selbst bewerben nachgetragen (%s)", lauf_id, grund)
+    return nachgetragen
+
+
 def _fenster_zeitgrenze(repository: ZentraleRepository, auftraege: Path, jetzt: datetime) -> int:
     """`fenster_angefragt` ohne Meldung des Workers seit FENSTER_ZEITGRENZE (Worker weg, oder das
-    Zuruecksetzen im Pult scheiterte): erst der Befehl `beenden`, dann zurueck auf `bereit` mit
-    Fehler `fenster_zeitueberschreitung` (R45). Kommt der Worker spaeter doch, wirken seine
-    Meldungen nach `_wirkung` (abgeschickt verbucht, unklares Absenden wird `unklar`)."""
+    Zuruecksetzen im Pult scheiterte): erst der Befehl `beenden`, dann zurueck auf `bereit` (im
+    Selbst-Fenster auf `selbst_bewerben`, `rueckfall`) mit Fehler `fenster_zeitueberschreitung`
+    (R45). Kommt der Worker spaeter doch, wirken seine Meldungen nach `_wirkung` (abgeschickt
+    verbucht, unklares Absenden wird `unklar`)."""
     zurueck = 0
     for lauf in laeufe_im_zustand(repository, "fenster_angefragt"):
+        ziel = rueckfall(lauf)
         try:
             if jetzt - datetime.fromisoformat(lauf.geaendert) <= FENSTER_ZEITGRENZE:
                 continue
@@ -778,7 +848,7 @@ def _fenster_zeitgrenze(repository: ZentraleRepository, auftraege: Path, jetzt: 
                 repository,
                 lauf.lauf_id,
                 von="fenster_angefragt",
-                nach="bereit",
+                nach=ziel,
                 akteur=AKTEUR_ZENTRALE,
                 jetzt=jetzt,
                 art="fenster_zeitueberschreitung",
@@ -791,9 +861,10 @@ def _fenster_zeitgrenze(repository: ZentraleRepository, auftraege: Path, jetzt: 
             continue
         zurueck += 1
         _LOG.warning(
-            "Portal: Fenster fuer Lauf %s kam nicht binnen %d min, zurueck auf bereit",
+            "Portal: Fenster fuer Lauf %s kam nicht binnen %d min, zurueck auf %s",
             lauf.lauf_id,
             int(FENSTER_ZEITGRENZE.total_seconds() // 60),
+            ziel,
         )
     return zurueck
 
@@ -811,13 +882,16 @@ def _fenster_ohne_worker(
     """`im_fenster`, aber der Worker ist weg: Lebenszeichen aelter als WORKER_WEG_GRENZE (oder
     keins) und seit WORKER_WEG_GRENZE keine Meldung dieses Laufs (`geaendert`). Erst der Befehl
     `beenden`, dann `unklar` mit Fehler `worker_weg` (R60), denn niemand weiss, ob Felix vor dem
-    Ausfall abgeschickt hat; sonst bliebe das eine Fenster fuer alle belegt. Kommt der Worker
-    spaeter doch, wirken seine Meldungen nach `_wirkung` (abgeschickt wird verbucht)."""
+    Ausfall abgeschickt hat; sonst bliebe das eine Fenster fuer alle belegt. Im Selbst-Fenster vor
+    dem Ausfuellen (`vor_dem_ausfuellen`) hat der Bot nichts beobachtet: zurueck auf
+    `selbst_bewerben`, Felix meldet ein eigenes Absenden dort. Kommt der Worker spaeter doch,
+    wirken seine Meldungen nach `_wirkung` (abgeschickt wird verbucht)."""
     laeufe = laeufe_im_zustand(repository, "im_fenster")
     if not laeufe or _worker_lebt(meldungen, jetzt):
         return 0
     weg = 0
     for lauf in laeufe:
+        ziel: Zustand = "selbst_bewerben" if vor_dem_ausfuellen(lauf) else "unklar"
         try:
             if jetzt - datetime.fromisoformat(lauf.geaendert) <= WORKER_WEG_GRENZE:
                 continue
@@ -835,7 +909,7 @@ def _fenster_ohne_worker(
                 repository,
                 lauf.lauf_id,
                 von="im_fenster",
-                nach="unklar",
+                nach=ziel,
                 akteur=AKTEUR_ZENTRALE,
                 jetzt=jetzt,
                 art="worker_weg",
@@ -843,14 +917,18 @@ def _fenster_ohne_worker(
             )
         except Exception as fehler:  # noqa: BLE001 - ein Lauf haelt die anderen nicht auf
             _LOG.warning(
-                "Portal: Lauf %s nicht auf unklar gesetzt (%s)", lauf.lauf_id, type(fehler).__name__
+                "Portal: Lauf %s nicht auf %s gesetzt (%s)",
+                lauf.lauf_id,
+                ziel,
+                type(fehler).__name__,
             )
             continue
         weg += 1
         _LOG.warning(
-            "Portal: Worker seit %d min ohne Lebenszeichen, Lauf %s im Fenster ist unklar",
+            "Portal: Worker seit %d min ohne Lebenszeichen, Lauf %s im Fenster %s",
             int(WORKER_WEG_GRENZE.total_seconds() // 60),
             lauf.lauf_id,
+            "ist unklar" if ziel == "unklar" else "vor dem Ausfuellen zurueck auf selbst_bewerben",
         )
     return weg
 
@@ -862,7 +940,8 @@ def _nur_wenn(**werte: object) -> dict[str, object]:
 
 def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[str, object]] | None:
     """(Zielzustand, Ereignisart, Felder) einer Meldung im Zustand des Laufs; None, wenn sie
-    nicht passt. Ziel gleich Zustand heisst: nur aktualisieren."""
+    nicht passt. Ziel gleich Zustand heisst: nur aktualisieren. Wo das Fenster zurueckfaellt,
+    entscheidet der Modus (`rueckfall`): `bereit`, im Selbst-Fenster `selbst_bewerben`."""
     zustand = lauf.zustand
     art: str = meldung.art
     if zustand not in _QUELLEN.get(art, frozenset()):
@@ -886,15 +965,41 @@ def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[s
     elif art in ("selbst_bewerben", "offline"):
         ziel = "selbst_bewerben" if art == "selbst_bewerben" else "offline"
         felder = _nur_wenn(hindernis=meldung.hindernis, feldtabelle=meldung.feldtabelle)
+        if art == "selbst_bewerben":
+            # Der Grund entscheidet ueber das Selbst-Fenster (`selbst_fenster_erlaubt`).
+            felder["selbst_grund"] = meldung.fehler or "unbekannt"
     elif art == "abgelehnt":
-        ziel = "bereit"
+        ziel = rueckfall(lauf)
         felder = {"fehler": meldung.fehler or "abgelehnt", "status_code": meldung.status_code}
+        if lauf.modus == "selbst" and meldung.fehler in _SELBST_FENSTER_ZU:
+            felder["selbst_grund"] = meldung.fehler  # kein Selbst-Fenster mehr
     elif art == "im_fenster":
         ziel = "im_fenster"
         felder = _nur_wenn(feldtabelle=meldung.feldtabelle)
         if zustand == "fenster_angefragt":
             # Eine neue Sitzung: Der Fehler einer frueheren gilt nicht mehr (Ruling R1).
             felder.update(fehler=None, status_code=None)
+            if lauf.modus == "selbst":
+                # Das Selbst-Fenster beginnt auf der Seite: Felix loest erst das Hindernis.
+                felder.update(fenster_phase="seite", fuell_fehler=None)
+    elif art == "gefuellt":
+        if lauf.modus != "selbst":
+            return None
+        ziel = "im_fenster"
+        felder = {
+            "fenster_phase": "gefuellt",
+            "fuell_fehler": None,
+            **_nur_wenn(feldtabelle=meldung.feldtabelle),
+        }
+    elif art == "nicht_gefuellt":
+        # Kein Fehler der Sitzung: `fehler` lenkt den Rueckfall nach dem Sitzungsende.
+        if lauf.modus != "selbst":
+            return None
+        ziel = "im_fenster"
+        if meldung.fehler == "schon_gefuellt":
+            felder = {"fenster_phase": "gefuellt", "fuell_fehler": None}
+        else:
+            felder = {"fenster_phase": "seite", "fuell_fehler": meldung.fehler or "nicht_gefuellt"}
     elif art == "fehlgeschlagen":
         ziel = "im_fenster"
         felder = {"fehler": meldung.fehler or "fehlgeschlagen", "status_code": meldung.status_code}
@@ -904,12 +1009,14 @@ def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[s
     else:  # sitzung_ende; der Grund steht nur im Ereignis, nie im Lauf (Ruling R1)
         if meldung.fehler in _ABSENDEN_UNKLAR:
             ziel = "unklar"  # vielleicht ging eine Bewerbung raus (Ruling R30a)
-        elif zustand == "bereit":
+        elif zustand in ("bereit", "selbst_bewerben"):
             return None  # spaet nach dem Rueckfall des Fensters: nur Ereignis (R45)
         elif zustand == "fenster_angefragt":
-            ziel = "bereit"  # das Fenster kam nie
+            ziel = rueckfall(lauf)  # das Fenster kam nie
+        elif vor_dem_ausfuellen(lauf):
+            ziel = "selbst_bewerben"  # der Bot hat im Selbst-Fenster noch nichts beobachtet
         else:
-            ziel = "bereit" if lauf.fehler else "unklar"
+            ziel = rueckfall(lauf) if lauf.fehler else "unklar"
         art = f"sitzung_ende:{meldung.fehler}" if meldung.fehler else "sitzung_ende"
         felder = {}
     if ziel != zustand and ziel not in UEBERGAENGE[zustand]:
@@ -1106,19 +1213,20 @@ def portal_schritt(
     not_aus: bool,
     jetzt: datetime,
 ) -> PortalBericht:
-    """Der Portal-Teil eines Ticks, in dieser Reihenfolge: Not-Aus spiegeln, Laeufe aufraeumen
-    (und abgeschickte nachbuchen), je aktivem Lauf die neuen Meldungen, zuletzt die Zeitgrenze
-    fuer angefragte Fenster und offene Fenster ohne Worker (nach den Meldungen: eine gerade
-    angekommene zaehlt noch). Ein Fehler bei einem Lauf haelt die anderen nicht auf (nur der
-    Typname im Log; die Meldung kommt im naechsten Tick wieder dran). Ist der Auftragsordner
-    nicht beschreibbar, ruhen die Schritte, die dort schreiben (Not-Aus, Aufraeumen,
-    Zeitgrenze, Worker weg); Nachbuchen und Meldungen laufen weiter, der Fehler steht einmal
-    im Log statt je Takt (R47)."""
+    """Der Portal-Teil eines Ticks, in dieser Reihenfolge: Not-Aus spiegeln, Laeufe aufraeumen,
+    fehlende Gruende von `selbst_bewerben` nachtragen (und abgeschickte nachbuchen), je aktivem
+    Lauf die neuen Meldungen, zuletzt die Zeitgrenze fuer angefragte Fenster und offene Fenster
+    ohne Worker (nach den Meldungen: eine gerade angekommene zaehlt noch). Ein Fehler bei einem
+    Lauf haelt die anderen nicht auf (nur der Typname im Log; die Meldung kommt im naechsten Tick
+    wieder dran). Ist der Auftragsordner nicht beschreibbar, ruhen die Schritte, die dort
+    schreiben (Not-Aus, Aufraeumen, Zeitgrenze, Worker weg); Nachtragen, Nachbuchen und Meldungen
+    laufen weiter, der Fehler steht einmal im Log statt je Takt (R47)."""
     beschreibbar = _auftraege_beschreibbar(Path(auftraege))
     verworfen = 0
     if beschreibbar:
         not_aus_spiegeln(Path(auftraege), not_aus)
         verworfen = _aufraeumen(repository, Path(auftraege), jetzt)
+    selbst_grund_nachtragen(repository, Path(meldungen), jetzt=jetzt)
     zaehler = _Zaehler(verbucht=_nachbuchen(repository))
     for lauf in laeufe_im_zustand(repository, *_AKTIV):
         try:

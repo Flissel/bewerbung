@@ -31,6 +31,7 @@ from bewerbung.zentrale.portal_laeufe import (
     aktualisieren,
     feldtabelle_sha256,
     lauf_anlegen,
+    selbst_fenster_erlaubt,
     uebergang,
 )
 from bewerbung.zentrale.pult_daten import portal_karten
@@ -59,6 +60,10 @@ KARTEN_SCHLUESSEL = {
     "am_pc",
     "briefdatum_alter_tage",
     "fenster_belegt_von",
+    "modus",
+    "fenster_phase",
+    "fuell_fehler",
+    "selbst_fenster",
 }
 
 
@@ -813,3 +818,234 @@ def test_eine_kaputte_karte_haelt_die_anderen_nicht_auf(portal, monkeypatch, cap
     assert [k.application_id for k in karten] == [anderer]
     assert "RuntimeError" in caplog.text and p.lauf_id in caplog.text
     assert "kaputt" not in caplog.text
+
+
+def _selbst_bewerben(p: Portal, grund: str | None = "formular_nicht_gefunden") -> None:
+    """Der Lauf steht auf `selbst_bewerben`, wie ihn der Tick nach `formular_nicht_gefunden` setzt."""
+    _bereit(p)
+    lauf = p.lauf()
+    uebergang(
+        p.repository,
+        lauf.lauf_id,
+        von="bereit",
+        nach="selbst_bewerben",
+        akteur="sales-ui:felix",
+        jetzt=JETZT,
+        art="test_selbst",
+        selbst_grund=grund,
+    )
+
+
+def _selbst_body(p: Portal, **abweichung: object) -> dict[str, object]:
+    body: dict[str, object] = {"lauf_id": p.lauf_id, "von": "felix", "fassung": p.fassung()}
+    body.update(abweichung)
+    return body
+
+
+def _selbst_angefragt(p: Portal) -> None:
+    uebergang(p.repository, p.lauf_id, von="selbst_bewerben", nach="fenster_angefragt",
+              akteur="sales-ui:felix", jetzt=JETZT, art="test", modus="selbst")
+
+
+def _im_selbst_fenster(p: Portal, phase: str | None = "seite") -> None:
+    """Modus `selbst`, Zustand `im_fenster`, wie nach der Meldung `im_fenster` des Workers."""
+    _selbst_bewerben(p)
+    _selbst_angefragt(p)
+    uebergang(p.repository, p.lauf_id, von="fenster_angefragt", nach="im_fenster",
+              akteur="worker", jetzt=JETZT, art="test", fenster_phase=phase)
+
+
+def test_fenster_selbst_schreibt_befehl_und_setzt_modus(portal) -> None:
+    p = portal()
+    _selbst_bewerben(p)
+    client = _client(p)
+
+    antwort = _post(client, _route(p, "fenster-selbst"), _selbst_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "angefragt"})
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.modus) == ("fenster_angefragt", "selbst")
+    assert lauf.freigabe_von == "sales-ui:felix"
+    (befehl,) = _befehle(p)
+    assert (befehl.nr, befehl.art, befehl.feldtabelle_sha256) == (1, "selbst_oeffnen", None)
+    ereignis = p.repository.connection.execute(
+        "SELECT von, nach, akteur FROM portal_ereignisse "
+        "WHERE lauf_id = ? AND art = 'fenster_freigabe_selbst'",
+        (p.lauf_id,),
+    ).fetchone()
+    assert tuple(ereignis) == ("selbst_bewerben", "fenster_angefragt", "sales-ui:felix")
+
+
+@pytest.mark.parametrize("grund", ["sperre_beim_laden", "felix", "unbekannt", None])
+def test_fenster_selbst_nur_bei_formular_nicht_gefunden(portal, grund: str | None) -> None:
+    p = portal()
+    _selbst_bewerben(p, grund)
+    vorher = p.lauf()
+
+    antwort = _post(_client(p), _route(p, "fenster-selbst"), _selbst_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "kein_selbst_fenster"})
+    assert _befehle(p) == []
+    assert p.lauf() == vorher
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["not_aus", "portal_aus", "fassung_veraltet", "fenster_belegt", "meldung", "zustand"],
+)
+def test_fenster_selbst_verweigert(portal, code: str) -> None:
+    p = portal()
+    if code == "zustand":
+        _bereit(p)
+    else:
+        _selbst_bewerben(p)
+    client = _client(p, mit_portal=code != "portal_aus")
+    body = _selbst_body(p)
+    if code == "not_aus":
+        not_aus_setzen(p.repository, an=True, von="felix", grund=None)
+    elif code == "fassung_veraltet":
+        body["fassung"] = p.fassung() + 1
+    elif code == "fenster_belegt":
+        _zweites_fenster_belegen(p)
+    elif code == "meldung":
+        p.melden("sitzung_ende", fehler="absenden_unklar")
+    erwartet = {"meldung": "zustand_veraltet", "zustand": "zustand_veraltet"}.get(code, code)
+    vorher = p.lauf()
+
+    antwort = _post(client, _route(p, "fenster-selbst"), body)
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": erwartet})
+    assert _befehle(p) == []
+    assert p.lauf() == vorher
+
+
+def test_fenster_selbst_ausnahme_beim_befehl_setzt_zurueck_auf_selbst_bewerben(
+    portal, monkeypatch
+) -> None:
+    p = portal()
+    _selbst_bewerben(p)
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Platte voll")
+
+    monkeypatch.setattr(pult_modul, "befehl_schreiben", kaputt)
+    antwort = _post(_client(p), _route(p, "fenster-selbst"), _selbst_body(p))
+
+    assert (antwort.status_code, antwort.json()) == (503, {"detail": "befehl_nicht_geschrieben"})
+    lauf = p.lauf()
+    assert lauf.zustand == "selbst_bewerben"
+    assert lauf.fehler == "befehl_nicht_geschrieben"
+    assert "Platte" not in antwort.text
+
+
+def _fuellen(p: Portal):
+    return _post(_client(p), _route(p, "fuellen"), {"lauf_id": p.lauf_id, "von": "felix"})
+
+
+@pytest.mark.parametrize(
+    ("phase", "code"), [("fuellt", "fuellen_laeuft"), ("gefuellt", "schon_gefuellt")]
+)
+def test_fuellen_nur_in_phase_seite(portal, phase: str, code: str) -> None:
+    p = portal()
+    _im_selbst_fenster(p, phase)
+
+    antwort = _fuellen(p)
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": code})
+    assert _befehle(p) == []
+    assert p.lauf().fenster_phase == phase
+
+
+def test_fuellen_im_formular_modus_ist_veraltet(portal) -> None:
+    p = portal()
+    p.bis_im_fenster()
+
+    antwort = _fuellen(p)
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert [b.art for b in _befehle(p)] == []
+
+
+def test_fuellen_mit_unverarbeiteter_meldung_ist_veraltet(portal) -> None:
+    p = portal()
+    _im_selbst_fenster(p)
+    p.melden("gefuellt")
+
+    antwort = _fuellen(p)
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "zustand_veraltet"})
+    assert _befehle(p) == []
+    assert p.lauf().fenster_phase == "seite"
+
+
+def test_fuellen_schreibt_befehl_und_setzt_phase(portal) -> None:
+    p = portal()
+    _im_selbst_fenster(p)
+
+    antwort = _fuellen(p)
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "angefragt"})
+    (befehl,) = _befehle(p)
+    assert (befehl.art, befehl.feldtabelle_sha256) == ("fuellen", None)
+    lauf = p.lauf()
+    assert (lauf.zustand, lauf.fenster_phase, lauf.fuell_fehler) == ("im_fenster", "fuellt", None)
+
+
+def test_fuellen_befehl_traegt_die_antworten_des_laufs(portal) -> None:
+    """Der Worker fuellt mit den Antworten des `fuellen`-Befehls: dieselben wie bei `fenster-selbst`."""
+    p = portal()
+    _im_selbst_fenster(p)
+    aktualisieren(p.repository, p.lauf_id, zustand="im_fenster", akteur="sales-ui:felix",
+                  jetzt=JETZT, art="test", antworten={"gehalt-1": "65000"})
+
+    antwort = _fuellen(p)
+
+    assert antwort.status_code == 200
+    (befehl,) = _befehle(p)
+    assert (befehl.art, befehl.antworten) == ("fuellen", {"gehalt-1": "65000"})
+
+
+def test_fuellen_befehl_nicht_geschrieben_setzt_phase_zurueck(portal, monkeypatch) -> None:
+    p = portal()
+    _im_selbst_fenster(p)
+
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Platte voll")
+
+    monkeypatch.setattr(pult_modul, "befehl_schreiben", kaputt)
+    antwort = _fuellen(p)
+
+    assert (antwort.status_code, antwort.json()) == (503, {"detail": "befehl_nicht_geschrieben"})
+    lauf = p.lauf()
+    assert (lauf.fenster_phase, lauf.fuell_fehler) == ("seite", "befehl_nicht_geschrieben")
+    assert "Platte" not in antwort.text
+
+
+def test_beenden_und_nicht_raus_fallen_im_selbst_modus_auf_selbst_bewerben(portal) -> None:
+    p = portal()
+    _selbst_bewerben(p)
+    _selbst_angefragt(p)
+    client = _client(p)
+    body = {"lauf_id": p.lauf_id, "von": "felix"}
+
+    beendet = _post(client, _route(p, "beenden"), body)
+    assert (beendet.status_code, beendet.json()) == (200, {"status": "beendet"})
+    assert p.lauf().zustand == "selbst_bewerben"
+
+    p.pult_setzt("fenster_angefragt")
+    p.pult_setzt("im_fenster")
+    p.pult_setzt("unklar")
+    zurueck = _post(client, _route(p, "ausgang"), {**body, "ausgang": "nicht_raus"})
+    assert (zurueck.status_code, zurueck.json()) == (200, {"status": "selbst_bewerben"})
+    assert p.lauf().zustand == "selbst_bewerben"
+
+
+def test_eigenes_selbst_bewerben_merkt_felix(portal) -> None:
+    p = portal()
+    _bereit(p)
+
+    antwort = _post(_client(p), _route(p, "selbst"), {"lauf_id": p.lauf_id, "von": "felix"})
+
+    assert (antwort.status_code, antwort.json()) == (200, {"status": "selbst_bewerben"})
+    assert p.lauf().selbst_grund == "felix"
+    assert selbst_fenster_erlaubt(p.lauf()) is False
