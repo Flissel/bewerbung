@@ -267,7 +267,7 @@ def _lehne_ab(
     return EntwurfQuittung(False, grund, kennung, befund, meldungen=zeilen)
 
 
-def entwurf_einreichen(
+def entwurf_in_transaktion_einreichen(
     repository: ZentraleRepository,
     application_id: str,
     anschreiben: str,
@@ -276,9 +276,13 @@ def entwurf_einreichen(
     korpus: set[str],
     zahl_kontexte: set[tuple[str, str]],
     verboten: Iterable[str],
-    actor: str = "agent",
+    actor: str,
 ) -> EntwurfQuittung:
-    """Nimmt einen Entwurf an oder weist ihn ab.
+    """Nimmt einen Entwurf an oder weist ihn ab, in der offenen Transaktion des Aufrufers.
+
+    Ohne BEGIN, Commit und Rollback: beides liegt beim Aufrufer. Auch eine Ablehnung
+    schreibt (Ereignis, Ablehnungszaehler) und gilt erst mit dessen Commit.
+    RuntimeError, wenn keine Transaktion offen ist.
 
     korpus, zahl_kontexte und verboten kommen aus dem Profil (fakten.korpus,
     fakten.zahl_kontexte, fakten.verbotene_formulierungen — dasselbe
@@ -299,111 +303,139 @@ def entwurf_einreichen(
     text = anschreiben.replace("\r\n", "\n")
     verbotene = tuple(verboten)
     verbindung = repository.connection
+    if not verbindung.in_transaction:
+        raise RuntimeError("Entwurfseingang braucht eine offene Transaktion")
+    bewerbung = verbindung.execute(
+        """
+        SELECT a.run_id, a.status, a.artifact_version, j.description
+        FROM applications AS a
+        LEFT JOIN jobs AS j ON j.job_id = a.job_id
+        WHERE a.application_id = ?
+        """,
+        (application_id,),
+    ).fetchone()
+    if bewerbung is None:
+        raise KeyError(application_id)
+    status = ApplicationStatus(bewerbung["status"])
+    if status not in _ANNEHMEND:
+        raise ControlPreconditionError("Bewerbung nimmt in diesem Zustand keinen Entwurf an")
+    run_id = bewerbung["run_id"]
+    basis = bewerbung["artifact_version"]
+    ablehnungen = sum(
+        1
+        for nutzlast in _ereignisse(repository, application_id, ABGELEHNT)
+        if nutzlast is not None and nutzlast.get("basis_version") == basis
+    )
+    if ablehnungen >= MAX_ABLEHNUNGEN:
+        return EntwurfQuittung(False, "frage_an_nutzer", entwurf_sha256(text, brief))
+
+    jetzt = _utc_now()
+    geprueft, meldung = _pruefe_eingabe(text, brief)
+    kennung = entwurf_sha256(text, geprueft)
+    if meldung is not None:
+        quittung = _lehne_ab(
+            repository,
+            application_id,
+            run_id,
+            actor,
+            basis=basis,
+            bisherige=ablehnungen,
+            kennung=kennung,
+            zeilen=(meldung,),
+            befund=None,
+            jetzt=jetzt,
+        )
+        return quittung
+
+    pflicht = pflichtpruefung(
+        text,
+        geprueft,
+        bewerbung["description"] or "",
+        korpus=korpus,
+        zahl_kontexte=zahl_kontexte,
+        verboten=verbotene,
+    )
+    befund, zeilen = pflicht.befund, pflicht.zeilen
+    if zeilen:
+        quittung = _lehne_ab(
+            repository,
+            application_id,
+            run_id,
+            actor,
+            basis=basis,
+            bisherige=ablehnungen,
+            kennung=kennung,
+            zeilen=zeilen,
+            befund=befund,
+            jetzt=jetzt,
+        )
+        return quittung
+
+    repository._insert_event(
+        application_id,
+        run_id,
+        EINGEREICHT,
+        actor,
+        {
+            "basis_version": basis,
+            "entwurf_sha256": kennung,
+            "anschreiben": text,
+            "brief": geprueft.als_dict(),
+        },
+        jetzt,
+    )
+    command_id: str | None = None
+    if status is ApplicationStatus.NEU:
+        # Nicht `enqueue_processing_start`: Das oeffnet und beendet seine eigene
+        # Transaktion und wirft, wenn schon ein Start ansteht. Entwurf und
+        # Kommando muessen gemeinsam oder gar nicht entstehen, und ein zweiter
+        # Entwurf vor dem Start ersetzt nur den ersten.
+        if not repository._start_ansteht(application_id, run_id):
+            command_id = repository._enqueue_command(
+                application_id, run_id, "processing.start", {}, actor
+            ).command_id
+    return EntwurfQuittung(
+        True,
+        "angenommen",
+        kennung,
+        befund,
+        command_id,
+        verarbeitung_eingereiht=status is ApplicationStatus.NEU,
+    )
+
+
+def entwurf_einreichen(
+    repository: ZentraleRepository,
+    application_id: str,
+    anschreiben: str,
+    brief: Brief,
+    *,
+    korpus: set[str],
+    zahl_kontexte: set[tuple[str, str]],
+    verboten: Iterable[str],
+    actor: str = "agent",
+) -> EntwurfQuittung:
+    """Nimmt einen Entwurf in einer eigenen Transaktion an oder weist ihn ab.
+
+    Der Kern ist `entwurf_in_transaktion_einreichen`; hier liegen BEGIN IMMEDIATE,
+    Commit und Rollback. Eine Ablehnung wird bestaetigt, damit ihr Zaehler bleibt."""
+    verbindung = repository.connection
     if verbindung.in_transaction:
         raise RuntimeError("Entwurfseingang braucht eine freie Verbindung")
     try:
         verbindung.execute("BEGIN IMMEDIATE")
-        bewerbung = verbindung.execute(
-            """
-            SELECT a.run_id, a.status, a.artifact_version, j.description
-            FROM applications AS a
-            LEFT JOIN jobs AS j ON j.job_id = a.job_id
-            WHERE a.application_id = ?
-            """,
-            (application_id,),
-        ).fetchone()
-        if bewerbung is None:
-            raise KeyError(application_id)
-        status = ApplicationStatus(bewerbung["status"])
-        if status not in _ANNEHMEND:
-            raise ControlPreconditionError("Bewerbung nimmt in diesem Zustand keinen Entwurf an")
-        run_id = bewerbung["run_id"]
-        basis = bewerbung["artifact_version"]
-        ablehnungen = sum(
-            1
-            for nutzlast in _ereignisse(repository, application_id, ABGELEHNT)
-            if nutzlast is not None and nutzlast.get("basis_version") == basis
-        )
-        if ablehnungen >= MAX_ABLEHNUNGEN:
-            verbindung.commit()
-            return EntwurfQuittung(False, "frage_an_nutzer", entwurf_sha256(text, brief))
-
-        jetzt = _utc_now()
-        geprueft, meldung = _pruefe_eingabe(text, brief)
-        kennung = entwurf_sha256(text, geprueft)
-        if meldung is not None:
-            quittung = _lehne_ab(
-                repository,
-                application_id,
-                run_id,
-                actor,
-                basis=basis,
-                bisherige=ablehnungen,
-                kennung=kennung,
-                zeilen=(meldung,),
-                befund=None,
-                jetzt=jetzt,
-            )
-            verbindung.commit()
-            return quittung
-
-        pflicht = pflichtpruefung(
-            text,
-            geprueft,
-            bewerbung["description"] or "",
+        quittung = entwurf_in_transaktion_einreichen(
+            repository,
+            application_id,
+            anschreiben,
+            brief,
             korpus=korpus,
             zahl_kontexte=zahl_kontexte,
-            verboten=verbotene,
+            verboten=verboten,
+            actor=actor,
         )
-        befund, zeilen = pflicht.befund, pflicht.zeilen
-        if zeilen:
-            quittung = _lehne_ab(
-                repository,
-                application_id,
-                run_id,
-                actor,
-                basis=basis,
-                bisherige=ablehnungen,
-                kennung=kennung,
-                zeilen=zeilen,
-                befund=befund,
-                jetzt=jetzt,
-            )
-            verbindung.commit()
-            return quittung
-
-        repository._insert_event(
-            application_id,
-            run_id,
-            EINGEREICHT,
-            actor,
-            {
-                "basis_version": basis,
-                "entwurf_sha256": kennung,
-                "anschreiben": text,
-                "brief": geprueft.als_dict(),
-            },
-            jetzt,
-        )
-        command_id: str | None = None
-        if status is ApplicationStatus.NEU:
-            # Nicht `enqueue_processing_start`: Das oeffnet und beendet seine eigene
-            # Transaktion und wirft, wenn schon ein Start ansteht. Entwurf und
-            # Kommando muessen gemeinsam oder gar nicht entstehen, und ein zweiter
-            # Entwurf vor dem Start ersetzt nur den ersten.
-            if not repository._start_ansteht(application_id, run_id):
-                command_id = repository._enqueue_command(
-                    application_id, run_id, "processing.start", {}, actor
-                ).command_id
         verbindung.commit()
-        return EntwurfQuittung(
-            True,
-            "angenommen",
-            kennung,
-            befund,
-            command_id,
-            verarbeitung_eingereiht=status is ApplicationStatus.NEU,
-        )
+        return quittung
     except BaseException:
         verbindung.rollback()
         raise

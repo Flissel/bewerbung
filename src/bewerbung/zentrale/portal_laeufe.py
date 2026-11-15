@@ -282,6 +282,68 @@ def laeufe_im_zustand(repository: ZentraleRepository, *zustaende: Zustand) -> li
     return [_aus_zeile(zeile) for zeile in zeilen]
 
 
+def _schreiben_in_transaktion(
+    repository: ZentraleRepository,
+    lauf_id: str,
+    *,
+    erwartet: Collection[Zustand],
+    nach: Zustand | None,
+    akteur: str,
+    jetzt: datetime,
+    art: str,
+    felder: Mapping[str, object],
+) -> PortalLauf:
+    """Schreibt in der offenen Transaktion des Aufrufers, ohne BEGIN und Commit.
+    RuntimeError, wenn keine Transaktion offen ist."""
+    verbindung = repository.connection
+    if not verbindung.in_transaction:
+        raise RuntimeError("Portal-Lauf-Schreiben braucht eine offene Transaktion")
+    _felder_pruefen(felder)
+    zeit = _zeit(jetzt)
+    zeile = _lesen(verbindung, lauf_id)
+    if zeile is None:
+        raise PortalLaufFehler("unbekannt", "Portal-Lauf unbekannt")
+    aktuell = cast(Zustand, zeile["zustand"])
+    if aktuell not in erwartet:
+        raise PortalLaufFehler("zustand_veraltet", "Portal-Lauf hat den Zustand gewechselt")
+    ziel = aktuell if nach is None else nach
+    if nach is not None and nach not in UEBERGAENGE[aktuell]:
+        raise PortalLaufFehler("nicht_erlaubt", "Zustandswechsel nicht erlaubt")
+    zuweisungen = ["zustand = ?", "geaendert = ?"]
+    werte: list[object] = [ziel, zeit]
+    if ziel not in _FENSTER_ZUSTAENDE:
+        # Phase und Fuellfehler gehoeren nur zum offenen Fenster; Modus und Grund bleiben.
+        for name in ("fenster_phase", "fuell_fehler"):
+            if name not in felder:
+                zuweisungen.append(f"{name} = NULL")
+    for name, wert in felder.items():
+        zuweisungen.append(f"{name} = ?")
+        werte.append(_json_wert(wert))
+    if "feldtabelle" in felder or "antworten" in felder:
+        # Der Hash gehoert der Zeile, nicht dem Aufrufer: immer aus dem zusammengefuehrten Stand.
+        alt = _aus_zeile(zeile)
+        zeilen_neu = cast("Sequence[FeldZeileV1]", felder.get("feldtabelle", alt.feldtabelle))
+        antworten_neu = cast("Mapping[str, str]", felder.get("antworten", alt.antworten))
+        zuweisungen.append("feldtabelle_sha256 = ?")
+        werte.append(feldtabelle_sha256(zeilen_neu, antworten_neu))
+    werte.extend([lauf_id, aktuell])
+    aenderung = verbindung.execute(
+        f"UPDATE portal_laeufe SET {', '.join(zuweisungen)} "
+        "WHERE lauf_id = ? AND zustand = ?",
+        werte,
+    )
+    if aenderung.rowcount != 1:  # pragma: no cover - unter BEGIN IMMEDIATE nicht erreichbar
+        raise PortalLaufFehler("zustand_veraltet", "Portal-Lauf hat den Zustand gewechselt")
+    verbindung.execute(
+        "INSERT INTO portal_ereignisse(lauf_id, art, von, nach, akteur, am) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (lauf_id, art, aktuell, ziel, akteur, zeit),
+    )
+    lauf = lauf_lesen(repository, lauf_id)
+    assert lauf is not None
+    return lauf
+
+
 def _schreiben(
     repository: ZentraleRepository,
     lauf_id: str,
@@ -293,51 +355,43 @@ def _schreiben(
     art: str,
     felder: Mapping[str, object],
 ) -> PortalLauf:
-    _felder_pruefen(felder)
-    zeit = _zeit(jetzt)
-    with schreibtransaktion(repository) as verbindung:
-        zeile = _lesen(verbindung, lauf_id)
-        if zeile is None:
-            raise PortalLaufFehler("unbekannt", "Portal-Lauf unbekannt")
-        aktuell = cast(Zustand, zeile["zustand"])
-        if aktuell not in erwartet:
-            raise PortalLaufFehler("zustand_veraltet", "Portal-Lauf hat den Zustand gewechselt")
-        ziel = aktuell if nach is None else nach
-        if nach is not None and nach not in UEBERGAENGE[aktuell]:
-            raise PortalLaufFehler("nicht_erlaubt", "Zustandswechsel nicht erlaubt")
-        zuweisungen = ["zustand = ?", "geaendert = ?"]
-        werte: list[object] = [ziel, zeit]
-        if ziel not in _FENSTER_ZUSTAENDE:
-            # Phase und Fuellfehler gehoeren nur zum offenen Fenster; Modus und Grund bleiben.
-            for name in ("fenster_phase", "fuell_fehler"):
-                if name not in felder:
-                    zuweisungen.append(f"{name} = NULL")
-        for name, wert in felder.items():
-            zuweisungen.append(f"{name} = ?")
-            werte.append(_json_wert(wert))
-        if "feldtabelle" in felder or "antworten" in felder:
-            # Der Hash gehoert der Zeile, nicht dem Aufrufer: immer aus dem zusammengefuehrten Stand.
-            alt = _aus_zeile(zeile)
-            zeilen_neu = cast("Sequence[FeldZeileV1]", felder.get("feldtabelle", alt.feldtabelle))
-            antworten_neu = cast("Mapping[str, str]", felder.get("antworten", alt.antworten))
-            zuweisungen.append("feldtabelle_sha256 = ?")
-            werte.append(feldtabelle_sha256(zeilen_neu, antworten_neu))
-        werte.extend([lauf_id, aktuell])
-        aenderung = verbindung.execute(
-            f"UPDATE portal_laeufe SET {', '.join(zuweisungen)} "
-            "WHERE lauf_id = ? AND zustand = ?",
-            werte,
+    with schreibtransaktion(repository):
+        return _schreiben_in_transaktion(
+            repository,
+            lauf_id,
+            erwartet=erwartet,
+            nach=nach,
+            akteur=akteur,
+            jetzt=jetzt,
+            art=art,
+            felder=felder,
         )
-        if aenderung.rowcount != 1:  # pragma: no cover - unter BEGIN IMMEDIATE nicht erreichbar
-            raise PortalLaufFehler("zustand_veraltet", "Portal-Lauf hat den Zustand gewechselt")
-        verbindung.execute(
-            "INSERT INTO portal_ereignisse(lauf_id, art, von, nach, akteur, am) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (lauf_id, art, aktuell, ziel, akteur, zeit),
-        )
-    lauf = lauf_lesen(repository, lauf_id)
-    assert lauf is not None
-    return lauf
+
+
+def uebergang_in_transaktion(
+    repository: ZentraleRepository,
+    lauf_id: str,
+    *,
+    von: Zustand | Collection[Zustand],
+    nach: Zustand,
+    akteur: str,
+    jetzt: datetime,
+    art: str,
+    **felder: object,
+) -> PortalLauf:
+    """Wie `uebergang`, aber in der offenen Transaktion des Aufrufers (ohne BEGIN
+    und Commit). RuntimeError, wenn keine Transaktion offen ist."""
+    erwartet: Collection[Zustand] = (frozenset({von}) if isinstance(von, str) else von)
+    return _schreiben_in_transaktion(
+        repository,
+        lauf_id,
+        erwartet=erwartet,
+        nach=nach,
+        akteur=akteur,
+        jetzt=jetzt,
+        art=art,
+        felder=felder,
+    )
 
 
 def uebergang(

@@ -33,7 +33,11 @@ _ALLOWED: dict[ApplicationStatus, frozenset[ApplicationStatus]] = {
         }
     ),
     ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE: frozenset(
-        {ApplicationStatus.ABSENDEN_LAEUFT, ApplicationStatus.ARCHIVIERT}
+        {
+            ApplicationStatus.ABSENDEN_LAEUFT,
+            ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE,
+            ApplicationStatus.ARCHIVIERT,
+        }
     ),
     ApplicationStatus.ABSENDEN_LAEUFT: frozenset(
         {
