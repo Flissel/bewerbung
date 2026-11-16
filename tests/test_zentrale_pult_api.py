@@ -661,7 +661,10 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "pruefnotiz",
         "autonom",
         "portal",
+        "ueberarbeitung",
+        "abweichungen",
     }
+    assert karte["ueberarbeitung"] is None and karte["abweichungen"] is None
     assert set(karte["versand"]) == {"kanal", "an", "warnung"}
     assert karte["pruefnotiz"] is None
     # Ohne BEWERBUNG_AUTONOM (Standard von create_app) zeigt die Karte keinen Autonomie-Stand.

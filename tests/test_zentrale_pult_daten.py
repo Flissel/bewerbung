@@ -40,10 +40,11 @@ from bewerbung.zentrale import (
     laeufe,
     pruefnotiz,
     pult_daten,
+    ueberarbeitung,
     zustellung,
 )
 from bewerbung.zentrale.bedienung import archivieren
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import (
     PultAblehnung,
@@ -1731,7 +1732,7 @@ def test_karte_autonom_als_dict_ist_json(hermes: ZentraleRepository, tmp_path: P
     daten = karte.als_dict()
 
     assert set(daten) == {f.name for f in fields(PultKarte)}
-    assert [f.name for f in fields(PultKarte)][-1] == "portal"
+    assert [f.name for f in fields(PultKarte)][-3:] == ["portal", "ueberarbeitung", "abweichungen"]
     assert isinstance(daten["autonom"], dict) and daten["autonom"] is not karte.autonom
     assert json.loads(json.dumps(daten, ensure_ascii=False)) == daten
 
@@ -1794,3 +1795,211 @@ def test_pult_daten_und_autonomie_laden_sich_in_jeder_reihenfolge() -> None:
             [sys.executable, "-c", code], capture_output=True, text=True, check=False
         )
         assert ergebnis.returncode == 0, f"{erster} zuerst:\n{ergebnis.stderr}"
+
+
+
+# --- Stand der Ueberarbeitung und Abweichungen (Anschreiben-Feedback, Task 8) -------------
+
+
+def _feedback_offen(pult: _Pult, text: str | None = None) -> None:
+    feedback_erfassen(
+        pult.repository,
+        pult.application_id,
+        fassung=1,
+        kommentar="Bitte kürzer",
+        text=text,
+        von="felix",
+    )
+
+
+def _abschluss(pult: _Pult, art: str, grund: str | None) -> None:
+    feedback = ueberarbeitung.offenes_feedback_lesen(pult.repository, pult.application_id)
+    assert feedback is not None
+    with schreibtransaktion(pult.repository):
+        ueberarbeitung.abschliessen(pult.repository, feedback, art, akteur="hermes", grund=grund)
+
+
+def _stand(pult: _Pult, **optionen: object) -> dict[str, object] | None:
+    return pult_daten.ueberarbeitung_stand(pult.repository, pult.application_id, **optionen)  # type: ignore[arg-type]
+
+
+def test_karte_zeigt_wartet_und_laeuft(pult: _Pult) -> None:
+    assert _karte(pult).ueberarbeitung is None
+    _feedback_offen(pult)
+    erfasst = _ereignisse(pult, "feedback.erfasst")[-1]
+
+    assert _karte(pult).ueberarbeitung == {
+        "stand": "wartet",
+        "fassung": 1,
+        "seit": erfasst.created_at,
+        "grund": None,
+    }
+
+    aufgabe = laeufe.aufgabe_holen(pult.repository)
+    assert aufgabe.art == "ueberarbeiten"
+    karte = _karte(pult)
+    assert karte.ueberarbeitung == {
+        "stand": "laeuft",
+        "fassung": 1,
+        "seit": erfasst.created_at,
+        "grund": None,
+    }
+    assert karte.als_dict()["ueberarbeitung"] == karte.ueberarbeitung
+
+
+def test_karte_wartet_ohne_puls(hermes: ZentraleRepository, tmp_path: Path) -> None:
+    """Kein oder veralteter Puls: weiter "wartet" ohne Grund; das Feedback bleibt offen und die
+    Karte im Autonomie-Stand `feedback_offen` (Review Focus 4)."""
+    application_id = hermes_fassung_anlegen(hermes, tmp_path)
+    feedback_erfassen(
+        hermes, application_id, fassung=1, kommentar="Bitte kürzer.", text=None, von="felix"
+    )
+
+    def pruefen() -> None:
+        karte = _autonome_karten(hermes, tmp_path)[application_id]
+        assert karte.ueberarbeitung == {
+            "stand": "wartet",
+            "fassung": 1,
+            "seit": karte.feedback_offen_seit,
+            "grund": None,
+        }
+        assert [e["application_id"] for e in offenes_feedback(hermes)] == [application_id]
+        assert karte.autonom is not None and karte.autonom["stand"] == "feedback_offen"
+
+    pruefen()  # kein Puls
+    alt = datetime.now(timezone.utc) - laeufe.PULS_VERALTET - timedelta(minutes=1)
+    laeufe.puls_setzen(hermes, agent=laeufe.PULS_AGENT, zustand="pausiert", jetzt=alt)
+    pruefen()  # veralteter Puls, auch wenn er `pausiert` sagt
+
+
+def test_karte_hermes_pausiert(pult: _Pult) -> None:
+    _feedback_offen(pult)
+    laeufe.puls_setzen(pult.repository, agent=laeufe.PULS_AGENT, zustand="pausiert", grund="x")
+
+    stand = _karte(pult).ueberarbeitung
+
+    assert stand is not None
+    assert (stand["stand"], stand["grund"]) == ("wartet", "hermes_pausiert")
+    laeufe.puls_setzen(pult.repository, agent=laeufe.PULS_AGENT, zustand="bereit")
+    stand = _karte(pult).ueberarbeitung
+    assert stand is not None and stand["grund"] is None
+
+
+def test_karte_gescheitert_und_abgelehnt(pult: _Pult) -> None:
+    _feedback_offen(pult)
+    _abschluss(pult, ueberarbeitung.FEEDBACK_GESCHEITERT, "hermes_fehlversuche")
+    gescheitert = _ereignisse(pult, "feedback.gescheitert")[-1]
+
+    assert _karte(pult).ueberarbeitung == {
+        "stand": "gescheitert",
+        "fassung": 1,
+        "seit": gescheitert.created_at,
+        "grund": "hermes_fehlversuche",
+    }
+
+    # Ein neues Feedback zur selben Fassung ist das neueste: wartet, nicht mehr gescheitert.
+    _feedback_offen(pult)
+    stand = _karte(pult).ueberarbeitung
+    assert stand is not None and stand["stand"] == "wartet"
+
+    _abschluss(pult, ueberarbeitung.FEEDBACK_ABGELEHNT, "Der Text passt schon.")
+    abgelehnt = _ereignisse(pult, "feedback.abgelehnt")[-1]
+    assert _karte(pult).ueberarbeitung == {
+        "stand": "abgelehnt",
+        "fassung": 1,
+        "seit": abgelehnt.created_at,
+        "grund": "Der Text passt schon.",
+    }
+
+
+def test_karte_nach_felix_entscheidung_kein_gescheitert(pult: _Pult) -> None:
+    _feedback_offen(pult)
+    _abschluss(pult, ueberarbeitung.FEEDBACK_GESCHEITERT, "entschieden")
+    assert _karte(pult).ueberarbeitung is None
+    assert _stand(pult) is None
+
+    # Felix entscheidet selbst: das offene Feedback endet ohne Abschlussereignis.
+    anderes = _vorlegen(
+        pult.repository,
+        pult.artefakte,
+        pult.profil,
+        url="https://jobs.example.test/stelle/entschieden",
+        firma="Entschieden AG",
+    )[0]
+    feedback_erfassen(pult.repository, anderes, fassung=1, kommentar="k", text=None, von="felix")
+    vorher = pult_daten.ueberarbeitung_stand(pult.repository, anderes)
+    assert vorher is not None and vorher["stand"] == "wartet"
+    karte = next(k for k in _karten(pult) if k.application_id == anderes)
+    entscheiden_ohne_token(
+        pult.repository,
+        anderes,
+        entscheidung="reject",
+        artifact_version=1,
+        binding_sha256=karte.bindung,
+        actor="sales-ui:felix",
+    )
+    assert pult_daten.ueberarbeitung_stand(pult.repository, anderes) is None
+
+
+def test_stand_unbekannte_bewerbung_und_umgesetzt_ist_none(pult: _Pult) -> None:
+    assert pult_daten.ueberarbeitung_stand(pult.repository, "gibt-es-nicht") is None
+    _feedback_offen(pult)
+    _abschluss(pult, ueberarbeitung.FEEDBACK_UMGESETZT, None)
+    assert _stand(pult) is None
+
+
+def _mit_fassung_zwei(pult: _Pult, text: str | None) -> None:
+    """Feedback zu Fassung 1 (mit `text`), von Hermes umgesetzt; Fassung 2 (TEXT_ZWEI) wartet."""
+    _feedback_offen(pult, text)
+    _zweite_fassung(pult)
+    (zeile,) = pult.repository.connection.execute(
+        "SELECT event_id FROM events WHERE event_type = 'feedback.erfasst'"
+    ).fetchall()
+    feedback = ueberarbeitung.feedback_lesen(pult.repository, zeile["event_id"])
+    assert feedback is not None
+    with schreibtransaktion(pult.repository):
+        ueberarbeitung.abschliessen(
+            pult.repository, feedback, ueberarbeitung.FEEDBACK_UMGESETZT, akteur="hermes"
+        )
+
+
+def test_abweichungen_nur_leerraum_leer(pult: _Pult) -> None:
+    """Felix' Text weicht nur im Leerraum ab (CRLF, Zeilenend-Leerzeichen, doppelte Leerzeilen)
+    (Review Focus 5)."""
+    brief = entwuerfe.brieftext(TEXT_ZWEI, BRIEF)
+    felix = "  \n" + brief.replace("\n\n", "\n\n\n\n").replace("\n", "  \r\n") + "\r\n\r\n"
+    _mit_fassung_zwei(pult, felix)
+
+    assert pult_daten.abweichungen(pult.repository, pult.application_id, 2) == ()
+    assert _karte(pult).abweichungen == ()
+    assert _karte(pult).als_dict()["abweichungen"] == []
+
+
+def test_abweichungen_zeigt_geaenderten_satz(pult: _Pult) -> None:
+    _mit_fassung_zwei(pult, entwuerfe.brieftext(TEXT_GUT, BRIEF))
+
+    zeilen = pult_daten.abweichungen(pult.repository, pult.application_id, 2)
+
+    assert zeilen
+    assert len(zeilen) <= 20
+    assert all(z.startswith(("– gestrichen: ", "+ neu: ")) for z in zeilen)
+    assert _karte(pult).abweichungen == zeilen
+
+
+def test_abweichungen_hoechstens_zwanzig_zeilen(pult: _Pult) -> None:
+    felix = "\n\n".join(f"Ganz anderer Satz Nummer {n} steht hier." for n in range(30))
+    _mit_fassung_zwei(pult, felix)
+
+    zeilen = pult_daten.abweichungen(pult.repository, pult.application_id, 2)
+
+    assert zeilen is not None and len(zeilen) == 20
+
+
+def test_abweichungen_none_ohne_umgesetztes_feedback_oder_text(pult: _Pult) -> None:
+    assert pult_daten.abweichungen(pult.repository, pult.application_id, 1) is None
+    assert _karte(pult).abweichungen is None
+
+    _mit_fassung_zwei(pult, None)  # Feedback ohne geaenderten Text
+    assert pult_daten.abweichungen(pult.repository, pult.application_id, 2) is None
+    assert _karte(pult).abweichungen is None
+    assert pult_daten.abweichungen(pult.repository, pult.application_id, 3) is None

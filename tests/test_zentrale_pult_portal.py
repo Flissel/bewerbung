@@ -138,6 +138,34 @@ def test_portal_karte_in_der_offenen_liste(portal) -> None:
     assert karte["portal"]["briefdatum_alter_tage"] == 0
 
 
+def test_portal_karte_traegt_feedback_offen_seit(portal) -> None:
+    p = portal()
+    _bereit(p)
+    jetzt = JETZT
+    (karte,) = portal_karten(p.repository, artifact_root=None, jetzt=jetzt)
+    assert (karte.feedback_offen_seit, karte.ueberarbeitung, karte.abweichungen) == (
+        None,
+        None,
+        None,
+    )
+
+    pult_daten.feedback_erfassen(
+        p.repository, p.application_id, fassung=p.fassung(), kommentar="k", text=None, von="felix"
+    )
+    erfasst = [
+        e for e in p.repository.list_events(p.application_id) if e.event_type == "feedback.erfasst"
+    ][-1]
+
+    (karte,) = portal_karten(p.repository, artifact_root=None, jetzt=jetzt)
+    assert karte.feedback_offen_seit == erfasst.created_at
+    assert karte.ueberarbeitung == {
+        "stand": "wartet",
+        "fassung": p.fassung(),
+        "seit": erfasst.created_at,
+        "grund": None,
+    }
+
+
 def test_briefdatum_alter(portal) -> None:
     p = portal()
     _bereit(p)
