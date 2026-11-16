@@ -85,14 +85,16 @@ ENDE_WARTEZEITEN_S = (10, 30, 60, 120, 300)
 # skill_view (der Auftrag sagt es). /skills ist nur lesend eingehaengt.
 TOOLSET = "bewerbung,skills"
 SKILLS = "bewerbung-lauf,bewerbung-durchsicht"
-ARTEN = ("auswahl", "schreiben", "auswerten")
+ARTEN = ("auswahl", "schreiben", "auswerten", "ueberarbeiten")
 
 # Was die Zentrale je Art mitliefern muss, damit ein Auftrag und ein Ende daraus werden.
-# `auswerten` (die Antworten auf Bewerbungen einordnen) gehoert zu keinem Lauf: kein `lauf_id`.
+# `auswerten` (die Antworten auf Bewerbungen einordnen) und `ueberarbeiten` (Felix' Feedback zu einer
+# Fassung einarbeiten) gehoeren zu keinem Lauf: kein `lauf_id`.
 _PFLICHTFELDER = {
     "auswahl": ("lauf_id", "schritt_id", "ziel"),
     "schreiben": ("lauf_id", "schritt_id", "application_id"),
     "auswerten": ("schritt_id",),
+    "ueberarbeiten": ("schritt_id", "application_id"),
 }
 # Ende fuer einen Schritt, den der Treiber nicht ausfuehren kann: Die Zentrale schliesst ihn als `fehler`.
 _ENDE_NICHT_GESTARTET: Mapping[str, Any] = {
@@ -360,8 +362,8 @@ def _durchgang(
         return Wartezeit(PAUSE_S)
 
     art, schritt_id = aufgabe["art"], aufgabe["schritt_id"]
-    # Die Auswertung der Antworten gehoert zu keinem Lauf: Puls und Pause tragen dann keinen.
-    lauf_id = None if art == "auswerten" else aufgabe["lauf_id"]
+    # Auswertung und Ueberarbeitung gehoeren zu keinem Lauf: Puls und Pause tragen dann keinen.
+    lauf_id = None if art in ("auswerten", "ueberarbeiten") else aufgabe["lauf_id"]
     _puls_still(api, "arbeitet", None, lauf_id)
     usage_datei = tmp / f"usage-{schritt_id}.json"
     try:

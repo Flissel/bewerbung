@@ -55,6 +55,7 @@ SCHREIBEN = {
 }
 # Die Auswertung der Antworten gehoert zu keinem Lauf: `lauf_id` ist null.
 AUSWERTEN = {"art": "auswerten", "lauf_id": None, "schritt_id": 9, "application_id": None, "ziel": None}
+UEBERARBEITEN = {"art": "ueberarbeiten", "lauf_id": None, "schritt_id": 11, "application_id": "bw-1", "ziel": None}
 
 
 class FalscheApi:
@@ -268,11 +269,12 @@ def test_auftrag_unbekannte_art_ist_ein_fehler() -> None:
 
 
 def test_arten_und_pflichtfelder() -> None:
-    assert treiber.ARTEN == ("auswahl", "schreiben", "auswerten")
+    assert treiber.ARTEN == ("auswahl", "schreiben", "auswerten", "ueberarbeiten")
     assert treiber._PFLICHTFELDER == {
         "auswahl": ("lauf_id", "schritt_id", "ziel"),
         "schreiben": ("lauf_id", "schritt_id", "application_id"),
         "auswerten": ("schritt_id",),
+        "ueberarbeiten": ("schritt_id", "application_id"),
     }
 
 
@@ -294,6 +296,13 @@ def test_auftrag_auswerten_hat_keine_platzhalter() -> None:
     assert treiber.auftrag("auswerten", {**AUSWAHL, "art": "auswerten"}, _AUFTRAEGE) == erwartet
     assert LAUF not in text and "None" not in text
     assert "{" not in text and "}" not in text
+
+
+def test_auftrag_ueberarbeiten_nennt_bewerbung() -> None:
+    text = treiber.auftrag("ueberarbeiten", UEBERARBEITEN, _AUFTRAEGE)
+
+    assert "bw-1" in text and "{" not in text
+    assert "ueberarbeitung_vorlegen" in text and "feedback_nicht_umsetzbar" in text
 
 
 # --- Config ----------------------------------------------------------------------------------
@@ -464,6 +473,23 @@ def test_treiber_auswerten_ohne_lauf_id(
     assert [aufnahme.getMessage() for aufnahme in caplog.records] == [
         "schritt 9 auswerten - ausgang=ok dauer=30.0s aufrufe=5"
     ]
+
+
+def test_treiber_ueberarbeiten_ohne_lauf_id(tmp_path: Path) -> None:
+    api = FalscheApi(UEBERARBEITEN)
+    lauf = FalscherLauf(_ergebnis(0, dauer=30.0), usage={"api_calls": 5})
+
+    wartezeit = _durchgang(api, lauf, tmp_path)
+
+    # Die Ueberarbeitung gehoert zu keinem Lauf: Puls ohne `lauf_id`, der Treiber fragt sofort wieder.
+    assert api.pulse == [("arbeitet", None, None)]
+    assert wartezeit.sekunden == 0
+    (befehl, _zeitlimit), = lauf.aufrufe
+    assert befehl[4] == treiber.auftrag("ueberarbeiten", UEBERARBEITEN, _AUFTRAEGE)
+    assert api.enden == [
+        (11, {"exit_code": 0, "dauer_s": 30.0, "modellaufrufe": 5, "kontingent": False, "zeitlimit": False})
+    ]
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_auswerten_braucht_nur_den_schritt(tmp_path: Path) -> None:
@@ -1140,7 +1166,7 @@ def test_skill_hat_die_abschnitte_auf_die_die_auftraege_verweisen() -> None:
 
     assert ueberschriften == [
         "Grundregeln", "Werkzeuge", "Auswahl", "Bewertung", "Schreiben",
-        "Vollständigkeit", "Prüfnotiz", "Sichten", "Brief", "Auswerten",
+        "Vollständigkeit", "Prüfnotiz", "Sichten", "Brief", "Auswerten", "Überarbeiten",
     ]  # fmt: skip
     # Jede Art, die der Treiber kennt, hat einen Auftrag, der auf einen Abschnitt des Skills verweist.
     assert sorted(path.stem for path in _AUFTRAEGE.glob("*.md")) == sorted(treiber.ARTEN)

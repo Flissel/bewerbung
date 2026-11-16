@@ -8,7 +8,7 @@ FROM ${HERMES_IMAGE}
 # hermes kann sie nicht aendern. Der Treiber kopiert config.yaml bei jedem Start nach
 # $HERMES_HOME/profiles/<profil>/ (Vorgabe /opt/data, ein Volume).
 COPY --chmod=0444 treiber.py config.yaml /opt/bewerbung/
-COPY --chmod=0444 auftraege/auswahl.md auftraege/schreiben.md auftraege/auswerten.md /opt/bewerbung/auftraege/
+COPY --chmod=0444 auftraege/auswahl.md auftraege/schreiben.md auftraege/auswerten.md auftraege/ueberarbeiten.md /opt/bewerbung/auftraege/
 # --chmod gilt auch fuer die dabei angelegten Ordner (dann dr--r--r--): ohne x-Bit kommt hermes
 # nicht hinein. Die Ordner bleiben root-eigen und nur les- und betretbar.
 RUN chmod 0555 /opt/bewerbung /opt/bewerbung/auftraege
