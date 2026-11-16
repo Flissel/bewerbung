@@ -2003,3 +2003,41 @@ def test_abweichungen_none_ohne_umgesetztes_feedback_oder_text(pult: _Pult) -> N
     assert pult_daten.abweichungen(pult.repository, pult.application_id, 2) is None
     assert _karte(pult).abweichungen is None
     assert pult_daten.abweichungen(pult.repository, pult.application_id, 3) is None
+
+
+def test_kaputter_stand_oder_abweichungen_halten_die_liste_nicht_auf(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    andere, _ = _vorlegen(
+        pult.repository,
+        pult.artefakte,
+        pult.profil,
+        url="https://jobs.example.test/stelle/kaputt",
+        firma="Kaputt AG",
+    )
+    feedback_erfassen(pult.repository, pult.application_id, fassung=1, kommentar="k", text=None, von="felix")
+    feedback_erfassen(pult.repository, andere, fassung=1, kommentar="k", text=None, von="felix")
+    echt_stand, echt_abw = pult_daten.ueberarbeitung_stand, pult_daten.abweichungen
+
+    def stand(repository: ZentraleRepository, application_id: str, **kw: object):
+        if application_id == andere:
+            raise RuntimeError("geheimer Text")
+        return echt_stand(repository, application_id, **kw)
+
+    def abw(repository: ZentraleRepository, application_id: str, fassung: int):
+        if application_id == andere:
+            raise RuntimeError("geheimer Text")
+        return echt_abw(repository, application_id, fassung)
+
+    monkeypatch.setattr(pult_daten, "ueberarbeitung_stand", stand)
+    monkeypatch.setattr(pult_daten, "abweichungen", abw)
+    with caplog.at_level(logging.WARNING, logger="bewerbung.zentrale.pult_daten"):
+        karten = {k.application_id: k for k in _karten(pult)}
+
+    assert set(karten) == {pult.application_id, andere}
+    assert (karten[andere].ueberarbeitung, karten[andere].abweichungen) == (None, None)
+    assert karten[andere].firma == "Kaputt AG"
+    heil = karten[pult.application_id].ueberarbeitung
+    assert heil is not None and heil["stand"] == "wartet"
+    assert "geheimer Text" not in caplog.text
+    assert caplog.text.count("RuntimeError") == 2

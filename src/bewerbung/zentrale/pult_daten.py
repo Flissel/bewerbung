@@ -450,8 +450,8 @@ def offene_bewerbungen(
                 feedback_offen_seit=feedback_seit.get(application_id),
                 pruefnotiz=_pruefnotiz(repository, application_id, fassung),
                 autonom=_autonom(repository, application_id) if autonom else None,
-                ueberarbeitung=ueberarbeitung_stand(repository, application_id),
-                abweichungen=abweichungen(repository, application_id, fassung),
+                ueberarbeitung=_stand_sicher(repository, application_id),
+                abweichungen=_abweichungen_sicher(repository, application_id, fassung),
             )
         )
     return karten
@@ -591,6 +591,33 @@ def abweichungen(
     return tuple(aenderungen._satzzeilen(alt, neu)[:MAX_ABWEICHUNGEN])
 
 
+def _stand_sicher(
+    repository: ZentraleRepository, application_id: str, *, jetzt: datetime | None = None
+) -> dict[str, object] | None:
+    """`ueberarbeitung_stand` fuer die Karte: scheitert das Lesen, fehlt nur dieser Stand (das
+    Protokoll nennt die Bewerbung und den Typ der Ausnahme)."""
+    try:
+        return ueberarbeitung_stand(repository, application_id, jetzt=jetzt)
+    except Exception as fehler:  # noqa: BLE001 - ein kaputter Stand haelt die Liste nicht auf
+        _LOG.warning(
+            "Stand der Ueberarbeitung zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
+        )
+        return None
+
+
+def _abweichungen_sicher(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> tuple[str, ...] | None:
+    """`abweichungen` fuer die Karte: scheitert das Lesen, fehlen nur die Abweichungen."""
+    try:
+        return abweichungen(repository, application_id, fassung)
+    except Exception as fehler:  # noqa: BLE001 - kaputte Abweichungen halten die Liste nicht auf
+        _LOG.warning(
+            "Abweichungen zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
+        )
+        return None
+
+
 # --- Portal-Karten ---------------------------------------------------------------------
 
 _WARTET_VERSAND = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
@@ -710,8 +737,8 @@ def portal_karten(
                         briefdatum_alter_tage=_alter_tage(zeile["fassung_seit"], jetzt),
                         fenster_belegt_von=None if belegt is None else belegt.application_id,
                     ),
-                    ueberarbeitung=ueberarbeitung_stand(repository, application_id, jetzt=jetzt),
-                    abweichungen=abweichungen(repository, application_id, fassung),
+                    ueberarbeitung=_stand_sicher(repository, application_id, jetzt=jetzt),
+                    abweichungen=_abweichungen_sicher(repository, application_id, fassung),
                 )
             )
         except Exception as fehler:  # noqa: BLE001 - eine kaputte Karte haelt die Liste nicht auf
