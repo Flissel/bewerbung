@@ -28,6 +28,9 @@ AKTEUR_AUTONOM = "zentrale:autonom"
 VERFALLEN = "autonom.verfallen"
 # Grund des Widerrufs der Geschwister einer autonomen Entscheidung (statt `entschieden_im_pult`).
 _WIDERRUF_AUTONOM = "entschieden_autonom"
+# `ueberarbeitung.FEEDBACK_ERFASST`; `ueberarbeitung` importiert dieses Modul, darum steht der Name
+# hier noch einmal (ein Test haelt beide gleich).
+_FEEDBACK_ERFASST = "feedback.erfasst"
 # Der Grund einer Ablehnung aus dem Pult; wie `pult.ENTSCHEIDUNG_GRUND` (pult laedt FastAPI und
 # wird hier nicht importiert).
 _ENTSCHEIDUNG_GRUND = "entscheidung.grund"
@@ -640,6 +643,24 @@ def versand_ablehnen_ohne_token(
     )
 
 
+def _nie_nach_feedback(
+    repository: ZentraleRepository, application_id: str
+) -> Callable[[ApplicationRecord], None]:
+    """`vorab` der autonomen Wege (Spec §7.6): Eine Bewerbung, die je Feedback bekam
+    (`feedback.erfasst`), entscheidet die Autonomie nie; PultAblehnung `nicht_offen`. Einfaches SQL
+    auf `events` unter der Schreibsperre des Aufrufers (`ueberarbeitung` importiert dieses Modul)."""
+
+    def pruefen(_bewerbung: ApplicationRecord) -> None:
+        zeile = repository.connection.execute(
+            "SELECT 1 FROM events WHERE application_id = ? AND event_type = ? LIMIT 1",
+            (application_id, _FEEDBACK_ERFASST),
+        ).fetchone()
+        if zeile is not None:
+            raise PultAblehnung("nicht_offen")
+
+    return pruefen
+
+
 def autonom_unterlagen_freigeben(
     repository: ZentraleRepository,
     application_id: str,
@@ -656,7 +677,8 @@ def autonom_unterlagen_freigeben(
     in einer Transaktion unter `BEGIN IMMEDIATE`.
 
     Pruefreihenfolge wie `entscheiden_ohne_token`: unbekannte Bewerbung KeyError; dann
-    PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden`; zuletzt
+    PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden`; dann `nicht_offen`,
+    wenn die Bewerbung je Feedback bekam (`_nie_nach_feedback`, Spec §7.6); zuletzt
     `versandziel_geaendert`. Das Versandziel ist `an`, die Adresse, die die Autonomie
     geprueft hat (Empfaenger-Regel): Sie muss unter der Schreibsperre das aktuelle Ziel
     sein (`_gesehenes_ziel`, ohne Beachtung der Schreibweise), und das Ziel muss E-Mail
@@ -687,6 +709,7 @@ def autonom_unterlagen_freigeben(
         artifact_version=artifact_version,
         binding_sha256=binding_sha256,
         actor=AKTEUR_AUTONOM,
+        vorab=_nie_nach_feedback(repository, application_id),
         zuletzt=ziel_bestaetigen,
         widerruf_grund=_WIDERRUF_AUTONOM,
     )
@@ -763,7 +786,8 @@ def autonom_ablehnen(
 
     Pruefreihenfolge wie `entscheiden_ohne_token`: unbekannte Bewerbung KeyError; dann
     PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden` (hat Felix
-    schon entschieden, ist die Frist keine Sache der Autonomie mehr). Ob die Fragen wirklich
+    schon entschieden, ist die Frist keine Sache der Autonomie mehr); dann `nicht_offen`, wenn
+    die Bewerbung je Feedback bekam (`_nie_nach_feedback`, Spec §7.6). Ob die Fragen wirklich
     so lange offen waren, prueft der Aufrufer (`autonomie.autonom_schritt`). Ein anderer
     `grund` als `offene_fragen_verfallen`, eine Fassung, die keine ganze Zahl ist, oder
     eine Bindung, die kein Text ist, sind ein ApprovalError vor jedem Zugriff."""
@@ -792,6 +816,7 @@ def autonom_ablehnen(
         artifact_version=artifact_version,
         binding_sha256=binding_sha256,
         actor=AKTEUR_AUTONOM,
+        vorab=_nie_nach_feedback(repository, application_id),
         zuletzt=verfall_vermerken,
         widerruf_grund=_WIDERRUF_AUTONOM,
     )
