@@ -1077,3 +1077,46 @@ def test_eigenes_selbst_bewerben_merkt_felix(portal) -> None:
     assert (antwort.status_code, antwort.json()) == (200, {"status": "selbst_bewerben"})
     assert p.lauf().selbst_grund == "felix"
     assert selbst_fenster_erlaubt(p.lauf()) is False
+
+
+def test_kaputte_portal_zeile_haelt_weder_warteschlange_noch_liste_auf(portal, caplog) -> None:
+    """Eine Bewerbung mit Feedback, deren Portal-Lauf nicht mehr validiert (kaputtes JSON),
+    darf weder Hermes' Aufgaben noch das Pult lahmlegen: die anderen Bewerbungen laufen weiter."""
+    import logging
+
+    from test_zentrale_pult_daten import _vorlegen
+
+    from bewerbung.zentrale import laeufe
+
+    p = portal()
+    _selbst_bewerben(p)
+    pult_daten.feedback_erfassen(
+        p.repository, p.application_id, fassung=p.fassung(), kommentar="k", text=None, von="felix"
+    )
+    andere, _ = _vorlegen(
+        p.repository,
+        p.umgebung.artefakte,
+        p.umgebung.profil,
+        url="https://jobs.example.test/stelle/zwei",
+        firma="Zweite AG",
+    )
+    pult_daten.feedback_erfassen(
+        p.repository, andere, fassung=1, kommentar="k2", text=None, von="felix"
+    )
+    with p.repository.connection:
+        p.repository.connection.execute(
+            "UPDATE portal_laeufe SET fragen = ? WHERE lauf_id = ?", ('[{"x": 1}]', p.lauf_id)
+        )
+
+    with caplog.at_level(logging.WARNING):
+        aufgabe = laeufe.aufgabe_holen(p.repository)
+        offene = pult_daten.offene_bewerbungen(
+            p.repository, artifact_root=None, durchsicht_aktiv=False, autonom=False
+        )
+        karten = portal_karten(p.repository, artifact_root=None, jetzt=JETZT)
+
+    assert aufgabe.art == "ueberarbeiten"
+    assert aufgabe.application_id == andere
+    assert [k.application_id for k in offene] == [andere]
+    assert karten == []
+    assert "ValidationError" in caplog.text

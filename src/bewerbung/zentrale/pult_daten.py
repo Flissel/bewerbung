@@ -417,9 +417,7 @@ def offene_bewerbungen(
     ).fetchall()
     # Das neueste offene Feedback je Bewerbung; `offenes_feedback` liefert nur das
     # zur aktuellen Fassung und das aelteste zuerst, der letzte Eintrag gewinnt.
-    feedback_seit = {
-        eintrag["application_id"]: eintrag["am"] for eintrag in offenes_feedback(repository)
-    }
+    feedback_seit = _feedback_seit(repository)
     karten: list[PultKarte] = []
     for zeile in zeilen:
         application_id = zeile["application_id"]
@@ -591,6 +589,18 @@ def abweichungen(
     return tuple(aenderungen._satzzeilen(alt, neu)[:MAX_ABWEICHUNGEN])
 
 
+def _feedback_seit(repository: ZentraleRepository) -> dict[str, str]:
+    """Wann das offene Feedback je Bewerbung erfasst wurde (`offenes_feedback`). Scheitert das
+    Lesen als Ganzes, fehlt es auf allen Karten (Protokoll: Typ der Ausnahme); die Liste steht."""
+    try:
+        return {
+            eintrag["application_id"]: eintrag["am"] for eintrag in offenes_feedback(repository)
+        }
+    except Exception as fehler:  # noqa: BLE001 - das Feedback haelt die Liste nicht auf
+        _LOG.warning("Offenes Feedback nicht lesbar (%s)", type(fehler).__name__)
+        return {}
+
+
 def _stand_sicher(
     repository: ZentraleRepository, application_id: str, *, jetzt: datetime | None = None
 ) -> dict[str, object] | None:
@@ -697,9 +707,7 @@ def portal_karten(
     except (OSError, ValueError):
         wurzel = None
     zeilen = repository.connection.execute(_PORTAL_KARTEN_SQL, (_WARTET_VERSAND,)).fetchall()
-    feedback_seit = {
-        eintrag["application_id"]: eintrag["am"] for eintrag in offenes_feedback(repository)
-    }
+    feedback_seit = _feedback_seit(repository)
     karten: list[PultKarte] = []
     for zeile in zeilen:
         lauf = None

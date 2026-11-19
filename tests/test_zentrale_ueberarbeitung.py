@@ -675,6 +675,28 @@ def test_naechstes_feedback_aeltestes_zuerst(vor: _Vor) -> None:
     assert naechstes_feedback(vor.repository) is None
 
 
+def test_offene_feedbacks_ueberspringt_eine_kaputte_bewerbung(
+    vor: _Vor, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    andere = _weitere_bewerbung(vor.repository, vor.artefakte, vor.profil)
+    _erfassen(vor.repository, vor.application_id, kommentar="geheim")
+    _erfassen(vor.repository, andere, kommentar="zweites")
+    echt = ueberarbeitung.offenes_feedback_lesen
+
+    def lesen(repository: ZentraleRepository, application_id: str):
+        if application_id == vor.application_id:
+            raise RuntimeError("geheim")
+        return echt(repository, application_id)
+
+    monkeypatch.setattr(ueberarbeitung, "offenes_feedback_lesen", lesen)
+    with caplog.at_level("WARNING", logger="bewerbung.zentrale.ueberarbeitung"):
+        offen = ueberarbeitung.offene_feedbacks(vor.repository)
+
+    assert [f.application_id for f in offen] == [andere]
+    assert "RuntimeError" in caplog.text and vor.application_id in caplog.text
+    assert "geheim" not in caplog.text
+
+
 def test_je_feedback(vor: _Vor) -> None:
     assert je_feedback(vor.repository, vor.application_id) is False
     _erfassen(vor.repository, vor.application_id)

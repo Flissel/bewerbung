@@ -32,6 +32,7 @@ Fassung und einen kurzen Grund.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -52,6 +53,8 @@ from bewerbung.zentrale.freigaben import (
 )
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, CommandRecord
 from bewerbung.zentrale.versandziel import versandziel_lesen
+
+_LOG = logging.getLogger(__name__)
 
 FEEDBACK_ERFASST = "feedback.erfasst"
 FEEDBACK_UMGESETZT = "feedback.umgesetzt"
@@ -172,11 +175,19 @@ def offene_feedbacks(repository: ZentraleRepository) -> list[Feedback]:
         """,
         (_WARTET_UNTERLAGEN, _WARTET_VERSAND, FEEDBACK_ERFASST),
     ).fetchall()
-    offen = [
-        feedback
-        for zeile in zeilen
-        if (feedback := offenes_feedback_lesen(repository, zeile["application_id"])) is not None
-    ]
+    offen: list[Feedback] = []
+    for zeile in zeilen:
+        try:
+            feedback = offenes_feedback_lesen(repository, zeile["application_id"])
+        except Exception as fehler:  # noqa: BLE001 - eine kaputte Bewerbung haelt die Warteschlange nicht auf
+            _LOG.warning(
+                "Offenes Feedback zu %s nicht lesbar (%s)",
+                zeile["application_id"],
+                type(fehler).__name__,
+            )
+            continue
+        if feedback is not None:
+            offen.append(feedback)
     return sorted(offen, key=lambda feedback: feedback.event_id)
 
 
@@ -356,12 +367,14 @@ def _lage(repository: ZentraleRepository, bewerbung: ApplicationRecord) -> Lage 
     # Das Versandziel, nicht der Kanal der Aufnahme (`applications.channel` aendert sich nie):
     # dieselbe Regel wie `portal_weg.ist_portal_bewerbung`. Ein unlesbares Ziel ist keine Lage;
     # dann wird nichts zurueckgeholt.
+    # Ebenso ein Portal-Lauf, dessen gespeicherte Zeile nicht mehr validiert (ValidationError und
+    # JSONDecodeError sind ValueError): keine Lage, nichts wird zurueckgeholt.
     try:
         if versandziel_lesen(repository, bewerbung.application_id).kanal != "portal":
             return None
+        lauf = portal_laeufe.aktiver_lauf(repository, bewerbung.application_id)
     except ValueError:
         return None
-    lauf = portal_laeufe.aktiver_lauf(repository, bewerbung.application_id)
     if (
         lauf is None
         or lauf.artifact_version != bewerbung.artifact_version
