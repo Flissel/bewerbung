@@ -19,8 +19,14 @@ from bot_hilfen import neue_bewerbung
 from bewerbung.zentrale import antworten, autonomie, empfaenger, freigaben, pruefnotiz, pult
 from bewerbung.zentrale import not_aus as not_aus_modul
 from bewerbung.zentrale import tagesuebersicht
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.not_aus import NotAus
+from bewerbung.zentrale.pult_daten import feedback_erfassen
+from bewerbung.zentrale.ueberarbeitung import (
+    FEEDBACK_GESCHEITERT,
+    abschliessen,
+    offenes_feedback_lesen,
+)
 from bewerbung.zentrale.tagesuebersicht import (
     uebersicht_bauen,
     uebersicht_faellig,
@@ -1104,6 +1110,28 @@ def test_braucht_dich_nennt_hermes_fassungen_die_die_autonomie_nicht_entscheidet
 
     assert _ueberschriften(antwort[1]) == ["Braucht dich"]
     assert zeilen == [f"- Firma1 GmbH – Automation Engineer (m/w/d): {text}"]
+
+
+def test_braucht_dich_nennt_fassung_nach_feedback(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    """R13: Nach Feedback gibt Felix selbst frei und nichts verfaellt; die Fassung darf in der
+    Uebersicht nicht unsichtbar bleiben."""
+    kennung = _hermes(repo, tmp_path, 1)
+    feedback_erfassen(repo, kennung, fassung=1, kommentar="Bitte kürzer.", text=None, von="felix")
+    assert autonomie.bereitschaft(repo, kennung).stand == "feedback_offen"
+    with schreibtransaktion(repo):
+        abschliessen(
+            repo, offenes_feedback_lesen(repo, kennung), FEEDBACK_GESCHEITERT, akteur="zentrale"
+        )
+    assert autonomie.bereitschaft(repo, kennung).stand == "nach_feedback"
+
+    antwort = _bauen(repo)
+
+    assert _ueberschriften(antwort[1]) == ["Braucht dich"]
+    assert _abschnitt(antwort[1], "Braucht dich") == [
+        "- Firma1 GmbH – Automation Engineer (m/w/d): nach deinem Feedback – bitte selbst freigeben"
+    ]
 
 
 def test_braucht_dich_nennt_jede_fassung_einzeln_die_aeltesten_zuerst(

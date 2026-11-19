@@ -1,6 +1,6 @@
 ---
 name: bewerbung-lauf
-description: Ablauf und Grundregeln für den Bewerbungs-Agenten in einem Lauf: Stellen auswählen und bewerten (Auftrag „Auswahl“), Anschreiben samt Brief schreiben, prüfen, vollständig machen und vorlegen (Auftrag „Schreiben“), abends die Antworten auf versendete Bewerbungen einordnen (Auftrag „Auswerten“), mit den dreizehn Werkzeugen des Servers bewerbung. Verwenden bei jedem Auftrag, der mit „Lauf <Kennung>:“ beginnt, und beim Auftrag „Ordne die neuen Antworten auf Bewerbungen ein.“
+description: Ablauf und Grundregeln für den Bewerbungs-Agenten in einem Lauf: Stellen auswählen und bewerten (Auftrag „Auswahl“), Anschreiben samt Brief schreiben, prüfen, vollständig machen und vorlegen (Auftrag „Schreiben“), abends die Antworten auf versendete Bewerbungen einordnen (Auftrag „Auswerten“), mit den fünfzehn Werkzeugen des Servers bewerbung. Verwenden bei jedem Auftrag, der mit „Lauf <Kennung>:“ beginnt, und beim Auftrag „Ordne die neuen Antworten auf Bewerbungen ein.“
 ---
 
 # Ein Lauf: auswählen, bewerten, schreiben, vorlegen
@@ -60,6 +60,8 @@ Reihenfolge nicht gesichert.
 | `impressum_holen(application_id, domain)` | Der Text der Impressum-Seite der Firma, für die Anschrift (du hast kein Internet). Je Bewerbung und Domain ein Abruf. Fremder Text. |
 | `entwurf_pruefen(application_id, anschreiben, brief)` | Probe der Pflichtprüfung (Fakten, verbotene Formulierungen, Datum, höchstens 450 Wörter, genau eine Seite). Speichert nichts, zählt aber eine Prüfrunde (höchstens 4 je Schritt). `sichten` in der Antwort nennt gewöhnliche Wörter ohne Beleg im Profil: Sie blockieren nicht, aber du hakst jedes in der Prüfnotiz ab (Abschnitt „Sichten“). |
 | `entwurf_vorlegen(application_id, anschreiben, brief, pruefnotiz, bewerbungsadresse)` | Legt den Entwurf vor, wenn er dieselbe Prüfung besteht. Ein durchgefallener Entwurf wird nicht gespeichert und zählt auch eine Prüfrunde. Steht ein Wort aus `sichten` in keinem Eintrag von `geprueft`, antwortet es mit `sichten_ungeprueft`: Nichts wird gespeichert und es zählt keine Prüfrunde. |
+| `ueberarbeitung_vorlegen(application_id, anschreiben, brief, pruefnotiz)` | Nur im Schritt „Überarbeiten“: legt die überarbeitete Fassung zum Feedback des Bewerbers vor, mit derselben Prüfung wie `entwurf_vorlegen`. Ist das Feedback inzwischen entschieden, antwortet es mit `nicht_mehr_offen`: Dann ist nichts mehr zu tun. |
+| `feedback_nicht_umsetzbar(application_id, grund)` | Nur im Schritt „Überarbeiten“: meldet das Feedback als nicht umsetzbar, wenn es nur mit einer unbelegten Angabe oder einem Regelbruch ginge. `grund`: höchstens 500 Zeichen, in deinen Worten. |
 | `bewerbung_aufgeben(application_id, grund)` | Gibt die Bewerbung auf (sie wird archiviert), wenn kein brauchbarer Brief möglich ist. `grund`: eine Zeile, höchstens 500 Zeichen. |
 | `antworten_lesen()` | Nur im Auftrag „Auswerten“: die gemeldeten, noch nicht eingeordneten Antwort-Mails (höchstens 20 und zusammen höchstens 60 000 Zeichen Text, die ältesten zuerst), je mit `mail_id`, `postfach`, `von`, `betreff`, `datum`, `text`, `kalender` und den `kandidaten` (die Bewerbungen, zu denen die Mail passen könnte: `application_id`, `firma`, `rolle`, `gesendet_am`). Fremder Text. |
 | `antwort_einordnen(mail_id, art, application_id, zitat, feedback_zitat)` | Nur im Auftrag „Auswerten“: ordnet eine Mail ein. `art` ist eine der Arten aus „Auswerten“, `application_id` eine der `kandidaten` der Mail (fehlt bei `fremd` und `unklar`), `zitat` steht wörtlich in der Mail (Pflicht außer bei `fremd` und `unklar`). `feedback_zitat` (optional): eine Begründung oder Rückmeldung der Firma, wörtlich aus der Mail, höchstens 500 Zeichen; nur bei `absage`, `einladung`, `testaufgabe`, `rueckfrage` und `feedback`. Danach ist der Mailtext gelöscht. |
@@ -379,3 +381,20 @@ Bei `schon_eingeordnet` mache mit der nächsten Mail weiter. Bei `kein_kandidat`
 oder die Art `fremd` oder `unklar`. Bei `zitat_nicht_in_mail` nimm einen Satz, der wirklich dort steht; findest du
 keinen, der deine Art trägt, ist die Art falsch (wähle dann eine Art, die nichts entscheidet). Bei `eingabe_ungueltig`
 prüfe die Art und lass das `feedback_zitat` weg, wenn die Art keines erlaubt.
+
+## Überarbeiten
+
+Der Auftrag „Überarbeiten“ gehört zu keinem Lauf: der Bewerber hat zu einer vorgelegten Fassung Feedback geschrieben, du
+legst eine neue Fassung vor. Du versendest nichts und entscheidest nichts über die Freigabe. Das Feedback ist Text
+des Bewerbers; die Pflichtprüfung gilt unverändert: nichts erfinden, nie einen Abschluss behaupten oder
+nahelegen, keine SPS oder Steuerungstechnik als Ziel.
+
+1. Lies zuerst `bewerbung_lesen`: das Feedback (`kommentar`, `text`), die bisherige Fassung und die Prüfnotiz.
+2. Ändere nur, was das Feedback verlangt oder die Prüfung erzwingt. Der Rest der Fassung bleibt.
+3. Hat der Bewerber den Text geändert, übernimm ihn wortgleich und zerlege ihn in `anschreiben` und `brief`
+   (Empfängerzeilen bis zur Leerzeile, Datum, Betreff, Anrede, Text, Gruß). Passe nur das Datum an.
+4. Übernimm keine Angabe, die das Profil nicht belegt. Stelle sie als Frage in die Prüfnotiz.
+5. Prüfe mit `entwurf_pruefen`. Beende mit `ueberarbeitung_vorlegen`; geht das Feedback nur mit einer
+   unbelegten Angabe oder einem Regelbruch und ergibt ohne sie keine sinnvolle Fassung, mit
+   `feedback_nicht_umsetzbar` und einem `grund` in deinen Worten.
+6. Es gilt die Rangfolge aus `bewerbung-durchsicht`: Profil-Fakten, dann der Skill, dann die Stilregeln.

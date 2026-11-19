@@ -1821,6 +1821,50 @@ def test_autonom_versand_ungueltige_eingaben(pult: _Pult, werte: dict[str, objec
     assert _schnappschuss(pult) == vorher
 
 
+def _feedback_vermerken(pult: _Pult) -> None:
+    """`feedback.erfasst` direkt ins Ereignisprotokoll: die Freigaben bleiben lebendig, wie bei einem
+    Feedback, das zwischen dem Lesen der Autonomie und ihrer Freigabe eintrifft."""
+    repository, application_id = pult.repository, pult.application_id
+    with repository.connection:
+        repository._insert_event(
+            application_id,
+            _run_id(pult),
+            "feedback.erfasst",
+            "sales-ui:felix",
+            {"fassung": 1, "kommentar": "k"},
+            datetime.now(timezone.utc).isoformat(),
+        )
+
+
+def test_feedback_ereignisname_stimmt_mit_ueberarbeitung_ueberein() -> None:
+    from bewerbung.zentrale import ueberarbeitung
+
+    assert freigaben._FEEDBACK_ERFASST == ueberarbeitung.FEEDBACK_ERFASST
+
+
+def test_autonom_unterlagen_freigeben_nie_nach_feedback(pult: _Pult) -> None:
+    """Spec 7.6: Eine Fassung einer Bewerbung, die je Feedback bekam, geht nie autonom raus; die
+    Freigabe prueft das unter ihrer eigenen Sperre (nicht erst die Bereitschaft davor)."""
+    _ziel_setzen(pult, an=AUTONOM_ZIEL)
+    _feedback_vermerken(pult)
+
+    assert _autonom_abgelehnt(pult) == "nicht_offen"
+    assert _bestaetigungen(pult) == []
+    assert _lebendige_freigaben(pult.repository, pult.application_id) != []
+
+
+def test_autonom_ablehnen_nie_nach_feedback(pult: _Pult) -> None:
+    _feedback_vermerken(pult)
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(PultAblehnung) as fehler:
+        _autonom_ablehnen(pult)
+
+    assert fehler.value.grund == "nicht_offen"
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
 # --- autonom_ablehnen -----------------------------------------------------------------------
 
 

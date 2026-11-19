@@ -603,6 +603,17 @@ def test_feedback_nach_der_entscheidung_409(pult: _Pult) -> None:
     assert (antwort.status_code, antwort.json()) == (409, {"detail": "schon_entschieden"})
 
 
+def test_zweites_feedback_waehrend_der_ueberarbeitung_409(pult: _Pult) -> None:
+    """Solange ein Feedback zur Fassung offen ist, nimmt die Zentrale kein weiteres an."""
+    koerper = {"fassung": 1, "von": "felix", "kommentar": "x"}
+    assert pult.client.post(_pfad(pult, "feedback"), headers=K, json=koerper).status_code == 200
+
+    antwort = pult.client.post(_pfad(pult, "feedback"), headers=K, json=koerper)
+
+    assert (antwort.status_code, antwort.json()) == (409, {"detail": "ueberarbeitung_laeuft"})
+    assert len(_ereignisse(pult, "feedback.erfasst")) == 1
+
+
 # --- Versandziel (H4, Task 4) --------------------------------------------------------------
 
 
@@ -650,7 +661,10 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "pruefnotiz",
         "autonom",
         "portal",
+        "ueberarbeitung",
+        "abweichungen",
     }
+    assert karte["ueberarbeitung"] is None and karte["abweichungen"] is None
     assert set(karte["versand"]) == {"kanal", "an", "warnung"}
     assert karte["pruefnotiz"] is None
     # Ohne BEWERBUNG_AUTONOM (Standard von create_app) zeigt die Karte keinen Autonomie-Stand.

@@ -4,15 +4,20 @@ laufen, und wie viele Bewerbungen heute schon vergeben sind.
 Eine Fassung ist bereit (`bereitschaft`, `stand == "bereit"`), wenn alle Bedingungen gelten:
 sie wartet auf die Unterlagenfreigabe, Hermes hat den Entwurf eingereicht und die Bewerbung
 stammt aus einem Hermes-Lauf (`hermes_fassung`), die Pruefnotiz der Fassung liegt vor, es gibt
-kein offenes Feedback, jede Frage der Pruefnotiz ist beantwortet, und die Empfaenger-Regel ist
+kein Feedback von Felix zur Bewerbung (offen oder abgeschlossen), jede Frage der Pruefnotiz ist beantwortet, und die Empfaenger-Regel ist
 erfuellt (`empfaenger.empfaenger_pruefen`). Geprueft wird in genau dieser Reihenfolge; der erste
 Befund bestimmt den Stand:
 
     nicht_wartend, kein_hermes_entwurf, keine_pruefnotiz, portal  ->  nicht_autonom (+ Code)
     Feedback zur Fassung offen                                    ->  feedback_offen
+    irgendein Feedback je erfasst (`ueberarbeitung.je_feedback`)  ->  nach_feedback
     eine Frage der Pruefnotiz ohne Antwort zur Fassung            ->  offene_fragen
     Empfaenger-Regel nicht erfuellt                               ->  empfaenger_pruefen (+ Grund)
     sonst                                                         ->  bereit
+
+`nach_feedback`: Hat Felix zu einer Bewerbung je Feedback gegeben (`feedback.erfasst`, gleich wie
+es ausging), gibt er jede ihrer Fassungen selbst frei: Die Autonomie versendet sie nie, und
+offene Fragen verfallen nicht von allein (der Verfall greift nur bei `offene_fragen`).
 
 Beantwortete Fragen erzeugen keine neue Fassung (wie in H2); soll eine Antwort in den Brief,
 nutzt Felix den Feedback-Weg.
@@ -64,7 +69,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from bewerbung.zentrale import freigaben, pruefnotiz
+from bewerbung.zentrale import freigaben, pruefnotiz, ueberarbeitung
 from bewerbung.zentrale.antworten import AKTEUR_HERMES
 from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, schreibtransaktion
 from bewerbung.zentrale.durchsicht import berliner_zeit
@@ -98,7 +103,14 @@ TAGESGRENZE = 5
 FRAGEN_VERFALL = timedelta(days=7)
 BEREIT = "autonom.bereit"  # Nutzlast {fassung, an, faellig_am}
 
-Stand = Literal["bereit", "offene_fragen", "empfaenger_pruefen", "feedback_offen", "nicht_autonom"]
+Stand = Literal[
+    "bereit",
+    "offene_fragen",
+    "empfaenger_pruefen",
+    "feedback_offen",
+    "nach_feedback",
+    "nicht_autonom",
+]
 
 _WARTET = ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
 _WARTET_AUF_VERSAND = ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
@@ -249,6 +261,9 @@ def bereitschaft(repository: ZentraleRepository, application_id: str) -> Bereits
         return nicht_autonom("portal")
     if pult_daten.offenes_feedback(repository, application_id=application_id):
         return Bereitschaft("feedback_offen", fassung, None, None, None, None, None)
+    if ueberarbeitung.je_feedback(repository, application_id):
+        # Felix hat eingegriffen: was daraus entstand (oder scheiterte), gibt er selbst frei.
+        return Bereitschaft("nach_feedback", fassung, None, None, None, None, None)
     beantwortet = {
         antwort["frage_id"]
         for antwort in pruefnotiz.antworten(repository, application_id)

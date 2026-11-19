@@ -959,3 +959,49 @@ def test_profilverzeichnis_kommt_aus_der_umgebung_wenn_der_schalter_fehlt(
 
     # Der Schalter gewinnt; ohne ihn gilt der Ordner von BEWERBUNG_PROFILE.
     assert gesehen == [tmp_path / "volume", tmp_path / "x"]
+
+
+def _kern_einreichen(repository: ZentraleRepository, application_id: str, text: str = TEXT_GUT):
+    return entwuerfe.entwurf_in_transaktion_einreichen(
+        repository,
+        application_id,
+        text,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+        actor="agent",
+    )
+
+
+def test_entwurf_in_transaktion_rollt_mit_dem_aufrufer_zurueck(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+
+    repository.connection.execute("BEGIN IMMEDIATE")
+    quittung = _kern_einreichen(repository, application_id)
+    assert quittung.angenommen
+    assert repository.connection.in_transaction
+    repository.connection.rollback()
+
+    assert not [e for e in repository.list_events(application_id) if e.event_type == EINGEREICHT]
+    assert repository.list_pending_commands() == []
+
+
+def test_entwurf_in_transaktion_ohne_transaktion_runtime_error(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+
+    with pytest.raises(RuntimeError):
+        _kern_einreichen(repository, application_id)
+
+
+def test_einreichen_speichert_die_ablehnung_weiterhin_ohne_aufrufer_commit(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "zentrale.sqlite3")
+    application_id = neue_bewerbung(repository)
+
+    quittung = _einreichen(repository, application_id, text=TEXT_ERFUNDEN)
+
+    assert not quittung.angenommen
+    assert not repository.connection.in_transaction
+    assert len(_abgelehnt(repository, application_id)) == 1

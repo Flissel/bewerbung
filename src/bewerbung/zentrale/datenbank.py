@@ -2672,41 +2672,61 @@ class ZentraleRepository:
         actor: str,
         reason: str,
     ) -> ApplicationRecord:
+        with self.connection:
+            # Der Kern verlangt eine offene Transaktion; sqlite3 oeffnete sie sonst
+            # erst beim ersten UPDATE. Eine schon offene wird wie bisher mitbestaetigt.
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN")
+            return self.transition_status_in_transaktion(
+                application_id, expected, target, actor, reason
+            )
+
+    def transition_status_in_transaktion(
+        self,
+        application_id: str,
+        expected: ApplicationStatus,
+        target: ApplicationStatus,
+        actor: str,
+        reason: str,
+    ) -> ApplicationRecord:
+        """Wie `transition_status`, aber in der offenen Transaktion des Aufrufers
+        (kein Commit). RuntimeError, wenn keine Transaktion offen ist."""
+        if not self.connection.in_transaction:
+            raise RuntimeError("Statuswechsel braucht eine offene Transaktion")
         if target not in allowed_targets(expected):
             raise StatusTransitionError(
                 f"Cannot transition from {expected} to {target}"
             )
 
         updated_at = _utc_now()
-        with self.connection:
-            cursor = self.connection.execute(
-                """
-                UPDATE applications
-                SET status = ?, updated_at = ?
-                WHERE application_id = ? AND status = ?
-                """,
-                (target, updated_at, application_id, expected),
+        cursor = self.connection.execute(
+            """
+            UPDATE applications
+            SET status = ?, updated_at = ?
+            WHERE application_id = ? AND status = ?
+            """,
+            (target, updated_at, application_id, expected),
+        )
+        if cursor.rowcount != 1:
+            raise StatusTransitionError(
+                f"Application {application_id} is not in expected status {expected}"
             )
-            if cursor.rowcount != 1:
-                raise StatusTransitionError(
-                    f"Application {application_id} is not in expected status {expected}"
-                )
-            row = self.connection.execute(
-                "SELECT * FROM applications WHERE application_id = ?", (application_id,)
-            ).fetchone()
-            if row is None:
-                raise RuntimeError(
-                    f"Updated application {application_id} could not be read"
-                )
-            changed = _application_from_row(row)
-            self._insert_event(
-                application_id=changed.application_id,
-                run_id=changed.run_id,
-                event_type="status.changed",
-                actor=actor,
-                payload={"from": expected, "to": target, "reason": reason},
-                created_at=updated_at,
+        row = self.connection.execute(
+            "SELECT * FROM applications WHERE application_id = ?", (application_id,)
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(
+                f"Updated application {application_id} could not be read"
             )
+        changed = _application_from_row(row)
+        self._insert_event(
+            application_id=changed.application_id,
+            run_id=changed.run_id,
+            event_type="status.changed",
+            actor=actor,
+            payload={"from": expected, "to": target, "reason": reason},
+            created_at=updated_at,
+        )
         return changed
 
     def append_event(

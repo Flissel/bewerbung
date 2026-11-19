@@ -4,7 +4,7 @@ import pytest
 
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
-from bewerbung.zentrale.status import StatusTransitionError
+from bewerbung.zentrale.status import StatusTransitionError, allowed_targets
 
 
 def repository_with_application(tmp_path: Path) -> ZentraleRepository:
@@ -83,3 +83,33 @@ def test_uncertain_send_has_no_automatic_target() -> None:
     from bewerbung.zentrale.status import allowed_targets
 
     assert allowed_targets(ApplicationStatus.VERSAND_UNKLAR) == frozenset()
+
+
+def test_transition_status_in_transaktion_ohne_transaktion_runtime_error(tmp_path: Path) -> None:
+    repository = repository_with_application(tmp_path)
+
+    with pytest.raises(RuntimeError):
+        repository.transition_status_in_transaktion(
+            "app-1", ApplicationStatus.NEU, ApplicationStatus.VERARBEITUNG_LAEUFT, "a", "r"
+        )
+
+
+def test_transition_status_in_transaktion_committet_nicht(tmp_path: Path) -> None:
+    repository = repository_with_application(tmp_path)
+
+    repository.connection.execute("BEGIN IMMEDIATE")
+    changed = repository.transition_status_in_transaktion(
+        "app-1", ApplicationStatus.NEU, ApplicationStatus.VERARBEITUNG_LAEUFT, "a", "r"
+    )
+    assert changed.status is ApplicationStatus.VERARBEITUNG_LAEUFT
+    assert repository.connection.in_transaction
+    repository.connection.rollback()
+
+    assert repository.get_application("app-1").status is ApplicationStatus.NEU
+    assert not [e for e in repository.list_events("app-1") if e.event_type == "status.changed"]
+
+
+def test_absendefreigabe_darf_zurueck_auf_unterlagenfreigabe() -> None:
+    assert ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE in allowed_targets(
+        ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
+    )

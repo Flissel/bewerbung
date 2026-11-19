@@ -30,6 +30,7 @@ from bewerbung.zentrale.portal_laeufe import (
     rueckfall,
     selbst_fenster_erlaubt,
     uebergang,
+    uebergang_in_transaktion,
     vor_dem_ausfuellen,
 )
 
@@ -88,7 +89,7 @@ def test_schema_10_legt_tabellen_an_und_ist_wiederholbar(tmp_path: Path) -> None
     zweites = ZentraleRepository.open(pfad)
     try:
         verbindung = zweites.connection
-        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 11
+        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 12
         for name in ("portal_laeufe", "portal_ereignisse"):
             assert verbindung.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -342,3 +343,33 @@ def test_rueckfall_und_gate(repo: ZentraleRepository) -> None:
     for zustand in ZUSTAENDE:
         if zustand != "selbst_bewerben":
             assert selbst_fenster_erlaubt(replace(gate, zustand=zustand)) is False
+
+
+def test_uebergang_in_transaktion_schreibt_ereignis_ohne_commit(repo: ZentraleRepository) -> None:
+    lauf = _lauf(repo)
+
+    repo.connection.execute("BEGIN IMMEDIATE")
+    neu = uebergang_in_transaktion(
+        repo, lauf.lauf_id, von="wartet_auf_worker", nach="verworfen",
+        akteur="zentrale", jetzt=JETZT, art="test",
+    )
+    assert neu.zustand == "verworfen"
+    assert repo.connection.in_transaction
+    repo.connection.rollback()
+
+    zurueck = lauf_lesen(repo, lauf.lauf_id)
+    assert zurueck is not None and zurueck.zustand == "wartet_auf_worker"
+    assert repo.connection.execute(
+        "SELECT COUNT(*) FROM portal_ereignisse WHERE lauf_id = ? AND art = 'test'",
+        (lauf.lauf_id,),
+    ).fetchone()[0] == 0
+
+
+def test_uebergang_in_transaktion_ohne_transaktion_runtime_error(repo: ZentraleRepository) -> None:
+    lauf = _lauf(repo)
+
+    with pytest.raises(RuntimeError):
+        uebergang_in_transaktion(
+            repo, lauf.lauf_id, von="wartet_auf_worker", nach="verworfen",
+            akteur="zentrale", jetzt=JETZT, art="test",
+        )

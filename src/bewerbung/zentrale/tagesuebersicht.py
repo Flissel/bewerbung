@@ -21,7 +21,10 @@ Die Abschnitte (`uebersicht_bauen`), jeweils fuer den Berliner Tag `tag`:
     Braucht dich                              Hermes-Fassungen, die die Autonomie nicht entscheiden
                                               kann (Stand `nicht_autonom`: Portal-Ziel, keine
                                               Pruefnotiz, Ziel nicht lesbar), mit lesbarem Grund;
-                                              Felix bekommt zu ihnen keine Freigabe-Mail
+                                              Felix bekommt zu ihnen keine Freigabe-Mail; dazu
+                                              Fassungen im Stand `nach_feedback` (Felix gab
+                                              Feedback, er gibt sie selbst frei; sie verfallen
+                                              nie)
     Gestoppt oder verfallen                   Ablehnungen des Tages (`approval.consumed` mit
                                               `application.archive`, Grund aus dem Pult) und
                                               `autonom.verfallen`
@@ -326,6 +329,8 @@ def _wartende(repository: ZentraleRepository, tag: date, stand: datetime) -> _Wa
                 if seit is not None:
                     verfall = f" (verfällt am {berliner_zeit(seit + FRAGEN_VERFALL):%d.%m.})"
                 ergebnis.fragen.append(f"- {stelle}{verfall}")
+            elif lage.stand == "nach_feedback":
+                ergebnis.braucht_dich.append(f"- {stelle}: nach deinem Feedback – bitte selbst freigeben")
             elif lage.stand == "nicht_autonom" and lage.grund in NICHT_AUTONOM_TEXT:
                 # Nur Hermes-Fassungen kommen so weit (`bereitschaft` prueft `kein_hermes_entwurf`
                 # davor): Felix bekommt zu ihnen keine Freigabe-Mail, die Autonomie nimmt sie nicht.

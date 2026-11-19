@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -442,6 +442,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v9(connection)
     _initialize_v10(connection)
     _initialize_v11(connection)
+    _initialize_v12(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -647,6 +648,88 @@ def _initialize_v11(connection: sqlite3.Connection) -> None:
     except BaseException:
         connection.rollback()
         raise
+
+
+# Rueckmeldung zum Anschreiben (Schema 12): `lauf_schritte` kennt den Schritt
+# `ueberarbeiten`. Er gehoert wie `auswerten` zu keinem Lauf, braucht aber eine
+# Bewerbung und das Feedback-Ereignis (`feedback_event_id`), auf das er antwortet. SQLite
+# kann CHECKs nicht nachtraeglich aendern, also Umbau; Spaltenreihenfolge wie in Schema 8,
+# die neue Spalte steht am Ende.
+_MIGRATION_12_LAUF_SCHRITTE = """
+CREATE TABLE lauf_schritte_neu (
+  schritt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lauf_id TEXT REFERENCES laeufe(lauf_id),
+  art TEXT NOT NULL CHECK (art IN ('auswahl','schreiben','auswerten','ueberarbeiten')),
+  application_id TEXT REFERENCES applications(application_id),
+  begonnen_am TEXT NOT NULL,
+  beendet_am TEXT,
+  ausgang TEXT CHECK (ausgang IN ('ok','fehler','kontingent','zeitlimit')),
+  exit_code INTEGER,
+  dauer_s REAL,
+  modellaufrufe INTEGER,
+  pruefrunden INTEGER NOT NULL DEFAULT 0,
+  feedback_event_id INTEGER REFERENCES events(event_id),
+  CHECK ((art IN ('auswerten','ueberarbeiten')) = (lauf_id IS NULL)),
+  CHECK ((art = 'ueberarbeiten') = (feedback_event_id IS NOT NULL)),
+  CHECK (art != 'ueberarbeiten' OR application_id IS NOT NULL)
+)
+"""
+
+
+def _initialize_v12(connection: sqlite3.Connection) -> None:
+    """`lauf_schritte` mit Schritt `ueberarbeiten` und `feedback_event_id`, atomar und
+    wiederholbar. Ob umgebaut werden muss, zeigt die Tabelle selbst (Spalte fehlt), nicht
+    der Versionsvermerk. Keine Tabelle verweist auf `lauf_schritte`, das Loeschen und
+    Umbenennen beruehrt also keinen Fremdschluessel."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        vorhanden = {row["name"] for row in connection.execute("PRAGMA table_info(lauf_schritte)")}
+        if "feedback_event_id" not in vorhanden:
+            _lauf_schritte_fuer_12_umbauen(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (12,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _lauf_schritte_fuer_12_umbauen(connection: sqlite3.Connection) -> None:
+    """Wie `_lauf_schritte_umbauen`: neue Tabelle, Zeilen samt `schritt_id` kopieren,
+    AUTOINCREMENT-Zaehler uebernehmen, alte loeschen, neue umbenennen - in der
+    Transaktion des Aufrufers. `feedback_event_id` bleibt bei allen alten Zeilen NULL."""
+
+    zaehler = connection.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'lauf_schritte'"
+    ).fetchone()
+    connection.execute(_MIGRATION_12_LAUF_SCHRITTE)
+    connection.execute(
+        """
+        INSERT INTO lauf_schritte_neu (
+          schritt_id, lauf_id, art, application_id, begonnen_am, beendet_am,
+          ausgang, exit_code, dauer_s, modellaufrufe, pruefrunden
+        )
+        SELECT schritt_id, lauf_id, art, application_id, begonnen_am, beendet_am,
+               ausgang, exit_code, dauer_s, modellaufrufe, pruefrunden
+        FROM lauf_schritte ORDER BY schritt_id
+        """
+    )
+    if zaehler is not None:
+        gesetzt = connection.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'lauf_schritte_neu'",
+            (zaehler["seq"],),
+        )
+        if gesetzt.rowcount == 0:  # leere Tabelle: noch kein Zaehler angelegt
+            connection.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('lauf_schritte_neu', ?)",
+                (zaehler["seq"],),
+            )
+    connection.execute("DROP TABLE lauf_schritte")
+    connection.execute("ALTER TABLE lauf_schritte_neu RENAME TO lauf_schritte")
 
 
 def _lauf_id_ist_pflicht(connection: sqlite3.Connection) -> bool:

@@ -48,6 +48,11 @@ Die Bewerbungsadresse nimmt die Zentrale
 nur, wenn sie als ganze Adresse in der Anzeige steht (Felix bestaetigt sie mit der
 Freigabe). Keines dieser Werkzeuge gibt frei oder versendet.
 
+Ueberarbeiten (`ueberarbeitung_vorlegen`, `feedback_nicht_umsetzbar`; dazu `bewerbung_lesen` und
+`entwurf_pruefen` im selben Schritt): nur im offenen Schritt `ueberarbeiten` genau dieser Bewerbung
+(`_im_ueberarbeiten`, sonst `kein_schritt`). Die Bewerbung steht dabei nicht in `neu` eines Laufs;
+`_in_arbeit` und `_offener_schritt` gelten dort nicht. Die Schreib-Werkzeuge bleiben, wie sie sind.
+
 Impressum (`impressum_holen`): Hermes hat kein Internet. Fuer die Anschrift des Empfaengers
 holt die Zentrale die Impressum-Seite einer Firmen-Domain (`impressum.holen`) und gibt den
 Text zurueck. Die Domain kommt nie als freies Argument: sie muss unter denen sein, die
@@ -81,7 +86,7 @@ from bewerbung.anschreiben import (
     pruefe_zeichen,
 )
 from bewerbung.verify import sieht_aus_wie_jahr, zahlwoerter_wie_geschrieben
-from bewerbung.zentrale import laeufe
+from bewerbung.zentrale import laeufe, ueberarbeitung
 
 # `antworten` heisst hier schon die Funktion aus `pruefnotiz`: das Modul der Antwort-Mails
 # (Eingang, Einordnung) bekommt einen anderen Namen.
@@ -104,6 +109,7 @@ from bewerbung.zentrale.entwuerfe import (
     MAX_ZEICHEN,
     Pflichtbefund,
     entwurf_einreichen,
+    entwurf_fuer_version,
     entwurf_sha256,
     pflichtpruefung,
     pruefgegenstand,
@@ -114,10 +120,12 @@ from bewerbung.zentrale.impressum import holen as impressum_abrufen
 from bewerbung.zentrale.kandidaten import KandidatenZeile
 from bewerbung.zentrale.kandidaten import lesen as kandidaten_lesen
 from bewerbung.zentrale.modelle import ApplicationRecord, ApplicationStatus, Channel
+from bewerbung.zentrale.freigaben import ApprovalError
 from bewerbung.zentrale.pruefnotiz import (
     Pruefnotiz,
     antworten,
     pruefnotiz_aus_eingabe,
+    pruefnotiz_fuer_fassung,
     pruefnotiz_setzen,
 )
 from bewerbung.zentrale.versandziel import (
@@ -177,6 +185,13 @@ _RUNDEN_VERBRAUCHT_VORLEGEN = (
     f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht; auch ein "
     "durchgefallenes entwurf_vorlegen zaehlt als Runde. Gib die Bewerbung mit "
     "bewerbung_aufgeben auf"
+)
+# Im Schritt `ueberarbeiten` gelten `entwurf_vorlegen` und `bewerbung_aufgeben` nicht
+# (`nicht_in_arbeit`): Der Ausweg ist `feedback_nicht_umsetzbar`.
+_RUNDEN_VERBRAUCHT_UEBERARBEITEN = (
+    f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht; auch ein "
+    "durchgefallenes ueberarbeitung_vorlegen zaehlt als Runde. Lehne das Feedback mit "
+    "feedback_nicht_umsetzbar ab"
 )
 
 
@@ -919,6 +934,53 @@ def _anschreiben(wert: object) -> str:
     return _text(wert, "anschreiben", hoechstens=MAX_ZEICHEN, nicht_leer=True)
 
 
+# --- Ueberarbeiten: Waechter ------------------------------------------------------------------------
+
+
+def _im_ueberarbeiten(
+    repository: ZentraleRepository, application_id: object
+) -> tuple[ApplicationRecord, int, ueberarbeitung.Feedback] | None:
+    """Bewerbung, Schritt und Feedback des offenen, nicht verfallenen Schritts `ueberarbeiten`
+    dieser Bewerbung, sonst None (kein Schritt, ein Schritt ohne Feedback, ein verfallener).
+    Das Feedback ist das des Schritts, auch wenn Felix es inzwischen entschieden hat: Dann
+    meldet erst das Einreichen `nicht_mehr_offen`, und der Schritt endet ordentlich. Eine
+    leere Kennung ist `ungueltig`. Gegenstueck zu `_in_arbeit` und `_offener_schritt`: Die
+    Werkzeuge des Ueberarbeitens gelten nur fuer die Bewerbung ihres Schritts."""
+    kennung = _kennung(application_id, "application_id")
+    schritt_id = laeufe.offener_ueberarbeiten_schritt(repository, kennung)
+    schritt = None if schritt_id is None else laeufe.schritt_lesen(repository, schritt_id)
+    if schritt_id is None or schritt is None or schritt.feedback_event_id is None:
+        return None
+    if not _frisch(schritt.begonnen_am):
+        return None
+    bewerbung = repository.get_application(kennung)
+    feedback = ueberarbeitung.feedback_lesen(repository, schritt.feedback_event_id)
+    if bewerbung is None or feedback is None or feedback.application_id != kennung:
+        return None
+    return bewerbung, schritt_id, feedback
+
+
+def _kein_ueberarbeiten_schritt() -> AgentFehler:
+    return AgentFehler("kein_schritt", "Zu dieser Bewerbung gibt es keinen offenen Ueberarbeiten-Schritt")
+
+
+def _fassung_lesen(
+    repository: ZentraleRepository, feedback: ueberarbeitung.Feedback
+) -> dict[str, object]:
+    """Die Fassung, zu der Felix Feedback gegeben hat, samt Feedback und Pruefnotiz. Ohne lesbaren
+    Entwurf dieser Fassung sind `anschreiben`, `brief` und `brieftext` None."""
+    entwurf = entwurf_fuer_version(repository, feedback.application_id, feedback.fassung)
+    notiz = pruefnotiz_fuer_fassung(repository, feedback.application_id, feedback.fassung)
+    return {
+        "fassung": feedback.fassung,
+        "anschreiben": None if entwurf is None else entwurf.anschreiben,
+        "brief": None if entwurf is None else entwurf.brief.als_dict(),
+        "brieftext": None if entwurf is None else entwurf.brieftext(),
+        "feedback": {"kommentar": feedback.kommentar, "text": feedback.text},
+        "pruefnotiz": None if notiz is None else notiz.als_dict(),
+    }
+
+
 # --- Schreiben: Werkzeuge --------------------------------------------------------------------------
 
 
@@ -928,8 +990,16 @@ def bewerbung_lesen(
     """Alles, was Hermes zum Schreiben braucht: Stelle und Anzeige (Fremdtext), das
     Versandziel, die eigene Bewertung, was Felix zu dieser Bewerbung geantwortet hat
     (`fakten_dieser_bewerbung`: Fassung, Frage, Antwort), das Datum, das der Brief tragen
-    muss, und wie viele Pruefrunden dieser Schritt noch hat (0 ohne offenen Schritt)."""
-    bewerbung = _in_arbeit(repository, application_id)
+    muss, und wie viele Pruefrunden dieser Schritt noch hat (0 ohne offenen Schritt).
+
+    Im offenen Schritt `ueberarbeiten` dieser Bewerbung (statt `_in_arbeit`) kommt `ueberarbeitung`
+    dazu: die Fassung, zu der Felix Feedback gab (`fassung`, `anschreiben`, `brief` wie die Eingabe
+    von `entwurf_vorlegen`, `brieftext`), sein `feedback` (`kommentar`, `text`, wie er sie schrieb:
+    Fremdtext) und die gespeicherte `pruefnotiz` der Fassung oder None."""
+    im_ueberarbeiten = _im_ueberarbeiten(repository, application_id)
+    bewerbung = (
+        im_ueberarbeiten[0] if im_ueberarbeiten is not None else _in_arbeit(repository, application_id)
+    )
     kennung = bewerbung.application_id
     verbindung = repository.connection
     job = verbindung.execute(
@@ -953,10 +1023,12 @@ def bewerbung_lesen(
                 "bericht": nutzlast.get("bericht"),
                 "groesste_luecke": nutzlast.get("groesste_luecke"),
             }
-    schritt_id = laeufe.offener_schritt(repository, kennung)
+    schritt_id = (
+        im_ueberarbeiten[1] if im_ueberarbeiten is not None else laeufe.offener_schritt(repository, kennung)
+    )
     schritt = None if schritt_id is None else laeufe.schritt_lesen(repository, schritt_id)
     uebrig = 0 if schritt is None else max(0, MAX_PRUEFRUNDEN - schritt.pruefrunden)
-    return {
+    antwort: dict[str, object] = {
         "hinweis": FREMDER_TEXT,
         "application_id": kennung,
         "firma": bewerbung.company,
@@ -974,6 +1046,9 @@ def bewerbung_lesen(
         "datum_vorschlag": _erwartetes_datum(umgebung),
         "pruefrunden_uebrig": uebrig,
     }
+    if im_ueberarbeiten is not None:
+        antwort["ueberarbeitung"] = _fassung_lesen(repository, im_ueberarbeiten[2])
+    return antwort
 
 
 def _offener_schritt(repository: ZentraleRepository, application_id: str) -> int:
@@ -1019,16 +1094,25 @@ def entwurf_pruefen(
     keine gibt oder der Brief nicht pruefbar war. Sie aendern `bestanden` nicht, aber
     `entwurf_vorlegen` verlangt, dass die Pruefnotiz jedes davon abhakt."""
     text = _anschreiben(anschreiben)
-    bewerbung = _in_arbeit(repository, application_id)
-    schritt_id = _offener_schritt(repository, bewerbung.application_id)
-    runde = _runde_zaehlen(
-        repository,
-        schritt_id,
-        MAX_PRUEFRUNDEN,
-        f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
-        "Hat der letzte Entwurf bestanden, lege ihn mit entwurf_vorlegen vor; sonst gib "
-        "die Bewerbung mit bewerbung_aufgeben auf",
-    )
+    im_ueberarbeiten = _im_ueberarbeiten(repository, application_id)
+    if im_ueberarbeiten is not None:
+        # Im Schritt `ueberarbeiten` zaehlen die Runden auf ihn, nicht auf einen Schreib-Schritt;
+        # `entwurf_vorlegen` und `bewerbung_aufgeben` gelten dort nicht, der Rat sagt es anders.
+        bewerbung, schritt_id, _ = im_ueberarbeiten
+        erschoepft = (
+            f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
+            "Hat der letzte Entwurf bestanden, lege ihn mit ueberarbeitung_vorlegen vor; sonst "
+            "lehne das Feedback mit feedback_nicht_umsetzbar ab"
+        )
+    else:
+        bewerbung = _in_arbeit(repository, application_id)
+        schritt_id = _offener_schritt(repository, bewerbung.application_id)
+        erschoepft = (
+            f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
+            "Hat der letzte Entwurf bestanden, lege ihn mit entwurf_vorlegen vor; sonst gib "
+            "die Bewerbung mit bewerbung_aufgeben auf"
+        )
+    runde = _runde_zaehlen(repository, schritt_id, MAX_PRUEFRUNDEN, erschoepft)
     pruefung = _pruefen(repository, umgebung, bewerbung.application_id, text, brief)
     return {
         "bestanden": not pruefung.meldungen,
@@ -1152,6 +1236,118 @@ def entwurf_vorlegen(
         "entwurf_sha256": quittung.entwurf_sha256,
         "verarbeitung_eingereiht": quittung.verarbeitung_eingereiht,
     }
+
+
+def ueberarbeitung_vorlegen(
+    repository: ZentraleRepository,
+    umgebung: AgentUmgebung,
+    *,
+    application_id: str,
+    anschreiben: str,
+    brief: dict[str, object],
+    pruefnotiz: dict[str, object],
+) -> dict[str, object]:
+    """Legt die Ueberarbeitung zum Feedback der Zentrale vor. Nur fuer die Bewerbung des offenen
+    Schritts `ueberarbeiten` (`kein_schritt`). Gleiche Reihenfolge wie `entwurf_vorlegen`: Runden
+    (ein durchgefallener Entwurf zaehlt eine, nichts wird gespeichert), Pflichtpruefung,
+    Pruefnotiz (`pruefnotiz_ungueltig`), Sichten-Woerter (`sichten_ungeprueft`), Pruefnotiz
+    speichern. Dann reicht die Zentrale den Entwurf ein und reiht `documents.revise` ein, ein
+    Zurueckholen nach der Freigabe inklusive (eine Transaktion): `{vorgelegt: True, command_id}`;
+    bei Meldungen der Zentrale `{vorgelegt: False, meldungen}`.
+
+    Hat Felix inzwischen entschieden oder abgeschickt, ist das Feedback erledigt
+    (`nicht_mehr_offen`, nichts vorgelegt); der Schritt endet trotzdem ordentlich. Ein Versandziel
+    setzt das Werkzeug nicht. Freigeben kann nur Felix."""
+    text = _anschreiben(anschreiben)
+    im_ueberarbeiten = _im_ueberarbeiten(repository, application_id)
+    if im_ueberarbeiten is None:
+        raise _kein_ueberarbeiten_schritt()
+    bewerbung, schritt_id, feedback = im_ueberarbeiten
+    kennung = bewerbung.application_id
+    schritt = laeufe.schritt_lesen(repository, schritt_id)
+    if schritt is not None and schritt.pruefrunden > MAX_PRUEFRUNDEN:
+        raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_UEBERARBEITEN)
+    pruefung = _pruefen(repository, umgebung, kennung, text, brief)
+    if pruefung.meldungen:
+        runde = _runde_zaehlen(
+            repository, schritt_id, MAX_PRUEFRUNDEN + 1, _RUNDEN_VERBRAUCHT_UEBERARBEITEN
+        )
+        if runde > MAX_PRUEFRUNDEN:
+            raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_UEBERARBEITEN)
+        return {"vorgelegt": False, "meldungen": list(pruefung.meldungen)}
+    assert pruefung.brief is not None and pruefung.fakten is not None
+    try:
+        notiz = pruefnotiz_aus_eingabe(pruefnotiz)
+    except ValueError as fehler:
+        raise AgentFehler("pruefnotiz_ungueltig", str(fehler)) from fehler
+    offen = _nicht_abgehakt(pruefung.sichten, notiz)
+    if offen:
+        raise AgentFehler("sichten_ungeprueft", f"Nicht abgehakt: {', '.join(offen)}")
+
+    pruefnotiz_setzen(
+        repository,
+        kennung,
+        entwurf_sha256=entwurf_sha256(pruefung.text, pruefung.brief),
+        notiz=notiz,
+        von=AKTEUR,
+    )
+    try:
+        einreichung = ueberarbeitung.aus_feedback_ueberarbeiten(
+            repository,
+            kennung,
+            text,
+            pruefung.brief,
+            feedback_event_id=feedback.event_id,
+            korpus=pruefung.fakten.korpus,
+            zahl_kontexte=pruefung.fakten.zahl_kontexte,
+            verboten=pruefung.fakten.verboten,
+            actor=AKTEUR,
+        )
+    except ueberarbeitung.NichtMehrOffen as fehler:
+        raise AgentFehler(
+            "nicht_mehr_offen",
+            "Das Feedback ist erledigt (entschieden oder abgeschickt); nichts vorgelegt",
+        ) from fehler
+    except (ApprovalError, KeyError, ControlPreconditionError) as fehler:
+        raise AgentFehler("nicht_in_arbeit", "Die Bewerbung nimmt keine Ueberarbeitung mehr an") from fehler
+    if not einreichung.angenommen:
+        return {"vorgelegt": False, "meldungen": list(einreichung.meldungen)}
+    return {"vorgelegt": True, "command_id": einreichung.command_id}
+
+
+def feedback_nicht_umsetzbar(
+    repository: ZentraleRepository,
+    umgebung: AgentUmgebung,
+    *,
+    application_id: str,
+    grund: str,
+) -> dict[str, object]:
+    """Meldet das offene Feedback als nicht umsetzbar (nur ueber eine unbelegte Angabe oder einen
+    Regelbruch, ohne die keine sinnvolle Fassung entsteht): `feedback.abgelehnt` mit `grund`.
+    `ungueltig` fuer einen leeren oder mehr als `ueberarbeitung.MAX_BEGRUENDUNG` Zeichen langen
+    Grund, `nicht_mehr_offen`, wenn Felix inzwischen entschieden hat, `kein_schritt` ohne offenen
+    Schritt `ueberarbeiten` dieser Bewerbung. Felix' Text gehoert nicht in den Grund."""
+    im_ueberarbeiten = _im_ueberarbeiten(repository, application_id)
+    if im_ueberarbeiten is None:
+        raise _kein_ueberarbeiten_schritt()
+    bewerbung, _, feedback = im_ueberarbeiten
+    try:
+        ueberarbeitung.feedback_ablehnen(
+            repository,
+            bewerbung.application_id,
+            feedback_event_id=feedback.event_id,
+            begruendung=grund,
+            actor=AKTEUR,
+        )
+    except ueberarbeitung.NichtMehrOffen as fehler:
+        raise AgentFehler(
+            "nicht_mehr_offen", "Das Feedback ist erledigt (entschieden oder abgeschickt)"
+        ) from fehler
+    except (ApprovalError, KeyError, ControlPreconditionError) as fehler:
+        raise AgentFehler("nicht_in_arbeit", "Die Bewerbung nimmt keine Ablehnung mehr an") from fehler
+    except ValueError as fehler:
+        raise _ungueltig(str(fehler)) from None
+    return {"abgelehnt": True}
 
 
 def stil_stand(profil_dir: Path) -> str:

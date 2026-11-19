@@ -23,10 +23,16 @@ from bot_hilfen import BRIEF, TEXT_ZWEI, neue_bewerbung, tick, werkstatt_runtime
 
 from bewerbung.control.runtime import ControlRuntime
 from bewerbung.zentrale import agent_werkzeuge, antworten, autonomie, freigaben, pruefnotiz
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import entwurf_sha256
 from bewerbung.zentrale.modelle import ApplicationStatus, CommandRecord
 from bewerbung.zentrale.pult_daten import feedback_erfassen
+from bewerbung.zentrale.ueberarbeitung import (
+    FEEDBACK_GESCHEITERT,
+    FEEDBACK_UMGESETZT,
+    abschliessen,
+    offenes_feedback_lesen,
+)
 from bewerbung.zentrale.versandziel import EREIGNIS as ZIEL_GESETZT
 from bewerbung.zentrale.versandziel import versandziel_setzen
 
@@ -197,6 +203,66 @@ def test_feedback_geht_den_fragen_voran(repo: ZentraleRepository, tmp_path: Path
     )
 
     assert autonomie.bereitschaft(repo, application_id).stand == "feedback_offen"
+
+
+def _feedback_abschliessen(repo: ZentraleRepository, application_id: str, art: str) -> None:
+    feedback = offenes_feedback_lesen(repo, application_id)
+    assert feedback is not None
+    with schreibtransaktion(repo):
+        abschliessen(repo, feedback, art, akteur="zentrale")
+
+
+def test_nach_gescheitertem_feedback_nicht_bereit(repo: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(repo, tmp_path)
+    feedback_erfassen(
+        repo, application_id, fassung=1, kommentar="Bitte kürzer.", text=None, von="felix"
+    )
+    _feedback_abschliessen(repo, application_id, FEEDBACK_GESCHEITERT)
+
+    bereit = autonomie.bereitschaft(repo, application_id)
+
+    assert bereit.stand == "nach_feedback"
+    assert bereit.fassung == 1
+    assert bereit.faellig_am is None and bereit.fragen_seit is None
+
+
+def test_fassung_aus_feedback_nicht_bereit(repo: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(repo, tmp_path)
+    feedback_erfassen(
+        repo, application_id, fassung=1, kommentar="Bitte kürzer.", text=None, von="felix"
+    )
+    _feedback_abschliessen(repo, application_id, FEEDBACK_UMGESETZT)
+
+    assert autonomie.bereitschaft(repo, application_id).stand == "nach_feedback"
+
+
+def test_nach_feedback_mit_offener_frage_verfaellt_nicht(
+    repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr
+) -> None:
+    application_id = hermes_fassung_anlegen(repo, tmp_path, fragen=FRAGEN)
+    seit = _seit(repo, application_id)
+    feedback_erfassen(
+        repo, application_id, fassung=1, kommentar="Bitte kürzer.", text=None, von="felix"
+    )
+    _feedback_abschliessen(repo, application_id, FEEDBACK_GESCHEITERT)
+    lebendig = _lebendig(repo, application_id, "documents")
+    assert lebendig > 0
+
+    bilanz = _schritt(repo, uhr, seit + timedelta(days=8))
+
+    assert bilanz == BILANZ()
+    assert _kommandos(repo, "application.archive") == []
+    assert _ereignisse(repo, application_id, autonomie.VERFALLEN) == []
+    bewerbung = repo.get_application(application_id)
+    assert bewerbung is not None
+    assert bewerbung.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
+    assert _lebendig(repo, application_id, "documents") == lebendig
+
+
+def test_ohne_feedback_wie_bisher(repo: ZentraleRepository, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(repo, tmp_path)
+
+    assert autonomie.bereitschaft(repo, application_id).stand == "bereit"
 
 
 def test_empfaenger_pruefen_mit_grund(repo: ZentraleRepository, tmp_path: Path) -> None:

@@ -24,7 +24,8 @@ from bewerbung.zentrale.bewerbungsfakten import (
     vereinige,
     zusatzwerte,
 )
-from bewerbung.zentrale.datenbank import ZentraleRepository
+from bewerbung.zentrale import ueberarbeitung
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import entwurf_fuer_version, pflichtpruefung
 from bewerbung.zentrale.pruefnotiz import (
     antworten_erfassen,
@@ -146,6 +147,13 @@ def test_feedback_text_gilt_als_belegt(tmp_path: Path) -> None:
         repository, a, fassung=1, kommentar="Bitte den Eintritt ergänzen", text=None, von="felix"
     )
     assert fakten_texte(repository, a) == ()  # der Kommentar belegt nichts
+    # Ein zweites Feedback nimmt die Zentrale erst an, wenn das erste beendet ist.
+    offen = ueberarbeitung.offenes_feedback_lesen(repository, a)
+    assert offen is not None
+    with schreibtransaktion(repository):
+        ueberarbeitung.abschliessen(
+            repository, offen, ueberarbeitung.FEEDBACK_GESCHEITERT, akteur="zentrale"
+        )
 
     feedback_erfassen(
         repository,

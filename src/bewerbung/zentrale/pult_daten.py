@@ -35,12 +35,14 @@ from pathlib import Path
 from typing import Any
 
 from bewerbung.zentrale import (
+    aenderungen,
     autonomie,
     durchsicht,
     entwuerfe,
     laeufe,
     portal_laeufe,
     pruefnotiz,
+    ueberarbeitung,
     zustellung,
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
@@ -65,7 +67,8 @@ from bewerbung.zentrale.versandziel import (
 
 _LOG = logging.getLogger(__name__)
 
-FEEDBACK_ERFASST = "feedback.erfasst"
+# Der Name gehoert `ueberarbeitung`; hier bleibt er fuer `hinweis` und `bewerbungsfakten`.
+FEEDBACK_ERFASST = ueberarbeitung.FEEDBACK_ERFASST
 QUELLE_PULT = "pult"
 MAX_KOMMENTAR = 2000
 MAX_TEXT = 15_000
@@ -117,7 +120,8 @@ class PultKarte:
     `fragen[].antwort` (None, solange er nicht geantwortet hat); None ohne Notiz.
     `autonom` ist der Stand der Fassung auf dem Weg zum autonomen Versand
     (A2, `autonomie.bereitschaft`): {stand, grund, faellig_am, verfaellt_am}.
-    `stand` ist `bereit`, `offene_fragen`, `empfaenger_pruefen` oder `feedback_offen`;
+    `stand` ist `bereit`, `offene_fragen`, `empfaenger_pruefen`, `feedback_offen` oder
+    `nach_feedback`;
     `grund` ist bei `empfaenger_pruefen` der Grund der Empfaenger-Regel (etwa
     `domain_unbelegt`), sonst None; `faellig_am` ist bei `bereit` der Moment, ab dem die
     Unterlagen autonom freigegeben werden duerfen (None, solange der Tick noch keinen
@@ -127,6 +131,11 @@ class PultKarte:
     Autonomie aus ist (`BEWERBUNG_AUTONOM`), wenn die Fassung nicht autonom laufen kann
     (`nicht_autonom`: nicht von Hermes, Portal, ohne Pruefnotiz) und wenn ihr Stand nicht
     lesbar ist (die Karte bleibt, der Grund steht im Protokoll).
+    `ueberarbeitung` ist der Stand der Ueberarbeitung nach Felix' Feedback
+    (`ueberarbeitung_stand`): {stand, fassung, seit, grund} oder None.
+    `abweichungen` sind die Saetze, in denen die Fassung von Felix' eigenem Text
+    aus dem umgesetzten Feedback abweicht (`abweichungen`): None ohne
+    Vergleichstext, `()` ohne Unterschied.
     `portal` ist bei Unterlagen-Karten None; bei einer Portal-Karte (Bewerbung in
     `wartet_auf_absendefreigabe` mit aktivem Portal-Lauf, `portal_karten`) der Stand des
     Laufs: lauf_id, zustand, hindernis, feldtabelle, feldtabelle_sha256, fragen, antworten,
@@ -154,6 +163,8 @@ class PultKarte:
     pruefnotiz: dict[str, object] | None
     autonom: dict[str, object] | None
     portal: dict[str, object] | None = None
+    ueberarbeitung: dict[str, object] | None = None
+    abweichungen: tuple[str, ...] | None = None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -406,9 +417,7 @@ def offene_bewerbungen(
     ).fetchall()
     # Das neueste offene Feedback je Bewerbung; `offenes_feedback` liefert nur das
     # zur aktuellen Fassung und das aelteste zuerst, der letzte Eintrag gewinnt.
-    feedback_seit = {
-        eintrag["application_id"]: eintrag["am"] for eintrag in offenes_feedback(repository)
-    }
+    feedback_seit = _feedback_seit(repository)
     karten: list[PultKarte] = []
     for zeile in zeilen:
         application_id = zeile["application_id"]
@@ -439,10 +448,207 @@ def offene_bewerbungen(
                 feedback_offen_seit=feedback_seit.get(application_id),
                 pruefnotiz=_pruefnotiz(repository, application_id, fassung),
                 autonom=_autonom(repository, application_id) if autonom else None,
+                ueberarbeitung=_stand_sicher(repository, application_id),
+                abweichungen=_abweichungen_sicher(repository, application_id, fassung),
             )
         )
     return karten
 
+
+
+# --- Stand der Ueberarbeitung und Abweichungen ------------------------------------------
+
+MAX_ABWEICHUNGEN = 20
+_LEERZEILEN = re.compile(r"\n{3,}")
+
+
+def _abschluss_zu(
+    repository: ZentraleRepository, application_id: str, feedback_event_id: int, *arten: str
+) -> tuple[str, dict[str, object], str] | None:
+    """Der Abschluss (Art, Nutzlast, Zeitpunkt) zum Feedback `feedback_event_id`, wenn er von
+    einer der `arten` ist; die Zuordnung ueber die Ereignisnummer in der Nutzlast."""
+    zeilen = repository.connection.execute(
+        "SELECT event_type, payload_json, created_at FROM events "
+        "WHERE application_id = ? AND event_type IN (?, ?, ?) ORDER BY event_id DESC",
+        (application_id, *ueberarbeitung.ABSCHLUSS),
+    )
+    for zeile in zeilen:
+        nutzlast = ueberarbeitung._nutzlast(zeile["payload_json"])
+        bezug = nutzlast.get("feedback_event_id")
+        if type(bezug) is int and bezug == feedback_event_id:
+            if zeile["event_type"] in arten:
+                return zeile["event_type"], nutzlast, zeile["created_at"]
+            return None
+    return None
+
+
+def _schritt_frisch(begonnen_am: str, jetzt: datetime) -> bool:
+    """Ob ein Schritt, der `begonnen_am` begann, noch nicht verfallen ist (dieselbe Grenze wie
+    `agent_werkzeuge._frisch`). Ein unlesbarer Zeitpunkt gilt als verfallen."""
+    try:
+        return jetzt - datetime.fromisoformat(begonnen_am) <= laeufe.SCHRITT_VERFALL
+    except (TypeError, ValueError):
+        return False
+
+
+def ueberarbeitung_stand(
+    repository: ZentraleRepository, application_id: str, *, jetzt: datetime | None = None
+) -> dict[str, object] | None:
+    """Wie es um die Ueberarbeitung nach Felix' Feedback zur aktuellen Fassung steht:
+    {stand, fassung, seit, grund}, sonst None. `jetzt` ist der Bezug fuer das Alter des Pulses
+    (Standard: die Uhr, UTC).
+
+    - `laeuft`: offenes Feedback und ein offener, noch nicht verfallener Schritt `ueberarbeiten`
+      (hoechstens `laeufe.SCHRITT_VERFALL` alt, wie `laeufe._schritt_laeuft`); `wartet`: offenes
+      Feedback ohne einen solchen Schritt (auch wenn der Treiber mitten im Schritt starb und der
+      Schritt noch offen steht). Der Grund ist bei `wartet` `hermes_pausiert`, wenn der Puls des Agenten
+      da ist, hoechstens `PULS_VERALTET` alt ist und `pausiert` sagt; sonst None (auch bei
+      fehlendem oder veraltetem Puls). `seit` ist der Zeitpunkt des Feedbacks.
+    - `gescheitert` / `abgelehnt`: Das neueste Feedback (nach `event_id`) zur aktuellen Fassung
+      ist abgeschlossen mit `feedback.gescheitert` bzw. `feedback.abgelehnt`; `grund` ist dessen
+      Code bzw. Hermes' Begruendung, `seit` der Zeitpunkt des Abschlusses. Der Grund `entschieden`
+      (Felix hat selbst entschieden), jede Entscheidung von Felix nach dem Feedback
+      (`ueberarbeitung._danach_entschieden`) und jedes andere Ende (umgesetzt, entschieden ohne
+      Abschluss) ergeben None.
+
+    Nur lesend."""
+    bewerbung = repository.get_application(application_id)
+    if bewerbung is None:
+        return None
+    offen = ueberarbeitung.offenes_feedback_lesen(repository, application_id)
+    if offen is not None:
+        grund: str | None = None
+        zeitpunkt = datetime.now(timezone.utc) if jetzt is None else jetzt
+        schritt_id = laeufe.offener_ueberarbeiten_schritt(repository, application_id)
+        schritt = None if schritt_id is None else laeufe.schritt_lesen(repository, schritt_id)
+        if schritt is not None and _schritt_frisch(schritt.begonnen_am, zeitpunkt):
+            stand = "laeuft"
+        else:
+            stand = "wartet"
+            puls = laeufe.puls_lesen(repository, laeufe.PULS_AGENT)
+            if puls is not None and puls.zustand == "pausiert":
+                try:
+                    frisch = zeitpunkt - datetime.fromisoformat(puls.gesehen_am) <= laeufe.PULS_VERALTET
+                except (TypeError, ValueError):
+                    frisch = False
+                if frisch:
+                    grund = "hermes_pausiert"
+        return {"stand": stand, "fassung": offen.fassung, "seit": offen.am, "grund": grund}
+
+    neuestes = ueberarbeitung._neuestes_feedback(repository, bewerbung)
+    if neuestes is None:
+        return None
+    abschluss = _abschluss_zu(
+        repository,
+        application_id,
+        neuestes.event_id,
+        ueberarbeitung.FEEDBACK_GESCHEITERT,
+        ueberarbeitung.FEEDBACK_ABGELEHNT,
+    )
+    if abschluss is None:
+        return None
+    # Hat Felix danach entschieden (Freigabe oder Ablehnung nach dem Feedback, nach `event_id`),
+    # gehoert der alte Fehlschlag oder die Ablehnung nicht mehr auf die Karte.
+    if ueberarbeitung._danach_entschieden(repository, bewerbung, neuestes):
+        return None
+    art, nutzlast, seit = abschluss
+    roh = nutzlast.get("grund")
+    grund_text = roh if isinstance(roh, str) else None
+    if art == ueberarbeitung.FEEDBACK_GESCHEITERT:
+        if grund_text == ueberarbeitung._ENTSCHIEDEN:
+            return None
+        stand = "gescheitert"
+    else:
+        stand = "abgelehnt"
+    return {"stand": stand, "fassung": neuestes.fassung, "seit": seit, "grund": grund_text}
+
+
+def _normalisiert(text: str) -> str:
+    """Zeilenenden LF, kein Leerraum am Zeilenende, hoechstens eine Leerzeile, ohne Rand."""
+    zeilen = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return _LEERZEILEN.sub("\n\n", "\n".join(zeile.rstrip() for zeile in zeilen)).strip()
+
+
+def abweichungen(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> tuple[str, ...] | None:
+    """Wo `fassung` von Felix' eigenem Text abweicht: Er hat zur Vorfassung (`fassung - 1`)
+    Feedback mit einem geaenderten Text gegeben, und Hermes hat es umgesetzt
+    (`feedback.umgesetzt`). Verglichen werden dessen Text und der Brief der Fassung
+    (`Entwurf.brieftext`), beide normalisiert (CRLF, Leerraum am Zeilenende, mehrfache Leerzeilen,
+    Rand), als Satzzeilen (`aenderungen._satzzeilen`): hoechstens `MAX_ABWEICHUNGEN`, dazu bei
+    mehr eine Zeile `… und N weitere` (N = die ausgelassenen).
+
+    None, wenn es kein umgesetztes Feedback zur Vorfassung gibt, es keinen Text hatte oder der
+    Entwurf der Fassung nicht lesbar ist; `()`, wenn nichts abweicht. Bei mehreren umgesetzten
+    Feedbacks zur Vorfassung gilt das mit der groessten `event_id`. Nur lesend."""
+    umgesetzt: int | None = None
+    zeilen = repository.connection.execute(
+        "SELECT payload_json FROM events WHERE application_id = ? AND event_type = ? "
+        "ORDER BY event_id DESC",
+        (application_id, ueberarbeitung.FEEDBACK_UMGESETZT),
+    )
+    for zeile in zeilen:
+        nutzlast = ueberarbeitung._nutzlast(zeile["payload_json"])
+        bezug = nutzlast.get("feedback_event_id")
+        if nutzlast.get("fassung") == fassung - 1 and type(bezug) is int:
+            umgesetzt = bezug
+            break
+    if umgesetzt is None:
+        return None
+    feedback = ueberarbeitung.feedback_lesen(repository, umgesetzt)
+    if feedback is None or not feedback.text:
+        return None
+    entwurf = _entwurf(repository, application_id, fassung)
+    if entwurf is None:
+        return None
+    alt, neu = _normalisiert(feedback.text), _normalisiert(entwurf.brieftext())
+    if alt == neu:
+        return ()
+    zeilen = aenderungen._satzzeilen(alt, neu)
+    if len(zeilen) <= MAX_ABWEICHUNGEN:
+        return tuple(zeilen)
+    # Felix sieht jede Aenderung (Spec §7.4): Was nicht mehr in die Liste passt, wird gezaehlt.
+    return (*zeilen[:MAX_ABWEICHUNGEN], f"… und {len(zeilen) - MAX_ABWEICHUNGEN} weitere")
+
+
+def _feedback_seit(repository: ZentraleRepository) -> dict[str, str]:
+    """Wann das offene Feedback je Bewerbung erfasst wurde (`offenes_feedback`). Scheitert das
+    Lesen als Ganzes, fehlt es auf allen Karten (Protokoll: Typ der Ausnahme); die Liste steht."""
+    try:
+        return {
+            eintrag["application_id"]: eintrag["am"] for eintrag in offenes_feedback(repository)
+        }
+    except Exception as fehler:  # noqa: BLE001 - das Feedback haelt die Liste nicht auf
+        _LOG.warning("Offenes Feedback nicht lesbar (%s)", type(fehler).__name__)
+        return {}
+
+
+def _stand_sicher(
+    repository: ZentraleRepository, application_id: str, *, jetzt: datetime | None = None
+) -> dict[str, object] | None:
+    """`ueberarbeitung_stand` fuer die Karte: scheitert das Lesen, fehlt nur dieser Stand (das
+    Protokoll nennt die Bewerbung und den Typ der Ausnahme)."""
+    try:
+        return ueberarbeitung_stand(repository, application_id, jetzt=jetzt)
+    except Exception as fehler:  # noqa: BLE001 - ein kaputter Stand haelt die Liste nicht auf
+        _LOG.warning(
+            "Stand der Ueberarbeitung zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
+        )
+        return None
+
+
+def _abweichungen_sicher(
+    repository: ZentraleRepository, application_id: str, fassung: int
+) -> tuple[str, ...] | None:
+    """`abweichungen` fuer die Karte: scheitert das Lesen, fehlen nur die Abweichungen."""
+    try:
+        return abweichungen(repository, application_id, fassung)
+    except Exception as fehler:  # noqa: BLE001 - kaputte Abweichungen halten die Liste nicht auf
+        _LOG.warning(
+            "Abweichungen zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
+        )
+        return None
 
 
 # --- Portal-Karten ---------------------------------------------------------------------
@@ -524,6 +730,7 @@ def portal_karten(
     except (OSError, ValueError):
         wurzel = None
     zeilen = repository.connection.execute(_PORTAL_KARTEN_SQL, (_WARTET_VERSAND,)).fetchall()
+    feedback_seit = _feedback_seit(repository)
     karten: list[PultKarte] = []
     for zeile in zeilen:
         lauf = None
@@ -553,7 +760,7 @@ def portal_karten(
                     anschreiben=durchsicht._mehrzeilig(entwurf.brieftext()) if entwurf else "",
                     wartet_auf_durchsicht=False,
                     seit=lauf.erstellt,
-                    feedback_offen_seit=None,
+                    feedback_offen_seit=feedback_seit.get(application_id),
                     pruefnotiz=_pruefnotiz(repository, application_id, fassung),
                     autonom=None,
                     portal=portal_darstellung(
@@ -561,6 +768,8 @@ def portal_karten(
                         briefdatum_alter_tage=_alter_tage(zeile["fassung_seit"], jetzt),
                         fenster_belegt_von=None if belegt is None else belegt.application_id,
                     ),
+                    ueberarbeitung=_stand_sicher(repository, application_id, jetzt=jetzt),
+                    abweichungen=_abweichungen_sicher(repository, application_id, fassung),
                 )
             )
         except Exception as fehler:  # noqa: BLE001 - eine kaputte Karte haelt die Liste nicht auf
@@ -751,16 +960,18 @@ def feedback_erfassen(
 ) -> None:
     """Haelt Felix' Feedback zu einer Fassung fest: das Ereignis `feedback.erfasst`
     mit {fassung, kommentar, text, von} und Akteur `sales-ui:<von>`. Kein Kommando,
-    kein Zustandswechsel; die Durchsicht-Sitzung setzt es um (`offenes_feedback`).
+    kein Zustandswechsel; umgesetzt wird es aus `offenes_feedback`.
 
     ValueError, bevor etwas gelesen wird: `von` passt nicht auf
     `[A-Za-z0-9_.@-]{1,60}`, `fassung` ist keine ganze Zahl, weder `kommentar`
     (hoechstens 2000 Zeichen) noch `text` (das geaenderte Anschreiben, hoechstens
-    15000) ist angegeben oder einer ist zu lang. Dann KeyError fuer eine
-    unbekannte Bewerbung und PultAblehnung mit `nicht_offen` (nicht in
-    `wartet_auf_unterlagenfreigabe`), `fassung_veraltet` (nicht die aktuelle
-    Fassung) oder `schon_entschieden` (die Fassung ist verbucht oder ein
-    Kommando steht an: das Feedback ginge verloren). Feedback ist Datum, keine
+    15000) ist angegeben oder einer ist zu lang. Dann prueft
+    `ueberarbeitung.annahme_pruefen`: KeyError fuer eine unbekannte Bewerbung und
+    PultAblehnung mit `nicht_offen` (weder vor der Unterlagenfreigabe noch eine
+    freigegebene Portal-Bewerbung in einem ueberarbeitbaren Lauf), `fassung_veraltet`
+    (nicht die aktuelle Fassung), `schon_entschieden` (die Fassung ist verbucht oder
+    ein Kommando steht an: das Feedback ginge verloren) oder `ueberarbeitung_laeuft`
+    (ein Feedback zur Fassung ist noch offen). Feedback ist Datum, keine
     Entscheidung: Auch eine Fassung, die auf das GO der Durchsicht wartet,
     nimmt es an. Pruefen und Schreiben laufen unter einer Schreibsperre."""
     if not isinstance(von, str) or _VON.fullmatch(von) is None:
@@ -776,15 +987,10 @@ def feedback_erfassen(
         raise RuntimeError("Feedback erfassen braucht eine freie Verbindung")
     try:
         verbindung.execute("BEGIN IMMEDIATE")
+        ueberarbeitung.annahme_pruefen(repository, application_id, fassung)
         bewerbung = repository.get_application(application_id)
-        if bewerbung is None:
+        if bewerbung is None:  # pragma: no cover - annahme_pruefen wirft vorher KeyError
             raise KeyError(application_id)
-        if bewerbung.status is not _WARTET:
-            raise PultAblehnung("nicht_offen")
-        if fassung != bewerbung.artifact_version:
-            raise PultAblehnung("fassung_veraltet")
-        if _schon_entschieden(repository, application_id) is not None:
-            raise PultAblehnung("schon_entschieden")
         repository._insert_event(
             application_id,
             bewerbung.run_id,
@@ -862,55 +1068,37 @@ def versandziel_im_pult_setzen(
 def offenes_feedback(
     repository: ZentraleRepository, *, application_id: str | None = None
 ) -> list[dict[str, object]]:
-    """Das Feedback, das noch umzusetzen ist, das aelteste zuerst: `feedback.erfasst`
-    zur aktuellen Fassung einer Bewerbung, die noch auf die Unterlagenfreigabe
-    wartet und ueber deren Fassung noch nichts verbucht ist (weder Freigeben,
-    Ablehnen noch die Ueberarbeitung, die das Feedback umsetzt). Eine neue Fassung
-    oder eine Entscheidung beendet es. Je Eintrag application_id, firma, rolle,
+    """Das Feedback, das noch umzusetzen ist, das aelteste zuerst: je Bewerbung
+    hoechstens das eine offene (`ueberarbeitung.offenes_feedback_lesen`: das neueste
+    zur aktuellen Fassung, vor der Unterlagenfreigabe oder bei einer freigegebenen
+    Portal-Bewerbung in einem ueberarbeitbaren Lauf, solange kein Abschluss und keine
+    spaetere Entscheidung es beendet hat). Je Eintrag application_id, firma, rolle,
     fassung, kommentar, text (voll, oder None), von und am. Mit `application_id` nur
     das dieser einen Bewerbung (dieselbe Regel; `autonomie.bereitschaft` fragt so).
     Nur lesend."""
-    zeilen = repository.connection.execute(
-        """
-        SELECT e.payload_json, e.created_at,
-               a.application_id, a.company, a.role, a.artifact_version
-        FROM events AS e
-        JOIN applications AS a ON a.application_id = e.application_id
-        WHERE e.event_type = ?
-          AND a.status = ?
-          AND (? IS NULL OR a.application_id = ?)
-          AND NOT EXISTS (
-              SELECT 1 FROM approvals
-              WHERE approvals.application_id = a.application_id
-                AND approvals.stage = 'documents'
-                AND approvals.run_id = a.run_id
-                AND approvals.artifact_version = a.artifact_version
-                AND approvals.consumed_at IS NOT NULL
-          )
-        ORDER BY e.event_id
-        """,
-        (FEEDBACK_ERFASST, _WARTET, application_id, application_id),
-    ).fetchall()
-    offen: list[dict[str, object]] = []
-    for zeile in zeilen:
-        nutzlast = durchsicht._nutzlast(zeile["payload_json"])
-        fassung = nutzlast.get("fassung")
-        if type(fassung) is not int or fassung != zeile["artifact_version"]:
+    if application_id is None:
+        offen = ueberarbeitung.offene_feedbacks(repository)
+    else:
+        eines = ueberarbeitung.offenes_feedback_lesen(repository, application_id)
+        offen = [] if eines is None else [eines]
+    eintraege: list[dict[str, object]] = []
+    for feedback in offen:
+        bewerbung = repository.get_application(feedback.application_id)
+        if bewerbung is None:  # pragma: no cover - offenes Feedback hat eine Bewerbung
             continue
-        kommentar, text, von = (nutzlast.get(name) for name in ("kommentar", "text", "von"))
-        offen.append(
+        eintraege.append(
             {
-                "application_id": zeile["application_id"],
-                "firma": _einzeilig(zeile["company"]),
-                "rolle": _einzeilig(zeile["role"]),
-                "fassung": fassung,
-                "kommentar": kommentar if isinstance(kommentar, str) else None,
-                "text": text if isinstance(text, str) else None,
-                "von": _einzeilig(von),
-                "am": zeile["created_at"],
+                "application_id": feedback.application_id,
+                "firma": _einzeilig(bewerbung.company),
+                "rolle": _einzeilig(bewerbung.role),
+                "fassung": feedback.fassung,
+                "kommentar": feedback.kommentar,
+                "text": feedback.text,
+                "von": _einzeilig(feedback.von),
+                "am": feedback.am,
             }
         )
-    return offen
+    return eintraege
 
 
 def _eingerueckt(text: str, einzug: str) -> str:
