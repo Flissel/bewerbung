@@ -52,7 +52,8 @@ def _offen(repo: ZentraleRepository, application_id: str, stage: str = "document
 
 
 def _autonom_frei(repo: ZentraleRepository, application_id: str) -> None:
-    """Die Zentrale gibt die Unterlagen selbst frei (Akteur `zentrale:autonom`)."""
+    """Die Zentrale gibt die Unterlagen selbst frei (Akteur `zentrale:autonom`). Nach Feedback geht
+    das nie (Spec §7.6): Diese Tests gehen dann ueber `_pult_frei` und zaehlen die Freigabe mit."""
     offen = _offen(repo, application_id)
     freigaben.autonom_unterlagen_freigeben(
         repo,
@@ -192,6 +193,25 @@ def test_voll_ohne_beitrag_autonom(repo: ZentraleRepository, tmp_path: Path) -> 
     assert _hinweis(repo, application_id) == hinweis.VOLL
 
 
+def test_autonome_freigabe_ist_nach_feedback_gesperrt(
+    repo: ZentraleRepository, tmp_path: Path
+) -> None:
+    """Spec §7.6: Hat Felix je Feedback gegeben, gibt die Zentrale die Fassung nie selbst frei
+    (`nicht_offen`); nichts aendert sich."""
+    application_id = hermes_fassung_anlegen(repo, tmp_path)
+    _feedback(repo, application_id)
+    vorher = len(repo.list_events(application_id))
+
+    with pytest.raises(freigaben.PultAblehnung) as fehler:
+        _autonom_frei(repo, application_id)
+
+    assert fehler.value.grund == "nicht_offen"
+    assert len(repo.list_events(application_id)) == vorher
+    assert freigaben.unterlagen_freigabe_akteur(
+        repo, application_id, repo.get_application(application_id).run_id, 1  # type: ignore[union-attr]
+    ) is None
+
+
 def test_ziel_von_aufnahme_oder_hermes_ist_kein_beitrag(
     repo: ZentraleRepository, tmp_path: Path
 ) -> None:
@@ -262,10 +282,10 @@ def test_angaben_ergaenzt(repo: ZentraleRepository, tmp_path: Path) -> None:
 def test_kommentar_allein(repo: ZentraleRepository, tmp_path: Path) -> None:
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback(repo, application_id)
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("hinweise",)
-    assert _hinweis(repo, application_id) == VORSPANN + "Hinweise zum Text gegeben."
+    assert _beitraege(repo, application_id) == ("hinweise", "freigabe")
+    assert _hinweis(repo, application_id) == VORSPANN + "Hinweise zum Text gegeben und den Versand freigegeben."
 
 
 def test_eigener_text(repo: ZentraleRepository, tmp_path: Path) -> None:
@@ -273,21 +293,21 @@ def test_eigener_text(repo: ZentraleRepository, tmp_path: Path) -> None:
     ueberarbeitet, aber keine Hinweise gegeben."""
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback(repo, application_id, kommentar=None, text="Sehr geehrte Damen und Herren, ...")
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("text",)
-    assert _hinweis(repo, application_id) == VORSPANN + "den Text selbst überarbeitet."
+    assert _beitraege(repo, application_id) == ("text", "freigabe")
+    assert _hinweis(repo, application_id) == VORSPANN + "den Text selbst überarbeitet und den Versand freigegeben."
 
 
 def test_kommentar_und_text(repo: ZentraleRepository, tmp_path: Path) -> None:
     """Ein Ereignis mit beidem nennt beides, in der Reihenfolge der Tabelle."""
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback(repo, application_id, kommentar="Bitte kuerzer.", text="Sehr geehrte Damen, ...")
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("hinweise", "text")
+    assert _beitraege(repo, application_id) == ("hinweise", "text", "freigabe")
     assert _hinweis(repo, application_id) == (
-        VORSPANN + "Hinweise zum Text gegeben und den Text selbst überarbeitet."
+        VORSPANN + "Hinweise zum Text gegeben, den Text selbst überarbeitet und den Versand freigegeben."
     )
 
 
@@ -306,9 +326,9 @@ def test_kommentar_und_text_in_getrennten_ereignissen(
             repo, offen, ueberarbeitung.FEEDBACK_GESCHEITERT, akteur="zentrale"
         )
     _feedback(repo, application_id)
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("hinweise", "text")
+    assert _beitraege(repo, application_id) == ("hinweise", "text", "freigabe")
 
 
 @pytest.mark.parametrize("leer", ["", "   ", "\n\t "])
@@ -322,9 +342,9 @@ def test_leerer_text_zaehlt_nicht_als_text(
         application_id,
         json.dumps({"fassung": 1, "kommentar": "Bitte kuerzer.", "text": leer, "von": "felix"}),
     )
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("hinweise",)
+    assert _beitraege(repo, application_id) == ("hinweise", "freigabe")
 
 
 def test_leerer_kommentar_ist_kein_hinweis(repo: ZentraleRepository, tmp_path: Path) -> None:
@@ -336,9 +356,9 @@ def test_leerer_kommentar_ist_kein_hinweis(repo: ZentraleRepository, tmp_path: P
         application_id,
         json.dumps({"fassung": 1, "kommentar": "  ", "text": "Mein Brief.", "von": "felix"}),
     )
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("text",)
+    assert _beitraege(repo, application_id) == ("text", "freigabe")
 
 
 def test_feedback_ohne_kommentar_und_ohne_text_zaehlt_im_zweifel_als_hinweis(
@@ -348,9 +368,9 @@ def test_feedback_ohne_kommentar_und_ohne_text_zaehlt_im_zweifel_als_hinweis(
     sich nicht einordnen laesst: im Zweifel mehr Beitrag (wie bisher jedes `feedback.erfasst`)."""
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback_roh(repo, application_id, json.dumps({"fassung": 1, "kommentar": None, "text": None}))
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id) == ("hinweise",)
+    assert _beitraege(repo, application_id) == ("hinweise", "freigabe")
 
 
 def test_unlesbares_feedback_zaehlt_als_text(repo: ZentraleRepository, tmp_path: Path) -> None:
@@ -358,7 +378,7 @@ def test_unlesbares_feedback_zaehlt_als_text(repo: ZentraleRepository, tmp_path:
     geaendert haben."""
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback_roh(repo, application_id, "kein json")
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
     assert "text" in _beitraege(repo, application_id)
     assert "den Text selbst überarbeitet" in _hinweis(repo, application_id)
@@ -562,10 +582,10 @@ def test_beitrag_frueherer_fassung_zaehlt(repo: ZentraleRepository, tmp_path: Pa
     application_id = hermes_fassung_anlegen(repo, tmp_path)
     _feedback(repo, application_id)
     _fassung_zwei_von_hermes(repo, tmp_path, application_id)
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
-    assert _beitraege(repo, application_id, 2) == ("hinweise",)
-    assert _hinweis(repo, application_id, 2) == VORSPANN + "Hinweise zum Text gegeben."
+    assert _beitraege(repo, application_id, 2) == ("hinweise", "freigabe")
+    assert _hinweis(repo, application_id, 2) == VORSPANN + "Hinweise zum Text gegeben und den Versand freigegeben."
 
 
 def test_antwort_zu_fassung_eins_zaehlt_fuer_fassung_zwei(
@@ -575,10 +595,10 @@ def test_antwort_zu_fassung_eins_zaehlt_fuer_fassung_zwei(
     _antwort(repo, application_id)
     _feedback(repo, application_id)
     _fassung_zwei_von_hermes(repo, tmp_path, application_id)
-    _autonom_frei(repo, application_id)
+    _pult_frei(repo, application_id, versand_an=None)
 
     assert _hinweis(repo, application_id, 2) == (
-        VORSPANN + "Angaben ergänzt und Hinweise zum Text gegeben."
+        VORSPANN + "Angaben ergänzt, Hinweise zum Text gegeben und den Versand freigegeben."
     )
 
 
