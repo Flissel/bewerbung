@@ -507,7 +507,8 @@ def ueberarbeitung_stand(
     - `gescheitert` / `abgelehnt`: Das neueste Feedback (nach `event_id`) zur aktuellen Fassung
       ist abgeschlossen mit `feedback.gescheitert` bzw. `feedback.abgelehnt`; `grund` ist dessen
       Code bzw. Hermes' Begruendung, `seit` der Zeitpunkt des Abschlusses. Der Grund `entschieden`
-      (Felix hat selbst entschieden) und jedes andere Ende (umgesetzt, entschieden ohne
+      (Felix hat selbst entschieden), jede Entscheidung von Felix nach dem Feedback
+      (`ueberarbeitung._danach_entschieden`) und jedes andere Ende (umgesetzt, entschieden ohne
       Abschluss) ergeben None.
 
     Nur lesend."""
@@ -546,6 +547,10 @@ def ueberarbeitung_stand(
     )
     if abschluss is None:
         return None
+    # Hat Felix danach entschieden (Freigabe oder Ablehnung nach dem Feedback, nach `event_id`),
+    # gehoert der alte Fehlschlag oder die Ablehnung nicht mehr auf die Karte.
+    if ueberarbeitung._danach_entschieden(repository, bewerbung, neuestes):
+        return None
     art, nutzlast, seit = abschluss
     roh = nutzlast.get("grund")
     grund_text = roh if isinstance(roh, str) else None
@@ -571,7 +576,8 @@ def abweichungen(
     Feedback mit einem geaenderten Text gegeben, und Hermes hat es umgesetzt
     (`feedback.umgesetzt`). Verglichen werden dessen Text und der Brief der Fassung
     (`Entwurf.brieftext`), beide normalisiert (CRLF, Leerraum am Zeilenende, mehrfache Leerzeilen,
-    Rand), als Satzzeilen (`aenderungen._satzzeilen`, hoechstens `MAX_ABWEICHUNGEN`).
+    Rand), als Satzzeilen (`aenderungen._satzzeilen`): hoechstens `MAX_ABWEICHUNGEN`, dazu bei
+    mehr eine Zeile `… und N weitere` (N = die ausgelassenen).
 
     None, wenn es kein umgesetztes Feedback zur Vorfassung gibt, es keinen Text hatte oder der
     Entwurf der Fassung nicht lesbar ist; `()`, wenn nichts abweicht. Bei mehreren umgesetzten
@@ -599,7 +605,11 @@ def abweichungen(
     alt, neu = _normalisiert(feedback.text), _normalisiert(entwurf.brieftext())
     if alt == neu:
         return ()
-    return tuple(aenderungen._satzzeilen(alt, neu)[:MAX_ABWEICHUNGEN])
+    zeilen = aenderungen._satzzeilen(alt, neu)
+    if len(zeilen) <= MAX_ABWEICHUNGEN:
+        return tuple(zeilen)
+    # Felix sieht jede Aenderung (Spec §7.4): Was nicht mehr in die Liste passt, wird gezaehlt.
+    return (*zeilen[:MAX_ABWEICHUNGEN], f"… und {len(zeilen) - MAX_ABWEICHUNGEN} weitere")
 
 
 def _feedback_seit(repository: ZentraleRepository) -> dict[str, str]:

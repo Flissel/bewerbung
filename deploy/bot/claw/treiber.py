@@ -12,7 +12,8 @@ was Hermes getan hat, und er hat keinen Weg zu Freigabe oder Versand.
 
 Arten: `auswahl` und `schreiben` gehoeren zu einem Lauf (`lauf_id`). `auswerten` (die gemeldeten
 Antworten auf Bewerbungen einordnen) kommt ab 20 Uhr Berliner Zeit, hat nur einen Schritt und
-keinen Lauf: `lauf_id` ist dann null, Puls und Pause tragen keinen.
+keinen Lauf: `lauf_id` ist dann null, Puls und Pause tragen keinen. Ebenso `ueberarbeiten`
+(Felix' Feedback zu einer Fassung einarbeiten): Es kommt mit `application_id`, aber ohne Lauf.
 
 Kontingent: Lehnt der Shim ab (Tagesgrenze, Abo-Kontingent), endet Hermes mit einem Fehler, in
 dessen Ausgabe eines der `KONTINGENT_MUSTER` steht. Dann meldet der Treiber `kontingent` (das
@@ -146,8 +147,8 @@ def config_einrichten(vorlage: Path, hermes_home: Path, profil: str) -> Path:
 
 def auftrag(art: str, aufgabe: Mapping[str, Any], ordner: Path) -> str:
     """Der Auftragstext fuer Hermes: `<ordner>/<art>.md` mit lauf_id, ziel und application_id
-    der Aufgabe (`auswerten` hat keine Platzhalter). Eine unbekannte Art ist ein ValueError
-    (auch ein Pfad wie `../x`)."""
+    der Aufgabe (`auswerten` hat keine Platzhalter, `ueberarbeiten` nur `application_id`). Eine
+    unbekannte Art ist ein ValueError (auch ein Pfad wie `../x`)."""
     if art not in ARTEN:
         raise ValueError(f"unbekannte Art: {art!r}")
     vorlage = (ordner / f"{art}.md").read_text(encoding="utf-8")

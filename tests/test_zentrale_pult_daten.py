@@ -34,6 +34,7 @@ from bot_hilfen import (
 from bewerbung import cli
 from bewerbung.control.runtime import TickResult
 from bewerbung.zentrale import (
+    aenderungen,
     autonomie,
     durchsicht,
     entwuerfe,
@@ -1962,6 +1963,34 @@ def test_karte_nach_felix_entscheidung_kein_gescheitert(pult: _Pult) -> None:
     assert pult_daten.ueberarbeitung_stand(pult.repository, anderes) is None
 
 
+@pytest.mark.parametrize(
+    ("art", "grund"),
+    [
+        (ueberarbeitung.FEEDBACK_GESCHEITERT, "hermes_fehlversuche"),
+        (ueberarbeitung.FEEDBACK_ABGELEHNT, "Der Text passt schon."),
+    ],
+)
+def test_alter_abschluss_ueberlebt_felix_freigabe_nicht(pult: _Pult, art: str, grund: str) -> None:
+    """Scheiterte oder lehnte Hermes das Feedback ab und Felix gibt die Fassung trotzdem frei,
+    zeigt die neue Karte nichts Altes mehr (Entscheidung nach dem Feedback, nach `event_id`)."""
+    _feedback_offen(pult)
+    _abschluss(pult, art, grund)
+    stand = _stand(pult)
+    assert stand is not None and stand["stand"] in ("gescheitert", "abgelehnt")
+
+    karte = _karte(pult)
+    entscheiden_ohne_token(
+        pult.repository,
+        pult.application_id,
+        entscheidung="approve",
+        artifact_version=1,
+        binding_sha256=karte.bindung,
+        actor="sales-ui:felix",
+    )
+
+    assert _stand(pult) is None
+
+
 def test_stand_unbekannte_bewerbung_und_umgesetzt_ist_none(pult: _Pult) -> None:
     assert pult_daten.ueberarbeitung_stand(pult.repository, "gibt-es-nicht") is None
     _feedback_offen(pult)
@@ -2007,13 +2036,20 @@ def test_abweichungen_zeigt_geaenderten_satz(pult: _Pult) -> None:
     assert _karte(pult).abweichungen == zeilen
 
 
-def test_abweichungen_hoechstens_zwanzig_zeilen(pult: _Pult) -> None:
+def test_abweichungen_hoechstens_zwanzig_zeilen_und_eine_zaehlzeile(pult: _Pult) -> None:
     felix = "\n\n".join(f"Ganz anderer Satz Nummer {n} steht hier." for n in range(30))
     _mit_fassung_zwei(pult, felix)
+    alle = aenderungen._satzzeilen(
+        pult_daten._normalisiert(felix),
+        pult_daten._normalisiert(entwuerfe.brieftext(TEXT_ZWEI, BRIEF)),
+    )
+    assert len(alle) > 20
 
     zeilen = pult_daten.abweichungen(pult.repository, pult.application_id, 2)
 
-    assert zeilen is not None and len(zeilen) == 20
+    assert zeilen is not None and len(zeilen) == 21
+    assert zeilen[:20] == tuple(alle[:20])
+    assert zeilen[20] == f"… und {len(alle) - 20} weitere"
 
 
 def test_abweichungen_none_ohne_umgesetztes_feedback_oder_text(pult: _Pult) -> None:

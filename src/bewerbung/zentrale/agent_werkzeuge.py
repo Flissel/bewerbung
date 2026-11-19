@@ -186,6 +186,13 @@ _RUNDEN_VERBRAUCHT_VORLEGEN = (
     "durchgefallenes entwurf_vorlegen zaehlt als Runde. Gib die Bewerbung mit "
     "bewerbung_aufgeben auf"
 )
+# Im Schritt `ueberarbeiten` gelten `entwurf_vorlegen` und `bewerbung_aufgeben` nicht
+# (`nicht_in_arbeit`): Der Ausweg ist `feedback_nicht_umsetzbar`.
+_RUNDEN_VERBRAUCHT_UEBERARBEITEN = (
+    f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht; auch ein "
+    "durchgefallenes ueberarbeitung_vorlegen zaehlt als Runde. Lehne das Feedback mit "
+    "feedback_nicht_umsetzbar ab"
+)
 
 
 class AgentFehler(Exception):
@@ -1089,19 +1096,23 @@ def entwurf_pruefen(
     text = _anschreiben(anschreiben)
     im_ueberarbeiten = _im_ueberarbeiten(repository, application_id)
     if im_ueberarbeiten is not None:
-        # Im Schritt `ueberarbeiten` zaehlen die Runden auf ihn, nicht auf einen Schreib-Schritt.
+        # Im Schritt `ueberarbeiten` zaehlen die Runden auf ihn, nicht auf einen Schreib-Schritt;
+        # `entwurf_vorlegen` und `bewerbung_aufgeben` gelten dort nicht, der Rat sagt es anders.
         bewerbung, schritt_id, _ = im_ueberarbeiten
+        erschoepft = (
+            f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
+            "Hat der letzte Entwurf bestanden, lege ihn mit ueberarbeitung_vorlegen vor; sonst "
+            "lehne das Feedback mit feedback_nicht_umsetzbar ab"
+        )
     else:
         bewerbung = _in_arbeit(repository, application_id)
         schritt_id = _offener_schritt(repository, bewerbung.application_id)
-    runde = _runde_zaehlen(
-        repository,
-        schritt_id,
-        MAX_PRUEFRUNDEN,
-        f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
-        "Hat der letzte Entwurf bestanden, lege ihn mit entwurf_vorlegen vor; sonst gib "
-        "die Bewerbung mit bewerbung_aufgeben auf",
-    )
+        erschoepft = (
+            f"Alle {MAX_PRUEFRUNDEN} Pruefrunden dieses Schritts sind verbraucht. "
+            "Hat der letzte Entwurf bestanden, lege ihn mit entwurf_vorlegen vor; sonst gib "
+            "die Bewerbung mit bewerbung_aufgeben auf"
+        )
+    runde = _runde_zaehlen(repository, schritt_id, MAX_PRUEFRUNDEN, erschoepft)
     pruefung = _pruefen(repository, umgebung, bewerbung.application_id, text, brief)
     return {
         "bestanden": not pruefung.meldungen,
@@ -1255,14 +1266,14 @@ def ueberarbeitung_vorlegen(
     kennung = bewerbung.application_id
     schritt = laeufe.schritt_lesen(repository, schritt_id)
     if schritt is not None and schritt.pruefrunden > MAX_PRUEFRUNDEN:
-        raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_VORLEGEN)
+        raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_UEBERARBEITEN)
     pruefung = _pruefen(repository, umgebung, kennung, text, brief)
     if pruefung.meldungen:
         runde = _runde_zaehlen(
-            repository, schritt_id, MAX_PRUEFRUNDEN + 1, _RUNDEN_VERBRAUCHT_VORLEGEN
+            repository, schritt_id, MAX_PRUEFRUNDEN + 1, _RUNDEN_VERBRAUCHT_UEBERARBEITEN
         )
         if runde > MAX_PRUEFRUNDEN:
-            raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_VORLEGEN)
+            raise AgentFehler("runden_erschoepft", _RUNDEN_VERBRAUCHT_UEBERARBEITEN)
         return {"vorgelegt": False, "meldungen": list(pruefung.meldungen)}
     assert pruefung.brief is not None and pruefung.fakten is not None
     try:

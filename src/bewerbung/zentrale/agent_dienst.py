@@ -12,9 +12,9 @@ Routen:
 - `POST /treiber/aufgabe`, `POST /treiber/schritt/{id}/ende`, `POST /treiber/puls`:
   die naechste Aufgabe holen, einen Schritt beenden, den Puls des Treibers melden.
   Die Aufgabe ist `asdict(Aufgabe)`: `art`, `lauf_id`, `schritt_id`, `application_id`, `ziel`;
-  nicht belegte Felder sind JSON `null`, bei der Art `auswerten` (Antworten einordnen, zu
-  keinem Lauf gehoerig) auch `lauf_id`.
-- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 9}`, 503
+  nicht belegte Felder sind JSON `null`, bei den Arten `auswerten` (Antworten einordnen) und
+  `ueberarbeiten` (Felix' Feedback einarbeiten), die zu keinem Lauf gehoeren, auch `lauf_id`.
+- `GET /healthz`: ohne Schluessel; 200 `{"status": "ok", "schema_version": 12}`, 503
   bei unbrauchbarer Datenbank oder abweichender Schema-Version (Image-Mix).
 
 Schluessel: Alles ausser `/healthz` verlangt den Kopf `X-Agent-Key` (verglichen mit

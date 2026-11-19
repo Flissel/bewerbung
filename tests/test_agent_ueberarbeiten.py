@@ -171,8 +171,32 @@ def test_entwurf_pruefen_zaehlt_runden_im_ueberarbeiten_schritt(
             repo, umgebung, application_id=ue.application_id, anschreiben=TEXT, brief=_brief()
         )
     assert fehler.value.code == "runden_erschoepft"
+    _nur_ueberarbeiten_rat(fehler.value.meldung, "ueberarbeitung_vorlegen")
     antwort = bewerbung_lesen(repo, umgebung, application_id=ue.application_id)
     assert antwort["pruefrunden_uebrig"] == 0
+
+
+def _nur_ueberarbeiten_rat(meldung: str, werkzeug: str) -> None:
+    """Im Schritt `ueberarbeiten` fuehren `entwurf_vorlegen` und `bewerbung_aufgeben` zu
+    `nicht_in_arbeit`: Der Rat nennt `werkzeug` und `feedback_nicht_umsetzbar`."""
+    assert werkzeug in meldung and "feedback_nicht_umsetzbar" in meldung
+    assert "entwurf_vorlegen" not in meldung and "bewerbung_aufgeben" not in meldung
+
+
+def test_ueberarbeitung_vorlegen_mit_verbrauchten_runden_rat_ist_feedback_nicht_umsetzbar(
+    repo: ZentraleRepository, umgebung: AgentUmgebung, ue: Ueberarbeiten
+) -> None:
+    with repo.connection:
+        repo.connection.execute(
+            "UPDATE lauf_schritte SET pruefrunden = ? WHERE schritt_id = ?",
+            (MAX_PRUEFRUNDEN + 1, ue.schritt_id),
+        )
+
+    with pytest.raises(AgentFehler) as fehler:
+        _vorlegen(repo, umgebung, ue)
+
+    assert fehler.value.code == "runden_erschoepft"
+    _nur_ueberarbeiten_rat(fehler.value.meldung, "ueberarbeitung_vorlegen")
 
 
 def test_ueberarbeitung_vorlegen_reiht_revise_ein(
