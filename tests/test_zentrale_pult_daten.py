@@ -1872,6 +1872,27 @@ def test_karte_wartet_ohne_puls(hermes: ZentraleRepository, tmp_path: Path) -> N
     pruefen()  # veralteter Puls, auch wenn er `pausiert` sagt
 
 
+def test_alter_offener_schritt_ist_wartet_nicht_laeuft(pult: _Pult) -> None:
+    """Stirbt der Treiber mitten im Schritt, bleibt er offen; nach `SCHRITT_VERFALL` zeigt die
+    Karte "wartet" (mit der Puls-Regel), nicht fuer immer "laeuft" (Review Focus 4)."""
+    _feedback_offen(pult)
+    assert laeufe.aufgabe_holen(pult.repository).art == "ueberarbeiten"
+    jetzt = datetime.now(timezone.utc)
+
+    frisch = _stand(pult, jetzt=jetzt + laeufe.SCHRITT_VERFALL - timedelta(minutes=1))
+    assert frisch is not None and frisch["stand"] == "laeuft"
+
+    spaeter = jetzt + laeufe.SCHRITT_VERFALL + timedelta(minutes=1)
+    alt = _stand(pult, jetzt=spaeter)
+    assert alt is not None and (alt["stand"], alt["grund"]) == ("wartet", None)
+
+    laeufe.puls_setzen(
+        pult.repository, agent=laeufe.PULS_AGENT, zustand="pausiert", grund="x", jetzt=spaeter
+    )
+    alt = _stand(pult, jetzt=spaeter)
+    assert alt is not None and (alt["stand"], alt["grund"]) == ("wartet", "hermes_pausiert")
+
+
 def test_karte_hermes_pausiert(pult: _Pult) -> None:
     _feedback_offen(pult)
     laeufe.puls_setzen(pult.repository, agent=laeufe.PULS_AGENT, zustand="pausiert", grund="x")

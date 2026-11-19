@@ -482,6 +482,15 @@ def _abschluss_zu(
     return None
 
 
+def _schritt_frisch(begonnen_am: str, jetzt: datetime) -> bool:
+    """Ob ein Schritt, der `begonnen_am` begann, noch nicht verfallen ist (dieselbe Grenze wie
+    `agent_werkzeuge._frisch`). Ein unlesbarer Zeitpunkt gilt als verfallen."""
+    try:
+        return jetzt - datetime.fromisoformat(begonnen_am) <= laeufe.SCHRITT_VERFALL
+    except (TypeError, ValueError):
+        return False
+
+
 def ueberarbeitung_stand(
     repository: ZentraleRepository, application_id: str, *, jetzt: datetime | None = None
 ) -> dict[str, object] | None:
@@ -489,8 +498,10 @@ def ueberarbeitung_stand(
     {stand, fassung, seit, grund}, sonst None. `jetzt` ist der Bezug fuer das Alter des Pulses
     (Standard: die Uhr, UTC).
 
-    - `laeuft`: offenes Feedback und offener Schritt `ueberarbeiten`; `wartet`: offenes Feedback
-      ohne offenen Schritt. Der Grund ist bei `wartet` `hermes_pausiert`, wenn der Puls des Agenten
+    - `laeuft`: offenes Feedback und ein offener, noch nicht verfallener Schritt `ueberarbeiten`
+      (hoechstens `laeufe.SCHRITT_VERFALL` alt, wie `laeufe._schritt_laeuft`); `wartet`: offenes
+      Feedback ohne einen solchen Schritt (auch wenn der Treiber mitten im Schritt starb und der
+      Schritt noch offen steht). Der Grund ist bei `wartet` `hermes_pausiert`, wenn der Puls des Agenten
       da ist, hoechstens `PULS_VERALTET` alt ist und `pausiert` sagt; sonst None (auch bei
       fehlendem oder veraltetem Puls). `seit` ist der Zeitpunkt des Feedbacks.
     - `gescheitert` / `abgelehnt`: Das neueste Feedback (nach `event_id`) zur aktuellen Fassung
@@ -506,13 +517,15 @@ def ueberarbeitung_stand(
     offen = ueberarbeitung.offenes_feedback_lesen(repository, application_id)
     if offen is not None:
         grund: str | None = None
-        if laeufe.offener_ueberarbeiten_schritt(repository, application_id) is not None:
+        zeitpunkt = datetime.now(timezone.utc) if jetzt is None else jetzt
+        schritt_id = laeufe.offener_ueberarbeiten_schritt(repository, application_id)
+        schritt = None if schritt_id is None else laeufe.schritt_lesen(repository, schritt_id)
+        if schritt is not None and _schritt_frisch(schritt.begonnen_am, zeitpunkt):
             stand = "laeuft"
         else:
             stand = "wartet"
             puls = laeufe.puls_lesen(repository, laeufe.PULS_AGENT)
             if puls is not None and puls.zustand == "pausiert":
-                zeitpunkt = datetime.now(timezone.utc) if jetzt is None else jetzt
                 try:
                     frisch = zeitpunkt - datetime.fromisoformat(puls.gesehen_am) <= laeufe.PULS_VERALTET
                 except (TypeError, ValueError):
