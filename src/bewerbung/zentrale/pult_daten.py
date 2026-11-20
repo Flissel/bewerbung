@@ -30,9 +30,12 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, fields
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from bewerbung.portal.protokoll import auftrag_lesen, lebenszeichen_lesen
 
 from bewerbung.zentrale import (
     aenderungen,
@@ -141,7 +144,12 @@ class PultKarte:
     Laufs: lauf_id, zustand, hindernis, feldtabelle, feldtabelle_sha256, fragen, antworten,
     fehler, status_code, rest_nach_freigabe, bild_version, formular_url, am_pc,
     briefdatum_alter_tage und fenster_belegt_von (die Bewerbung, deren Lauf das Fenster
-    belegt, sonst None)."""
+    belegt, sonst None). Dazu: `formular_adresse` und `formular_adresse_art` (die
+    gespeicherte Adresse des Formulars und ihre Art, sonst None), `selbst_grund` (der
+    Rohgrund des Workers), `grund` (der Code fuer "bewirb dich selbst", nur in
+    `selbst_bewerben`, sonst None; `portal_grund`), `worker` ({laeuft, seit} aus dem
+    Lebenszeichen, None ohne Meldungsordner) und `angaben` (was Felix selbst eintippt,
+    nur in `selbst_bewerben`: [{feld, wert, quelle}], `deine_angaben`)."""
 
     application_id: str
     firma: str
@@ -681,8 +689,86 @@ def _alter_tage(seit: str, jetzt: datetime) -> int:
     return max(0, (jetzt - beginn).days)
 
 
+LEBENSZEICHEN_GRENZE = timedelta(minutes=10)  # wie portal_weg.WORKER_WEG_GRENZE (Test haelt beide gleich)
+ANGABE_LABEL = {"gehalt": "Gehalt", "eintritt": "Eintritt", "arbeitserlaubnis": "Arbeitserlaubnis"}
+_HINDERNISSE = ("captcha", "anmeldung", "bot_falle")
+_LAEDT_NICHT = (
+    "dns_fehler",
+    "laden_fehlgeschlagen",
+    "sperre_beim_laden",
+    "http_404",
+    "http_410",
+)
+
+
+def portal_grund(lauf: portal_laeufe.PortalLauf) -> str | None:
+    """Warum Felix sich selbst bewerben soll (Code, den Wortlaut legt die Anzeige fest);
+    None ausser in `selbst_bewerben`."""
+    if lauf.zustand != "selbst_bewerben":
+        return None
+    if lauf.selbst_grund == "felix":
+        return "felix"
+    if lauf.hindernis in _HINDERNISSE:
+        return lauf.hindernis
+    if lauf.selbst_grund in _LAEDT_NICHT:
+        return "seite_laedt_nicht"
+    if lauf.selbst_grund in ("formular_nicht_gefunden", "browser_absturz"):
+        return lauf.selbst_grund
+    return "unbekannt"
+
+
+def worker_stand(meldungen: Path | None, jetzt: datetime) -> dict[str, object] | None:
+    """Ob der Portal-Worker lebt, nach seinem Lebenszeichen: {laeuft, seit}. Fehlt oder
+    kaputt ist es, laeuft er nicht; liegt es weiter als die Grenze in der Zukunft, auch nicht."""
+    if meldungen is None:
+        return None
+    um = lebenszeichen_lesen(meldungen)
+    return {
+        "laeuft": um is not None and abs(jetzt - um) <= LEBENSZEICHEN_GRENZE,
+        "seit": None if um is None else um.isoformat(),
+    }
+
+
+def _frage_schluessel(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def deine_angaben(
+    repository: ZentraleRepository, lauf: portal_laeufe.PortalLauf, auftraege: Path | None
+) -> list[dict[str, str]]:
+    """Was Felix im Formular selbst eintippt: Standardwerte aus dem Auftrag, Antworten des
+    Laufs, Antworten der Pruefnotiz (je Frage die neueste). Nur in `selbst_bewerben`."""
+    if lauf.zustand != "selbst_bewerben":
+        return []
+    angaben: list[dict[str, str]] = []
+    auftrag = None if auftraege is None else auftrag_lesen(auftraege, lauf.lauf_id)
+    if auftrag is not None:
+        for schluessel, label in ANGABE_LABEL.items():
+            wert = auftrag.standardwerte.get(schluessel)  # type: ignore[call-overload]
+            if wert and wert.strip():
+                angaben.append({"feld": label, "wert": wert, "quelle": "standardwert"})
+    felder = {frage.frage_id: frage.feld for frage in lauf.fragen}
+    for frage_id, wert in lauf.antworten.items():
+        if frage_id in felder:
+            angaben.append({"feld": felder[frage_id], "wert": wert, "quelle": "antwort"})
+    neueste: dict[str, dict[str, Any]] = {}
+    for eintrag in pruefnotiz.antworten(repository, lauf.application_id):
+        schluessel = _frage_schluessel(eintrag["frage"])
+        alt = neueste.get(schluessel)
+        if alt is None or eintrag["am"] >= alt["am"]:
+            neueste[schluessel] = eintrag
+    for eintrag in neueste.values():
+        angaben.append({"feld": eintrag["frage"], "wert": eintrag["antwort"], "quelle": "pruefnotiz"})
+    return angaben
+
+
 def portal_darstellung(
-    lauf: portal_laeufe.PortalLauf, *, briefdatum_alter_tage: int, fenster_belegt_von: str | None
+    lauf: portal_laeufe.PortalLauf,
+    *,
+    briefdatum_alter_tage: int,
+    fenster_belegt_von: str | None,
+    worker: dict[str, object] | None = None,
+    angaben: Sequence[dict[str, str]] = (),
 ) -> dict[str, object]:
     """Der Stand eines Portal-Laufs, wie ihn die Karte zeigt. Nie Pfade, nie Ausnahmetexte."""
     return {
@@ -705,6 +791,12 @@ def portal_darstellung(
         "fenster_phase": lauf.fenster_phase,
         "fuell_fehler": lauf.fuell_fehler,
         "selbst_fenster": portal_laeufe.selbst_fenster_erlaubt(lauf),
+        "formular_adresse": lauf.formular_adresse,
+        "formular_adresse_art": lauf.formular_adresse_art,
+        "selbst_grund": lauf.selbst_grund,
+        "grund": portal_grund(lauf),
+        "worker": worker,
+        "angaben": list(angaben),
     }
 
 
@@ -720,7 +812,12 @@ def fenster_belegt_von(
 
 
 def portal_karten(
-    repository: ZentraleRepository, *, artifact_root: Path | None, jetzt: datetime
+    repository: ZentraleRepository,
+    *,
+    artifact_root: Path | None,
+    jetzt: datetime,
+    auftraege: Path | None = None,
+    meldungen: Path | None = None,
 ) -> list[PultKarte]:
     """Karten der Bewerbungen in `wartet_auf_absendefreigabe` mit aktivem Portal-Lauf, der zur
     aktuellen Fassung gehoert; der aelteste Lauf zuerst. `seit` ist die Erstellung des Laufs.
@@ -731,6 +828,7 @@ def portal_karten(
         wurzel = None
     zeilen = repository.connection.execute(_PORTAL_KARTEN_SQL, (_WARTET_VERSAND,)).fetchall()
     feedback_seit = _feedback_seit(repository)
+    worker = worker_stand(meldungen, jetzt)
     karten: list[PultKarte] = []
     for zeile in zeilen:
         lauf = None
@@ -767,6 +865,8 @@ def portal_karten(
                         lauf,
                         briefdatum_alter_tage=_alter_tage(zeile["fassung_seit"], jetzt),
                         fenster_belegt_von=None if belegt is None else belegt.application_id,
+                        worker=worker,
+                        angaben=deine_angaben(repository, lauf, auftraege),
                     ),
                     ueberarbeitung=_stand_sicher(repository, application_id, jetzt=jetzt),
                     abweichungen=_abweichungen_sicher(repository, application_id, fassung),

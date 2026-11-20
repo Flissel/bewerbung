@@ -392,7 +392,11 @@ def pult_router(
                     autonom=autonom,
                 ),
                 *portal_karten(
-                    repository, artifact_root=artifact_root, jetzt=datetime.now(timezone.utc)
+                    repository,
+                    artifact_root=artifact_root,
+                    jetzt=datetime.now(timezone.utc),
+                    auftraege=portal_auftraege,
+                    meldungen=portal_meldungen,
                 ),
             ]
             karten.sort(key=lambda karte: karte.seit)

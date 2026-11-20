@@ -8,7 +8,8 @@ Alle Personendaten sind erfunden; der Schluessel ist ein Testwert.
 # ruff: noqa: F811  (die importierten Fixtures heissen wie die Testparameter)
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -23,8 +24,9 @@ from test_zentrale_portal_weg import (  # noqa: F401  (Fixture `portal` und Hilf
     portal,
 )
 
-from bewerbung.portal.protokoll import FrageV1, befehle_lesen
-from bewerbung.zentrale import pult_daten
+from bewerbung.portal import protokoll
+from bewerbung.portal.protokoll import FrageV1, befehle_lesen, lebenszeichen_schreiben
+from bewerbung.zentrale import portal_weg, pruefnotiz, pult_daten
 from bewerbung.zentrale.portal_laeufe import (
     feldtabelle_sha256,
     lauf_anlegen,
@@ -62,6 +64,12 @@ KARTEN_SCHLUESSEL = {
     "fenster_phase",
     "fuell_fehler",
     "selbst_fenster",
+    "formular_adresse",
+    "formular_adresse_art",
+    "selbst_grund",
+    "grund",
+    "worker",
+    "angaben",
 }
 
 
@@ -670,3 +678,190 @@ def test_beenden_schliesst_eine_alte_sitzung(portal) -> None:
     assert (befehl.art, befehl.nr, befehl.antworten) == ("beenden", 1, {})
     # Im Fenster wechselt der Zustand erst mit der Meldung des Workers.
     assert p.lauf().zustand == "im_fenster"
+
+
+# --- Task 8: Adresse, Grund, Lebenszeichen, Deine Angaben -------------------------------
+
+ADRESSE = "https://jobs.example.org/bewerben/4711?ref=feed"
+
+
+def test_lebenszeichen_grenze_wie_worker_weg() -> None:
+    assert pult_daten.LEBENSZEICHEN_GRENZE == portal_weg.WORKER_WEG_GRENZE
+
+
+@pytest.mark.parametrize(
+    ("lebenszeichen", "laeuft"),
+    [
+        (timedelta(minutes=-9), True),
+        (timedelta(minutes=-11), False),
+        (timedelta(minutes=11), False),
+        (None, False),
+        ("kaputt", False),
+    ],
+)
+def test_worker_stand(tmp_path, lebenszeichen, laeuft) -> None:
+    um = None
+    if isinstance(lebenszeichen, timedelta):
+        um = JETZT + lebenszeichen
+        lebenszeichen_schreiben(tmp_path, um)
+    elif lebenszeichen == "kaputt":
+        (tmp_path / protokoll.LEBENSZEICHEN).write_text("{kein json", encoding="utf-8")
+
+    assert pult_daten.worker_stand(tmp_path, JETZT) == {
+        "laeuft": laeuft,
+        "seit": None if um is None else um.isoformat(),
+    }
+
+
+def test_worker_stand_ohne_meldungsordner_ist_none() -> None:
+    assert pult_daten.worker_stand(None, JETZT) is None
+
+
+def _lauf_in(p: Portal, zustand: str, **felder: object):
+    """Der Lauf im gewuenschten Zustand, direkt gesetzt."""
+    _bereit(p)
+    if zustand == "bereit":
+        return p.lauf()
+    return uebergang(
+        p.repository,
+        p.lauf().lauf_id,
+        von="bereit",
+        nach=zustand,  # type: ignore[arg-type]
+        akteur="sales-ui:felix",
+        jetzt=JETZT,
+        art="test_zustand",
+        **felder,
+    )
+
+
+@pytest.mark.parametrize(
+    ("selbst_grund", "hindernis", "grund"),
+    [
+        ("felix", "captcha", "felix"),
+        ("formular_nicht_gefunden", "anmeldung", "anmeldung"),
+        ("dns_fehler", None, "seite_laedt_nicht"),
+        ("sperre_beim_laden", None, "seite_laedt_nicht"),
+        ("formular_nicht_gefunden", "keins", "formular_nicht_gefunden"),
+        ("browser_absturz", None, "browser_absturz"),
+        ("vorbereiten_fehlgeschlagen", None, "unbekannt"),
+        (None, None, "unbekannt"),
+    ],
+)
+def test_portal_grund(portal, selbst_grund, hindernis, grund) -> None:
+    p = portal()
+    lauf = _lauf_in(p, "selbst_bewerben", selbst_grund=selbst_grund, hindernis=hindernis)
+    assert (lauf.selbst_grund, lauf.hindernis) == (selbst_grund, hindernis)
+    assert pult_daten.portal_grund(lauf) == grund
+
+
+def test_portal_grund_nur_in_selbst_bewerben(portal) -> None:
+    p = portal()
+    lauf = _lauf_in(p, "bereit")
+    assert lauf.zustand == "bereit"
+    assert pult_daten.portal_grund(lauf) is None
+
+
+def test_karte_traegt_adresse_grund_worker_und_angaben(portal) -> None:
+    p = portal()
+    _lauf_in(
+        p,
+        "selbst_bewerben",
+        selbst_grund="formular_nicht_gefunden",
+        hindernis="captcha",
+        formular_adresse=ADRESSE,
+        formular_adresse_art="link",
+    )
+    um = datetime.now(timezone.utc)
+    lebenszeichen_schreiben(p.meldungen, um)
+
+    karten = _client(p).get(f"{BASIS}?status=offen", headers=K).json()["bewerbungen"]
+
+    (karte,) = karten
+    portal_karte = karte["portal"]
+    assert set(portal_karte) == KARTEN_SCHLUESSEL
+    assert portal_karte["formular_adresse"] == ADRESSE
+    assert portal_karte["formular_adresse_art"] == "link"
+    assert portal_karte["selbst_grund"] == "formular_nicht_gefunden"
+    assert portal_karte["grund"] == "captcha"
+    assert portal_karte["worker"] == {"laeuft": True, "seit": um.isoformat()}
+    assert [a["quelle"] for a in portal_karte["angaben"]] == ["standardwert"] * 3
+
+
+def _wert(angaben: list[dict[str, str]]) -> list[tuple[str, str, str]]:
+    return [(a["feld"], a["wert"], a["quelle"]) for a in angaben]
+
+
+def _pruefnotiz_antwort(p: Portal, fassung: int, frage: str, antwort: str, am: str) -> None:
+    bewerbung = p.repository.get_application(p.application_id)
+    assert bewerbung is not None
+    p.repository._insert_event(
+        p.application_id,
+        bewerbung.run_id,
+        pruefnotiz.ANTWORT,
+        "sales-ui:felix",
+        {"fassung": fassung, "frage_id": "frage-1", "frage": frage, "antwort": antwort, "von": "felix"},
+        am,
+    )
+
+
+def test_deine_angaben_aus_auftrag_antworten_und_pruefnotiz(portal) -> None:
+    p = portal()
+    _bereit(p, fragen=(FRAGE,))
+    lauf = uebergang(
+        p.repository,
+        p.lauf().lauf_id,
+        von="frage_offen",
+        nach="selbst_bewerben",
+        akteur="sales-ui:felix",
+        jetzt=JETZT,
+        art="test_selbst",
+        antworten={FRAGE.frage_id: "70000", "unbekannt-9": "weg"},
+    )
+    _pruefnotiz_antwort(p, 1, "Wann  kannst du anfangen?", "Sofort", "2026-11-01T10:00:00+00:00")
+    _pruefnotiz_antwort(p, 2, "wann kannst DU anfangen?", "Im Januar", "2026-11-02T10:00:00+00:00")
+
+    angaben = pult_daten.deine_angaben(p.repository, lauf, p.auftraege)
+
+    assert _wert(angaben) == [
+        ("Gehalt", "65000", "standardwert"),
+        ("Eintritt", "2027-01-01", "standardwert"),
+        ("Arbeitserlaubnis", "EU-Bürgerin", "standardwert"),
+        ("Gehaltsvorstellung", "70000", "antwort"),
+        ("wann kannst DU anfangen?", "Im Januar", "pruefnotiz"),
+    ]
+    assert all(set(a) == {"feld", "wert", "quelle"} for a in angaben)
+
+
+def test_deine_angaben_ohne_auftrag_nur_antworten(portal) -> None:
+    p = portal()
+    _bereit(p, fragen=(FRAGE,))
+    lauf = uebergang(
+        p.repository,
+        p.lauf().lauf_id,
+        von="frage_offen",
+        nach="selbst_bewerben",
+        akteur="sales-ui:felix",
+        jetzt=JETZT,
+        art="test_selbst",
+        antworten={FRAGE.frage_id: "70000"},
+    )
+    (p.auftraege / lauf.lauf_id / "auftrag.json").unlink()
+
+    erwartet = [("Gehaltsvorstellung", "70000", "antwort")]
+    assert _wert(pult_daten.deine_angaben(p.repository, lauf, p.auftraege)) == erwartet
+    assert _wert(pult_daten.deine_angaben(p.repository, lauf, None)) == erwartet
+
+
+def test_deine_angaben_nur_in_selbst_bewerben(portal) -> None:
+    p = portal()
+    lauf = _lauf_in(p, "bereit")
+    assert pult_daten.deine_angaben(p.repository, lauf, p.auftraege) == []
+
+
+def test_karte_loggt_keine_angaben(portal, caplog) -> None:
+    caplog.set_level(logging.DEBUG)
+    p = portal()
+    _lauf_in(p, "selbst_bewerben", selbst_grund="felix", formular_adresse=ADRESSE, formular_adresse_art="link")
+    _client(p).get(f"{BASIS}?status=offen", headers=K)
+    for wert in ("65000", "2027-01-01", "EU-B", "ref=feed", "4711"):
+        assert wert not in caplog.text
