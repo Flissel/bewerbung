@@ -33,8 +33,8 @@ je Aufruf, alle oder keine): Antwort `{"status": "erfasst", "anzahl": n}`. Die K
 zeigt Notiz und Antworten (`pruefnotiz`). Die Laeufe liest und startet das Pult hier,
 ausgefuehrt werden sie von Hermes (`laeufe`).
 
-Der Not-Aus (`not_aus`) haelt den autonomen Versand und jedes `send.approve` an, solange er an
-ist. `POST /not-aus` schreibt immer einen Eintrag des Pults (`an` muss ein JSON-bool sein,
+Der Not-Aus (`not_aus`) haelt den autonomen Versand und jedes `send.approve` an, das als Mail
+hinausginge, solange er an ist; das Verbuchen von "Habe ich selbst abgeschickt" (Portal) laeuft weiter. `POST /not-aus` schreibt immer einen Eintrag des Pults (`an` muss ein JSON-bool sein,
 `von` wie bei den anderen Routen, `grund` hoechstens eine Zeile). Die Antwort zeigt den Not-Aus,
 der danach gilt: Steht `BEWERBUNG_NOT_AUS` in bot.env (`not_aus_umgebung`), bleibt er an
 (`quelle: "bot.env"`), auch wenn das Pult ihn loest. `autonom` (BEWERBUNG_AUTONOM=an) schaltet

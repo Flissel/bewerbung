@@ -22,6 +22,11 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   `verworfen`.
 - **Versand** (`PortalUebergabe.send_once`): schickt nichts. `sent` mit der Lauf-ID nur,
   wenn der Lauf dieser Fassung `abgeschickt` ist, sonst blockiert.
+- **Not-Aus-Tor** (`versand_ans_portal`): Der Not-Aus stoppt den Mail-Versand; Lesen der Formulare
+  und Verbuchen von "Habe ich selbst abgeschickt" laufen weiter. Das Tor in
+  `betrieb.tick_und_zustellen` laesst ein `send.approve` nur durch, wenn der Tick mit `portal`
+  laeuft und `versand_ans_portal` wahr ist, also `portal_bindung` fuer die Bewerbung eine
+  Bindung liefert. Alles andere, auch jede Ausnahme, gilt als Mail und bleibt stehen.
 - **Weiche** (`Versandweiche`): Mail- und gesperrte Bindungen gehen an den bisherigen Port,
   alles andere an die Uebergabe.
 - **Aussonderung** (`portal_freigaben_aussondern`): Versand-Freigaben von
@@ -321,6 +326,30 @@ def portal_bindung(
             return None
 
     return bindung
+
+
+def versand_ans_portal(repository: ZentraleRepository, application_id: str) -> bool:
+    """Ob ein `send.approve` dieser Bewerbung ans Portal ginge und nichts verschickt (Not-Aus-Tor,
+    Spec §6): genau dann wahr, wenn `portal_bindung` fuer sie eine Bindung liefert, also dort,
+    wo die Weiche den Versand an die Uebergabe statt an die Mail gibt. Jede Ausnahme ergibt
+    False (im Zweifel Mail); im Log nur Bewerbung und Ausnahmetyp.
+
+    Die Pruefung ist die des Providers selbst, keine Kopie: Er wird mit Platzhaltern fuer den
+    Lauf aufgerufen. Sie aendern das Ergebnis nicht, denn Lauf-ID und Fassung sind gueltige
+    undurchsichtige Werte und der Abdruck ist immer ein gueltiger sha256-Verweis; nur die
+    Adresse der Anzeige (und die Bewerbungs-ID, dieselbe wie beim Versand) entscheidet."""
+    try:
+        return (
+            portal_bindung(repository)(application_id, "tor-pruefung", 0, "tor-pruefung")
+            is not None
+        )
+    except Exception as fehler:  # noqa: BLE001 - im Zweifel gilt es als Mail
+        _LOG.warning(
+            "Portal: Ziel von %s nicht pruefbar (%s); gilt als Mail",
+            application_id,
+            type(fehler).__name__,
+        )
+        return False
 
 
 def weichen_bindung(

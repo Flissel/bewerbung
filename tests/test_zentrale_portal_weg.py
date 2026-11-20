@@ -81,10 +81,13 @@ from bewerbung.zentrale.portal_weg import (
     PortalUebergabe,
     Versandweiche,
     abgeschickt_verbuchen,
+    _anzeige,
+    _portal_adresse,
     ist_portal_bewerbung,
     portal_bindung,
     portal_freigaben_aussondern,
     portal_schritt,
+    versand_ans_portal,
     weichen_bindung,
 )
 from bewerbung.zentrale.versand import MAIL_HOST, mail_adresse
@@ -1896,3 +1899,137 @@ def test_spaetes_sitzungsende_nach_altlauf_ist_nur_ereignis(portal) -> None:
     lauf = p.lauf()
     assert (lauf.zustand, lauf.letzte_meldung) == ("unklar", nr)
     assert _ereignisse(p)[-1][0] == "uebersprungen:sitzung_ende"
+
+
+# --- Not-Aus-Tor: versand_ans_portal ----------------------------------------------------------
+
+_ZU_LANG = "https://www.arbeitnow.com/jobs/" + "a" * 500  # Die Bindung erlaubt hoechstens 500 Zeichen
+_UNTERSTRICH = "https://jobs_intern.example.test/stelle/1"  # Unterstrich: kein gueltiger IDNA-Host
+
+
+def test_versand_ans_portal_ist_wahr_genau_wenn_die_bindung_existiert(repo: ZentraleRepository) -> None:
+    bindung = portal_bindung(repo)
+    wirklich = neue_bewerbung(repo, kanal="portal", url=ANZEIGE)
+    mail = neue_bewerbung(
+        repo, kanal="portal", url="https://jobs.example.test/stelle/mail", firma="Mail AG"
+    )
+    versandziel_setzen(repo, mail, kanal="email", an="hr@firma.de", quelle="cli", von="operator")
+    http = neue_bewerbung(
+        repo, kanal="portal", url="http://jobs.example.test/stelle/2", firma="Http AG"
+    )
+    linkedin = neue_bewerbung(
+        repo, kanal="portal", url="https://de.linkedin.com/jobs/view/4711", firma="Netzwerk AG"
+    )
+    zu_lang = neue_bewerbung(repo, kanal="portal", url=_ZU_LANG, firma="Lang AG")
+    unterstrich = neue_bewerbung(repo, kanal="portal", url=_UNTERSTRICH, firma="Strich AG")
+
+    # Die letzten beiden bestehen `_portal_adresse`, die Bindung lehnt sie ab.
+    for nur_adresse in (zu_lang, unterstrich):
+        assert _portal_adresse(_anzeige(repo, nur_adresse)) is not None
+    erwartet = {
+        wirklich: True,
+        mail: False,
+        http: False,
+        linkedin: False,
+        zu_lang: False,
+        unterstrich: False,
+        "gibt-es-nicht": False,
+    }
+    for application_id, wahr in erwartet.items():
+        assert versand_ans_portal(repo, application_id) is wahr, application_id
+        # Dieselbe Aussage wie der Provider, den der Versand benutzt.
+        assert (bindung(application_id, "run-1", 1, VERARBEITUNG) is not None) is wahr
+
+
+def test_versand_ans_portal_bei_ausnahme_ist_falsch_und_loggt_nur_typ(
+    repo: ZentraleRepository, monkeypatch, caplog
+) -> None:
+    application_id = neue_bewerbung(repo, kanal="portal", url=ANZEIGE)
+    assert versand_ans_portal(repo, application_id) is True
+
+    def kaputt(*_werte: object) -> object:
+        raise RuntimeError("geheimer-wert")
+
+    monkeypatch.setattr("bewerbung.zentrale.portal_weg._anzeige", kaputt)
+    with caplog.at_level(logging.WARNING):
+        assert versand_ans_portal(repo, application_id) is False
+    assert application_id in caplog.text and "RuntimeError" in caplog.text
+    assert "geheimer-wert" not in caplog.text
+
+
+def _zweite_portal_bewerbung(p: Portal) -> Portal:
+    """Eine zweite Portal-Bewerbung mit Entwurf, bis zur Karte, im selben Betrieb."""
+    application_id = neue_bewerbung(
+        p.repository,
+        kanal="portal",
+        url="https://www.arbeitnow.com/jobs/companies/andere-gmbh/stelle-4712",
+        firma="Andere GmbH",
+    )
+    assert entwurf_einreichen(
+        p.repository,
+        application_id,
+        TEXT_GUT,
+        BRIEF,
+        korpus=set(KORPUS),
+        zahl_kontexte=set(ZAHL_KONTEXTE),
+        verboten=VERBOTEN,
+    ).angenommen
+    q = replace(p, application_id=application_id, lauf_id="", _nummern={})
+    q.bis_zur_karte()
+    return q
+
+
+def test_not_aus_lesen_und_selbst_abgeschickt_laufen_weiter(portal) -> None:
+    """Abnahme §12: Unter Not-Aus wird gelesen und verbucht."""
+    p = portal()
+    not_aus_setzen(p.repository, an=True, von="felix", grund="Test")
+    p.vorbereitet()  # Unterlagen-Freigabe wird trotz Not-Aus uebergeben
+    p.melden("vorbereitet", hindernis="keins", feldtabelle=ZEILEN)
+    p.tick()
+    assert p.lauf().zustand == "bereit"  # gelesen trotz Not-Aus
+
+    q = _zweite_portal_bewerbung(p)
+    abgeschickt_verbuchen(p.repository, p.lauf(), akteur=PULT, jetzt=p.uhr())
+    q.im_pult_freigeben()  # documents.approve steht hinter dem send.approve von p
+    p.tick()
+    bericht = p.tick()
+
+    assert bericht.not_aus is True and p.lauf().zustand == "abgeschickt"
+    zeile = p.repository.connection.execute(
+        "SELECT consumed_at FROM commands WHERE application_id = ? AND command_type = 'send.approve'",
+        (p.application_id,),
+    ).fetchone()
+    assert zeile is not None and zeile["consumed_at"] is not None
+    lauf_q = aktiver_lauf(q.repository, q.application_id)
+    assert lauf_q is not None
+    assert (q.auftraege / lauf_q.lauf_id / "auftrag.json").is_file()
+
+
+def test_not_aus_haelt_den_mail_versand_hinter_dem_portal_verbuchen(portal) -> None:
+    """Gemischt im echten Tick: Das Portal-Verbuchen geht durch, das Mail-`send.approve`
+    dahinter bleibt unberuehrt in der Schlange."""
+    p = portal()
+    not_aus_setzen(p.repository, an=True, von="felix", grund="Test")
+    p.bis_bereit()
+    mail = neue_bewerbung(
+        p.repository, kanal="portal", url="https://jobs.example.test/stelle/mail", firma="Mail AG"
+    )
+    versandziel_setzen(
+        p.repository, mail, kanal="email", an="hr@firma.de", quelle="cli", von="operator"
+    )
+    abgeschickt_verbuchen(p.repository, p.lauf(), akteur=PULT, jetzt=p.uhr())
+    bewerbung = p.repository.get_application(mail)
+    assert bewerbung is not None
+    mail_kommando = p.repository.enqueue_command(
+        mail, bewerbung.run_id, "send.approve", {}, "test"
+    ).command_id
+
+    p.tick()  # das Portal-send.approve geht durch
+    gehalten = p.tick()  # danach steht die Mail vorn
+
+    assert (gehalten.code, gehalten.processed, gehalten.not_aus) == ("idle", 0, True)
+    (zeile,) = p.repository.connection.execute(
+        "SELECT claimed_by, attempt_count, consumed_at FROM commands WHERE command_id = ?",
+        (mail_kommando,),
+    ).fetchall()
+    assert tuple(zeile) == (None, 0, None)
