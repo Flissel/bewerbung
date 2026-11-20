@@ -65,13 +65,14 @@ _Text2000 = Annotated[str, Field(max_length=2000)]
 def formular_adresse_pruefen(url: object) -> str | None:
     """Adresse des Bewerbungsformulars ohne Fragment (der Query bleibt) oder None.
 
-    Verlangt: str, https, ein Host, weder Nutzer noch Passwort, kein Leer- oder
-    Steuerzeichen, hoechstens 2000 Zeichen. Wirft nie und loggt nichts.
+    Verlangt: str, woertlich klein `https://` vorn (wie der CHECK der Datenbank, sonst
+    fiele die ganze Meldung beim Speichern weg), ein Host, weder Nutzer noch Passwort,
+    kein Leer- oder Steuerzeichen, hoechstens 2000 Zeichen. Wirft nie und loggt nichts.
     """
     if not isinstance(url, str):
         return None
     adresse = url.split("#", 1)[0]
-    if not adresse or len(adresse) > _ADRESSE_MAX:
+    if not adresse.startswith("https://") or len(adresse) > _ADRESSE_MAX:
         return None
     if any(z.isspace() or ord(z) < 32 or ord(z) == 127 for z in adresse):
         return None

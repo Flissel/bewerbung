@@ -375,6 +375,8 @@ AM = datetime(2026, 11, 20, 8, 0, tzinfo=timezone.utc)
     (ADRESSE + "#oben", ADRESSE),
     (ADRESSE, ADRESSE),
     ("http://jobs.example/apply", None),
+    ("HTTPS://jobs.example/apply", None),  # die DB prueft woertlich 'https://'
+    ("Https://jobs.example/apply", None),
     ("https://nutzer:pw@jobs.example/apply", None),
     ("https:///ohne-host", None),
     ("https://jobs.example/a b", None),
@@ -395,6 +397,7 @@ def test_meldung_formular_adresse_nur_mit_art_und_nur_beim_lesen():
         dict(art="vorbereitet", formular_adresse_art="formular"),
         dict(art="offline", formular_adresse=ADRESSE, formular_adresse_art="link"),
         dict(art="vorbereitet", formular_adresse="http://x.example/a", formular_adresse_art="link"),
+        dict(art="vorbereitet", formular_adresse="HTTPS://x.example/a", formular_adresse_art="link"),
         dict(art="vorbereitet", formular_adresse=ADRESSE + "#f", formular_adresse_art="link"),
         dict(art="vorbereitet", formular_adresse=ADRESSE, formular_adresse_art="fenster"),
     ):
