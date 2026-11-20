@@ -922,3 +922,19 @@ def test_logs_ohne_werte_und_query(u, caplog):
     assert HOST in text
     for geheim in ("Felix", "felix@example.org", "60000", "geheim", "Lebenslauf-Inhalt"):
         assert geheim not in text, geheim
+
+
+def test_beenden_hebt_offenes_oeffnen_auf(u):
+    u.auftrag()
+    w = u.worker()
+    w.schritt()  # vorbereiten
+    seiten = len(u.kontext.seiten)
+    u.befehl(LAUF_A, 1, "oeffnen")
+    u.befehl(LAUF_A, 2, "beenden")
+    w.schritt()
+
+    meldung, _, _ = u.letzte()
+    assert (meldung.art, meldung.fehler) == ("sitzung_ende", "beendet")
+    assert len(u.kontext.seiten) == seiten  # es oeffnete sich kein Fenster
+    w.schritt()
+    assert u.arten() == ["vorbereitet", "sitzung_ende"]
