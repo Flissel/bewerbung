@@ -415,12 +415,12 @@ def test_ein_dateifeld_bekommt_gesamt_pdf_zwei_getrennte():
         {"cv": "lebenslauf", "al": "anschreiben"},
     )
     assert p.dateien == {"cv": "Lebenslauf.pdf", "al": "Anschreiben.pdf"}
-    assert p.zeilen[2].quelle == "leer" and p.zeilen[2].hinweis == "im Fenster hochladen"
+    assert p.zeilen[2].quelle == "leer" and p.zeilen[2].hinweis == "selbst im Formular hochladen"
 
     # Fehlt die Datei im Auftrag, wird sie wie ein sonstiger Upload behandelt.
     p = _plan([_f("cv", typ="file")], {"cv": "lebenslauf"}, dateien={})
     assert p.dateien == {}
-    assert p.zeilen[0].hinweis == "im Fenster hochladen"
+    assert p.zeilen[0].hinweis == "selbst im Formular hochladen"
 
 
 def test_gesperrtes_dateifeld_wird_keine_frage():
@@ -434,4 +434,4 @@ def test_gesperrtes_dateifeld_wird_keine_frage():
     assert p.dateien == {}
     assert p.fragen == ()
     assert p.zeilen[0].quelle == "leer"
-    assert p.zeilen[0].hinweis == "im Fenster hochladen"
+    assert p.zeilen[0].hinweis == "selbst im Formular hochladen"
