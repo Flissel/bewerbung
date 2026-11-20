@@ -30,6 +30,19 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   Absenden gemeldet hat (oder spaeter Felix "Ist raus" sagt). Im Zweifel (Ziel unlesbar)
   geht keine Mail. Die Nachzustellung stellt sie gar nicht erst neu aus
   (`zustellung._portal_versand`); die Aussonderung im Tick bleibt als zweite Linie.
+- **Formular-Adresse** (`_gemeldete_adresse`): Der Worker liest nur und meldet die Adresse des
+  Formulars (`formular_adresse`, `formular_adresse_art`); Felix bewirbt sich selbst ueber sie.
+  Gespeichert wird sie bei `vorbereitet` und `selbst_bewerben`, mit Query (ohne Fragment). Auf
+  `VERBOTENE_HOSTS` wird sie verworfen (Log: Lauf, `verbotener_host`, Host), ebenso ein `link`
+  auf dem Host der Anzeige; `system` ohne bekanntes System gilt als `link`. Nie steht Pfad oder
+  Query im Log.
+- **Altlaeufe** (`_fenster_altlaeufe`, jeder Tick vor den Meldungen): Laeufe von vor dem
+  Ausrollen in `fenster_angefragt` oder `im_fenster` bekommen den Befehl `beenden` (der alte
+  Worker schliesst die Sitzung) und gehen nach `_altlauf_ziel`: `bereit`, wenn eine Feldtabelle da
+  ist, sonst `selbst_bewerben`; `im_fenster` immer `unklar`, auch im Selbst-Fenster. Ereignis
+  `fenster_entfernt`, kein `fehler`. Ohne geschriebenen Befehl kein Uebergang; der naechste Tick
+  holt nach. Ein spaetes `abgeschickt` wird danach in `unklar` verbucht, ein spaetes
+  `sitzung_ende` ist nur ein Ereignis.
 - **Tick-Schritt** (`portal_schritt`): spiegelt den Not-Aus, verwirft Laeufe, deren
   Bewerbung nicht mehr mit dieser Fassung wartet (ein offenes Fenster bekommt vorher den
   Befehl `beenden`), bucht abgeschickte Laeufe nach, deren Verbuchen ausblieb, und
@@ -43,12 +56,13 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
   noch einmal. `abgeschickt` im Zustand
   `fenster_angefragt` (die Meldung `im_fenster` ging verloren) holt den Schritt ins Fenster
   nach und zaehlt dann wie sonst; in `unklar` wird es verbucht (R49 M1).
-- **Zeitgrenze** (`FENSTER_ZEITGRENZE`, R45): `fenster_angefragt` ohne Meldung des Workers seit
+- **Zeitgrenze** (`FENSTER_ZEITGRENZE`, R45; findet nach den Altlaeufen nichts mehr, faellt mit
+  Schritt B weg): `fenster_angefragt` ohne Meldung des Workers seit
   10 min bekommt den Befehl `beenden` und geht zurueck auf `bereit` (Fehler
   `fenster_zeitueberschreitung`); dasselbe tut `beenden` im Pult sofort. Spaete Meldungen
   danach: `abgeschickt` wird verbucht, `sitzung_ende` mit unklarem Absenden macht den Lauf
   `unklar`, alles andere ist nur ein Ereignis.
-- **Worker weg** (`WORKER_WEG_GRENZE`, R60): `im_fenster`, das Lebenszeichen des Workers
+- **Worker weg** (`WORKER_WEG_GRENZE`, R60; findet ebenfalls nichts mehr): `im_fenster`, das Lebenszeichen des Workers
   (`lebenszeichen.json` im Meldungs-Verzeichnis) seit 10 min alt oder unlesbar und seit 10 min
   keine Meldung des Laufs: Befehl `beenden`, dann `unklar` mit Fehler `worker_weg`. Spaete
   Meldungen wirken wie in `unklar` sonst auch (`abgeschickt` wird verbucht).
@@ -89,9 +103,11 @@ from pypdf import PdfReader, PdfWriter
 from bewerbung import formular, profil
 from bewerbung.control.approvals import ApprovalEnvelope
 from bewerbung.control.contracts import ExecutionReceiptV1, PortalBindingV1
+from bewerbung.portal.aufloesen import bekanntes_system
 from bewerbung.portal.protokoll import (
     AuftragV1,
     BefehlV1,
+    FundArt,
     MeldungV1,
     auftrag_schreiben,
     befehl_schreiben,
@@ -933,6 +949,82 @@ def _fenster_ohne_worker(
     return weg
 
 
+def _host(adresse: str) -> str:
+    try:
+        return (urlsplit(adresse).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _gemeldete_adresse(lauf: PortalLauf, meldung: MeldungV1) -> tuple[str, FundArt] | None:
+    """Die vom Worker gemeldete Formular-Adresse samt Art, oder None, wenn sie nicht gespeichert
+    wird: ein Feld fehlt, der Host ist verboten (LinkedIn, StepStone, Indeed) oder ein `link`
+    liegt auf dem Host der Anzeige (dann ist es nur die Anzeige). `system` ohne bekanntes
+    System gilt als `link`. Im Log steht nur Lauf, Code und Host, nie Pfad oder Query."""
+    adresse = meldung.formular_adresse
+    art = meldung.formular_adresse_art
+    if adresse is None or art is None:
+        return None
+    host = _host(adresse)
+    if _verboten(host):
+        _LOG.warning(
+            "Portal: Lauf %s verbotener_host, Formular-Adresse verworfen (%s)", lauf.lauf_id, host
+        )
+        return None
+    if art == "system" and not bekanntes_system(adresse):
+        art = "link"
+    if art == "link" and host == _host(lauf.formular_url):
+        return None
+    return adresse, art
+
+
+def _altlauf_ziel(lauf: PortalLauf) -> Zustand:
+    """Wohin ein Lauf aus der Zeit des Fensters zurueckkehrt: `fenster_angefragt` auf `bereit`,
+    wenn der Bot eine Feldtabelle gelesen hat, sonst auf `selbst_bewerben`; `im_fenster` immer auf
+    `unklar` (Felix koennte schon abgeschickt haben, auch im Selbst-Fenster)."""
+    if lauf.zustand == "im_fenster":
+        return "unklar"
+    return "bereit" if lauf.feldtabelle else "selbst_bewerben"
+
+
+def _fenster_altlaeufe(repository: ZentraleRepository, auftraege: Path, jetzt: datetime) -> int:
+    """Laeufe aus der Zeit vor dem Ausrollen (`fenster_angefragt`, `im_fenster`): erst der Befehl
+    `beenden` (ein alter Worker schliesst seine Sitzung), dann der Uebergang nach `_altlauf_ziel`
+    mit Ereignis `fenster_entfernt`, ohne `fehler`. Scheitert der Befehl (Auftragsordner nicht
+    beschreibbar), bleibt der Lauf, und der naechste Tick holt ihn nach."""
+    zurueck = 0
+    for lauf in laeufe_im_zustand(repository, *sorted(_FENSTER)):
+        ziel = _altlauf_ziel(lauf)
+        try:
+            befehl_schreiben(
+                auftraege,
+                BefehlV1(
+                    schema_version="1",
+                    lauf_id=lauf.lauf_id,
+                    nr=befehl_nummer(repository, lauf.lauf_id),
+                    art="beenden",
+                    antworten={},
+                ),
+            )
+            uebergang(
+                repository,
+                lauf.lauf_id,
+                von=lauf.zustand,
+                nach=ziel,
+                akteur=AKTEUR_ZENTRALE,
+                jetzt=jetzt,
+                art="fenster_entfernt",
+            )
+        except Exception as fehler:  # noqa: BLE001 - ein Lauf haelt die anderen nicht auf
+            _LOG.warning(
+                "Portal: Altlauf %s nicht zurueckgefuehrt (%s)", lauf.lauf_id, type(fehler).__name__
+            )
+            continue
+        zurueck += 1
+        _LOG.info("Portal: Altlauf %s aus dem Fenster zurueck auf %s", lauf.lauf_id, ziel)
+    return zurueck
+
+
 def _nur_wenn(**werte: object) -> dict[str, object]:
     """Nur die Felder, die die Meldung wirklich traegt (nicht None, nicht leer)."""
     return {name: wert for name, wert in werte.items() if wert is not None and wert != ()}
@@ -956,6 +1048,8 @@ def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[s
             "fragen": meldung.fragen,
             "rest_nach_freigabe": meldung.rest_nach_freigabe,
         }
+        gefunden = _gemeldete_adresse(lauf, meldung)
+        felder["formular_adresse"], felder["formular_adresse_art"] = gefunden or (None, None)
     elif art == "frage":
         ziel = "frage_offen"
         felder = {
@@ -968,6 +1062,12 @@ def _wirkung(lauf: PortalLauf, meldung: MeldungV1) -> tuple[Zustand, str, dict[s
         if art == "selbst_bewerben":
             # Der Grund entscheidet ueber das Selbst-Fenster (`selbst_fenster_erlaubt`).
             felder["selbst_grund"] = meldung.fehler or "unbekannt"
+            gefunden = _gemeldete_adresse(lauf, meldung)
+            if gefunden is not None:
+                felder["formular_adresse"], felder["formular_adresse_art"] = gefunden
+    elif art == "abgelehnt" and meldung.fehler == "fenster_entfernt":
+        ziel = _altlauf_ziel(lauf)  # ein alter Worker lehnt das Fenster ab: wie ein Altlauf
+        felder = {}
     elif art == "abgelehnt":
         ziel = rueckfall(lauf)
         felder = {"fehler": meldung.fehler or "abgelehnt", "status_code": meldung.status_code}
@@ -1214,20 +1314,24 @@ def portal_schritt(
     jetzt: datetime,
 ) -> PortalBericht:
     """Der Portal-Teil eines Ticks, in dieser Reihenfolge: Not-Aus spiegeln, Laeufe aufraeumen,
-    fehlende Gruende von `selbst_bewerben` nachtragen (und abgeschickte nachbuchen), je aktivem
-    Lauf die neuen Meldungen, zuletzt die Zeitgrenze fuer angefragte Fenster und offene Fenster
+    Altlaeufe aus dem Fenster zurueckfuehren (`_fenster_altlaeufe`), fehlende Gruende von
+    `selbst_bewerben` nachtragen (und abgeschickte nachbuchen), je aktivem Lauf die neuen
+    Meldungen, zuletzt die Zeitgrenze fuer angefragte Fenster und offene Fenster
     ohne Worker (nach den Meldungen: eine gerade angekommene zaehlt noch). Ein Fehler bei einem
     Lauf haelt die anderen nicht auf (nur der Typname im Log; die Meldung kommt im naechsten Tick
     wieder dran). Ist der Auftragsordner nicht beschreibbar, ruhen die Schritte, die dort
-    schreiben (Not-Aus, Aufraeumen, Zeitgrenze, Worker weg); Nachtragen, Nachbuchen und Meldungen
+    schreiben (Not-Aus, Aufraeumen, Altlaeufe, Zeitgrenze, Worker weg); Nachtragen, Nachbuchen und Meldungen
     laufen weiter, der Fehler steht einmal im Log statt je Takt (R47)."""
     beschreibbar = _auftraege_beschreibbar(Path(auftraege))
     verworfen = 0
     if beschreibbar:
         not_aus_spiegeln(Path(auftraege), not_aus)
         verworfen = _aufraeumen(repository, Path(auftraege), jetzt)
+    zaehler = _Zaehler()
+    if beschreibbar:
+        zaehler.uebergaenge += _fenster_altlaeufe(repository, Path(auftraege), jetzt)
     selbst_grund_nachtragen(repository, Path(meldungen), jetzt=jetzt)
-    zaehler = _Zaehler(verbucht=_nachbuchen(repository))
+    zaehler.verbucht = _nachbuchen(repository)
     for lauf in laeufe_im_zustand(repository, *_AKTIV):
         try:
             _meldungen_verarbeiten(
