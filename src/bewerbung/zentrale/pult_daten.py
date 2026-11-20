@@ -751,8 +751,19 @@ def deine_angaben(
     for frage_id, wert in lauf.antworten.items():
         if frage_id in felder:
             angaben.append({"feld": felder[frage_id], "wert": wert, "quelle": "antwort"})
+    try:
+        notiz_antworten = pruefnotiz.antworten(repository, lauf.application_id)
+    except Exception as fehler:  # noqa: BLE001 - eine kaputte Notiz nimmt Felix nicht die Karte
+        # Ohne die Notiz-Antworten bleiben Standardwerte und Antworten des Laufs stehen;
+        # geloggt wird nur der Typ, nie der Text (er koennte Antworten enthalten).
+        _LOG.warning(
+            "Pruefnotiz-Antworten zu %s nicht lesbar (%s)",
+            lauf.application_id,
+            type(fehler).__name__,
+        )
+        notiz_antworten = []
     neueste: dict[str, dict[str, Any]] = {}
-    for eintrag in pruefnotiz.antworten(repository, lauf.application_id):
+    for eintrag in notiz_antworten:
         schluessel = _frage_schluessel(eintrag["frage"])
         alt = neueste.get(schluessel)
         if alt is None or eintrag["am"] >= alt["am"]:

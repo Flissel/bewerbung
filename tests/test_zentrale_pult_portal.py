@@ -852,6 +852,32 @@ def test_deine_angaben_ohne_auftrag_nur_antworten(portal) -> None:
     assert _wert(pult_daten.deine_angaben(p.repository, lauf, None)) == erwartet
 
 
+def test_kaputte_pruefnotiz_laesst_die_karte_mit_den_standardwerten_stehen(
+    portal, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.WARNING)
+    p = portal()
+    _lauf_in(p, "selbst_bewerben", selbst_grund="felix", formular_adresse=ADRESSE, formular_adresse_art="link")
+
+    def kaputt(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+        raise RuntimeError("geheimer-inhalt-der-notiz")
+
+    monkeypatch.setattr(pruefnotiz, "antworten", kaputt)
+
+    karten = _client(p).get(f"{BASIS}?status=offen", headers=K).json()["bewerbungen"]
+
+    (karte,) = karten
+    assert karte["portal"]["zustand"] == "selbst_bewerben"
+    assert _wert(karte["portal"]["angaben"]) == [
+        ("Gehalt", "65000", "standardwert"),
+        ("Eintritt", "2027-01-01", "standardwert"),
+        ("Arbeitserlaubnis", "EU-Bürgerin", "standardwert"),
+    ]
+    zeilen = [r.getMessage() for r in caplog.records if r.name == pult_daten.__name__]
+    assert any(p.application_id in z and "RuntimeError" in z for z in zeilen)
+    assert "geheimer-inhalt-der-notiz" not in caplog.text
+
+
 def test_deine_angaben_nur_in_selbst_bewerben(portal) -> None:
     p = portal()
     lauf = _lauf_in(p, "bereit")
