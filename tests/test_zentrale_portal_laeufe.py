@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import get_args
 
 import pytest
+from bot_hilfen import altzustand
 
 from bewerbung.portal.protokoll import LAUF_ID, FeldZeileV1
 from bewerbung.zentrale.datenbank import ZentraleRepository
@@ -63,9 +64,10 @@ _WEGE: dict[Zustand, tuple[Zustand, ...]] = {
     "bereit": ("bereit",),
     "selbst_bewerben": ("selbst_bewerben",),
     "offline": ("offline",),
-    "fenster_angefragt": ("bereit", "fenster_angefragt"),
-    "im_fenster": ("bereit", "fenster_angefragt", "im_fenster"),
-    "unklar": ("bereit", "fenster_angefragt", "im_fenster", "unklar"),
+    # Alte Zustaende: Die Maschine fuehrt nicht mehr dorthin, `altzustand` setzt sie direkt.
+    "fenster_angefragt": (),
+    "im_fenster": (),
+    "unklar": ("bereit", "unklar"),
     "abgeschickt": ("selbst_bewerben", "abgeschickt"),
     "verworfen": ("verworfen",),
 }
@@ -75,6 +77,8 @@ def _in_zustand(repo: ZentraleRepository, ziel: Zustand) -> str:
     """Bringt einen frischen Lauf ueber erlaubte Uebergaenge in `ziel`."""
     lauf = _lauf(repo, f"app-{ziel}")
     aktuell: Zustand = "wartet_auf_worker"
+    if ziel in ("fenster_angefragt", "im_fenster"):
+        altzustand(repo, lauf.lauf_id, ziel)
     for schritt in _WEGE[ziel]:
         uebergang(
             repo, lauf.lauf_id, von=aktuell, nach=schritt, akteur="zentrale", jetzt=JETZT, art="test"
@@ -301,12 +305,12 @@ def test_hash_folgt_nur_geaenderter_feldtabelle(repo: ZentraleRepository) -> Non
         jetzt=JETZT, art="meldung", feldtabelle=erste, antworten={"x": "1"},
     )
     neu = uebergang(
-        repo, lauf.lauf_id, von="bereit", nach="fenster_angefragt", akteur="zentrale",
+        repo, lauf.lauf_id, von="bereit", nach="selbst_bewerben", akteur="zentrale",
         jetzt=JETZT, art="meldung", feldtabelle=zweite,
     )
     assert neu.feldtabelle_sha256 == feldtabelle_sha256(zweite, {"x": "1"})
     ohne = aktualisieren(
-        repo, lauf.lauf_id, zustand="fenster_angefragt", akteur="zentrale", jetzt=JETZT,
+        repo, lauf.lauf_id, zustand="selbst_bewerben", akteur="zentrale", jetzt=JETZT,
         art="x", fehler="e",
     )
     assert ohne.feldtabelle_sha256 == neu.feldtabelle_sha256

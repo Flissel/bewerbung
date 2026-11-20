@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 from bot_hilfen import (
+    altzustand,
     BRIEF,
     KORPUS,
     TEXT_ERFUNDEN,
@@ -213,16 +214,11 @@ def _lauf_in(p: Portal, zustand: str) -> None:
         p.tick()
     else:
         _bereit(p)
-        weg = {
-            "bereit": (),
-            "fenster_angefragt": ("fenster_angefragt",),
-            "im_fenster": ("fenster_angefragt", "im_fenster"),
-            "unklar": ("unklar",),
-            "abgeschickt": ("abgeschickt",),
-            "verworfen": ("verworfen",),
-        }[zustand]
-        for schritt in weg:
-            p.pult_setzt(schritt)  # type: ignore[arg-type]
+        if zustand in ("fenster_angefragt", "im_fenster"):
+            # Alte Zustaende: Die Maschine fuehrt nicht mehr dorthin.
+            altzustand(p.repository, p.lauf_id, zustand)
+        elif zustand != "bereit":
+            p.pult_setzt(zustand)  # type: ignore[arg-type]
     assert p.lauf().zustand == zustand
     assert p.status() is ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE
 

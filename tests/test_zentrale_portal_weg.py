@@ -24,6 +24,7 @@ import pytest
 from pypdf import PdfReader, PdfWriter
 
 from bot_hilfen import (
+    altzustand,
     BRIEF,
     KORPUS,
     TEXT_GUT,
@@ -269,6 +270,10 @@ class Portal:
     def pult_setzt(self, nach: Zustand) -> PortalLauf:
         """Steht fuer die Routen des Pults (Task 4): ein Uebergang mit dem Akteur des Pults."""
         lauf = self.lauf()
+        if nach in ("fenster_angefragt", "im_fenster"):
+            # Alte Zustaende: Die Maschine fuehrt nicht mehr dorthin (Datenbank von vor dem Ausrollen).
+            altzustand(self.repository, lauf.lauf_id, nach)
+            return self.lauf()
         return uebergang(
             self.repository,
             lauf.lauf_id,
@@ -284,7 +289,7 @@ class Portal:
         self.melden("vorbereitet", hindernis="bot_falle", feldtabelle=ZEILEN)
         self.tick()
         assert self.lauf().zustand == "bereit"
-        self.pult_setzt("fenster_angefragt")
+        altzustand(self.repository, self.lauf_id, "fenster_angefragt")
         self.melden("im_fenster", bild=PNG)
         self.tick()
         assert self.lauf().zustand == "im_fenster"
@@ -1384,20 +1389,12 @@ def _selbst_bewerben(p: Portal, fehler: str | None = "formular_nicht_gefunden") 
 
 
 def _selbst_angefragt(p: Portal) -> PortalLauf:
-    """Steht fuer die Pult-Route `fenster-selbst` (Task 3): Modus `selbst`, Fenster angefragt."""
-    return uebergang(
-        p.repository,
-        p.lauf_id,
-        von="selbst_bewerben",
-        nach="fenster_angefragt",
-        akteur=PULT,
-        jetzt=p.uhr(),
-        art="fenster_freigabe_selbst",
-        freigabe_von=PULT,
-        modus="selbst",
-        fehler=None,
-        status_code=None,
+    """Eine Selbst-Fenster-Anfrage aus der Zeit vor dem Ausrollen: Modus `selbst`, Fenster angefragt."""
+    altzustand(
+        p.repository, p.lauf_id, "fenster_angefragt",
+        modus="selbst", freigabe_von=PULT, fehler=None, status_code=None,
     )
+    return p.lauf()
 
 
 def _selbst_im_fenster(p: Portal) -> PortalLauf:
@@ -2079,9 +2076,11 @@ def test_send_once_ohne_abgeschickt_blockiert(repo: ZentraleRepository, tmp_path
     lauf = lauf_anlegen(
         repo, application_id="app-1", artifact_version=1, formular_url=PORTAL_URL, jetzt=JETZT
     )
-    for schritt in ("bereit", "fenster_angefragt", "im_fenster"):
-        uebergang(repo, lauf.lauf_id, von=lauf_lesen(repo, lauf.lauf_id).zustand, nach=schritt,  # type: ignore[union-attr]
-                  akteur="zentrale", jetzt=JETZT, art="test")
+    uebergang(repo, lauf.lauf_id, von="wartet_auf_worker", nach="bereit",
+              akteur="zentrale", jetzt=JETZT, art="test")
+    assert uebergabe.send_once(bindung(1), "schluessel") == blockiert
+    for schritt in ("fenster_angefragt", "im_fenster"):
+        altzustand(repo, lauf.lauf_id, schritt)  # Altlaeufe: die Maschine fuehrt nicht mehr dorthin
         assert uebergabe.send_once(bindung(1), "schluessel") == blockiert
     uebergang(repo, lauf.lauf_id, von="im_fenster", nach="abgeschickt", akteur="portal-worker",
               jetzt=JETZT, art="test")

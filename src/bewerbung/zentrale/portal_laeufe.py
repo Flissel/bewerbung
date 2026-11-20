@@ -44,9 +44,9 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
     ),
     "frage_offen": frozenset({"bereit", "selbst_bewerben", "verworfen"}),
     # -> abgeschickt, unklar: spaete Meldung, nachdem das Fenster zurueckfiel (Ruling R45).
-    "bereit": frozenset(
-        {"fenster_angefragt", "selbst_bewerben", "verworfen", "abgeschickt", "unklar"}
-    ),
+    # Kein Weg mehr ins Fenster: `fenster_angefragt` und `im_fenster` stehen nur noch in
+    # Datenbanken von vor dem Ausrollen (Altlaeufe).
+    "bereit": frozenset({"selbst_bewerben", "verworfen", "abgeschickt", "unklar"}),
     # -> unklar: Der Worker fuellt einen Lauf mit unklarem Absenden nie neu (Ruling R30a).
     # -> selbst_bewerben: Zurueck aus dem Selbst-Fenster (Modus `selbst`).
     "fenster_angefragt": frozenset(
@@ -54,7 +54,7 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
     ),
     "im_fenster": frozenset({"abgeschickt", "bereit", "selbst_bewerben", "unklar", "verworfen"}),
     "unklar": frozenset({"abgeschickt", "bereit", "selbst_bewerben", "verworfen"}),
-    "selbst_bewerben": frozenset({"abgeschickt", "fenster_angefragt", "unklar", "verworfen"}),
+    "selbst_bewerben": frozenset({"abgeschickt", "unklar", "verworfen"}),
     "offline": frozenset({"verworfen"}),
     "abgeschickt": frozenset(),
     "verworfen": frozenset(),
