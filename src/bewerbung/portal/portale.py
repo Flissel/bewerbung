@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
-from .aufloesen import _ist_formular, _kandidaten
+from .aufloesen import _ist_formular, _kandidaten, bekanntes_system
 from .browser import AnmeldungNoetig, CaptchaGefunden, pruefe_hindernisse
 from .felder import Feld
-from .protokoll import Hindernis
+from .protokoll import FundArt, Hindernis, formular_adresse_pruefen
 
 Portalart = Literal["arbeitnow", "unbekannt"]
 
@@ -201,18 +202,78 @@ def cookie_sparsam(seite, art: Portalart) -> bool:
     return _klicke(seite, COOKIE_NEIN)
 
 
-def finde_formular(seite, start_url: str) -> str | None:
-    """Adresse der Seite mit dem Formular, sonst None.
+@dataclass(frozen=True)
+class Fundstelle:
+    """Ergebnis der Suche nach dem Bewerbungsformular.
 
-    Ein Sprung ueber einen Bewerbungslink ist eine Navigation (GET) auf dessen
-    Adresse, kein Klick auf einen Knopf."""
+    `formular` ist die Seite mit erkanntem Formular (dort werden die Felder gelesen);
+    `adresse` und `art` sind das, was Felix bekommt."""
+
+    formular: str | None = None
+    adresse: str | None = None
+    art: FundArt | None = None
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _browser_tot(fehler: BaseException) -> bool:
+    """Steckt in der `__cause__`-Kette ein TargetClosedError (Browser oder Seite ist weg)?"""
+    kette: BaseException | None = fehler
+    while kette is not None:
+        if type(kette).__name__ == "TargetClosedError":
+            return True
+        kette = kette.__cause__
+    return False
+
+
+def formular_finden(seite: Any, start_url: str, *, laden_ms: int = 90_000) -> Fundstelle:
+    """Sucht das Bewerbungsformular und die Adresse, unter der Felix es oeffnet.
+
+    Ein Sprung ueber einen Bewerbungslink ist eine Navigation (GET) auf dessen Adresse, kein
+    Klick auf einen Knopf. Die Adresse ist `seite.url` nach allen Weiterleitungen, auch wenn die
+    Zielseite danach nichts rendert. Scheitert der Sprung, gibt es keine Adresse; ist der Browser
+    weg, wird die Ausnahme weitergeworfen."""
+    vorher = seite.url or start_url
     html = seite.content()
     if _ist_formular(html):
-        return seite.url
-    kandidaten = _kandidaten(html, seite.url or start_url)
+        adresse = formular_adresse_pruefen(vorher)
+        return Fundstelle(vorher, adresse, "formular" if adresse else None)
+    kandidaten = _kandidaten(html, vorher)
     if not kandidaten:
-        return None
-    seite.goto(kandidaten[0])
-    if _ist_formular(seite.content()):
-        return seite.url
-    return None
+        return Fundstelle()
+    try:
+        seite.goto(kandidaten[0], wait_until="commit", timeout=laden_ms)
+    except Exception as fehler:
+        if _browser_tot(fehler):
+            raise
+        return Fundstelle()
+    try:
+        seite.wait_for_load_state("load", timeout=laden_ms)
+    except Exception as fehler:
+        if _browser_tot(fehler):
+            raise
+    ziel = seite.url
+    ist_formular = _ist_formular(seite.content())
+    art: FundArt | None = None
+    if ist_formular:
+        art = "formular"
+    elif bekanntes_system(ziel):
+        art = "system"
+    elif _host(ziel) != _host(vorher):
+        art = "link"
+    adresse = formular_adresse_pruefen(ziel)
+    return Fundstelle(
+        ziel if ist_formular else None,
+        adresse if art and adresse else None,
+        art if adresse else None,
+    )
+
+
+def finde_formular(seite, start_url: str) -> str | None:
+    """Adresse der Seite mit dem Formular, sonst None (nur der Fenster-Code, bis Schritt B)."""
+    return formular_finden(seite, start_url).formular
