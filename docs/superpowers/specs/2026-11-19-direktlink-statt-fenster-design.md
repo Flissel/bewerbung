@@ -132,8 +132,9 @@ mehr; die Literal-Werte bleiben bis Schritt B lesbar (alte Meldungen im Ordner).
 
 ## 6. Zentrale und Pult-API (Schritt A)
 
-- `portal_laeufe`: neue Spalte `formular_adresse` (TEXT NULL), gesetzt aus der Meldung, nur wenn
-  sie die Prüfungen besteht. Schema-Migration 12 → 13 (nur hinzufügen, keine Umbenennung).
+- `portal_laeufe`: neue Spalten `formular_adresse` und `formular_adresse_art` (je TEXT NULL; die
+  Art braucht §4), gesetzt aus der Meldung, nur wenn sie die Prüfungen besteht. Schema-Migration
+  12 → 13 (nur hinzufügen, keine Umbenennung). Nachtrag 20.11. aus dem Bauplan.
 - Pult-Daten (`pult_daten`): liefern `formular_adresse`, Lebenszeichen-Alter des Workers, den
   Grund (`selbst_grund`/`hindernis`/`fehler`) und die „Deine Angaben“-Werte für `selbst_bewerben`:
   Standardwerte (`gehalt`, `eintritt`, `arbeitserlaubnis`), Felix' Antworten auf Fragen des Bots

@@ -994,9 +994,11 @@ Kein neuer Code. Jeder Schritt beginnt erst nach Felix' ausdrücklichem OK.
   - bewerbung: Die ganze Suite `py -3 -m pytest -q` ist grün.
   - sales-claw: Die lokale Suite (Task 10) ist grün.
   - Felix bekommt den Diffstat beider Zweige.
-- [ ] **Step 2: Mergen.**
-  - bewerbung: `feat/direktlink-statt-fenster` per `--no-ff` nach `master` mergen, dann pushen.
-  - sales-claw: den Zweig pushen und `gh pr create --base feat/stufe-1-fundament` öffnen; die PR-Beschreibung endet mit `🤖 Generated with [Claude Code](https://claude.com/claude-code)`. CI muss grün sein, dann mergen.
+- [ ] **Step 2: Mergen – Felix wählt, nichts davon ohne sein OK.**
+  - Vorschlag wie bei der Feedback-Schleife (Felix-Wahl „1“ am 19.11.): lokal mergen.
+    - bewerbung: `feat/direktlink-statt-fenster` per `--no-ff` nach `master`, volle Suite auf dem Merge grün, dann pushen.
+    - sales-claw: Hauptcheckout auf `feat/stufe-1-fundament`, `feat/direktlink-statt-fenster` hineinmergen, Suite grün, dann pushen.
+  - Alternative nur auf Felix' Wunsch: PR gegen `feat/stufe-1-fundament`; Beschreibung endet mit `🤖 Generated with [Claude Code](https://claude.com/claude-code)`. CI nicht selbst abfragen (Pult-Werkzeuge der App nutzen), kein Auto-Merge.
 - [ ] **Step 3: Board-Claim.**
   - `C:\Users\User\Desktop\secondbrain\00_Meta\002_Koordination_Live.md` lesen. Ein fremder aktiver Claim auf VM oder Docker-Stack heißt: anhalten und Felix fragen.
   - Sonst die Zeile `cc-direktlink-ausrollen` (offload-vm, bewerbung-bot, sales-ui) eintragen.
