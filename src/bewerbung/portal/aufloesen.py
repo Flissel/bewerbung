@@ -169,10 +169,9 @@ def _kandidaten(html: str, url: str) -> list[str]:
     Ohne Doppelte, nur http(s)."""
     parser = _LinkMitTitel(url)
     parser.feed(html)
-    stufen: tuple[list[str], list[str], list[str]] = ([], [], [])
-    gesehen: set[str] = set()
+    beste: dict[str, int] = {}  # Ziel -> beste Stufe; Einfuegereihenfolge = erstes Auftreten
     for ziel, text, titel in parser.links:
-        if not ziel.startswith(("http://", "https://")) or ziel in gesehen:
+        if not ziel.startswith(("http://", "https://")):
             continue
         if _BEWERBUNGSTEXT.search(text) or _BEWERBUNGSTEXT.search(titel):
             stufe = 0
@@ -182,9 +181,8 @@ def _kandidaten(html: str, url: str) -> list[str]:
             stufe = 2
         else:
             continue
-        gesehen.add(ziel)
-        stufen[stufe].append(ziel)
-    return stufen[0] + stufen[1] + stufen[2]
+        beste[ziel] = min(stufe, beste.get(ziel, stufe))
+    return sorted(beste, key=beste.__getitem__)  # stabil: je Stufe nach erstem Auftreten
 
 
 def finde_formular(start_url: str, client: httpx.Client, *, max_spruenge: int = 3) -> str:

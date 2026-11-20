@@ -468,15 +468,16 @@ def test_kandidat_apply_als_text_und_als_pfad():
         '<a href="/x">Apply</a>'
         '<a href="/y"> bewerben </a>'
         '<a href="/z" title="Jetzt bewerben">Los</a>'
+        '<a href="/t">Jetzt bewerben</a>'
         '<a href="/stelle/8/apply/">Details</a>'
         '<a href="/nichts">Impressum</a>'
     )
     erg = _kandidaten(html, "https://jobs.beispiel.de/stelle/7")
     basis = "https://jobs.beispiel.de"
     # (a) Reihenfolge: Text-Treffer (_BEWERBUNGSTEXT) vor Apply/Pfad
-    assert erg[0] == f"{basis}/z"
+    assert erg[:2] == [f"{basis}/z", f"{basis}/t"]
     # (b) Treffer nur ueber exakten Text bzw. Pfad auf /apply
-    assert erg[1:] == [f"{basis}/stelle/7/apply", f"{basis}/x", f"{basis}/y", f"{basis}/stelle/8/apply/"]
+    assert erg[2:] == [f"{basis}/stelle/7/apply", f"{basis}/x", f"{basis}/y", f"{basis}/stelle/8/apply/"]
     assert f"{basis}/nichts" not in erg
 
 
@@ -499,3 +500,18 @@ def test_kandidaten_reihenfolge_ohne_doppelte():
 def test_bekannter_host_nur_als_host_nicht_im_query():
     html = '<a href="https://x.example/?r=jobs.lever.co">Mehr</a>'
     assert _kandidaten(html, "https://x.example/") == []
+
+
+def test_doppelter_link_behaelt_die_beste_stufe():
+    html = (
+        '<a href="https://firma.softgarden.io/job/1">Stelle</a>'
+        '<a href="/stelle/7/apply">Mehr</a>'
+        '<a href="/andere/apply">Mehr</a>'
+        '<a href="/stelle/7/apply">Jetzt bewerben</a>'
+        '<a href="https://firma.softgarden.io/job/1">Apply</a>'
+    )
+    assert _kandidaten(html, "https://jobs.beispiel.de/stelle/7") == [
+        "https://jobs.beispiel.de/stelle/7/apply",
+        "https://firma.softgarden.io/job/1",
+        "https://jobs.beispiel.de/andere/apply",
+    ]
