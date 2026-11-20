@@ -558,7 +558,9 @@ services:
       - portal-profil:/profil
     networks: [bewerbung-portal-aus, bewerbung-fenster]
     healthcheck:
-      # Gesund ist der Container, solange das Lebenszeichen des Workers juenger als 5 min ist.
+      # Gesund ist der Container, solange das Lebenszeichen des Workers hoechstens 8 min alt ist
+      # (ein Vorbereiten blockiert die Schleife bis ~7,5 min; mit retries 3 x 30 s noch unter
+      # der 10-min-Grenze der Karte).
       test: ["CMD", "python", "-m", "bewerbung.portal.gesund"]
       interval: 30s
       timeout: 5s

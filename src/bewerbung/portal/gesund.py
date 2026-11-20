@@ -13,8 +13,11 @@ from pathlib import Path
 
 from bewerbung.portal.protokoll import lebenszeichen_lesen
 
-# Ein Vorbereiten kann die Schleife des Workers bis zu ~4,5 min blockieren: 2 min flatterten.
-GRENZE = timedelta(minutes=5)
+# Ein Vorbereiten kann die Schleife des Workers im schlimmsten Fall ~7,5 min blockieren (_laden
+# 90+90 s, bis zu drei Cookie-Klicks a 30 s, formular_finden 90+90 s): 2 min flatterten. Mit 8 min
+# und den retries des Compose-Healthchecks (3 x 30 s) wird ein toter Worker nach ~9,5 min unhealthy,
+# noch unter der 10-min-Grenze der Karte.
+GRENZE = timedelta(minutes=8)
 
 
 def ist_gesund(meldungen: Path, jetzt: datetime) -> bool:
