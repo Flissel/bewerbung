@@ -192,7 +192,7 @@ AGB = re.compile(
 )
 
 _GESAMT = "gesamt"
-_HINWEIS_HOCHLADEN = "im Fenster hochladen"
+_HINWEIS_HOCHLADEN = "selbst im Formular hochladen"
 
 
 @dataclass(frozen=True)

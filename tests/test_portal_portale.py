@@ -1,12 +1,16 @@
+import pytest
+
 from bewerbung.portal.felder import Feld
 from bewerbung.portal.portale import (
     COOKIE_JA,
     COOKIE_NEIN,
+    Fundstelle,
     cookie_sparsam,
     eindeutige_zuordnung,
     feste_zuordnung,
     felder_aus_seite,
     finde_formular,
+    formular_finden,
     hindernis,
     portalart,
 )
@@ -161,18 +165,39 @@ _FORMULAR = (
 _AGGREGATOR = '<a href="https://jobs.example/apply">Jetzt bewerben</a><form><input type="search" name="q"></form>'
 
 
+class TargetClosedError(Exception):
+    """Gleicher Klassenname wie bei Playwright: Der Browser ist weg."""
+
+
 class _Seite:
-    def __init__(self, seiten, url):
+    def __init__(
+        self, seiten, url, *, weiterleitungen=None, fehler_beim_goto=None, fehler_beim_laden=None,
+        fehler_beim_lesen=None,
+    ):
         self._seiten = seiten
         self.url = url
+        self.weiterleitungen = weiterleitungen or {}
+        self.fehler_beim_goto = fehler_beim_goto
+        self.fehler_beim_laden = fehler_beim_laden
+        self.fehler_beim_lesen = fehler_beim_lesen or {}  # Adresse -> Ausnahme von content()
         self.besucht: list[str] = []
+        self.optionen: list[dict] = []
 
     def content(self):
+        if self.url in self.fehler_beim_lesen:
+            raise self.fehler_beim_lesen[self.url]
         return self._seiten[self.url]
 
-    def goto(self, url):
+    def goto(self, url, **optionen):
         self.besucht.append(url)
-        self.url = url
+        self.optionen.append(optionen)
+        if self.fehler_beim_goto is not None:
+            raise self.fehler_beim_goto
+        self.url = self.weiterleitungen.get(url, url)
+
+    def wait_for_load_state(self, *_a, **_k):
+        if self.fehler_beim_laden is not None:
+            raise self.fehler_beim_laden
 
     def get_by_role(self, *_a, **_k):  # pragma: no cover - darf nie gebraucht werden
         raise AssertionError("finde_formular klickt nicht")
@@ -218,3 +243,147 @@ def test_cookie_sparsam_arbeitnow_nur_notwendige_akzeptieren_ist_zustimmung():
     assert "Speichern" not in seite.geklickt
     assert "Nur notwendige akzeptieren" not in seite.geklickt
     assert "Alle akzeptieren" not in seite.geklickt
+
+
+ANZEIGE = "https://jobs.beispiel.de/stelle/42"
+APPLY = ANZEIGE + "/apply"
+ASHBY = "https://jobs.ashbyhq.com/beispiel/1234/application?utm_source=jobs.beispiel.de"
+APPLY_LINK = '<a href="/stelle/42/apply" title="Apply for Data Engineer"><button>›</button></a>'
+_LEER = "<p>Danke</p>"
+
+
+def test_formular_auf_der_anzeige():
+    seite = _Seite({ANZEIGE: _FORMULAR}, ANZEIGE)
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(ANZEIGE, ANZEIGE, "formular")
+    assert seite.besucht == []
+
+
+def test_formular_auf_der_anzeige_mit_http_hat_keine_adresse():
+    http = "http://jobs.beispiel.de/stelle/42"
+    seite = _Seite({http: _FORMULAR}, http)
+    assert formular_finden(seite, http) == Fundstelle(formular=http, adresse=None, art=None)
+
+
+def test_weiterleitung_auf_bekanntes_system_ohne_formular():  # BJAK-Form, §12
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK, ASHBY: '<div id="root"></div>'}, ANZEIGE, weiterleitungen={APPLY: ASHBY}
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(formular=None, adresse=ASHBY, art="system")
+    assert seite.besucht == [APPLY]
+    assert seite.optionen == [{"wait_until": "commit", "timeout": 90_000}]
+
+
+def test_weiterleitung_auf_formular_ist_art_formular():
+    ziel = "https://bewerben.firma.example/form/7?src=x"
+    seite = _Seite({ANZEIGE: APPLY_LINK, ziel: _FORMULAR}, ANZEIGE, weiterleitungen={APPLY: ziel})
+    assert formular_finden(seite, ANZEIGE, laden_ms=5_000) == Fundstelle(ziel, ziel, "formular")
+    assert seite.optionen == [{"wait_until": "commit", "timeout": 5_000}]
+
+
+def test_fremder_host_ohne_formular_ist_link():
+    ziel = "https://karriere.firma.example/jobs/9"
+    seite = _Seite({ANZEIGE: APPLY_LINK, ziel: _LEER}, ANZEIGE, weiterleitungen={APPLY: ziel})
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(formular=None, adresse=ziel, art="link")
+
+
+def test_gleicher_host_ohne_formular_ohne_adresse():
+    seite = _Seite({ANZEIGE: APPLY_LINK, APPLY: _LEER}, ANZEIGE)
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    assert seite.besucht == [APPLY]
+
+
+def test_http_ziel_ohne_adresse():
+    ziel = "http://jobs.ashbyhq.com/beispiel/1234"
+    seite = _Seite({ANZEIGE: APPLY_LINK, ziel: _LEER}, ANZEIGE, weiterleitungen={APPLY: ziel})
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(formular=None, adresse=None, art=None)
+
+
+def test_keine_kandidaten_ohne_sprung():
+    seite = _Seite({ANZEIGE: "<p>nix</p>"}, ANZEIGE)
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    assert seite.besucht == []
+
+
+def test_sprung_scheitert_ohne_adresse_browser_tot_wirft():
+    seite = _Seite({ANZEIGE: APPLY_LINK}, ANZEIGE, fehler_beim_goto=RuntimeError("net::ERR"))
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    seite = _Seite({ANZEIGE: APPLY_LINK}, ANZEIGE, fehler_beim_goto=TargetClosedError("zu"))
+    with pytest.raises(TargetClosedError):
+        formular_finden(seite, ANZEIGE)
+    verpackt = RuntimeError("Sprung")
+    verpackt.__cause__ = TargetClosedError("zu")
+    seite = _Seite({ANZEIGE: APPLY_LINK}, ANZEIGE, fehler_beim_goto=verpackt)
+    with pytest.raises(RuntimeError):
+        formular_finden(seite, ANZEIGE)
+
+
+def test_ladefehler_nach_dem_commit_ist_egal_browser_tot_wirft():
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK, ASHBY: _LEER}, ANZEIGE,
+        weiterleitungen={APPLY: ASHBY}, fehler_beim_laden=TimeoutError("lahm"),
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(None, ASHBY, "system")
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK, ASHBY: _LEER}, ANZEIGE,
+        weiterleitungen={APPLY: ASHBY}, fehler_beim_laden=TargetClosedError("zu"),
+    )
+    with pytest.raises(TargetClosedError):
+        formular_finden(seite, ANZEIGE)
+
+
+def test_finde_formular_liefert_nur_die_formularseite():
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK, ASHBY: '<div id="root"></div>'}, ANZEIGE, weiterleitungen={APPLY: ASHBY}
+    )
+    assert finde_formular(seite, ANZEIGE) is None
+
+
+def _browser_tot_verpackt() -> RuntimeError:
+    verpackt = RuntimeError("Lesen")
+    verpackt.__cause__ = TargetClosedError("zu")
+    return verpackt
+
+
+def test_lesefehler_auf_dem_ziel_behaelt_die_adresse():  # Seite navigiert noch (JS-Weiterleitung)
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: ASHBY},
+        fehler_beim_lesen={ASHBY: RuntimeError("Page.content: page is navigating")},
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(None, ASHBY, "system")
+    ziel = "https://karriere.firma.example/jobs/9"
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: ziel},
+        fehler_beim_lesen={ziel: RuntimeError("page is navigating")}, fehler_beim_laden=TimeoutError("lahm"),
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(None, ziel, "link")
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, fehler_beim_lesen={APPLY: RuntimeError("page is navigating")}
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: "http://jobs.ashbyhq.com/x"},
+        fehler_beim_lesen={"http://jobs.ashbyhq.com/x": RuntimeError("page is navigating")},
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+
+
+@pytest.mark.parametrize("fehler", [TargetClosedError("zu"), _browser_tot_verpackt()])
+def test_lesefehler_auf_dem_ziel_browser_tot_wirft(fehler):
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: ASHBY}, fehler_beim_lesen={ASHBY: fehler}
+    )
+    with pytest.raises(type(fehler)):
+        formular_finden(seite, ANZEIGE)
+
+
+def test_lesefehler_auf_der_anzeige_ist_kein_formular():
+    seite = _Seite({ANZEIGE: _FORMULAR}, ANZEIGE, fehler_beim_lesen={ANZEIGE: RuntimeError("navigating")})
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    assert seite.besucht == []
+
+
+@pytest.mark.parametrize("fehler", [TargetClosedError("zu"), _browser_tot_verpackt()])
+def test_lesefehler_auf_der_anzeige_browser_tot_wirft(fehler):
+    seite = _Seite({ANZEIGE: _FORMULAR}, ANZEIGE, fehler_beim_lesen={ANZEIGE: fehler})
+    with pytest.raises(type(fehler)):
+        formular_finden(seite, ANZEIGE)

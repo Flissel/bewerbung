@@ -705,7 +705,7 @@ def test_health_and_assets_are_local(tmp_path: Path) -> None:
     dashboard = client.get("/")
     stylesheet = client.get("/static/app.css")
 
-    assert health.json() == {"status": "ok", "schema_version": 12}
+    assert health.json() == {"status": "ok", "schema_version": 13}
     assert dashboard.status_code == 200
     assert stylesheet.status_code == 200
     # M1: root-relativ - hinter tailscale serve (https) waere eine absolute

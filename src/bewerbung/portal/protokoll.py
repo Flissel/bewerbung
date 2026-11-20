@@ -24,7 +24,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from urllib.parse import urlsplit
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .zuordnung import SCHLUESSEL
 
@@ -33,6 +42,8 @@ _LOG = logging.getLogger(__name__)
 Hindernis = Literal["keins", "captcha", "anmeldung", "bot_falle", "unbekannt"]
 Quelle = Literal["profil", "standardwert", "keine_angabe", "antwort", "datei", "leer"]
 FrageArt = Literal["gehalt", "eintritt", "arbeitserlaubnis", "sensibel"]
+FundArt = Literal["formular", "system", "link"]
+_ADRESSE_MAX = 2000
 
 MELDUNG_MAX = 1024 * 1024  # eine gueltige Meldung mit 200 Zeilen passt; Befehle nutzen sie mit
 AUFTRAG_MAX = 64 * 1024
@@ -49,6 +60,30 @@ _LEBENSZEICHEN_MAX = 1024
 
 _Text200 = Annotated[str, Field(max_length=200)]
 _Text2000 = Annotated[str, Field(max_length=2000)]
+
+
+def formular_adresse_pruefen(url: object) -> str | None:
+    """Adresse des Bewerbungsformulars ohne Fragment (der Query bleibt) oder None.
+
+    Verlangt: str, woertlich klein `https://` vorn (wie der CHECK der Datenbank, sonst
+    fiele die ganze Meldung beim Speichern weg), ein Host, weder Nutzer noch Passwort,
+    kein Leer- oder Steuerzeichen, hoechstens 2000 Zeichen. Wirft nie und loggt nichts.
+    """
+    if not isinstance(url, str):
+        return None
+    adresse = url.split("#", 1)[0]
+    if not adresse.startswith("https://") or len(adresse) > _ADRESSE_MAX:
+        return None
+    if any(z.isspace() or ord(z) < 32 or ord(z) == 127 for z in adresse):
+        return None
+    try:
+        teile = urlsplit(adresse)
+        _ = teile.port  # prueft den Port
+    except ValueError:
+        return None
+    if teile.scheme != "https" or not teile.hostname or "@" in teile.netloc:
+        return None
+    return adresse
 
 
 def _lauf_id_pruefen(wert: str) -> str:
@@ -142,9 +177,23 @@ class MeldungV1(_Basis):
     status_code: int | None = Field(default=None, ge=100, le=599)  # HTTP-Status
     rest_nach_freigabe: bool = False
     bild: bool = False
+    formular_adresse: str | None = None
+    formular_adresse_art: FundArt | None = None
     am: datetime
 
     _lauf = field_validator("lauf_id")(_lauf_id_pruefen)
+
+    @model_validator(mode="after")
+    def _formular_adresse_gueltig(self) -> "MeldungV1":
+        if self.formular_adresse is None and self.formular_adresse_art is None:
+            return self
+        if self.formular_adresse is None or self.formular_adresse_art is None:
+            raise ValueError("formular_adresse und formular_adresse_art nur zusammen")
+        if self.art not in ("vorbereitet", "selbst_bewerben"):
+            raise ValueError("formular_adresse nur bei vorbereitet oder selbst_bewerben")
+        if self.formular_adresse != formular_adresse_pruefen(self.formular_adresse):
+            raise ValueError("formular_adresse ungueltig")
+        return self
 
 
 _M = TypeVar("_M", AuftragV1, BefehlV1, MeldungV1)
@@ -399,6 +448,24 @@ def lebenszeichen_lesen(wurzel: Path) -> datetime | None:
             return None
         return um.astimezone(timezone.utc)
     except (ValueError, OverflowError, RecursionError):  # auch UnicodeDecodeError
+        return None
+
+
+def auftrag_lesen(wurzel: Path, lauf_id: str) -> AuftragV1 | None:
+    """Liest genau `<wurzel>/<lauf_id>/auftrag.json`. Fehlt sie, ist sie ein Symlink, zu gross,
+    ungueltig oder traegt sie eine fremde Lauf-ID, gibt es None. Wirft nie."""
+    try:
+        ordner = _lauf_ordner(wurzel, lauf_id)
+        if ordner is None:
+            return None
+        roh = _lies(ordner / "auftrag.json", AUFTRAG_MAX)
+        if roh == "fehlt":
+            return None
+        if isinstance(roh, str):
+            _verworfen(lauf_id, roh)
+            return None
+        return _parse(AuftragV1, roh, lauf_id)
+    except (OSError, ValueError, RecursionError):
         return None
 
 

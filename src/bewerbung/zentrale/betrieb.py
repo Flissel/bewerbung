@@ -80,11 +80,14 @@ Schalter): Der Tick sondert und vermerkt ihn ebenso, Felix bekommt dazu nie eine
 und die Fassung wartet, bis die Autonomie wieder an ist.
 
 Not-Aus (A2): Ist er an (im Pult gesetzt oder BEWERBUNG_NOT_AUS=1 in bot.env), holt
-der Tick kein `send.approve`: Steht ein Versand vorn in der Schlange, laeuft
-`runtime.tick` nicht (Bericht: idle, `not_aus`). Das gilt auch ohne Autonomie und
-auch fuer das, was Felix selbst freigab. Verarbeitung und Archivieren laufen
-weiter, solange kein Versand vorn steht; Zustellung, Durchsicht und Eingang bleiben
-unberuehrt, die Autonomie vermerkt weiter, gibt aber nichts frei.
+der Tick kein `send.approve`, das als Mail hinausginge: Steht ein solcher Versand vorn in
+der Schlange, laeuft `runtime.tick` nicht (Bericht: idle, `not_aus`). Das gilt auch ohne
+Autonomie und auch fuer das, was Felix selbst freigab. Ein `send.approve` einer
+Portal-Bewerbung geht durch (nur mit `portal`, und nur wenn `portal_weg.versand_ans_portal`
+wahr ist): Es verbucht nur, dass Felix selbst abgeschickt hat, und sendet nichts. Ist das Ziel
+unklar, gilt es als Mail. Verarbeitung und Archivieren laufen weiter, solange kein Mail-Versand
+vorn steht; Zustellung, Durchsicht und Eingang bleiben unberuehrt, die Autonomie vermerkt
+weiter, gibt aber nichts frei.
 
 Tagesuebersicht (A2): Mit `autonom` schickt der Tick nach `autonom_schritt` und dem taeglichen
 Lauf einmal je Berliner Tag ab 20:30 die Uebersicht an Felix (`tagesuebersicht.uebersicht_senden`,
@@ -762,8 +765,8 @@ def pult_versand_freigeben(
     return VersandAusDemPult(frozenset(uebersprungen), selbst, rueckfall, fehler_anzahl)
 
 
-def _naechstes_kommando(repository: ZentraleRepository, jetzt: datetime) -> str | None:
-    """Die Art des Kommandos, das `claim_next_command` jetzt holen wuerde (None: keines) — nur
+def _naechste_kommandozeile(repository: ZentraleRepository, jetzt: datetime) -> sqlite3.Row | None:
+    """Die Zeile des Kommandos, das `claim_next_command` jetzt holen wuerde (None: keines) — nur
     lesend, fuer den Not-Aus. Dieselbe Bedingung und Reihenfolge wie dort: nicht verbraucht, nicht
     unter einer lebenden Lease, aelteste zuerst. Ein Kommando, das der Claim als ungueltig
     abschliessen und uebergehen wuerde (`_validate_claimable_command`), uebergeht auch dieser
@@ -785,8 +788,36 @@ def _naechstes_kommando(repository: ZentraleRepository, jetzt: datetime) -> str 
             _validate_claimable_command(verbindung, zeile)
         except (RecursionError, TypeError, ValueError):
             continue
-        return str(zeile["command_type"])
+        return zeile
     return None
+
+
+def _naechstes_kommando(repository: ZentraleRepository, jetzt: datetime) -> str | None:
+    """Die Art des Kommandos, das `claim_next_command` jetzt holen wuerde (None: keines)."""
+    zeile = _naechste_kommandozeile(repository, jetzt)
+    return None if zeile is None else str(zeile["command_type"])
+
+
+def _not_aus_haelt(repository: ZentraleRepository, jetzt: datetime, *, portal: bool) -> bool:
+    """Ob der Not-Aus den Tick anhalten muss: Vorn steht ein `send.approve`, das als Mail
+    hinausginge. Eines, das nur ans Portal verbucht (`portal` und
+    `portal_weg.versand_ans_portal`), geht durch: Es sendet nichts. Wirft die Pruefung, gilt es als
+    Mail; im Log nur Bewerbung und Ausnahmetyp. Nur lesend."""
+    zeile = _naechste_kommandozeile(repository, jetzt)
+    if zeile is None or str(zeile["command_type"]) != _SEND_APPROVE:
+        return False
+    if not portal:
+        return True
+    application_id = str(zeile["application_id"])
+    try:
+        return not _portal_weg.versand_ans_portal(repository, application_id)
+    except Exception as fehler:  # noqa: BLE001 - im Zweifel gilt es als Mail
+        _LOG.warning(
+            "Not-Aus: Ziel von %s nicht pruefbar (%s); gilt als Mail",
+            application_id,
+            type(fehler).__name__,
+        )
+        return True
 
 
 def _autonomes_paket(
@@ -920,9 +951,11 @@ async def tick_und_zustellen(
 
     Not-Aus (immer, auch ohne `autonom`): `not_aus_umgebung` ist BEWERBUNG_NOT_AUS aus
     bot.env, dazu gilt der Schalter des Pults (`not_aus.not_aus_lesen`). Ist er an und
-    haette der Claim als Naechstes ein `send.approve` geholt (`_naechstes_kommando`),
-    laeuft `runtime.tick` nicht: Der Bericht ist `idle` und traegt `not_aus`. Das
-    Kommando bleibt unberuehrt in der Schlange und geht nach dem Loesen hinaus.
+    haette der Claim als Naechstes ein `send.approve` geholt, das als Mail hinausginge
+    (`_not_aus_haelt`), laeuft `runtime.tick` nicht: Der Bericht ist `idle` und traegt
+    `not_aus`. Das Kommando bleibt unberuehrt in der Schlange und geht nach dem Loesen hinaus.
+    Das `send.approve` einer Portal-Bewerbung (mit `portal`, `portal_weg.versand_ans_portal`) geht
+    durch: Es verbucht nur Felix' eigenes Abschicken.
 
     Vor `pult_versand_freigeben` und der Zustellung sondert `_autonome_aussondern` die
     Pakete aus, die die Autonomie entscheidet, und vermerkt sie; das gilt ebenso fuer das, was
@@ -956,9 +989,8 @@ async def tick_und_zustellen(
     not_aus_stand = _not_aus.not_aus_lesen(repository, umgebung=not_aus_umgebung)
     not_aus = not_aus_stand.an
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
-    if (
-        not_aus
-        and _naechstes_kommando(repository, jetzt or datetime.now(timezone.utc)) == _SEND_APPROVE
+    if not_aus and _not_aus_haelt(
+        repository, jetzt or datetime.now(timezone.utc), portal=portal is not None
     ):
         ergebnis = TickResult(code="idle", processed=0)
     else:

@@ -1,7 +1,7 @@
 # Portal-Container
 
 Das Abbild fuer den Container `bewerbung-portal` (Xvfb, Chromium per Playwright,
-x11vnc, websockify, Worker `python -m bewerbung.portal.worker`). Der Dienst steht
+Worker `python -m bewerbung.portal.worker`; kein VNC seit Schritt A). Der Dienst steht
 im Bot-Compose `deploy/bot/docker-compose.yml`, Profil `portal`. Die frueher
 hier liegende eigene Compose-Datei ist entfallen.
 
@@ -34,22 +34,18 @@ einer Aenderung) hat einen anderen, und Chromium verweigerte das Profil
 `SingletonLock`, `SingletonCookie` und `SingletonSocket` im Profil, bevor der Worker
 startet; sonst wird im Profil nichts angefasst.
 
-## Das Fenster
+## Kein Fenster mehr (seit Schritt A)
 
-x11vnc lauscht nur auf dem Unix-Socket `/tmp/vnc.sock` (kein TCP-Port).
-websockify verbindet sich damit und verlangt HTTP Basic (Nutzer `portal`,
-Passwort aus `PORTAL_FENSTER_SCHLUESSEL`). Das Geheimnis kommt aus `bot.env`
-(Vorlage `deploy/bot/.env.beispiel`), wird auf der VM per Skript erzeugt und nie
-ins Repo geschrieben; dieselbe Zeichenfolge bekommt die sales-ui als
-`BEWERBUNG_FENSTER_SCHLUESSEL`. Ist es leer, bricht `entrypoint.sh` mit Exit 1
-ab, bevor etwas startet. Es wird nirgends ausgegeben. Veroeffentlicht ist kein
-Port; erreichbar ist 6080 nur im Netz `bewerbung-fenster` (Relay der sales-ui).
+Es gibt kein VNC mehr: weder x11vnc noch websockify, und der Port 6080 ist weg. Der
+Entrypoint startet nur noch Xvfb (die Anzeige, auf der das Chromium des Workers laeuft)
+und den Worker. `PORTAL_FENSTER_SCHLUESSEL` liest nichts mehr und ist keine Pflicht; der
+Entrypoint entfernt die Variable aus der Umgebung, bevor er etwas startet. Die Variable
+und das Netz `bewerbung-fenster` bleiben bis Schritt B.
 
-Das Geheimnis steht in keiner Befehlszeile (`/proc/<pid>/cmdline` ist fuer jeden Prozess
-und per `ps` auf dem Host lesbar). Nur websockify bekommt es, ueber seine Umgebung;
-`--auth-source` nennt nur den Variablennamen, und das Plugin
-`bewerbung.portal.fenster_auth.BasicAusUmgebung` liest den Wert dort. Xvfb, x11vnc,
-Worker und Browser erben es nicht.
+Der Healthcheck prueft keinen Port mehr: `python -m bewerbung.portal.gesund` liest
+`lebenszeichen.json` im Meldungs-Volume und endet mit 0, wenn das Lebenszeichen des Workers
+hoechstens 5 min alt ist (Uhrenversatz zaehlt in beide Richtungen), sonst mit 1. Fuenf
+Minuten, weil ein einzelnes Vorbereiten die Schleife des Workers bis zu ~4,5 min blockieren kann.
 
 ## Auflage: keine Fehlerberichterstattung mit Frame-Locals
 

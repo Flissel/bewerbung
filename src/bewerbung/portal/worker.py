@@ -1,14 +1,24 @@
-"""Portal-Worker im Container `bewerbung-portal`: vorbereiten und das Fenster uebergeben.
+"""Portal-Worker im Container `bewerbung-portal`: das Formular nur lesen.
 
 Der Worker sieht keine Datenbank. Er liest Auftraege und Befehle aus dem Auftrags-
 Verzeichnis und schreibt Meldungen (`portal.protokoll`), dazu hoechstens alle 30 s ein
 Lebenszeichen (R60). Je Takt (`schritt`) tut er hoechstens eine grosse Sache:
 
-- **Vorbereiten:** Formular laden, Cookie-Abfrage sparsam beantworten, Felder zuordnen,
-  den Plan eintragen und ein Bild machen. Die Sperre ist dabei zu: Sie bricht jede Anfrage
-  ausser GET, HEAD und OPTIONS ab. GET-Anfragen gehen raus, auch solche, die eine Seite
-  selbst aus Feldinhalten baut (etwa eine Suche beim Tippen). Bricht die Sperre ab dem ersten
-  Fuellen eine Nicht-GET-Anfrage an den Formular-Host ab, meldet er `rest_nach_freigabe`.
+- **Vorbereiten:** Formular laden, Cookie-Abfrage sparsam beantworten, den Bewerbungslink der
+  Anzeige verfolgen, Felder lesen und zuordnen, den Plan erstellen. Gemeldet werden Felder,
+  vorbereitete Antworten, offene Fragen und die Adresse des echten Formulars
+  (`formular_adresse`, nur der Host kommt ins Log). Er traegt nichts ein, laedt nichts hoch,
+  klickt nicht auf Absenden und macht kein Bild; die Sperre bleibt zu (nur GET, HEAD, OPTIONS).
+  Felix bewirbt sich selbst ueber den Direktlink.
+- **Not-Aus:** Lesen sendet nichts, deshalb haelt der Not-Aus es nicht an. Eine noch offene
+  Sitzung (nur Altcode) endet mit `not_aus`, danach laeuft der Takt normal weiter.
+- **Alte Fensterbefehle:** `oeffnen` und `selbst_oeffnen` beantwortet der Worker mit `abgelehnt`
+  (`fenster_entfernt`), `fuellen` mit `sitzung_ende` (`keine_sitzung`); er startet dafuer keinen
+  Browser. Nach einem Neustart oeffnet er kein Fenster neu (`sitzung_ende`, `browser_absturz`).
+
+Der Rest dieses Moduls (Fenster, Selbst-Fenster, Absende-Erkennung) ist Code, den nur die
+Fenster-Sitzung erreicht; er faellt in Schritt B weg. Seine Beschreibung:
+
 - **Fenster:** Auf den Befehl `oeffnen` laedt er neu, oeffnet die Sperre und fuellt erst
   dann, mit Felix' Antworten. Danach ruehrt er die Seite nicht mehr an (Spec §13 Nr. 9).
   Felix klickt selbst auf Absenden. Ein Init-Skript meldet den Klick (Binding
@@ -82,15 +92,18 @@ from .absenden import (
 )
 from .aufloesen import _ist_formular
 from .browser import BrowserError, fuelle_seite
+from .felder import Feld
 from .fuellplan import Plan, plane
 from .portale import (
     FELDER_SKRIPT,
+    Fundstelle,
     Portalart,
     cookie_sparsam,
     eindeutige_zuordnung,
     felder_aus_seite,
     feste_zuordnung,
     finde_formular,
+    formular_finden,
     hindernis,
     portalart,
 )
@@ -445,8 +458,7 @@ class Worker:
         self._sitzung: _Sitzung | None = None
         self._balken = BALKEN_BOT
         self._absturz = False
-        self._wieder: tuple[AuftragV1, BefehlV1] | None = None
-        self._wieder_geprueft = False
+        self._start_geprueft = False
         self._lebenszeichen_um: float | None = None
         self._lebenszeichen_fehlt = False  # zuletzt nicht geschrieben: gewarnt wird nur der Wechsel
 
@@ -456,10 +468,8 @@ class Worker:
         self._lebenszeichen()
         if self._absturz:
             raise BrowserAbsturz("Browser oder Seite abgestuerzt")
-        if not_aus_gesetzt(self._auftraege):
-            if self._sitzung is not None:
-                self.beenden("not_aus")
-            return
+        if not_aus_gesetzt(self._auftraege) and self._sitzung is not None:
+            self.beenden("not_aus")  # Lesen sendet nichts: danach geht der Takt normal weiter
         if self._sitzung is not None:
             self._sitzung_pflegen()
         else:
@@ -549,57 +559,30 @@ class Worker:
 
     def _ohne_sitzung(self) -> None:
         auftraege = auftraege_lesen(self._auftraege)
-        if not self._wieder_geprueft:
-            self._wieder_geprueft = True
-            self._wieder = self._nach_dem_start(auftraege)
-        oeffnen: list[tuple[float, str, AuftragV1, BefehlV1]] = []
+        if not self._start_geprueft:
+            self._start_geprueft = True
+            self._nach_dem_start(auftraege)
         for auftrag in auftraege:
             lauf = auftrag.lauf_id
             befehl = self._hoechster_befehl(lauf)
             if befehl is None:
                 continue
             if befehl.art == "beenden":
-                # Der hoechste Befehl gilt (R2): ein noch offenes `oeffnen` ist aufgehoben. Steht
-                # die Marke, endete die letzte Sitzung im Absturz beim Absenden (R28, R30a).
+                # Der hoechste Befehl gilt (R2). Steht die Marke, endete die letzte Sitzung im
+                # Absturz beim Absenden (R28, R30a).
                 offen = self._zustand(lauf).absendung_offen
                 self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden" if offen else "beendet")
                 self._befehl_erledigt(lauf, befehl.nr)
-                if self._wieder is not None and self._wieder[0].lauf_id == lauf:
-                    self._wieder = None
-                continue
-            if befehl.art == "fuellen":
-                # "Jetzt ausfuellen" gilt nur in der laufenden Selbst-Sitzung. Ohne sie (Absturz,
-                # Ende) wird nichts geoeffnet und nichts gefuellt: Ein Absturz oeffnet und fuellt
-                # nie von selbst neu (Nachtrag §4 Schritt 6).
+            elif befehl.art == "fuellen":
+                # Es gibt keine Sitzung mehr, in der etwas zu fuellen waere.
                 _LOG.info("Worker: Lauf %s hat keine Sitzung, nichts zu fuellen", lauf)
                 self._melden(lauf, "sitzung_ende", fehler="keine_sitzung")
                 self._befehl_erledigt(lauf, befehl.nr)
-                continue
-            oeffnen.append((_mtime(self._auftraege / lauf / f"befehl-{befehl.nr}.json"), lauf, auftrag, befehl))
-
-        if self._wieder is not None:
-            # Nach einem Absturz: Der Lauf ohne Erfolg im Fenster wird neu gefuellt (§8).
-            auftrag, befehl = self._wieder
-            self._wieder = None
-            befehl = next((b for _, lauf, _, b in oeffnen if lauf == auftrag.lauf_id), befehl)
-            # Ein neueres `selbst_oeffnen` desselben Laufs oeffnet nie ein gewoehnliches Fenster.
-            if self._oeffnen(auftrag, befehl, wieder=True, selbst=befehl.art == "selbst_oeffnen"):
-                self._befehl_erledigt(auftrag.lauf_id, befehl.nr)
-            else:
-                self._wieder = (auftrag, befehl)  # der Browser startete nicht: naechster Takt (R29)
-            return
-        if oeffnen:
-            _, lauf, auftrag, befehl = min(oeffnen, key=lambda e: (e[0], e[1]))
-            if self._zustand(lauf).erfolg:
-                _LOG.warning("Worker: Lauf %s ist schon abgeschickt, kein Fenster", lauf)
-                self._melden(lauf, "abgelehnt", fehler="schon_abgeschickt")
-            elif befehl.art == "selbst_oeffnen":
-                if not self._oeffnen(auftrag, befehl, wieder=False, selbst=True):
-                    return  # der Browser startete nicht: Der Befehl bleibt offen (R29)
-            elif not self.oeffnen(auftrag, befehl):
-                return  # der Browser startete nicht: Der Befehl bleibt offen (R29)
-            self._befehl_erledigt(lauf, befehl.nr)
-            return
+            elif befehl.art in ("oeffnen", "selbst_oeffnen"):
+                # Das Fenster ist entfernt: Felix bewirbt sich ueber den Direktlink. Kein Browser.
+                _LOG.info("Worker: Lauf %s, Fensterbefehl %s abgelehnt", lauf, befehl.art)
+                self._melden(lauf, "abgelehnt", fehler="fenster_entfernt")
+                self._befehl_erledigt(lauf, befehl.nr)
         for auftrag in sorted(
             auftraege, key=lambda a: (_mtime(self._auftraege / a.lauf_id / "auftrag.json"), a.lauf_id)
         ):
@@ -607,23 +590,18 @@ class Worker:
                 self.vorbereiten(auftrag)
                 return
 
-    def _nach_dem_start(self, auftraege: list[AuftragV1]) -> tuple[AuftragV1, BefehlV1] | None:
-        """Abgleich nach einem (Neu-)Start (R26.4). Gibt den Lauf zurueck, der ohne Erfolg im
-        Fenster war und neu gefuellt wird.
+    def _nach_dem_start(self, auftraege: list[AuftragV1]) -> None:
+        """Abgleich nach einem (Neu-)Start (R26.4). Ein Fenster oeffnet der Worker nie neu.
 
         - `erfolg` gespeichert, aber die Meldung `abgeschickt` fehlt: wird nachgeholt (ohne Bild
           und Statuscode).
         - Steht die Marke (Absende-Anfrage zugeordnet und Ergebnis offen, oder unklares
-          Absenden aus der Fuellzeit), wird nicht neu gefuellt (sonst droht eine zweite
-          Bewerbung): `sitzung_ende` mit `absturz_beim_absenden`. Das weicht bewusst von §8
-          "Lauf neu fuellen" ab. Kam der Absturz vor `im_fenster`, sperrt `_oeffnen` (R30b).
-        - Eine Selbst-Sitzung (`selbst_oeffnen`, `fuellen`) wird nie neu geoeffnet oder gefuellt:
-          Das Formular stuende wieder hinter CAPTCHA oder Anmeldung. Ohne Marke endet sie mit
-          `browser_absturz`, Felix fordert das Fenster neu an. Liegt dafuer schon ein neueres
+          Absenden aus der Fuellzeit), endet die alte Sitzung mit `absturz_beim_absenden`.
+        - Eine Sitzung (`oeffnen`, `selbst_oeffnen`, `fuellen`) wird nie neu geoeffnet oder
+          gefuellt: Ohne Marke endet sie mit `browser_absturz`. Liegt dafuer schon ein neueres
           `oeffnen`/`selbst_oeffnen`, meldet die alte Sitzung nichts mehr (die Zentrale war schon
-          zurueckgefallen); der neue Befehl wird normal bearbeitet.
+          zurueckgefallen); der neue Befehl wird abgelehnt (`fenster_entfernt`).
         """
-        wieder: tuple[AuftragV1, BefehlV1] | None = None
         for auftrag in auftraege:
             lauf = auftrag.lauf_id
             z = self._zustand(lauf)
@@ -649,22 +627,14 @@ class Worker:
                 _LOG.warning("Worker: Lauf %s stuerzte beim Absenden ab, kein neues Fuellen", lauf)
                 self._melden(lauf, "sitzung_ende", fehler="absturz_beim_absenden")
                 continue
-            if befehl.art != "oeffnen":
-                neuer = self._hoechster_befehl(lauf)
-                if neuer is not None and neuer.art in ("oeffnen", "selbst_oeffnen"):
-                    # Die Zentrale fiel schon zurueck (etwa `worker_weg`) und Felix forderte neu
-                    # an: Ein spaetes Ende der alten Sitzung schoebe die neue Anforderung zurueck.
-                    # Der neue Befehl wird normal bearbeitet.
-                    _LOG.info("Worker: Selbst-Fenster von Lauf %s stuerzte ab, Befehl %d liegt neu vor",
-                              lauf, neuer.nr)
-                    continue
-                _LOG.warning("Worker: Selbst-Fenster von Lauf %s stuerzte ab, kein neues Oeffnen", lauf)
-                self._melden(lauf, "sitzung_ende", fehler="browser_absturz")
+            neuer = self._hoechster_befehl(lauf)
+            if neuer is not None and neuer.art in ("oeffnen", "selbst_oeffnen"):
+                # Die Zentrale fiel schon zurueck (etwa `worker_weg`) und Felix forderte neu an:
+                # Ein spaetes Ende der alten Sitzung schoebe die neue Anforderung zurueck.
+                _LOG.info("Worker: Fenster von Lauf %s stuerzte ab, Befehl %d liegt neu vor", lauf, neuer.nr)
                 continue
-            if wieder is None:
-                _LOG.warning("Worker: Lauf %s war im Fenster und wird neu gefuellt", lauf)
-                wieder = (auftrag, befehl)
-        return wieder
+            _LOG.warning("Worker: Fenster von Lauf %s stuerzte ab, kein neues Oeffnen", lauf)
+            self._melden(lauf, "sitzung_ende", fehler="browser_absturz")
 
     # --- Vorbereiten ------------------------------------------------------------------------
 
@@ -683,46 +653,43 @@ class Worker:
             return  # der naechste Takt versucht es wieder (R29)
         try:
             try:
-                art, felder, bild = self._vorbereiten_auf(seite, auftrag)
+                art, felder = self._vorbereiten_auf(seite, auftrag)
             except Exception as fehler:
                 if self._browser_weg(fehler):
                     raise  # Neustart, dann ein neuer Versuch
                 _LOG.warning("Worker: Vorbereiten von Lauf %s gescheitert (%s)", lauf, type(fehler).__name__)
-                art, felder, bild = "selbst_bewerben", {"fehler": "vorbereiten_fehlgeschlagen"}, None
-            self._melden(lauf, art, bild=bild, **felder)
+                art, felder = "selbst_bewerben", {"fehler": "vorbereiten_fehlgeschlagen"}
+            self._melden(lauf, art, **felder)
         finally:
             self._seite_schliessen(seite)
         self._zustand_aendern(lauf, vorbereitet=True)
 
-    def _vorbereiten_auf(
-        self, seite: Any, auftrag: AuftragV1
-    ) -> tuple[str, dict[str, Any], bytes | None]:
-        adresse, fehler = self._zum_formular(seite, auftrag)
-        if adresse is None:
+    def _vorbereiten_auf(self, seite: Any, auftrag: AuftragV1) -> tuple[str, dict[str, Any]]:
+        """Liest nur: Felder, Plan, offene Fragen und die Adresse des Formulars. Kein Eintragen,
+        kein Hochladen, kein Klick ausser der Cookie-Ablehnung, kein Bild."""
+        fund, fehler = self._formular_suchen(seite, auftrag)
+        if fehler:
             if fehler["fehler"] in _OFFLINE:
-                return "offline", fehler, None
-            if fehler["fehler"] == "formular_nicht_gefunden":
-                fehler["hindernis"] = self._felder(seite)[1]  # etwa eine Anmeldewand
-            return "selbst_bewerben", fehler, None
-        host = _host(adresse)
-        marke = len(self.sperre.gesperrte)  # ab dem ersten Fuellen
-        plan, hind, _ = self._fuellen(seite, auftrag, portalart(adresse), antworten={})
-        seite.wait_for_timeout(_NACH_FUELLEN_MS)
-        self._formular_mitte(seite)
-        bild = self._bild(seite)
-        rest = any(g.host == host for g in self.sperre.gesperrte[marke:])
-        if rest:
-            _LOG.info("Worker: Lauf %s braucht schon zum Ausfuellen Nicht-GET an %s", auftrag.lauf_id, host)
-        return (
-            "vorbereitet",
-            {
-                "hindernis": hind,
-                "feldtabelle": plan.zeilen[:200],
-                "fragen": plan.fragen[:20],
-                "rest_nach_freigabe": rest,
-            },
-            bild,
-        )
+                return "offline", fehler
+            return "selbst_bewerben", fehler
+        adresse: dict[str, Any] = {}
+        if fund.adresse is not None:
+            adresse = {"formular_adresse": fund.adresse, "formular_adresse_art": fund.art}
+            _LOG.info("Worker: Lauf %s, Formular-Adresse auf %s (%s)",
+                      auftrag.lauf_id, _host(fund.adresse), fund.art)
+        if fund.formular is None:
+            # etwa eine Anmeldewand
+            return "selbst_bewerben", {
+                "fehler": "formular_nicht_gefunden", "hindernis": self._hindernis_ohne_formular(seite),
+                **adresse,
+            }
+        plan, hind, _ = self._plan(seite, auftrag, portalart(fund.formular), antworten={})
+        return "vorbereitet", {
+            "hindernis": hind,
+            "feldtabelle": plan.zeilen[:200],
+            "fragen": plan.fragen[:20],
+            **adresse,
+        }
 
     # --- Fenster ----------------------------------------------------------------------------
 
@@ -1614,27 +1581,43 @@ class Worker:
         cookie_sparsam(seite, portalart(auftrag.formular_url))
         return None
 
-    def _zum_formular(self, seite: Any, auftrag: AuftragV1) -> tuple[str | None, dict[str, Any]]:
-        """Laden, Cookie-Abfrage, Formular finden: (Adresse, {}) oder (None, Fehlerfelder)."""
+    def _formular_suchen(self, seite: Any, auftrag: AuftragV1) -> tuple[Fundstelle, dict[str, Any]]:
+        """Laden, Cookie-Abfrage, Formular und Adresse finden: (Fundstelle, {}) oder, wenn die
+        Seite nicht lud, (leere Fundstelle, Fehlerfelder)."""
         fehler = self._zur_seite(seite, auftrag)
         if fehler is not None:
+            return Fundstelle(), fehler
+        return formular_finden(seite, auftrag.formular_url, laden_ms=LADEN_MS), {}
+
+    def _zum_formular(self, seite: Any, auftrag: AuftragV1) -> tuple[str | None, dict[str, Any]]:
+        """Laden, Cookie-Abfrage, Formular finden: (Adresse, {}) oder (None, Fehlerfelder)."""
+        fund, fehler = self._formular_suchen(seite, auftrag)
+        if fehler:
             return None, fehler
-        adresse = finde_formular(seite, auftrag.formular_url)
-        if adresse is None:
+        if fund.formular is None:
             return None, {"fehler": "formular_nicht_gefunden"}
-        return adresse, {}
+        return fund.formular, {}
+
+    def _hindernis_ohne_formular(self, seite: Any) -> Hindernis:
+        """Das Hindernis der Seite ohne Formular; laesst sie sich nicht lesen (sie navigiert
+        noch), ist es unbekannt, damit die gefundene Adresse nicht verloren geht. Ist der Browser
+        weg, wird weitergeworfen."""
+        try:
+            return self._felder(seite)[1]
+        except Exception as fehler:
+            if self._browser_weg(fehler):
+                raise
+            return "unbekannt"
 
     def _felder(self, seite: Any) -> tuple[list[dict[str, Any]], Hindernis]:
         roh = seite.evaluate(FELDER_SKRIPT)
         eintraege = [e for e in roh if isinstance(e, dict)] if isinstance(roh, list) else []
         return eintraege, hindernis(seite.content(), eintraege)
 
-    def _fuellen(
+    def _plan(
         self, seite: Any, auftrag: AuftragV1, art: Portalart, *, antworten: dict[str, str]
-    ) -> tuple[Plan, Hindernis, list[str]]:
-        """Traegt den Plan ein: Text nur in Nicht-Datei-Felder, Dateien nur per
-        `set_input_files` aus `Plan.dateien` (R22). Ein Feld, das nicht will, bleibt leer.
-        Gibt auch die Feld-IDs zurueck, die gesetzt wurden."""
+    ) -> tuple[Plan, Hindernis, list[Feld]]:
+        """Liest die Felder, ordnet zu und plant (nur lesen, nichts wird eingetragen)."""
         eintraege, hind = self._felder(seite)
         felder = felder_aus_seite(eintraege)
         zuordnung = feste_zuordnung(art, felder) or eindeutige_zuordnung(felder)
@@ -1646,6 +1629,15 @@ class Worker:
             antworten=antworten,
             dateien={str(k): str(v) for k, v in auftrag.dateien.items()},
         )
+        return plan, hind, felder
+
+    def _fuellen(
+        self, seite: Any, auftrag: AuftragV1, art: Portalart, *, antworten: dict[str, str]
+    ) -> tuple[Plan, Hindernis, list[str]]:
+        """Traegt den Plan ein: Text nur in Nicht-Datei-Felder, Dateien nur per
+        `set_input_files` aus `Plan.dateien` (R22). Ein Feld, das nicht will, bleibt leer.
+        Gibt auch die Feld-IDs zurueck, die gesetzt wurden (nur der Fenster-Code, bis Schritt B)."""
+        plan, hind, felder = self._plan(seite, auftrag, art, antworten=antworten)
         nach_id = {f.feld_id: f for f in felder}
         eintragen: list[tuple[str, str]] = [
             (fid, wert) for fid, wert in plan.werte.items() if fid in nach_id and nach_id[fid].typ != "file"

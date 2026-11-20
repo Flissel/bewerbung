@@ -44,9 +44,9 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
     ),
     "frage_offen": frozenset({"bereit", "selbst_bewerben", "verworfen"}),
     # -> abgeschickt, unklar: spaete Meldung, nachdem das Fenster zurueckfiel (Ruling R45).
-    "bereit": frozenset(
-        {"fenster_angefragt", "selbst_bewerben", "verworfen", "abgeschickt", "unklar"}
-    ),
+    # Kein Weg mehr ins Fenster: `fenster_angefragt` und `im_fenster` stehen nur noch in
+    # Datenbanken von vor dem Ausrollen (Altlaeufe).
+    "bereit": frozenset({"selbst_bewerben", "verworfen", "abgeschickt", "unklar"}),
     # -> unklar: Der Worker fuellt einen Lauf mit unklarem Absenden nie neu (Ruling R30a).
     # -> selbst_bewerben: Zurueck aus dem Selbst-Fenster (Modus `selbst`).
     "fenster_angefragt": frozenset(
@@ -54,7 +54,7 @@ UEBERGAENGE: Mapping[Zustand, frozenset[Zustand]] = {
     ),
     "im_fenster": frozenset({"abgeschickt", "bereit", "selbst_bewerben", "unklar", "verworfen"}),
     "unklar": frozenset({"abgeschickt", "bereit", "selbst_bewerben", "verworfen"}),
-    "selbst_bewerben": frozenset({"abgeschickt", "fenster_angefragt", "unklar", "verworfen"}),
+    "selbst_bewerben": frozenset({"abgeschickt", "unklar", "verworfen"}),
     "offline": frozenset({"verworfen"}),
     "abgeschickt": frozenset(),
     "verworfen": frozenset(),
@@ -65,7 +65,8 @@ _SPALTEN = (
     "lauf_id, application_id, artifact_version, formular_url, zustand, hindernis, "
     "feldtabelle, feldtabelle_sha256, fragen, antworten, fehler, status_code, "
     "rest_nach_freigabe, am_pc, bild_version, letzte_meldung, letzter_befehl, "
-    "freigabe_von, erstellt, geaendert, modus, fenster_phase, selbst_grund, fuell_fehler"
+    "freigabe_von, erstellt, geaendert, modus, fenster_phase, selbst_grund, fuell_fehler, "
+    "formular_adresse, formular_adresse_art"
 )
 _SETZBAR = frozenset(
     {
@@ -85,6 +86,8 @@ _SETZBAR = frozenset(
         "fenster_phase",
         "selbst_grund",
         "fuell_fehler",
+        "formular_adresse",
+        "formular_adresse_art",
     }
 )
 _AKTIV_INDEX = "portal_laeufe_ein_aktiver"
@@ -126,6 +129,8 @@ class PortalLauf:
     fenster_phase: Literal["seite", "fuellt", "gefuellt"] | None
     selbst_grund: str | None
     fuell_fehler: str | None
+    formular_adresse: str | None
+    formular_adresse_art: str | None
 
 
 def rueckfall(lauf: PortalLauf) -> Zustand:
@@ -191,6 +196,8 @@ def _aus_zeile(zeile: sqlite3.Row) -> PortalLauf:
         fenster_phase=cast('Literal["seite", "fuellt", "gefuellt"] | None', zeile["fenster_phase"]),
         selbst_grund=zeile["selbst_grund"],
         fuell_fehler=zeile["fuell_fehler"],
+        formular_adresse=zeile["formular_adresse"],
+        formular_adresse_art=zeile["formular_adresse_art"],
     )
 
 

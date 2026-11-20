@@ -63,6 +63,7 @@ from bewerbung.zentrale.entwuerfe import entwurf_einreichen, pflichtpruefung
 from bewerbung.zentrale.freigaben import ApprovalBinding, ApprovalError, consume_approval
 from bewerbung.zentrale.modelle import ApplicationStatus, EventRecord
 from bewerbung.zentrale.pruefnotiz import ANTWORT
+from bewerbung.zentrale.versandziel import versandziel_setzen
 
 _FREIGABE_LINK = re.compile(
     r"^  Freigeben: https://zentrale\.example\.test:8444/freigabe/"
@@ -2890,3 +2891,158 @@ def test_fehler_beim_senden_nach_fuenf_versuchen_nicht_mehr(
         "SELECT fehlversuche, gesendet_am FROM tagesuebersichten"
     ).fetchone()
     assert tuple(zeile) == (5, None)
+
+
+# Not-Aus-Tor: nur der Mail-Versand bleibt stehen --------------------------------------------
+
+PORTAL_ANZEIGE = "https://www.arbeitnow.com/jobs/companies/beispiel-gmbh/automation-engineer-4711"
+
+
+def _schlange(
+    repository: ZentraleRepository, *eintraege: tuple[str, str, str]
+) -> list[tuple[str, str]]:
+    """Je (kanal, url, command_type) eine Bewerbung mit einem Kommando, in der Reihenfolge der
+    Schlange. Gibt je (application_id, command_id) zurueck."""
+    ergebnis: list[tuple[str, str]] = []
+    for nr, (kanal, url, art) in enumerate(eintraege, start=1):
+        application_id = neue_bewerbung(repository, kanal=kanal, url=url, firma=f"Tor{nr} GmbH")
+        if kanal == "email":  # ohne Adresse in der Anzeige nimmt die Aufnahme das Portal
+            versandziel_setzen(
+                repository, application_id, kanal="email", an="hr@firma.de", quelle="cli", von="operator"
+            )
+        ergebnis.append((application_id, _kommando(repository, application_id, art)))
+    return ergebnis
+
+
+_PORTAL = ("portal", PORTAL_ANZEIGE)
+_MAIL = ("email", "https://jobs.example.test/stelle/mail")
+_LINKEDIN = ("portal", "https://www.linkedin.com/jobs/view/4711")
+# Diese Adressen bestehen `_portal_adresse`, taugen aber nicht als `PortalBindingV1` (zu lang,
+# Unterstrich im Host): `weichen_bindung` fiele auf die Mail-Bindung zurueck.
+_ZU_LANG = ("portal", "https://www.arbeitnow.com/jobs/" + "a" * 500)
+_UNTERSTRICH = ("portal", "https://jobs_intern.example.test/stelle/1")
+# Anzeigen auf den Hosts, die die Versandweiche an Mail oder Sperre gibt: Die Bindung entsteht,
+# der Versand ginge aber nicht ans Portal.
+_WEICHE_MAIL = ("portal", "https://mail.versand.invalid/stelle/1")
+_WEICHE_GESPERRT = ("portal", "https://versand-gesperrt.invalid/stelle/1")
+
+
+@pytest.mark.parametrize(
+    ("ziel", "art", "portal", "haelt"),
+    [
+        # Portal-Bewerbung, send.approve vorn: nur mit `portal` geht es durch.
+        (_PORTAL, "send.approve", True, False),
+        (_PORTAL, "send.approve", False, True),
+        # Mail-Bewerbung: immer gehalten, auch mit `portal`.
+        (_MAIL, "send.approve", True, True),
+        (_MAIL, "send.approve", False, True),
+        # Portal-Bewerbung mit Anzeige auf einem verbotenen Host: keine Bindung, gilt als Mail.
+        (_LINKEDIN, "send.approve", True, True),
+        # Die Adresse besteht `_portal_adresse`, nicht aber die Bindung: gilt als Mail.
+        (_ZU_LANG, "send.approve", True, True),
+        (_UNTERSTRICH, "send.approve", True, True),
+        # Die Weiche gaebe die Bindung an Mail oder Sperre: gilt als Mail.
+        (_WEICHE_MAIL, "send.approve", True, True),
+        (_WEICHE_GESPERRT, "send.approve", True, True),
+        # Andere Kommandos hielt der Not-Aus nie.
+        (_PORTAL, "documents.approve", True, False),
+        (_PORTAL, "documents.approve", False, False),
+        (_MAIL, "documents.approve", True, False),
+        (_MAIL, "processing.start", False, False),
+    ],
+)
+def test_not_aus_haelt_nur_den_mail_versand(
+    tmp_path: Path, ziel: tuple[str, str], art: str, portal: bool, haelt: bool
+) -> None:
+    """Review-Fokus 3: Nur ein `send.approve`, das als Mail hinausginge, bleibt stehen."""
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    try:
+        _schlange(repository, (*ziel, art))
+
+        assert betrieb._not_aus_haelt(repository, datetime.now(timezone.utc), portal=portal) is haelt
+        # Auch die Pruefung ist nur lesend.
+        assert repository.connection.in_transaction is False
+    finally:
+        repository.connection.close()
+
+
+def test_not_aus_haelt_ohne_kommando_nicht(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    try:
+        assert betrieb._not_aus_haelt(repository, datetime.now(timezone.utc), portal=True) is False
+    finally:
+        repository.connection.close()
+
+
+@pytest.mark.parametrize("fehler", [ValueError("x"), KeyError("y"), sqlite3.OperationalError("z")])
+def test_not_aus_haelt_wenn_die_pruefung_wirft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fehler: Exception,
+) -> None:
+    """Ist das Ziel unklar, gilt es als Mail und bleibt stehen; im Log nur Bewerbung und Typ."""
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    try:
+        (eintrag,) = _schlange(repository, (*_PORTAL, "send.approve"))
+        application_id = eintrag[0]
+
+        def kaputt(*_werte: object) -> bool:
+            raise fehler
+
+        monkeypatch.setattr(betrieb._portal_weg, "versand_ans_portal", kaputt)
+
+        with caplog.at_level("WARNING"):
+            assert betrieb._not_aus_haelt(repository, datetime.now(timezone.utc), portal=True) is True
+
+        assert application_id in caplog.text and type(fehler).__name__ in caplog.text
+    finally:
+        repository.connection.close()
+
+
+def test_not_aus_gemischte_schlange_portal_geht_durch_dann_haelt_die_mail(tmp_path: Path) -> None:
+    """Portal vorn, Mail dahinter: Das Portal-Kommando geht durch; ist es verbraucht, haelt das
+    Tor am Mail-Kommando."""
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    try:
+        (portal_zeile, _mail_zeile) = _schlange(
+            repository, (*_PORTAL, "send.approve"), (*_MAIL, "send.approve")
+        )
+        jetzt = datetime.now(timezone.utc)
+
+        assert betrieb._not_aus_haelt(repository, jetzt, portal=True) is False
+        _stand_setzen(repository, portal_zeile[1], consumed_at=jetzt.isoformat())
+        assert betrieb._not_aus_haelt(repository, jetzt, portal=True) is True
+    finally:
+        repository.connection.close()
+
+
+def test_not_aus_mail_vorn_haelt_auch_das_portal_dahinter(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    try:
+        _schlange(repository, (*_MAIL, "send.approve"), (*_PORTAL, "send.approve"))
+
+        assert betrieb._not_aus_haelt(repository, datetime.now(timezone.utc), portal=True) is True
+    finally:
+        repository.connection.close()
+
+
+def test_naechste_kommandozeile_ist_die_zeile_des_claims(tmp_path: Path) -> None:
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    try:
+        jetzt = datetime.now(timezone.utc)
+        assert betrieb._naechste_kommandozeile(repository, jetzt) is None
+        ((application_id, command_id),) = _schlange(repository, (*_MAIL, "send.approve"))
+
+        zeile = betrieb._naechste_kommandozeile(repository, jetzt)
+
+        assert zeile is not None
+        assert (zeile["command_id"], zeile["application_id"], zeile["command_type"]) == (
+            command_id,
+            application_id,
+            "send.approve",
+        )
+        with pytest.raises(ValueError):
+            betrieb._naechste_kommandozeile(repository, datetime(2026, 11, 3, 8, 0))
+    finally:
+        repository.connection.close()

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import re
@@ -1206,8 +1205,10 @@ def test_portal_dienst_haertung() -> None:
     assert env["PORTAL_MELDUNGEN"] == "/meldungen"
     assert env["PORTAL_PROFIL"] == "/profil"
     assert env["PORTAL_INTERNE_NAMEN"] == "sales-ui,bewerbung-portal,zentrale-ui"
-    test = " ".join(portal["healthcheck"]["test"])
-    assert "127.0.0.1" in test and "6080" in test
+    pruefung = portal["healthcheck"]
+    assert pruefung["test"] == ["CMD", "python", "-m", "bewerbung.portal.gesund"]
+    assert (pruefung["interval"], pruefung["timeout"], pruefung["retries"], pruefung["start_period"]) == (
+        "30s", "5s", 3, "30s")
 
 
 def test_portal_tick_und_ui_umgebung() -> None:
@@ -1268,11 +1269,13 @@ def test_alte_compose_datei_ist_weg() -> None:
 def test_dockerfile_portal() -> None:
     datei = (_REPO / "container" / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM python:3.12-slim-bookworm" in datei
-    for paket in ("xvfb", "x11vnc", "x11-xkb-utils", "fonts-dejavu-core", "fonts-liberation"):
+    for verboten in ("x11vnc", "websockify", "EXPOSE 6080", "6080"):
+        assert verboten not in datei, verboten
+    for paket in ("xvfb", "x11-xkb-utils", "fonts-dejavu-core", "fonts-liberation"):
         assert paket in datei
-    assert 'pip install --no-cache-dir ".[portal]" websockify==0.12.0' in datei
+    assert 'pip install --no-cache-dir ".[portal]"' in datei
     assert "python -m playwright install --with-deps chromium" in datei
-    assert "ENV DISPLAY=:99" in datei and "EXPOSE 6080" in datei
+    assert "ENV DISPLAY=:99" in datei
     assert 'CMD ["./entrypoint.sh"]' in datei
     assert "USER portal" in datei
 
@@ -1285,107 +1288,44 @@ def test_entrypoint_ohne_web_und_mit_1280x900() -> None:
     assert "wait -n" in text
 
 
-def test_entrypoint_fenster_nur_per_socket_und_mit_schluessel() -> None:
+def test_entrypoint_text_ohne_vnc_und_ohne_ablaufprotokoll() -> None:
     text = ENTRYPOINT.read_text(encoding="utf-8")
-    for teil in (
-        "-rfbport 0",
-        "-unixsock /tmp/vnc.sock",
-        "--unix-target /tmp/vnc.sock",
-        "--auth-plugin bewerbung.portal.fenster_auth.BasicAusUmgebung",
-        "--auth-source",
-        "PORTAL_FENSTER_SCHLUESSEL",
-    ):
-        assert teil in text, teil
-    assert "localhost:5900" not in text and "-rfbport 5900" not in text
-    # x11vnc mit -localhost weist Clients am Unix-Socket nach dem Protokoll-Gruss ab (kein
-    # Peer 127.0.0.1): websockify bekommt "RFB 003.008", dann EPIPE, das Fenster zeigt
-    # "getrennt" (gemessen 13.11.2026 auf offload-vm). TCP bleibt durch -rfbport 0 zu.
-    x11vnc = [z for z in text.splitlines() if z.lstrip().startswith("x11vnc ")]
-    assert len(x11vnc) == 1, x11vnc
-    assert "-localhost" not in x11vnc[0]
+    for verboten in ("x11vnc", "websockify", "6080", "vnc.sock", "fenster_auth"):
+        assert verboten not in text, verboten
     assert "set -x" not in text and "set -o xtrace" not in text
-    assert not [z for z in text.splitlines() if "echo" in z and "SCHLUESSEL}" in z]
+    assert "unset PORTAL_FENSTER_SCHLUESSEL" in text
     assert b"\r" not in ENTRYPOINT.read_bytes()
 
 
-def _logische_zeilen(pfad: Path) -> list[str]:
-    """Befehlszeilen des Skripts ohne Kommentare; Fortsetzungen (`\\` am Zeilenende) zusammengefuegt."""
-    zeilen: list[str] = []
-    offen = ""
-    for zeile in pfad.read_text(encoding="utf-8").splitlines():
-        if not offen and zeile.lstrip().startswith("#"):
-            continue
-        if zeile.rstrip().endswith("\\"):
-            offen += zeile.rstrip()[:-1] + " "
-            continue
-        zeilen.append(offen + zeile)
-        offen = ""
-    return zeilen
-
-
-def test_entrypoint_geheimnis_nie_in_der_befehlszeile_von_x11vnc_und_websockify() -> None:
-    """Abnahme 13.11.2026: `--auth-source "portal:${PORTAL_FENSTER_SCHLUESSEL}"` stand in
-    /proc/<pid>/cmdline von websockify, lesbar fuer jeden Prozess im Container und per `ps` auf
-    dem Host. Weder x11vnc noch websockify bekommt das Geheimnis oder eine Variable, die es haelt,
-    als Argument; eine Zuweisung vor dem Befehl (Umgebung des Prozesses) ist kein Argument."""
-    zeilen = _logische_zeilen(ENTRYPOINT)
-    traeger = {"PORTAL_FENSTER_SCHLUESSEL"}  # und jede Variable, die daraus zugewiesen wird
-    for zeile in zeilen:
-        zuweisung = re.match(r"\s*(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)=(.*)", zeile)
-        if zuweisung and any(re.search(rf"\$\{{?{t}\b", zuweisung.group(2)) for t in traeger):
-            traeger.add(zuweisung.group(1))
-    praefix = r"\s*(?:[A-Za-z_]\w*=\S*\s+)*"  # VAR=wert vor dem Befehl
-    for programm in ("x11vnc", "websockify"):
-        befehle = [z for z in zeilen if re.match(rf"{praefix}{programm}\s", z)]
-        assert len(befehle) == 1, (programm, befehle)
-        argv = re.sub(rf"^{praefix}", "", befehle[0])
-        for name in traeger:
-            assert not re.search(rf"\$\{{?{name}\b", argv), (programm, name, argv)
-    assert len(traeger) > 1, "das Skript haelt das Geheimnis in keiner eigenen Variable?"
-
-
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
-def test_entrypoint_geheimnis_nur_in_der_umgebung_von_websockify(tmp_path: Path) -> None:
-    """Kein Programm bekommt das Geheimnis als Argument. Nur websockify bekommt es, ueber seine
-    Umgebung, und nennt in `--auth-source` nur den Namen der Variable; das Plugin liest es dort.
-    Xvfb, x11vnc und der Worker (und damit der Browser) erben es nicht."""
-    schluessel = "fenster-geheimnis-" + "k" * 24
-    aufrufe = _entrypoint_mit_attrappen(tmp_path, schluessel=schluessel)
-
-    for programm, aufruf in aufrufe.items():
-        assert not any(schluessel in a for a in aufruf.argv), programm
-    assert aufrufe["websockify"].umgebung.get("PORTAL_FENSTER_SCHLUESSEL") == schluessel
-    for programm in ("Xvfb", "x11vnc", "python"):
-        assert schluessel not in "\n".join(aufrufe[programm].umgebung.values()), programm
-    argv = aufrufe["websockify"].argv
-    assert argv[argv.index("--auth-source") + 1] == "PORTAL_FENSTER_SCHLUESSEL"
-    modul, klasse = argv[argv.index("--auth-plugin") + 1].rsplit(".", 1)
-    assert hasattr(importlib.import_module(modul), klasse)
-    assert "--unix-target" in argv and "/tmp/vnc.sock" in argv
-    assert aufrufe["x11vnc"].argv[aufrufe["x11vnc"].argv.index("-rfbport") + 1] == "0"
-
-
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
-def test_entrypoint_syntax_und_leerer_schluessel_schlaegt_zu(tmp_path: Path) -> None:
+def test_entrypoint_startet_xvfb_und_worker_ohne_vnc(tmp_path: Path) -> None:
     bash = shutil.which("bash")
     assert bash is not None
     pruefung = subprocess.run([bash, "-n", str(ENTRYPOINT)], capture_output=True, text=True)
     assert pruefung.returncode == 0, pruefung.stderr
-    # Ein falsches Xvfb im PATH: Startete der Entrypoint etwas, laege die Marke da.
-    marke = tmp_path / "gestartet"
-    xvfb = tmp_path / "Xvfb"
-    xvfb.write_text(f"#!/bin/sh\necho x > {marke.as_posix()}\n", encoding="utf-8")
-    xvfb.chmod(0o755)
-    for wert in ("", None):
-        env = {"PATH": f"{tmp_path.as_posix()}:/usr/bin:/bin", "DISPLAY": ":99"}
-        if wert is not None:
-            env["PORTAL_FENSTER_SCHLUESSEL"] = wert
-        lauf = subprocess.run(
-            [bash, str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=30
-        )
-        assert lauf.returncode == 1
-        assert "PORTAL_FENSTER_SCHLUESSEL" in lauf.stderr
-        assert not marke.exists()
+    aufrufe = _entrypoint_mit_attrappen(tmp_path)
+    assert sorted(aufrufe) == ["Xvfb", "python"]
+    assert aufrufe["python"].argv == ["-m", "bewerbung.portal.worker"]
+    assert "1280x900x24" in aufrufe["Xvfb"].argv
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
+@pytest.mark.parametrize("schluessel", ["", None])
+def test_entrypoint_ohne_schluessel_startet(tmp_path: Path, schluessel: str | None) -> None:
+    aufrufe = _entrypoint_mit_attrappen(tmp_path, schluessel=schluessel)
+    assert aufrufe["python"].argv == ["-m", "bewerbung.portal.worker"]
+    assert "Xvfb" in aufrufe
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash fehlt")
+def test_entrypoint_gibt_den_schluessel_nicht_weiter(tmp_path: Path) -> None:
+    schluessel = "fenster-geheimnis-" + "k" * 24
+    aufrufe = _entrypoint_mit_attrappen(tmp_path, schluessel=schluessel)
+    assert sorted(aufrufe) == ["Xvfb", "python"]
+    for programm, aufruf in aufrufe.items():
+        assert "PORTAL_FENSTER_SCHLUESSEL" not in aufruf.umgebung, programm
+        assert schluessel not in "\n".join(aufruf.umgebung.values()), programm
+        assert not any(schluessel in a for a in aufruf.argv), programm
 
 
 @dataclass
@@ -1395,15 +1335,15 @@ class _Aufruf:
     profil_beim_start: list[str]  # Eintraege von PORTAL_PROFIL, als das Programm startete
 
 
-_ATTRAPPEN = ("Xvfb", "x11vnc", "websockify", "python")
+_ATTRAPPEN = ("Xvfb", "python")
 
 
 def _entrypoint_mit_attrappen(
-    tmp_path: Path, *, schluessel: str = "geheim-fenster-123", profil: Path | None = None
+    tmp_path: Path, *, schluessel: str | None = "geheim-fenster-123", profil: Path | None = None
 ) -> dict[str, _Aufruf]:
-    """Laesst entrypoint.sh wirklich laufen, mit Attrappen fuer Xvfb, x11vnc, websockify und den
+    """Laesst entrypoint.sh wirklich laufen, mit Attrappen fuer Xvfb und den
     Worker (`python`) im PATH. Jede Attrappe schreibt Argumente, Umgebung und den Inhalt des
-    Profils beim Start auf und endet; Xvfb und x11vnc legen vorher ihren Socket an. Danach endet
+    Profils beim Start auf und endet; Xvfb legt vorher seinen Socket an. Danach endet
     der Entrypoint (`wait -n`). Gibt je Programm, was es bekam."""
     bash = shutil.which("bash")
     assert bash is not None
@@ -1416,7 +1356,6 @@ def _entrypoint_mit_attrappen(
         profil.mkdir()
     sockets = {
         "Xvfb": 'mkdir -p /tmp/.X11-unix && : > "/tmp/.X11-unix/X${1#:}"\n',
-        "x11vnc": ": > /tmp/vnc.sock\n",
     }
     for name in _ATTRAPPEN:
         ziel = (log / name).as_posix()
@@ -1435,16 +1374,17 @@ def _entrypoint_mit_attrappen(
     env = {
         "PATH": os.pathsep.join(pfad),
         "DISPLAY": anzeige,
-        "PORTAL_FENSTER_SCHLUESSEL": schluessel,
         "PORTAL_PROFIL": profil.as_posix(),
     }
+    if schluessel is not None:
+        env["PORTAL_FENSTER_SCHLUESSEL"] = schluessel
     try:
         lauf = subprocess.run(
             [bash, str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=60
         )
     finally:
         subprocess.run(
-            [bash, "-c", f'rm -f /tmp/vnc.sock "/tmp/.X11-unix/X{anzeige[1:]}" "/tmp/.X{anzeige[1:]}-lock"'],
+            [bash, "-c", f'rm -f "/tmp/.X11-unix/X{anzeige[1:]}" "/tmp/.X{anzeige[1:]}-lock"'],
             env={"PATH": os.pathsep.join(pfad[1:])},
             capture_output=True,
         )

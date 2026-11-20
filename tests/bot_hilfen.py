@@ -8,6 +8,10 @@ Tasks haengen ihre Bausteine unten an.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from bewerbung.zentrale.datenbank import ZentraleRepository
 
 PROFIL_YAML = """\
 kontakt:
@@ -509,3 +513,18 @@ def antwort_mail(
             daten, maintype="application", subtype="octet-stream", filename=name
         )
     return nachricht.as_bytes()
+
+
+def altzustand(repository: ZentraleRepository, lauf_id: str, zustand: str, **spalten: object) -> None:
+    """Setzt einen Portal-Lauf per SQL in einen Zustand, den nur eine Datenbank von vor dem
+    Ausrollen enthaelt (etwa `fenster_angefragt`, `im_fenster`): Die Zustandsmaschine fuehrt
+    nicht mehr dorthin. `spalten` sind weitere Spalten (`modus`, `fenster_phase` ...). Es
+    schreibt kein Ereignis."""
+    namen = ["zustand", *spalten]
+    zuweisungen = ", ".join(f"{name} = ?" for name in namen)
+    with repository.connection:
+        zeilen = repository.connection.execute(
+            f"UPDATE portal_laeufe SET {zuweisungen} WHERE lauf_id = ?",  # noqa: S608 - Namen aus dem Test
+            (zustand, *spalten.values(), lauf_id),
+        ).rowcount
+    assert zeilen == 1, lauf_id

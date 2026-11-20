@@ -360,8 +360,8 @@ def cmd_zentrale_start(args) -> int:
         print(f"FEHLER  {fehler}; der Dienst startet nicht.", file=sys.stderr)
         return 2
     # Portal-Abgabe: Das Pult schreibt Befehle nur mit BEWERBUNG_PORTAL=an ins Auftragsverzeichnis.
-    # Das Meldungsverzeichnis liest es nur: Ein Fenster gibt es erst, wenn der Tick jede Meldung
-    # des Laufs verarbeitet hat (R61).
+    # Das Meldungsverzeichnis liest es nur: Dort steht das Lebenszeichen des Workers, nach dem die
+    # Portal-Karte zeigt, ob der Bot laeuft.
     portal_auftraege: Path | None = None
     portal_meldungen: Path | None = None
     if portal_an:

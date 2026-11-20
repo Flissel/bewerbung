@@ -169,8 +169,8 @@ def create_app(
     Pults); leer heisst: jede Eingangsroute antwortet 503. `portal_auftraege`
     (BEWERBUNG_PORTAL=an, BEWERBUNG_PORTAL_AUFTRAEGE) ist das Verzeichnis, in das das Pult
     Befehle fuer den Portal-Worker schreibt; None heisst Portal aus. `portal_meldungen`
-    (BEWERBUNG_PORTAL_MELDUNGEN, nur lesend) braucht es dann auch: Das Pult gibt kein Fenster
-    frei, solange der Tick eine Meldung des Laufs noch nicht verarbeitet hat (R61)."""
+    (BEWERBUNG_PORTAL_MELDUNGEN, nur lesend) braucht es dann auch: Daraus liest das Pult das
+    Lebenszeichen des Workers, nach dem die Portal-Karte zeigt, ob der Bot laeuft."""
     module_directory = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(module_directory / "templates"))
     app = FastAPI(title="Bewerbungszentrale")
