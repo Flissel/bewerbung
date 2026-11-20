@@ -521,14 +521,14 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]
 
-  # Portal-Abgabe (Profil `portal`): Xvfb + Chromium, gesteuert vom Worker; Felix
-  # sieht das Fenster ueber das Relay der sales-ui im externen Netz
-  # `bewerbung-fenster`. Kein Netz zur Zentrale, kein veroeffentlichter Port.
+  # Portal-Abgabe (Profil `portal`): Xvfb + Chromium, gesteuert vom Worker. Seit Schritt A
+  # gibt es kein Fenster mehr (kein VNC, kein Port); das Netz `bewerbung-fenster` bleibt bis
+  # Schritt B. Kein Netz zur Zentrale, kein veroeffentlichter Port.
   #   Bauen:  ... --profile portal build portal
   #   Start:  ... --profile portal up -d portal
-  # Das Fenster-Geheimnis kommt aus bot.env (PORTAL_FENSTER_SCHLUESSEL, auf der VM per
-  # Skript erzeugt). Leer endet der Container sofort (der Entrypoint startet nichts);
-  # darum `:-` statt `:?`, damit die uebrigen Dienste ohne den Wert bestehen.
+  # PORTAL_FENSTER_SCHLUESSEL liest nichts mehr und ist keine Pflicht: Der Entrypoint
+  # entfernt die Variable (`unset`), bevor er Xvfb und den Worker startet. Sie bleibt bis
+  # Schritt B; darum `:-` statt `:?`.
   portal:
     profiles: ["portal"]
     build:
@@ -558,7 +558,8 @@ services:
       - portal-profil:/profil
     networks: [bewerbung-portal-aus, bewerbung-fenster]
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 6080), timeout=3).close()"]
+      # Gesund ist der Container, solange das Lebenszeichen des Workers juenger als 5 min ist.
+      test: ["CMD", "python", "-m", "bewerbung.portal.gesund"]
       interval: 30s
       timeout: 5s
       retries: 3
