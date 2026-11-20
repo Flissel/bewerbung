@@ -1941,6 +1941,21 @@ def test_versand_ans_portal_ist_wahr_genau_wenn_die_bindung_existiert(repo: Zent
         assert (bindung(application_id, "run-1", 1, VERARBEITUNG) is not None) is wahr
 
 
+@pytest.mark.parametrize("host", [MAIL_HOST, "versand-gesperrt.invalid"])
+def test_versand_ans_portal_haelt_hosts_die_die_weiche_nicht_ans_portal_gibt(
+    repo: ZentraleRepository, host: str
+) -> None:
+    """Liefert der Provider eine Bindung auf einem Host, den die Versandweiche an Mail oder
+    Sperre gibt, ginge der Versand nicht ans Portal: Das Tor laesst ihn nicht durch."""
+    application_id = neue_bewerbung(repo, kanal="portal", url=f"https://{host}/stelle/1")
+    gebunden = portal_bindung(repo)(application_id, "run-1", 1, VERARBEITUNG)
+    assert gebunden is not None and gebunden.portal_host == host
+    andere, uebergabe = object(), object()
+    assert Versandweiche(andere, uebergabe)._ziel(gebunden) is andere  # type: ignore[arg-type]
+
+    assert versand_ans_portal(repo, application_id) is False
+
+
 def test_versand_ans_portal_bei_ausnahme_ist_falsch_und_loggt_nur_typ(
     repo: ZentraleRepository, monkeypatch, caplog
 ) -> None:

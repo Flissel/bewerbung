@@ -2921,6 +2921,10 @@ _LINKEDIN = ("portal", "https://www.linkedin.com/jobs/view/4711")
 # Unterstrich im Host): `weichen_bindung` fiele auf die Mail-Bindung zurueck.
 _ZU_LANG = ("portal", "https://www.arbeitnow.com/jobs/" + "a" * 500)
 _UNTERSTRICH = ("portal", "https://jobs_intern.example.test/stelle/1")
+# Anzeigen auf den Hosts, die die Versandweiche an Mail oder Sperre gibt: Die Bindung entsteht,
+# der Versand ginge aber nicht ans Portal.
+_WEICHE_MAIL = ("portal", "https://mail.versand.invalid/stelle/1")
+_WEICHE_GESPERRT = ("portal", "https://versand-gesperrt.invalid/stelle/1")
 
 
 @pytest.mark.parametrize(
@@ -2937,6 +2941,9 @@ _UNTERSTRICH = ("portal", "https://jobs_intern.example.test/stelle/1")
         # Die Adresse besteht `_portal_adresse`, nicht aber die Bindung: gilt als Mail.
         (_ZU_LANG, "send.approve", True, True),
         (_UNTERSTRICH, "send.approve", True, True),
+        # Die Weiche gaebe die Bindung an Mail oder Sperre: gilt als Mail.
+        (_WEICHE_MAIL, "send.approve", True, True),
+        (_WEICHE_GESPERRT, "send.approve", True, True),
         # Andere Kommandos hielt der Not-Aus nie.
         (_PORTAL, "documents.approve", True, False),
         (_PORTAL, "documents.approve", False, False),

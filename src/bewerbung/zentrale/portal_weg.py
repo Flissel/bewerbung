@@ -328,21 +328,26 @@ def portal_bindung(
     return bindung
 
 
+def _geht_an_andere(binding: PortalBindingV1) -> bool:
+    """Ob die Versandweiche diese Bindung an Mail oder Sperre gibt statt an die Portal-Uebergabe.
+    Dieselbe Regel gilt fuer die Weiche (`Versandweiche._ziel`) und das Not-Aus-Tor."""
+    return binding.portal_host in (_versand.MAIL_HOST, _GESPERRT_HOST)
+
+
 def versand_ans_portal(repository: ZentraleRepository, application_id: str) -> bool:
     """Ob ein `send.approve` dieser Bewerbung ans Portal ginge und nichts verschickt (Not-Aus-Tor,
-    Spec §6): genau dann wahr, wenn `portal_bindung` fuer sie eine Bindung liefert, also dort,
-    wo die Weiche den Versand an die Uebergabe statt an die Mail gibt. Jede Ausnahme ergibt
-    False (im Zweifel Mail); im Log nur Bewerbung und Ausnahmetyp.
+    Spec §6): genau dann wahr, wenn `portal_bindung` fuer sie eine Bindung liefert und die Weiche
+    sie an die Uebergabe statt an Mail oder Sperre gibt (`_geht_an_andere`, dieselbe Regel wie
+    `Versandweiche._ziel`). Jede Ausnahme ergibt False (im Zweifel Mail); im Log nur Bewerbung
+    und Ausnahmetyp.
 
     Die Pruefung ist die des Providers selbst, keine Kopie: Er wird mit Platzhaltern fuer den
     Lauf aufgerufen. Sie aendern das Ergebnis nicht, denn Lauf-ID und Fassung sind gueltige
     undurchsichtige Werte und der Abdruck ist immer ein gueltiger sha256-Verweis; nur die
     Adresse der Anzeige (und die Bewerbungs-ID, dieselbe wie beim Versand) entscheidet."""
     try:
-        return (
-            portal_bindung(repository)(application_id, "tor-pruefung", 0, "tor-pruefung")
-            is not None
-        )
+        gefunden = portal_bindung(repository)(application_id, "tor-pruefung", 0, "tor-pruefung")
+        return gefunden is not None and not _geht_an_andere(gefunden)
     except Exception as fehler:  # noqa: BLE001 - im Zweifel gilt es als Mail
         _LOG.warning(
             "Portal: Ziel von %s nicht pruefbar (%s); gilt als Mail",
@@ -587,7 +592,7 @@ class Versandweiche:
         self._portal = portal
 
     def _ziel(self, binding: PortalBindingV1) -> _Ports:
-        if binding.portal_host in (_versand.MAIL_HOST, _GESPERRT_HOST):
+        if _geht_an_andere(binding):
             return self._andere
         return self._portal
 
