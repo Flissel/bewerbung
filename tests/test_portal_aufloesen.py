@@ -3,7 +3,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from bewerbung.portal.aufloesen import FormularNichtGefunden, finde_formular
+from bewerbung.portal.aufloesen import (
+    FormularNichtGefunden,
+    _kandidaten,
+    bekanntes_system,
+    finde_formular,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "formulare"
 
@@ -436,3 +441,61 @@ def test_einzelner_fehlerstatus_unterbricht_die_suche_nicht():
     assert finde_formular("https://www.yourfirm.de/job/5", client_mit(seiten)) == (
         "https://boards.greenhouse.io/x/jobs/5"
     )
+
+
+@pytest.mark.parametrize(("url", "erwartet"), [
+    ("https://jobs.ashbyhq.com/beispiel/1/application", True),
+    ("https://firma.softgarden.io/job/1", True),
+    ("https://JOBS.LEVER.CO/x", True),
+    ("https://andere.example/?weiter=jobs.lever.co", False),
+    ("https://jobs.lever.co.andere.example/", False),
+    ("https://jobs.example/apply", False),
+])
+def test_bekanntes_system(url, erwartet):
+    assert bekanntes_system(url) is erwartet
+
+
+def test_kandidat_ueber_den_titel_des_links():
+    html = '<a href="/stelle/42/apply" title="Apply for Data Engineer"><button>›</button></a>'
+    assert _kandidaten(html, "https://jobs.beispiel.de/stelle/42") == [
+        "https://jobs.beispiel.de/stelle/42/apply"
+    ]
+
+
+def test_kandidat_apply_als_text_und_als_pfad():
+    html = (
+        '<a href="/stelle/7/apply">Mehr</a>'
+        '<a href="/x">Apply</a>'
+        '<a href="/y"> bewerben </a>'
+        '<a href="/z" title="Jetzt bewerben">Los</a>'
+        '<a href="/stelle/8/apply/">Details</a>'
+        '<a href="/nichts">Impressum</a>'
+    )
+    erg = _kandidaten(html, "https://jobs.beispiel.de/stelle/7")
+    basis = "https://jobs.beispiel.de"
+    # (a) Reihenfolge: Text-Treffer (_BEWERBUNGSTEXT) vor Apply/Pfad
+    assert erg[0] == f"{basis}/z"
+    # (b) Treffer nur ueber exakten Text bzw. Pfad auf /apply
+    assert erg[1:] == [f"{basis}/stelle/7/apply", f"{basis}/x", f"{basis}/y", f"{basis}/stelle/8/apply/"]
+    assert f"{basis}/nichts" not in erg
+
+
+def test_kandidaten_reihenfolge_ohne_doppelte():
+    html = (
+        '<a href="https://firma.softgarden.io/job/1">Stelle</a>'
+        '<a href="/stelle/7/apply">Mehr</a>'
+        '<a href="/jetzt">Jetzt bewerben</a>'
+        '<a href="/jetzt">Jetzt bewerben</a>'
+        '<a href="/stelle/7/apply">Apply</a>'
+        '<a href="mailto:jobs@beispiel.de">Jetzt bewerben</a>'
+    )
+    assert _kandidaten(html, "https://jobs.beispiel.de/stelle/7") == [
+        "https://jobs.beispiel.de/jetzt",
+        "https://jobs.beispiel.de/stelle/7/apply",
+        "https://firma.softgarden.io/job/1",
+    ]
+
+
+def test_bekannter_host_nur_als_host_nicht_im_query():
+    html = '<a href="https://x.example/?r=jobs.lever.co">Mehr</a>'
+    assert _kandidaten(html, "https://x.example/") == []

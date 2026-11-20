@@ -12,10 +12,11 @@ gewaehlte Seite fuehrt zu einer Bewerbung am falschen Ort.
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ..sources._html import extract_links
 from .felder import felder_aus_html
 
 _BEWERBUNGSTEXT = re.compile(
@@ -54,6 +55,7 @@ _BEKANNTE_HOSTS = (
     "job-boards.greenhouse.io",
     "jobs.personio.de",
     "jobs.lever.co",
+    "jobs.ashbyhq.com",
     "softgarden.io",
     "smartrecruiters.com",
     "myworkdayjobs.com",
@@ -111,18 +113,78 @@ def _ist_formular(html: str) -> bool:
     return bool(dateifelder and andere)
 
 
+class _LinkMitTitel(HTMLParser):
+    """Links als (Ziel, Text, Titel). `sources/_html.extract_links` liefert keinen Titel."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._base = base_url
+        self.links: list[tuple[str, str, str]] = []
+        self._href: str | None = None
+        self._titel = ""
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            werte = dict(attrs)
+            self._href = werte.get("href")
+            self._titel = werte.get("title") or ""
+            self._text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._href is not None:
+            text = " ".join("".join(self._text).split())
+            titel = " ".join(self._titel.split())
+            self.links.append((urljoin(self._base, self._href), text, titel))
+            self._href = None
+            self._text = []
+
+
+def bekanntes_system(url: str) -> bool:
+    """Ist der Host ein bekanntes Bewerbungssystem (oder eine Subdomain davon)?"""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in _BEKANNTE_HOSTS)
+
+
+def _ist_apply_link(ziel: str, text: str) -> bool:
+    if text.casefold() in ("apply", "bewerben"):
+        return True
+    try:
+        pfad = urlsplit(ziel).path
+    except ValueError:
+        return False
+    return pfad.endswith(("/apply", "/apply/"))
+
+
 def _kandidaten(html: str, url: str) -> list[str]:
-    """Bewerbungslinks, die vielversprechendsten zuerst."""
-    nach_text: list[str] = []
-    nach_host: list[str] = []
-    for ziel, text in extract_links(html, url):
-        if not ziel.startswith(("http://", "https://")):
+    """Bewerbungslinks, die vielversprechendsten zuerst: Text oder Titel passt auf einen
+    Bewerbungstext, dann Text "Apply"/"Bewerben" oder Pfad auf /apply, dann bekanntes System.
+    Ohne Doppelte, nur http(s)."""
+    parser = _LinkMitTitel(url)
+    parser.feed(html)
+    stufen: tuple[list[str], list[str], list[str]] = ([], [], [])
+    gesehen: set[str] = set()
+    for ziel, text, titel in parser.links:
+        if not ziel.startswith(("http://", "https://")) or ziel in gesehen:
             continue
-        if _BEWERBUNGSTEXT.search(text):
-            nach_text.append(ziel)
-        elif any(host in ziel for host in _BEKANNTE_HOSTS):
-            nach_host.append(ziel)
-    return nach_text + nach_host
+        if _BEWERBUNGSTEXT.search(text) or _BEWERBUNGSTEXT.search(titel):
+            stufe = 0
+        elif _ist_apply_link(ziel, text):
+            stufe = 1
+        elif bekanntes_system(ziel):
+            stufe = 2
+        else:
+            continue
+        gesehen.add(ziel)
+        stufen[stufe].append(ziel)
+    return stufen[0] + stufen[1] + stufen[2]
 
 
 def finde_formular(start_url: str, client: httpx.Client, *, max_spruenge: int = 3) -> str:

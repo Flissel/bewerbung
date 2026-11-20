@@ -13,9 +13,11 @@ from bewerbung.portal.protokoll import (
     BefehlV1,
     MeldungV1,
     auftraege_lesen,
+    auftrag_lesen,
     auftrag_schreiben,
     befehl_schreiben,
     befehle_lesen,
+    formular_adresse_pruefen,
     meldung_schreiben,
     meldungen_lesen,
     not_aus_gesetzt,
@@ -363,3 +365,79 @@ def test_neue_befehle_und_meldungen() -> None:
     )
     with pytest.raises(ValidationError):
         BefehlV1(schema_version="1", lauf_id=LAUF, nr=3, art="weiter", antworten={})
+
+
+ADRESSE = "https://jobs.ashbyhq.com/beispiel/1234/application?utm_source=jobs.beispiel.de"
+AM = datetime(2026, 11, 20, 8, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(("roh", "erwartet"), [
+    (ADRESSE + "#oben", ADRESSE),
+    (ADRESSE, ADRESSE),
+    ("http://jobs.example/apply", None),
+    ("https://nutzer:pw@jobs.example/apply", None),
+    ("https:///ohne-host", None),
+    ("https://jobs.example/a b", None),
+    ("https://jobs.example/" + "x" * 2000, None),
+    (None, None),
+    (42, None),
+])
+def test_formular_adresse_pruefen(roh, erwartet):
+    assert formular_adresse_pruefen(roh) == erwartet
+
+
+def test_meldung_formular_adresse_nur_mit_art_und_nur_beim_lesen():
+    basis = dict(schema_version="1", lauf_id=LAUF, nr=1, am=AM)
+    MeldungV1(**basis, art="vorbereitet", formular_adresse=ADRESSE, formular_adresse_art="system")
+    MeldungV1(**basis, art="selbst_bewerben", formular_adresse=ADRESSE, formular_adresse_art="link")
+    for falsch in (
+        dict(art="vorbereitet", formular_adresse=ADRESSE),
+        dict(art="vorbereitet", formular_adresse_art="formular"),
+        dict(art="offline", formular_adresse=ADRESSE, formular_adresse_art="link"),
+        dict(art="vorbereitet", formular_adresse="http://x.example/a", formular_adresse_art="link"),
+        dict(art="vorbereitet", formular_adresse=ADRESSE + "#f", formular_adresse_art="link"),
+        dict(art="vorbereitet", formular_adresse=ADRESSE, formular_adresse_art="fenster"),
+    ):
+        with pytest.raises(ValidationError):
+            MeldungV1(**basis, **falsch)
+
+
+def test_auftrag_lesen_genau_ein_lauf(tmp_path):
+    auftrag = _auftrag()
+    auftrag_schreiben(tmp_path, auftrag, PDFS)
+    assert auftrag_lesen(tmp_path, LAUF) == auftrag
+    assert auftrag_lesen(tmp_path, "pl-" + "b" * 20) is None  # anderer Lauf: kein Ordner
+    assert auftrag_lesen(tmp_path / "gibt-es-nicht", LAUF) is None
+    assert auftrag_lesen(tmp_path, "kein-lauf") is None
+
+
+def test_auftrag_lesen_kein_json_ist_none(tmp_path):
+    (tmp_path / LAUF).mkdir()
+    (tmp_path / LAUF / "auftrag.json").write_bytes(b"{kein json")
+    assert auftrag_lesen(tmp_path, LAUF) is None
+
+
+def test_auftrag_lesen_fremde_lauf_id_im_inhalt_ist_none(tmp_path):
+    fremd = "pl-" + "c" * 20
+    (tmp_path / LAUF).mkdir()
+    (tmp_path / LAUF / "auftrag.json").write_bytes(
+        _auftrag(lauf_id=fremd).model_dump_json().encode("utf-8")
+    )
+    assert auftrag_lesen(tmp_path, LAUF) is None
+
+
+def test_auftrag_lesen_zu_gross_ist_none(tmp_path):
+    (tmp_path / LAUF).mkdir()
+    (tmp_path / LAUF / "auftrag.json").write_bytes(b" " * (protokoll.AUFTRAG_MAX + 1))
+    assert auftrag_lesen(tmp_path, LAUF) is None
+
+
+def test_auftrag_lesen_symlink_ist_none(tmp_path):
+    echt = tmp_path / "echt.json"
+    echt.write_bytes(_auftrag().model_dump_json().encode("utf-8"))
+    (tmp_path / LAUF).mkdir()
+    try:
+        (tmp_path / LAUF / "auftrag.json").symlink_to(echt)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks hier nicht erlaubt")
+    assert auftrag_lesen(tmp_path, LAUF) is None
