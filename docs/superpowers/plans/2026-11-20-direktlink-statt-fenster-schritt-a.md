@@ -81,7 +81,7 @@
     - Der Not-Aus-Hinweis der Portal-Karte entfällt, er galt dem Fenster.
     - „Am PC erledigen“ und die Liste „Am PC“ bleiben.
 18. **Entrypoint:** Er startet nur noch Xvfb und den Worker. Er entfernt `PORTAL_FENSTER_SCHLUESSEL` aus der Umgebung (`unset`) und bricht ohne ihn nicht mehr ab.
-19. **Healthcheck:** Er läuft über ein kleines Modul, `python -m bewerbung.portal.gesund`. Das Lebenszeichen darf höchstens 2 min alt sein, Uhrenversatz zählt wie in `_worker_lebt` in beide Richtungen.
+19. **Healthcheck:** Er läuft über ein kleines Modul, `python -m bewerbung.portal.gesund`. Das Lebenszeichen darf höchstens 5 min alt sein (Ruling R11), Uhrenversatz zählt wie in `_worker_lebt` in beide Richtungen.
 20. **Fenster-Tests:** Tests, deren Code ab Schritt A unerreichbar ist, werden gelöscht, nicht übersprungen. Das sind Fenster-Sitzungen im Worker, die fünf Pult-Routen, das Relay und die Fenster-Knöpfe. Tests später Meldungen alter Sitzungen bleiben und werden über `altzustand` aufgesetzt (Task 5).
 
 ## Review Focus
@@ -786,7 +786,7 @@ def test_karte_loggt_keine_angaben(portal, caplog): ...                      # k
 
 **Interfaces:**
 - Produces:
-  - `gesund.GRENZE = timedelta(minutes=2)`.
+  - `gesund.GRENZE = timedelta(minutes=5)`.
   - `gesund.ist_gesund(meldungen: Path, jetzt: datetime) -> bool` nutzt `lebenszeichen_lesen` und prüft `abs(jetzt - um) <= GRENZE`.
   - `gesund.main() -> None` liest `PORTAL_MELDUNGEN` und endet mit `sys.exit(0)` oder `sys.exit(1)`, ohne Ausgabe.
   - Compose: `portal.healthcheck.test == ["CMD", "python", "-m", "bewerbung.portal.gesund"]`, dazu interval 30s, timeout 5s, retries 3, start_period 30s.
@@ -796,7 +796,7 @@ def test_karte_loggt_keine_angaben(portal, caplog): ...                      # k
 ```python
 # tests/test_portal_gesund.py
 @pytest.mark.parametrize(("alter", "erwartet"), [
-    (timedelta(seconds=30), True), (timedelta(minutes=3), False), (-timedelta(minutes=3), False),
+    (timedelta(seconds=30), True), (timedelta(minutes=4), True), (timedelta(minutes=6), False), (-timedelta(minutes=6), False),
 ])
 def test_ist_gesund(tmp_path, alter, erwartet): ...
 def test_ohne_oder_mit_kaputtem_lebenszeichen_ungesund(tmp_path): ...
@@ -1029,7 +1029,7 @@ Kein neuer Code. Jeder Schritt beginnt erst nach Felix' ausdrücklichem OK.
     - Nach dem ersten Tick ist die Zahl der Läufe in `fenster_angefragt` und `im_fenster` 0 (nur Zahlen ausgeben).
 - [ ] **Step 10: Portal.**
   - Lief er in Step 8: `docker compose … --profile portal up -d --no-build --no-deps portal`.
-    - Binnen 2 min zeigt `docker inspect --format '{{.State.Health.Status}}' bewerbung-portal` `healthy`.
+    - Binnen 5 min zeigt `docker inspect --format '{{.State.Health.Status}}' bewerbung-portal` `healthy`.
     - `docker top bewerbung-portal` zeigt Xvfb und den Worker, kein x11vnc, kein websockify.
   - Lief er nicht: nicht starten; Felix entscheidet. Ohne Worker sagt die Karte nach 10 min „Bot läuft nicht“.
 - [ ] **Step 11: sales-claw.** `ssh offload-vm 'bash ~/sales-claw/deploy/update.sh'`. Erwartet: „ALLE PRUEFUNGEN GRUEN“.

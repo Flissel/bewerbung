@@ -179,7 +179,7 @@ mehr; die Literal-Werte bleiben bis Schritt B lesbar (alte Meldungen im Ordner).
   Xvfb + Chromium bleiben wie heute (kein Wechsel auf headless: so ändert sich am Verhalten der
   Seiten nichts).
 - Healthcheck des Dienstes `portal` (Compose Z. 561 prüft Port 6080): neu über das Lebenszeichen
-  (`lebenszeichen.json` jünger als 2 min).
+  (`lebenszeichen.json` jünger als 5 min; Nachtrag 20.11.: ein Vorbereiten kann die Schleife bis ~4,5 min blockieren).
 - `PORTAL_FENSTER_SCHLUESSEL` wird nicht mehr gelesen; Variable, Netz `bewerbung-fenster` und
   `fenster-netz-anlegen.sh` bleiben bis Schritt B stehen.
 
