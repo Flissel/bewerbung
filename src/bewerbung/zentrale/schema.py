@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -443,6 +443,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v10(connection)
     _initialize_v11(connection)
     _initialize_v12(connection)
+    _initialize_v13(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -691,6 +692,43 @@ def _initialize_v12(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (12,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+# Direkte Adresse des Bewerbungsformulars (Schema 13) und ihre Art. Beide Spalten stehen
+# zusammen oder fehlen zusammen. Nur ADD COLUMN, nie Umbau.
+_MIGRATION_13_SPALTEN: tuple[tuple[str, str], ...] = (
+    (
+        "formular_adresse",
+        """TEXT CHECK (formular_adresse IS NULL OR
+    (substr(formular_adresse, 1, 8) = 'https://' AND length(formular_adresse) <= 2000))""",
+    ),
+    (
+        "formular_adresse_art",
+        """TEXT CHECK (
+    (formular_adresse_art IS NULL OR formular_adresse_art IN ('formular', 'system', 'link'))
+    AND ((formular_adresse IS NULL) = (formular_adresse_art IS NULL)))""",
+    ),
+)
+
+
+def _initialize_v13(connection: sqlite3.Connection) -> None:
+    """Formular-Adresse und Art an `portal_laeufe`, atomar und wiederholbar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        vorhanden = {row["name"] for row in connection.execute("PRAGMA table_info(portal_laeufe)")}
+        for name, definition in _MIGRATION_13_SPALTEN:
+            if name not in vorhanden:
+                connection.execute(f"ALTER TABLE portal_laeufe ADD COLUMN {name} {definition}")
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (13,),
         )
         connection.commit()
     except BaseException:

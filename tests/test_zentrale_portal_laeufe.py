@@ -89,7 +89,7 @@ def test_schema_10_legt_tabellen_an_und_ist_wiederholbar(tmp_path: Path) -> None
     zweites = ZentraleRepository.open(pfad)
     try:
         verbindung = zweites.connection
-        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 12
+        assert verbindung.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 13
         for name in ("portal_laeufe", "portal_ereignisse"):
             assert verbindung.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -183,6 +183,20 @@ def test_felder_werden_gespeichert_und_unbekannte_abgelehnt(repo: ZentraleReposi
                 repo, lauf.lauf_id, zustand="bereit", akteur="zentrale", jetzt=JETZT, art="t",
                 **falsch,
             )
+
+
+def test_portal_lauf_traegt_formular_adresse(repo: ZentraleRepository) -> None:
+    lauf = _lauf(repo)
+    assert (lauf.formular_adresse, lauf.formular_adresse_art) == (None, None)
+    adresse = "https://jobs.example/firma/apply?id=7"
+    neu = aktualisieren(
+        repo, lauf.lauf_id, zustand="wartet_auf_worker", akteur="portal-worker", jetzt=JETZT,
+        art="meldung", formular_adresse=adresse, formular_adresse_art="link",
+    )
+    assert (neu.formular_adresse, neu.formular_adresse_art) == (adresse, "link")
+    gelesen = lauf_lesen(repo, lauf.lauf_id)
+    assert gelesen is not None
+    assert (gelesen.formular_adresse, gelesen.formular_adresse_art) == (adresse, "link")
 
 
 def test_aktualisieren_ohne_zustandswechsel(repo: ZentraleRepository) -> None:

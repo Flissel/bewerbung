@@ -65,7 +65,8 @@ _SPALTEN = (
     "lauf_id, application_id, artifact_version, formular_url, zustand, hindernis, "
     "feldtabelle, feldtabelle_sha256, fragen, antworten, fehler, status_code, "
     "rest_nach_freigabe, am_pc, bild_version, letzte_meldung, letzter_befehl, "
-    "freigabe_von, erstellt, geaendert, modus, fenster_phase, selbst_grund, fuell_fehler"
+    "freigabe_von, erstellt, geaendert, modus, fenster_phase, selbst_grund, fuell_fehler, "
+    "formular_adresse, formular_adresse_art"
 )
 _SETZBAR = frozenset(
     {
@@ -85,6 +86,8 @@ _SETZBAR = frozenset(
         "fenster_phase",
         "selbst_grund",
         "fuell_fehler",
+        "formular_adresse",
+        "formular_adresse_art",
     }
 )
 _AKTIV_INDEX = "portal_laeufe_ein_aktiver"
@@ -126,6 +129,8 @@ class PortalLauf:
     fenster_phase: Literal["seite", "fuellt", "gefuellt"] | None
     selbst_grund: str | None
     fuell_fehler: str | None
+    formular_adresse: str | None
+    formular_adresse_art: str | None
 
 
 def rueckfall(lauf: PortalLauf) -> Zustand:
@@ -191,6 +196,8 @@ def _aus_zeile(zeile: sqlite3.Row) -> PortalLauf:
         fenster_phase=cast('Literal["seite", "fuellt", "gefuellt"] | None', zeile["fenster_phase"]),
         selbst_grund=zeile["selbst_grund"],
         fuell_fehler=zeile["fuell_fehler"],
+        formular_adresse=zeile["formular_adresse"],
+        formular_adresse_art=zeile["formular_adresse_art"],
     )
 
 
