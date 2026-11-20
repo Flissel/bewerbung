@@ -206,6 +206,7 @@ Bindungsanbieter = Callable[[str, str, int, str], PortalBindingV1]
 
 
 def _verboten(host: str) -> bool:
+    host = host.rstrip(".")  # `www.linkedin.com.` ist derselbe Host
     return any(host == verboten or host.endswith("." + verboten) for verboten in VERBOTENE_HOSTS)
 
 
@@ -951,7 +952,7 @@ def _fenster_ohne_worker(
 
 def _host(adresse: str) -> str:
     try:
-        return (urlsplit(adresse).hostname or "").lower()
+        return (urlsplit(adresse).hostname or "").lower().rstrip(".")
     except ValueError:
         return ""
 

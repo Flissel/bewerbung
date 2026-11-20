@@ -1726,7 +1726,11 @@ def test_selbst_bewerben_speichert_adresse_und_grund(portal) -> None:
 
 @pytest.mark.parametrize(
     "adresse",
-    ["https://www.linkedin.com/login?session=geheim", "https://de.indeed.com/apply"],
+    [
+        "https://www.linkedin.com/login?session=geheim",
+        "https://www.linkedin.com./login?session=geheim",
+        "https://de.indeed.com/apply",
+    ],
 )
 def test_adresse_auf_verbotenem_host_wird_verworfen(portal, adresse, caplog) -> None:
     caplog.set_level(logging.INFO)
@@ -1741,7 +1745,7 @@ def test_adresse_auf_verbotenem_host_wird_verworfen(portal, adresse, caplog) -> 
     p.tick()
     assert p.lauf().zustand == "bereit"
     assert _adressen(p) == (None, None)
-    host = adresse.split("/")[2]
+    host = adresse.split("/")[2].rstrip(".")
     assert host in caplog.text and "verbotener_host" in caplog.text and p.lauf_id in caplog.text
     assert "geheim" not in caplog.text and "/login" not in caplog.text
     assert "/apply" not in caplog.text
