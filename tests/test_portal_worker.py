@@ -105,6 +105,7 @@ class Welt:
         self.absturz_beim_laden = False  # der Browser stirbt bei jedem goto
         self.beim_warten = None  # Rueckruf(ms) waehrend wait_for_timeout: Felix handelt
         self.beim_felder_lesen = None  # Rueckruf beim Lesen der Felder (darf werfen)
+        self.lesefehler: dict[str, BaseException] = {}  # Adresse -> Ausnahme von content()
 
 
 class TargetClosedError(Exception):
@@ -208,6 +209,8 @@ class FakeSeite:
             self.welt.beim_warten(ms)
 
     def content(self):
+        if self.url in self.welt.lesefehler:
+            raise self.welt.lesefehler[self.url]
         return self.welt.seiten.get(self.url, self.welt.html)
 
     def evaluate(self, skript, arg=None):
@@ -579,6 +582,41 @@ def test_vorbereiten_bjak_form_meldet_ashby_ohne_formular(u, caplog):
     assert not any(a[0] in ("fill", "dateien", "auswahl", "seitenklick") for a in u.welt.aufrufe)
     assert "jobs.ashbyhq.com" in caplog.text
     assert "utm_source" not in caplog.text and "/application" not in caplog.text
+
+
+def test_vorbereiten_ziel_navigiert_noch_behaelt_die_adresse(u):
+    """Eine JS-Weiterleitung auf dem Ziel: Weder HTML noch Felder lassen sich lesen, die Adresse
+    nach dem Sprung bleibt trotzdem (Art aus dem Host), das Hindernis ist unbekannt."""
+    u.welt.html = APPLY_LINK
+    u.welt.eintraege = []
+    u.welt.weiterleitungen = {URL_APPLY: ASHBY}
+    u.welt.lesefehler = {ASHBY: RuntimeError("Page.content: page is navigating")}
+
+    def navigiert() -> None:
+        raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+
+    u.welt.beim_felder_lesen = navigiert
+    u.auftrag()
+    u.worker().schritt()
+    [(m, _, _)] = u.meldungen_von()
+    assert (m.art, m.fehler, m.hindernis) == ("selbst_bewerben", "formular_nicht_gefunden", "unbekannt")
+    assert (m.formular_adresse, m.formular_adresse_art) == (ASHBY, "system")
+
+
+def test_vorbereiten_ziel_browser_tot_beim_lesen_ohne_meldung(u):
+    u.welt.html = APPLY_LINK
+    u.welt.eintraege = []
+    u.welt.weiterleitungen = {URL_APPLY: ASHBY}
+    u.welt.seiten = {ASHBY: '<div id="root"></div>'}
+
+    def tot() -> None:
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    u.welt.beim_felder_lesen = tot
+    u.auftrag()
+    with pytest.raises(TargetClosedError):  # Neustart, dann ein neuer Versuch
+        u.worker().schritt()
+    assert u.meldungen_von() == []
 
 
 @pytest.mark.parametrize(

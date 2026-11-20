@@ -231,15 +231,30 @@ def _browser_tot(fehler: BaseException) -> bool:
     return False
 
 
+def _lesen(seite: Any) -> str | None:
+    """Das HTML der Seite, oder None, wenn sie gerade nicht lesbar ist (etwa "page is
+    navigating" bei einer JS-Weiterleitung). Ist der Browser weg, wird weitergeworfen."""
+    try:
+        return seite.content()
+    except Exception as fehler:
+        if _browser_tot(fehler):
+            raise
+        return None
+
+
 def formular_finden(seite: Any, start_url: str, *, laden_ms: int = 90_000) -> Fundstelle:
     """Sucht das Bewerbungsformular und die Adresse, unter der Felix es oeffnet.
 
     Ein Sprung ueber einen Bewerbungslink ist eine Navigation (GET) auf dessen Adresse, kein
     Klick auf einen Knopf. Die Adresse ist `seite.url` nach allen Weiterleitungen, auch wenn die
-    Zielseite danach nichts rendert. Scheitert der Sprung, gibt es keine Adresse; ist der Browser
-    weg, wird die Ausnahme weitergeworfen."""
+    Zielseite danach nichts rendert oder sich nicht lesen laesst (dann zaehlt sie als kein
+    Formular, die Art kommt aus dem Host). Ist die Anzeige selbst nicht lesbar, gibt es nichts.
+    Scheitert der Sprung, gibt es keine Adresse; ist der Browser weg, wird die Ausnahme
+    weitergeworfen."""
     vorher = seite.url or start_url
-    html = seite.content()
+    html = _lesen(seite)
+    if html is None:
+        return Fundstelle()
     if _ist_formular(html):
         adresse = formular_adresse_pruefen(vorher)
         return Fundstelle(vorher, adresse, "formular" if adresse else None)
@@ -258,7 +273,8 @@ def formular_finden(seite: Any, start_url: str, *, laden_ms: int = 90_000) -> Fu
         if _browser_tot(fehler):
             raise
     ziel = seite.url
-    ist_formular = _ist_formular(seite.content())
+    html_ziel = _lesen(seite)
+    ist_formular = html_ziel is not None and _ist_formular(html_ziel)
     art: FundArt | None = None
     if ist_formular:
         art = "formular"

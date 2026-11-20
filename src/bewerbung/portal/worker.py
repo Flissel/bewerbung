@@ -680,7 +680,8 @@ class Worker:
         if fund.formular is None:
             # etwa eine Anmeldewand
             return "selbst_bewerben", {
-                "fehler": "formular_nicht_gefunden", "hindernis": self._felder(seite)[1], **adresse
+                "fehler": "formular_nicht_gefunden", "hindernis": self._hindernis_ohne_formular(seite),
+                **adresse,
             }
         plan, hind, _ = self._plan(seite, auftrag, portalart(fund.formular), antworten={})
         return "vorbereitet", {
@@ -1596,6 +1597,17 @@ class Worker:
         if fund.formular is None:
             return None, {"fehler": "formular_nicht_gefunden"}
         return fund.formular, {}
+
+    def _hindernis_ohne_formular(self, seite: Any) -> Hindernis:
+        """Das Hindernis der Seite ohne Formular; laesst sie sich nicht lesen (sie navigiert
+        noch), ist es unbekannt, damit die gefundene Adresse nicht verloren geht. Ist der Browser
+        weg, wird weitergeworfen."""
+        try:
+            return self._felder(seite)[1]
+        except Exception as fehler:
+            if self._browser_weg(fehler):
+                raise
+            return "unbekannt"
 
     def _felder(self, seite: Any) -> tuple[list[dict[str, Any]], Hindernis]:
         roh = seite.evaluate(FELDER_SKRIPT)

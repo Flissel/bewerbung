@@ -170,16 +170,22 @@ class TargetClosedError(Exception):
 
 
 class _Seite:
-    def __init__(self, seiten, url, *, weiterleitungen=None, fehler_beim_goto=None, fehler_beim_laden=None):
+    def __init__(
+        self, seiten, url, *, weiterleitungen=None, fehler_beim_goto=None, fehler_beim_laden=None,
+        fehler_beim_lesen=None,
+    ):
         self._seiten = seiten
         self.url = url
         self.weiterleitungen = weiterleitungen or {}
         self.fehler_beim_goto = fehler_beim_goto
         self.fehler_beim_laden = fehler_beim_laden
+        self.fehler_beim_lesen = fehler_beim_lesen or {}  # Adresse -> Ausnahme von content()
         self.besucht: list[str] = []
         self.optionen: list[dict] = []
 
     def content(self):
+        if self.url in self.fehler_beim_lesen:
+            raise self.fehler_beim_lesen[self.url]
         return self._seiten[self.url]
 
     def goto(self, url, **optionen):
@@ -330,3 +336,54 @@ def test_finde_formular_liefert_nur_die_formularseite():
         {ANZEIGE: APPLY_LINK, ASHBY: '<div id="root"></div>'}, ANZEIGE, weiterleitungen={APPLY: ASHBY}
     )
     assert finde_formular(seite, ANZEIGE) is None
+
+
+def _browser_tot_verpackt() -> RuntimeError:
+    verpackt = RuntimeError("Lesen")
+    verpackt.__cause__ = TargetClosedError("zu")
+    return verpackt
+
+
+def test_lesefehler_auf_dem_ziel_behaelt_die_adresse():  # Seite navigiert noch (JS-Weiterleitung)
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: ASHBY},
+        fehler_beim_lesen={ASHBY: RuntimeError("Page.content: page is navigating")},
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(None, ASHBY, "system")
+    ziel = "https://karriere.firma.example/jobs/9"
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: ziel},
+        fehler_beim_lesen={ziel: RuntimeError("page is navigating")}, fehler_beim_laden=TimeoutError("lahm"),
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(None, ziel, "link")
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, fehler_beim_lesen={APPLY: RuntimeError("page is navigating")}
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: "http://jobs.ashbyhq.com/x"},
+        fehler_beim_lesen={"http://jobs.ashbyhq.com/x": RuntimeError("page is navigating")},
+    )
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+
+
+@pytest.mark.parametrize("fehler", [TargetClosedError("zu"), _browser_tot_verpackt()])
+def test_lesefehler_auf_dem_ziel_browser_tot_wirft(fehler):
+    seite = _Seite(
+        {ANZEIGE: APPLY_LINK}, ANZEIGE, weiterleitungen={APPLY: ASHBY}, fehler_beim_lesen={ASHBY: fehler}
+    )
+    with pytest.raises(type(fehler)):
+        formular_finden(seite, ANZEIGE)
+
+
+def test_lesefehler_auf_der_anzeige_ist_kein_formular():
+    seite = _Seite({ANZEIGE: _FORMULAR}, ANZEIGE, fehler_beim_lesen={ANZEIGE: RuntimeError("navigating")})
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    assert seite.besucht == []
+
+
+@pytest.mark.parametrize("fehler", [TargetClosedError("zu"), _browser_tot_verpackt()])
+def test_lesefehler_auf_der_anzeige_browser_tot_wirft(fehler):
+    seite = _Seite({ANZEIGE: _FORMULAR}, ANZEIGE, fehler_beim_lesen={ANZEIGE: fehler})
+    with pytest.raises(type(fehler)):
+        formular_finden(seite, ANZEIGE)
