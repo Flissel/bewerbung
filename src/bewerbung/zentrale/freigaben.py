@@ -28,6 +28,11 @@ AKTEUR_AUTONOM = "zentrale:autonom"
 VERFALLEN = "autonom.verfallen"
 # Grund des Widerrufs der Geschwister einer autonomen Entscheidung (statt `entschieden_im_pult`).
 _WIDERRUF_AUTONOM = "entschieden_autonom"
+# Akteur des Abbruchs, wenn die Anzeige einer Stelle offline ist (`anzeige_offline_ablehnen`), das
+# Ereignis dazu {fassung, status, erste_am, zweite_am} und der Widerrufsgrund der Geschwister.
+AKTEUR_ANZEIGE = "zentrale:anzeige"
+ANZEIGE_OFFLINE = "anzeige.offline"
+_WIDERRUF_ANZEIGE = "anzeige_offline"
 # `ueberarbeitung.FEEDBACK_ERFASST`; `ueberarbeitung` importiert dieses Modul, darum steht der Name
 # hier noch einmal (ein Test haelt beide gleich).
 _FEEDBACK_ERFASST = "feedback.erfasst"
@@ -819,6 +824,68 @@ def autonom_ablehnen(
         vorab=_nie_nach_feedback(repository, application_id),
         zuletzt=verfall_vermerken,
         widerruf_grund=_WIDERRUF_AUTONOM,
+    )
+
+
+def anzeige_offline_ablehnen(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    artifact_version: int,
+    binding_sha256: str,
+    status: int,
+    erste_am: str,
+    zweite_am: str,
+) -> CommandRecord:
+    """Die Zentrale bricht eine Bewerbung ab, deren Anzeige offline ist (zwei eindeutige 404/410
+    im Abstand von mindestens sechs Stunden; das prueft der Aufrufer): Akteur `AKTEUR_ANZEIGE`.
+    Verbraucht die lebendige documents/reject-Freigabe (Kommando `application.archive` und
+    `approval.consumed`; die Geschwister sind widerrufen, Grund `anzeige_offline`) und schreibt
+    danach das Ereignis `ANZEIGE_OFFLINE` {fassung, status, erste_am, zweite_am} — in einer
+    Transaktion unter `BEGIN IMMEDIATE`; scheitert eines davon, bleibt alles beim alten.
+    Verschickt nie etwas.
+
+    Anders als `autonom_ablehnen` ohne die Sperre nach Feedback: Ist die Anzeige weg, zaehlt
+    das Feedback nicht mehr. Hat Felix schon entschieden oder ist die Fassung veraltet, hebt die
+    Pruefung PultAblehnung (`schon_entschieden`, `nicht_offen`, `fassung_veraltet`); der Aufrufer
+    nimmt das als „nichts zu tun“. Ein `status` ausser 404/410 (auch ein bool), Zeiten, die kein
+    nichtleerer Text sind, eine Fassung, die keine ganze Zahl ist, oder eine Bindung, die kein
+    Text ist, sind ein ApprovalError vor jedem Zugriff."""
+    if type(status) is not int or status not in (404, 410):
+        raise ApprovalError("Die Anzeige gilt nur bei 404 oder 410 als offline")
+    for zeit in (erste_am, zweite_am):
+        if not isinstance(zeit, str) or not zeit:
+            raise ApprovalError("Die Pruefzeiten muessen ein Text sein")
+    _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
+
+    def offline_vermerken(bewerbung: ApplicationRecord) -> _Danach:
+        def vermerken() -> None:
+            repository._insert_event(
+                application_id,
+                bewerbung.run_id,
+                ANZEIGE_OFFLINE,
+                AKTEUR_ANZEIGE,
+                {
+                    "fassung": artifact_version,
+                    "status": status,
+                    "erste_am": erste_am,
+                    "zweite_am": zweite_am,
+                },
+                _utc_now(),
+            )
+
+        return vermerken
+
+    return _ohne_token_verbrauchen(
+        repository,
+        application_id,
+        stage="documents",
+        entscheidung="reject",
+        artifact_version=artifact_version,
+        binding_sha256=binding_sha256,
+        actor=AKTEUR_ANZEIGE,
+        zuletzt=offline_vermerken,
+        widerruf_grund=_WIDERRUF_ANZEIGE,
     )
 
 

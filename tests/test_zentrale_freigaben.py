@@ -24,7 +24,9 @@ from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.freigaben import (
+    AKTEUR_ANZEIGE,
     AKTEUR_AUTONOM,
+    ANZEIGE_OFFLINE,
     VERFALLEN,
     ApprovalBinding,
     ApprovalError,
@@ -32,6 +34,7 @@ from bewerbung.zentrale.freigaben import (
     OffeneFreigabe,
     PultAblehnung,
     approval_binding_by_id,
+    anzeige_offline_ablehnen,
     approval_token_matches,
     autonom_ablehnen,
     autonom_unterlagen_freigeben,
@@ -1972,6 +1975,153 @@ def test_autonom_ablehnen_scheitert_das_ereignis_bleibt_alles_beim_alten(pult: _
 
     with pytest.raises(sqlite3.IntegrityError, match="verfall abgelehnt"):
         _autonom_ablehnen(pult)
+
+    assert _schnappschuss(pult) == vorher
+    assert _lebendige_freigaben(pult.repository, pult.application_id) != []
+    assert pult.repository.connection.in_transaction is False
+
+
+# --- anzeige_offline_ablehnen ---------------------------------------------------------------
+
+
+def _anzeige_ablehnen(pult: _Pult, **werte: object):
+    angaben: dict[str, object] = {
+        "artifact_version": 1,
+        "binding_sha256": pult.bindung,
+        "status": 410,
+        "erste_am": "2026-11-21T08:00:00+00:00",
+        "zweite_am": "2026-11-21T14:00:00+00:00",
+        **werte,
+    }
+    return anzeige_offline_ablehnen(pult.repository, pult.application_id, **angaben)  # type: ignore[arg-type]
+
+
+def _anzeige_offline_ereignisse(pult: _Pult) -> list:
+    return [
+        e for e in pult.repository.list_events(pult.application_id) if e.event_type == "anzeige.offline"
+    ]
+
+
+def test_anzeige_offline_ablehnen(pult: _Pult) -> None:
+    repository, application_id = pult.repository, pult.application_id
+    geklickt = umschlag(pult.ergebnis, "reject")
+    vorher = len(repository.list_events(application_id))
+
+    kommando = _anzeige_ablehnen(pult)
+
+    assert AKTEUR_ANZEIGE == "zentrale:anzeige"
+    assert ANZEIGE_OFFLINE == "anzeige.offline"
+    assert kommando.command_type == "application.archive"
+    assert kommando.payload == {
+        "approval_id": geklickt.approval_id,
+        "artifact_version": 1,
+        "binding_sha256": pult.bindung,
+        "decision": "reject",
+    }
+    assert repository.list_pending_commands() == [kommando]
+    verbraucht = _letztes(repository, application_id, "approval.consumed")
+    assert verbraucht.actor == "zentrale:anzeige"
+    assert verbraucht.payload == {
+        "approval_id": geklickt.approval_id,
+        "command_id": kommando.command_id,
+        "command_type": "application.archive",
+        "decision": "reject",
+    }
+    offline = _anzeige_offline_ereignisse(pult)
+    assert len(offline) == 1
+    assert offline[0].actor == "zentrale:anzeige"
+    assert offline[0].payload == {
+        "fassung": 1,
+        "status": 410,
+        "erste_am": "2026-11-21T08:00:00+00:00",
+        "zweite_am": "2026-11-21T14:00:00+00:00",
+    }
+    arten = [e.event_type for e in repository.list_events(application_id)]
+    assert arten.index("approval.consumed") < arten.index("anzeige.offline")
+    assert _lebendige_freigaben(repository, application_id) == []
+    assert _widerrufe(pult, vorher) == {
+        u.approval_id: "anzeige_offline" for u in pult.ergebnis.approvals if u.decision != "reject"
+    }
+    assert _bestaetigungen(pult) == []
+    assert repository.connection.in_transaction is False
+
+
+def test_anzeige_offline_ablehnen_auch_nach_feedback(pult: _Pult) -> None:
+    _feedback_vermerken(pult)
+
+    kommando = _anzeige_ablehnen(pult)
+
+    assert kommando.command_type == "application.archive"
+    assert len(_anzeige_offline_ereignisse(pult)) == 1
+    assert _lebendige_freigaben(pult.repository, pult.application_id) == []
+
+
+def test_anzeige_offline_nach_felix_entscheidung_ist_schon_entschieden(pult: _Pult) -> None:
+    _ziel_setzen(pult, an=AUTONOM_ZIEL)
+    _entscheiden(pult, "approve", versand_an=AUTONOM_ZIEL)
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(PultAblehnung) as fehler:
+        _anzeige_ablehnen(pult)
+
+    assert fehler.value.grund == "schon_entschieden"
+    assert _schnappschuss(pult) == vorher
+    assert _anzeige_offline_ereignisse(pult) == []
+
+
+@pytest.mark.parametrize(
+    "werte",
+    [{"artifact_version": 2}, {"binding_sha256": "sha256:" + "0" * 64}],
+    ids=["fassung_neuer", "bindung"],
+)
+def test_anzeige_offline_veraltete_fassung(pult: _Pult, werte: dict[str, object]) -> None:
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(PultAblehnung) as fehler:
+        _anzeige_ablehnen(pult, **werte)
+
+    assert fehler.value.grund == "fassung_veraltet"
+    assert _schnappschuss(pult) == vorher
+
+
+@pytest.mark.parametrize("status", [200, 403, True, "410", None])
+def test_anzeige_offline_nur_404_und_410(pult: _Pult, status: object) -> None:
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(ApprovalError) as fehler:
+        _anzeige_ablehnen(pult, status=status)
+
+    assert not isinstance(fehler.value, PultAblehnung)
+    assert _schnappschuss(pult) == vorher
+    assert pult.repository.connection.in_transaction is False
+
+
+@pytest.mark.parametrize("feld", ["erste_am", "zweite_am"])
+@pytest.mark.parametrize("wert", [None, 5, ""])
+def test_anzeige_offline_zeiten_sind_text(pult: _Pult, feld: str, wert: object) -> None:
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(ApprovalError) as fehler:
+        _anzeige_ablehnen(pult, **{feld: wert})
+
+    assert not isinstance(fehler.value, PultAblehnung)
+    assert _schnappschuss(pult) == vorher
+
+
+def test_anzeige_offline_scheitert_das_ereignis_bleibt_alles_beim_alten(pult: _Pult) -> None:
+    pult.repository.connection.execute(
+        """
+        CREATE TRIGGER reject_anzeige_offline BEFORE INSERT ON events
+        WHEN NEW.event_type = 'anzeige.offline'
+        BEGIN
+            SELECT RAISE(ABORT, 'anzeige abgelehnt');
+        END
+        """
+    )
+    vorher = _schnappschuss(pult)
+
+    with pytest.raises(sqlite3.IntegrityError, match="anzeige abgelehnt"):
+        _anzeige_ablehnen(pult)
 
     assert _schnappschuss(pult) == vorher
     assert _lebendige_freigaben(pult.repository, pult.application_id) != []
