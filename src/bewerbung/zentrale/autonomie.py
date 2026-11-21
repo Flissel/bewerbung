@@ -17,7 +17,7 @@ Befund bestimmt den Stand:
 
 `nach_feedback`: Hat Felix zu einer Bewerbung je Feedback gegeben (`feedback.erfasst`, gleich wie
 es ausging), gibt er jede ihrer Fassungen selbst frei: Die Autonomie versendet sie nie, und
-offene Fragen verfallen nicht von allein (der Verfall greift nur bei `offene_fragen`).
+offene Fragen verfallen nicht von allein (seit 21.11.2026 gilt das fuer alle Staende).
 
 Beantwortete Fragen erzeugen keine neue Fassung (wie in H2); soll eine Antwort in den Brief,
 nutzt Felix den Feedback-Weg.
@@ -38,12 +38,10 @@ Versandfreigabe der Autonomie folgt ihr). Die Tagesgrenze bremst nur den autonom
 
 `autonom_schritt` ist ein Durchgang der Autonomie (der Tick ruft ihn). Er laeuft in dieser Reihenfolge:
 
-    1. Verfall: Bewerbungen, deren offene Fragen seit `FRAGEN_VERFALL` unbeantwortet sind, werden
-       abgelehnt (`freigaben.autonom_ablehnen`, Ereignis `VERFALLEN`).
-    2. Vermerke (`bereit_vermerken`).
-    3. Nur ohne Not-Aus: die Versand-Freigabe jeder Bewerbung, deren Unterlagen die Autonomie
+    1. Vermerke (`bereit_vermerken`).
+    2. Nur ohne Not-Aus: die Versand-Freigabe jeder Bewerbung, deren Unterlagen die Autonomie
        freigab (`freigaben.autonom_versand_freigeben`).
-    4. Nur ohne Not-Aus: die Unterlagen-Freigabe jeder bereiten Bewerbung, deren Vermerk
+    3. Nur ohne Not-Aus: die Unterlagen-Freigabe jeder bereiten Bewerbung, deren Vermerk
        `SENDEVERZOEGERUNG` alt ist, die aeltesten zuerst (`freigaben.autonom_unterlagen_freigeben`).
 
 Die Versand-Freigaben gehen den neuen Unterlagen-Freigaben voran: Was schon freigegeben ist und
@@ -100,7 +98,7 @@ _LOG = logging.getLogger(__name__)
 
 SENDEVERZOEGERUNG = timedelta(hours=4)
 TAGESGRENZE = 5
-FRAGEN_VERFALL = timedelta(days=7)
+FRAGEN_VERFALL = timedelta(days=7)  # nur noch fuer alte Ereignisse (Text der Tagesuebersicht)
 BEREIT = "autonom.bereit"  # Nutzlast {fassung, an, faellig_am}
 
 Stand = Literal[
@@ -406,7 +404,8 @@ class AutonomBilanz:
     `vermerkt`: neue Vermerke `BEREIT`. `freigegeben`: Unterlagen, die er freigab
     (`documents.approve`). `versendet`: Versand-Freigaben, die er verbuchte (`send.approve`; gesendet
     wird im naechsten Tick). `tagesgrenze`: Bewerbungen, die an der Tagesgrenze liegenbleiben.
-    `verfallen`: Bewerbungen, die er wegen unbeantworteter Fragen ablehnte. `fehler`: Bewerbungen,
+    `verfallen`: seit 21.11.2026 immer 0 (offene Fragen verfallen nicht mehr; das Feld bleibt, damit
+    die JSON-Zeile des Ticks gleich bleibt). `fehler`: Bewerbungen,
     bei denen etwas Unerwartetes schiefging (je Schritt einmal gezaehlt), dazu ein Teil des Schritts,
     der als Ganzes scheiterte. `not_aus`: Ob der Not-Aus den Schritt gebremst hat."""
 
@@ -476,39 +475,13 @@ class _Schritt:
             vergeben.discard(ausser)
         return len(vergeben) >= TAGESGRENZE
 
-    # 1. Verfall
-
-    def verfall(self) -> None:
-        self.je_bewerbung("verfall", _kennungen(self.repository, _WARTET), self._verfall_pruefen)
-
-    def _verfall_pruefen(self, kennung: str) -> None:
-        stand = bereitschaft(self.repository, kennung)
-        if stand.stand != "offene_fragen" or stand.fragen_seit is None:
-            return
-        if _gespeicherte_zeit(stand.fragen_seit) + FRAGEN_VERFALL > self.stempel:
-            return
-        offen = freigaben.offene_freigabe(
-            self.repository, kennung, stage="documents", entscheidung="reject"
-        )
-        # Die Fragen gehoerten zu `stand.fassung`: Eine neuere Fassung verfaellt nicht mit ihnen.
-        if offen is None or offen.artifact_version != stand.fassung:
-            return
-        freigaben.autonom_ablehnen(
-            self.repository,
-            kennung,
-            artifact_version=offen.artifact_version,
-            binding_sha256=offen.binding_sha256,
-            grund="offene_fragen_verfallen",
-        )
-        self.verfallen += 1
-
-    # 2. Vermerke
+    # 1. Vermerke
 
     def vermerke(self) -> None:
         self.vermerkt, fehlerhaft = _vermerke(self.repository, self.stempel)
         self.fehlerhaft |= fehlerhaft
 
-    # 3. Versand-Freigaben
+    # 2. Versand-Freigaben
 
     def versand(self) -> None:
         self.je_bewerbung(
@@ -546,7 +519,7 @@ class _Schritt:
         self.versendet += 1
         self.selbst.add(kennung)
 
-    # 4. Unterlagen-Freigaben
+    # 3. Unterlagen-Freigaben
 
     def unterlagen(self) -> None:
         # kennung -> (faellig ab, Adresse des Vermerks, die Freigabe, die verbraucht wird)
@@ -598,15 +571,13 @@ class _Schritt:
 def autonom_schritt(
     repository: ZentraleRepository, *, jetzt: datetime, not_aus: bool
 ) -> AutonomBilanz:
-    """Ein Durchgang der Autonomie (Reihenfolge und Regeln im Modulkopf): Verfall offener
-    Fragen, Vermerke, die Versand-Freigaben und die Unterlagen-Freigaben. Mit `not_aus` laufen nur
-    Verfall und Vermerke; es wird nichts freigegeben, und `AutonomBilanz.not_aus` ist gesetzt.
+    """Ein Durchgang der Autonomie (Reihenfolge und Regeln im Modulkopf): Vermerke, die
+    Versand-Freigaben und die Unterlagen-Freigaben. Mit `not_aus` laufen nur die Vermerke; es wird nichts freigegeben, und `AutonomBilanz.not_aus` ist gesetzt.
 
     Der Schritt wirft nicht: Bei einer Bewerbung scheitert nur diese (`fehler`), bei einem Teil, der
     als Ganzes scheitert, nur dieser Teil. Zweimal hintereinander aufgerufen, vergibt er nichts
     doppelt: Wer schon entschieden ist, kommt nicht mehr vor. `jetzt` ohne Zeitzone: ValueError."""
     schritt = _Schritt(repository, _zeitpunkt(jetzt))
-    schritt.teil("verfall", schritt.verfall)
     schritt.teil("vermerk", schritt.vermerke)
     if not not_aus:
         schritt.teil("versand", schritt.versand)

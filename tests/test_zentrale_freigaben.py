@@ -27,7 +27,6 @@ from bewerbung.zentrale.freigaben import (
     AKTEUR_ANZEIGE,
     AKTEUR_AUTONOM,
     ANZEIGE_OFFLINE,
-    VERFALLEN,
     ApprovalBinding,
     ApprovalError,
     NeuerEntwurfFehlt,
@@ -36,7 +35,6 @@ from bewerbung.zentrale.freigaben import (
     approval_binding_by_id,
     anzeige_offline_ablehnen,
     approval_token_matches,
-    autonom_ablehnen,
     autonom_unterlagen_freigeben,
     autonom_versand_freigeben,
     consume_approval,
@@ -1856,131 +1854,6 @@ def test_autonom_unterlagen_freigeben_nie_nach_feedback(pult: _Pult) -> None:
     assert _lebendige_freigaben(pult.repository, pult.application_id) != []
 
 
-def test_autonom_ablehnen_nie_nach_feedback(pult: _Pult) -> None:
-    _feedback_vermerken(pult)
-    vorher = _schnappschuss(pult)
-
-    with pytest.raises(PultAblehnung) as fehler:
-        _autonom_ablehnen(pult)
-
-    assert fehler.value.grund == "nicht_offen"
-    assert _schnappschuss(pult) == vorher
-    assert pult.repository.connection.in_transaction is False
-
-
-# --- autonom_ablehnen -----------------------------------------------------------------------
-
-
-def _autonom_ablehnen(pult: _Pult, **werte: object):
-    angaben: dict[str, object] = {
-        "artifact_version": 1,
-        "binding_sha256": pult.bindung,
-        "grund": "offene_fragen_verfallen",
-        **werte,
-    }
-    return autonom_ablehnen(pult.repository, pult.application_id, **angaben)  # type: ignore[arg-type]
-
-
-def test_autonom_ablehnen(pult: _Pult) -> None:
-    repository, application_id = pult.repository, pult.application_id
-    geklickt = umschlag(pult.ergebnis, "reject")
-    vorher = len(repository.list_events(application_id))
-
-    kommando = _autonom_ablehnen(pult)
-
-    assert VERFALLEN == "autonom.verfallen"
-    assert kommando.command_type == "application.archive"
-    assert kommando.payload == {
-        "approval_id": geklickt.approval_id,
-        "artifact_version": 1,
-        "binding_sha256": pult.bindung,
-        "decision": "reject",
-    }
-    assert repository.list_pending_commands() == [kommando]
-    verbraucht = _letztes(repository, application_id, "approval.consumed")
-    assert verbraucht.actor == AKTEUR_AUTONOM
-    assert verbraucht.payload == {
-        "approval_id": geklickt.approval_id,
-        "command_id": kommando.command_id,
-        "command_type": "application.archive",
-        "decision": "reject",
-    }
-    verfallen = _letztes(repository, application_id, VERFALLEN)
-    assert verfallen.actor == AKTEUR_AUTONOM
-    assert verfallen.payload == {"fassung": 1, "grund": "offene_fragen_verfallen"}
-    arten = [e.event_type for e in repository.list_events(application_id)]
-    assert arten.index("approval.consumed") < arten.index(VERFALLEN)
-    # Freigeben und Ueberarbeiten sind widerrufen: nichts geht mehr durch.
-    assert _lebendige_freigaben(repository, application_id) == []
-    assert _widerrufe(pult, vorher) == {
-        u.approval_id: "entschieden_autonom" for u in pult.ergebnis.approvals if u.decision != "reject"
-    }
-    # Es ist keine Freigabe: kein Versandziel wird bestaetigt.
-    assert _bestaetigungen(pult) == []
-    assert repository.connection.in_transaction is False
-
-
-@pytest.mark.parametrize("grund", ["anderer_grund", "", None, 5])
-def test_autonom_ablehnen_kennt_nur_den_einen_grund(pult: _Pult, grund: object) -> None:
-    vorher = _schnappschuss(pult)
-
-    with pytest.raises(ApprovalError) as fehler:
-        _autonom_ablehnen(pult, grund=grund)
-
-    assert not isinstance(fehler.value, PultAblehnung)
-    assert _schnappschuss(pult) == vorher
-    assert pult.repository.connection.in_transaction is False
-
-
-@pytest.mark.parametrize(
-    "werte",
-    [{"artifact_version": 2}, {"binding_sha256": "sha256:" + "0" * 64}],
-    ids=["fassung_neuer", "bindung"],
-)
-def test_autonom_ablehnen_veraltete_fassung(pult: _Pult, werte: dict[str, object]) -> None:
-    vorher = _schnappschuss(pult)
-
-    with pytest.raises(PultAblehnung) as fehler:
-        _autonom_ablehnen(pult, **werte)
-
-    assert fehler.value.grund == "fassung_veraltet"
-    assert _schnappschuss(pult) == vorher
-
-
-def test_autonom_ablehnen_nach_einer_entscheidung_ist_schon_entschieden(pult: _Pult) -> None:
-    """Felix hat im Pult schon freigegeben: Die Frist laeuft nicht mehr gegen ihn."""
-    _ziel_setzen(pult, an=AUTONOM_ZIEL)
-    _entscheiden(pult, "approve", versand_an=AUTONOM_ZIEL)
-    vorher = _schnappschuss(pult)
-
-    with pytest.raises(PultAblehnung) as fehler:
-        _autonom_ablehnen(pult)
-
-    assert fehler.value.grund == "schon_entschieden"
-    assert _schnappschuss(pult) == vorher
-
-
-def test_autonom_ablehnen_scheitert_das_ereignis_bleibt_alles_beim_alten(pult: _Pult) -> None:
-    """Verbrauch, Kommando, Widerruf und das Ereignis `autonom.verfallen` in einer Transaktion."""
-    pult.repository.connection.execute(
-        """
-        CREATE TRIGGER reject_verfallen BEFORE INSERT ON events
-        WHEN NEW.event_type = 'autonom.verfallen'
-        BEGIN
-            SELECT RAISE(ABORT, 'verfall abgelehnt');
-        END
-        """
-    )
-    vorher = _schnappschuss(pult)
-
-    with pytest.raises(sqlite3.IntegrityError, match="verfall abgelehnt"):
-        _autonom_ablehnen(pult)
-
-    assert _schnappschuss(pult) == vorher
-    assert _lebendige_freigaben(pult.repository, pult.application_id) != []
-    assert pult.repository.connection.in_transaction is False
-
-
 # --- anzeige_offline_ablehnen ---------------------------------------------------------------
 
 
@@ -2169,6 +2042,6 @@ def test_pult_freigabe_akteur_unveraendert(
 
 
 def test_unterlagen_freigabe_akteur_ablehnen_ist_keine_freigabe(pult: _Pult) -> None:
-    _autonom_ablehnen(pult)
+    _anzeige_ablehnen(pult)
 
     assert unterlagen_freigabe_akteur(pult.repository, pult.application_id, _run_id(pult), 1) is None

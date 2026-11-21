@@ -1649,11 +1649,10 @@ def test_karte_autonom_empfaenger_pruefen(hermes: ZentraleRepository, tmp_path: 
     assert _autonome_karten(hermes, tmp_path)[application_id].autonom == karte.autonom
 
 
-def test_karte_autonom_offene_fragen_verfall(hermes: ZentraleRepository, tmp_path: Path) -> None:
+def test_karte_autonom_offene_fragen_ohne_verfall(
+    hermes: ZentraleRepository, tmp_path: Path
+) -> None:
     application_id = hermes_fassung_anlegen(hermes, tmp_path, fragen=FRAGEN)
-    gefunden = pruefnotiz.pruefnotiz_mit_zeit(hermes, application_id, 1)
-    assert gefunden is not None
-    _, notiz_am = gefunden
 
     karte = _autonome_karten(hermes, tmp_path)[application_id]
 
@@ -1661,12 +1660,8 @@ def test_karte_autonom_offene_fragen_verfall(hermes: ZentraleRepository, tmp_pat
     assert set(karte.autonom) == AUTONOM_SCHLUESSEL
     assert (karte.autonom["stand"], karte.autonom["grund"]) == ("offene_fragen", None)
     assert karte.autonom["faellig_am"] is None
-    verfaellt = karte.autonom["verfaellt_am"]
-    assert isinstance(verfaellt, str)
-    # 7 Tage nach der Pruefnotiz (UTC), nicht nach "jetzt".
-    assert datetime.fromisoformat(verfaellt) == datetime.fromisoformat(notiz_am) + timedelta(days=7)
-    assert datetime.fromisoformat(verfaellt).utcoffset() == timedelta(0)
-    assert timedelta(days=7) == autonomie.FRAGEN_VERFALL
+    # Seit 21.11.2026 verfallen offene Fragen nicht mehr; der Schluessel bleibt.
+    assert karte.autonom["verfaellt_am"] is None
 
     # Mit der Antwort auf alle Fragen laeuft nichts mehr ab.
     pruefnotiz.antworten_erfassen(

@@ -347,8 +347,8 @@ def test_grund_ereignis_wie_im_pult() -> None:
     assert tagesuebersicht._GRUND_EREIGNIS == pult.ENTSCHEIDUNG_GRUND
 
 
-def test_verfall_text_deckt_den_grund_der_autonomie() -> None:
-    assert set(tagesuebersicht.VERFALLEN_TEXT) == set(get_args(freigaben.AutonomGrund))
+def test_verfall_text_deckt_den_grund_alter_ereignisse() -> None:
+    assert set(tagesuebersicht.VERFALLEN_TEXT) == {"offene_fragen_verfallen"}
 
 
 # --- Faelligkeit ----------------------------------------------------------------------
@@ -806,6 +806,79 @@ def test_gestoppt_mit_und_ohne_grund_und_verfallen(repo: ZentraleRepository) -> 
     ]
 
 
+def test_altes_verfallen_bleibt_lesbar(repo: ZentraleRepository) -> None:
+    """Ein `autonom.verfallen` aus der Zeit vor dem 21.11.2026 steht weiter in der Uebersicht."""
+    _verfallen(repo, _bewerbung(repo, 1, firma="Alt GmbH", rolle="Admin"), _utc(2026, 10, 30, 6, 0))
+
+    assert _abschnitt(_bauen(repo)[1], "Gestoppt oder verfallen") == [
+        "- Alt GmbH – Admin: verfallen, offene Fragen nicht innerhalb von 7 Tagen beantwortet"
+    ]
+
+
+def _anzeige_abbruch(repo: ZentraleRepository, application_id: str, am: datetime) -> None:
+    """Die Zentrale bricht ab, weil die Anzeige offline ist: `approval.consumed` des Akteurs
+    `zentrale:anzeige`, danach `anzeige.offline`."""
+    _verbraucht(
+        repo, application_id, "application.archive", am, akteur=freigaben.AKTEUR_ANZEIGE
+    )
+    _ereignis(
+        repo,
+        application_id,
+        freigaben.ANZEIGE_OFFLINE,
+        freigaben.AKTEUR_ANZEIGE,
+        {
+            "fassung": 1,
+            "status": 410,
+            "erste_am": (am - timedelta(hours=7)).isoformat(),
+            "zweite_am": am.isoformat(),
+        },
+        am + timedelta(seconds=1),
+    )
+
+
+def test_anzeige_offline_abschnitt(repo: ZentraleRepository) -> None:
+    _anzeige_abbruch(repo, _bewerbung(repo, 1), _utc(2026, 10, 30, 8, 0))
+    _anzeige_abbruch(repo, _bewerbung(repo, 2), _utc(2026, 10, 30, 9, 0))
+    # Gestern abgebrochen: zaehlt heute nicht.
+    _anzeige_abbruch(repo, _bewerbung(repo, 3), _utc(2026, 10, 29, 9, 0))
+
+    text = _bauen(repo)[1]
+
+    assert (
+        "Anzeige offline\n- 2 Bewerbungen abgebrochen, die Anzeigen sind nicht mehr online"
+        in text
+    )
+    # Der Verbrauch durch `zentrale:anzeige` steht nicht zusaetzlich unter "Gestoppt".
+    assert _ueberschriften(text) == ["Anzeige offline"]
+    assert "Gestoppt oder verfallen" not in text
+
+
+def test_anzeige_offline_abschnitt_bei_einem_abbruch(repo: ZentraleRepository) -> None:
+    _anzeige_abbruch(repo, _bewerbung(repo, 1), _utc(2026, 10, 30, 8, 0))
+
+    assert _abschnitt(_bauen(repo)[1], "Anzeige offline") == [
+        "- 1 Bewerbung abgebrochen, die Anzeige ist nicht mehr online"
+    ]
+
+
+def test_anzeige_offline_steht_nach_gestoppt_und_neben_dem_stopp_von_felix(
+    repo: ZentraleRepository,
+) -> None:
+    _anzeige_abbruch(repo, _bewerbung(repo, 1), _utc(2026, 10, 30, 8, 0))
+    _gestoppt(repo, _bewerbung(repo, 2, firma="Golf GmbH", rolle="Tester"), _utc(2026, 10, 30, 11, 0))
+
+    text = _bauen(repo)[1]
+
+    assert _ueberschriften(text) == ["Gestoppt oder verfallen", "Anzeige offline"]
+    assert _abschnitt(text, "Gestoppt oder verfallen") == ["- Golf GmbH – Tester: gestoppt"]
+
+
+def test_ohne_abbruch_kein_anzeige_offline_abschnitt(repo: ZentraleRepository) -> None:
+    _gestoppt(repo, _bewerbung(repo, 1), _utc(2026, 10, 30, 11, 0))
+
+    assert "Anzeige offline" not in _bauen(repo)[1]
+
+
 def test_ein_verfall_steht_nur_einmal_da(repo: ZentraleRepository) -> None:
     """Die Autonomie schreibt `autonom.verfallen` und ein `approval.consumed` mit
     `application.archive`: Das ist ein Eintrag, kein Stopp dazu."""
@@ -1028,9 +1101,9 @@ def test_tagesgrenze_gilt_auch_vor_der_faelligkeit_am_selben_tag(
     )
 
 
-def test_offene_fragen_verfallen_am(repo: ZentraleRepository, tmp_path: Path) -> None:
+def test_offene_fragen_ohne_verfallsdatum(repo: ZentraleRepository, tmp_path: Path) -> None:
     kennung = _hermes(repo, tmp_path, 1, fragen=("Wie viele Jahre Python?",))
-    gestellt = _utc(2026, 10, 29, 23, 30)  # +7 Tage: 05.11. 23:30 UTC = 06.11. 00:30 in Berlin
+    gestellt = _utc(2026, 10, 1, 8, 0)  # lange her: nichts verfaellt mehr
     with repo.connection:
         repo.connection.execute(
             "UPDATE events SET created_at = ? WHERE application_id = ? AND event_type = ?",
@@ -1040,9 +1113,8 @@ def test_offene_fragen_verfallen_am(repo: ZentraleRepository, tmp_path: Path) ->
     text = _bauen(repo)[1]
 
     assert _ueberschriften(text) == ["Offene Fragen"]
-    assert _abschnitt(text, "Offene Fragen") == [
-        "- Firma1 GmbH – Automation Engineer (m/w/d) (verfällt am 06.11.)"
-    ]
+    assert _abschnitt(text, "Offene Fragen") == ["- Firma1 GmbH – Automation Engineer (m/w/d)"]
+    assert "verfällt" not in text
 
 
 def test_beantwortete_fragen_stehen_nicht_mehr_da(repo: ZentraleRepository, tmp_path: Path) -> None:

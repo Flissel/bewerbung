@@ -132,9 +132,8 @@ class PultKarte:
     `grund` ist bei `empfaenger_pruefen` der Grund der Empfaenger-Regel (etwa
     `domain_unbelegt`), sonst None; `faellig_am` ist bei `bereit` der Moment, ab dem die
     Unterlagen autonom freigegeben werden duerfen (None, solange der Tick noch keinen
-    Vermerk geschrieben hat); `verfaellt_am` ist bei `offene_fragen` der Moment, ab dem
-    die Bewerbung wegen unbeantworteter Fragen abgelehnt wird (Pruefnotiz +
-    `FRAGEN_VERFALL`), sonst None. Zeiten sind UTC-ISO. `autonom` ist None, wenn die
+    Vermerk geschrieben hat); `verfaellt_am` ist seit 21.11.2026 immer None (offene Fragen
+    verfallen nicht mehr; der Schluessel bleibt fuer aeltere Gegenstuecke). Zeiten sind UTC-ISO. `autonom` ist None, wenn die
     Autonomie aus ist (`BEWERBUNG_AUTONOM`), wenn die Fassung nicht autonom laufen kann
     (`nicht_autonom`: nicht von Hermes, Portal, ohne Pruefnotiz) und wenn ihr Stand nicht
     lesbar ist (die Karte bleibt, der Grund steht im Protokoll).
@@ -357,11 +356,6 @@ def _autonom(repository: ZentraleRepository, application_id: str) -> dict[str, o
         stand = autonomie.bereitschaft(repository, application_id)
         if stand.stand == "nicht_autonom":
             return None
-        verfaellt_am = None
-        if stand.stand == "offene_fragen" and stand.fragen_seit is not None:
-            # Dieselbe Rechnung wie der Verfall in `autonomie.autonom_schritt`.
-            verfall = autonomie._gespeicherte_zeit(stand.fragen_seit) + autonomie.FRAGEN_VERFALL
-            verfaellt_am = verfall.astimezone(timezone.utc).isoformat()
     except Exception as fehler:  # noqa: BLE001 - ein kaputter Stand haelt die Liste nicht auf
         _LOG.warning(
             "Autonomie-Stand zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
@@ -371,7 +365,7 @@ def _autonom(repository: ZentraleRepository, application_id: str) -> dict[str, o
         "stand": stand.stand,
         "grund": stand.grund,
         "faellig_am": stand.faellig_am,
-        "verfaellt_am": verfaellt_am,
+        "verfaellt_am": None,
     }
 
 
