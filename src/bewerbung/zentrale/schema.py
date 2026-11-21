@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _LIVE_APPROVAL_INDEX = "approvals_one_live_per_binding_decision"
 _LIVE_APPROVAL_INDEX_SQL = """
@@ -444,6 +444,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     _initialize_v11(connection)
     _initialize_v12(connection)
     _initialize_v13(connection)
+    _initialize_v14(connection)
 
 
 def _initialize_v4(connection: sqlite3.Connection) -> None:
@@ -729,6 +730,46 @@ def _initialize_v13(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (?, CURRENT_TIMESTAMP)",
             (13,),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+# Anzeige-Pruefungen (Schema 14): je Pruefung der Anzeige einer Bewerbung eine Zeile, nur
+# anhaengen. Die Reihe gilt fuer die Bewerbung ueber alle Fassungen; `fassung` wird nur
+# mitgeschrieben. Die CHECKs sind die zweite Verteidigungslinie hinter `vermerken`.
+_MIGRATION_14 = (
+    """
+    CREATE TABLE IF NOT EXISTS anzeige_pruefungen (
+      pruefung_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_id TEXT NOT NULL REFERENCES applications(application_id),
+      fassung INTEGER NOT NULL,
+      adresse TEXT NOT NULL CHECK (substr(adresse, 1, 8) = 'https://' AND length(adresse) <= 2000),
+      geprueft_am TEXT NOT NULL,
+      ergebnis TEXT NOT NULL CHECK (ergebnis IN ('online', 'weg', 'unklar')),
+      code TEXT NOT NULL CHECK (length(code) BETWEEN 1 AND 40)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS anzeige_pruefungen_bewerbung
+      ON anzeige_pruefungen(application_id, pruefung_id)
+    """,
+)
+
+
+def _initialize_v14(connection: sqlite3.Connection) -> None:
+    """Tabelle `anzeige_pruefungen`, atomar und wiederholbar."""
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for anweisung in _MIGRATION_14:
+            connection.execute(anweisung)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (?, CURRENT_TIMESTAMP)",
+            (14,),
         )
         connection.commit()
     except BaseException:

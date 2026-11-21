@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from test_zentrale_anzeige_pruefung import Netz
 from autonomie_hilfen import (
     BEISPIEL_MAILTEXT,
     DienstAttrappe,
@@ -39,16 +40,20 @@ from bewerbung import cli, render
 from bewerbung.control.runtime import ControlRuntime, TickResult
 from bewerbung.control.store import claim_next_command
 from bewerbung.zentrale import (
+    anzeige_pruefung,
     antworten,
     betrieb,
     freigaben,
     hinweis,
+    impressum,
     laeufe,
     not_aus,
+    pult_daten,
     tagesuebersicht,
     zustellung,
 )
 from bewerbung.zentrale import werkstatt as werkstatt_modul
+from bewerbung.zentrale.anzeige_pruefung import AnzeigeAbruf, AnzeigeBericht
 from bewerbung.zentrale.benachrichtigung import Benachrichtiger
 from bewerbung.zentrale.betrieb import (
     Betriebsumgebung,
@@ -216,6 +221,7 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "lauf_angefordert": False,
         # A2 Task 7: der Code der Tagesuebersicht (ohne Autonomie nie faellig).
         "uebersicht": None,
+        "anzeige": {"abgebrochen": 0, "fehler": 0, "geprueft": 1},
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -700,6 +706,7 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "autonom_fehler": 0,
         "lauf_angefordert": False,
         "uebersicht": None,
+        "anzeige": {"abgebrochen": 0, "fehler": 0, "geprueft": 0},
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -997,15 +1004,18 @@ def test_herzschlag_grenze_deckt_pause_und_libreoffice() -> None:
     # Durchsicht, Task 24) + Zustellung + IMAP-Zeitlimit des Eingangs (M4 Teil 1,
     # Task 6: Frist 20 s + 0,5 s letzter Befehl + 2 s Abmelden, Fix-Runde 1);
     # ein langsamer Tick ist kein Haenger.
+    # Dazu der Anzeige-Schritt: Startgrenze 45 s + 20 s Abruf-Frist der letzten Abfrage.
     summe = (
         3 * betrieb.PAUSE_SEKUNDEN
         + 2 * render.LIBREOFFICE_TIMEOUT_S
         + 60
         + eingang.IMAP_HOECHSTDAUER_S
+        + anzeige_pruefung.SCHRITT_FRIST_S
+        + impressum.ABRUF_FRIST
     )
-    assert herzschlag.HOECHSTALTER_S >= summe == 532.5
+    assert herzschlag.HOECHSTALTER_S >= summe == 597.5
     # Die naechste Zehnerstelle ueber der neuen Summe.
-    assert herzschlag.HOECHSTALTER_S == 540
+    assert herzschlag.HOECHSTALTER_S == 600
     # ... und weit unter der Lease: ein haengender Tick faellt vor ihrem Ende auf.
     assert herzschlag.HOECHSTALTER_S < betrieb.LEASE_SEKUNDEN
 
@@ -1676,9 +1686,9 @@ def test_tick_bericht_uebersicht_steht_ganz_hinten_mit_default_und_immer_im_json
     assert json.loads(replace(leer, uebersicht="gesendet").als_json())["uebersicht"] == "gesendet"
     fehler = replace(leer, uebersicht="fehler:OSError")
     assert json.loads(fehler.als_json())["uebersicht"] == "fehler:OSError"
-    # Hinten angefuegt: dahinter nur Felder spaeterer Aufgaben (Portal-Abgabe Teil 1: `portal`).
+    # Hinten angefuegt: dahinter nur Felder spaeterer Aufgaben (Portal-Abgabe Teil 1: `portal`, Anzeige offline: `anzeige`).
     felder = list(TickBericht.__dataclass_fields__)
-    assert felder[felder.index("uebersicht") - 1 :] == ["lauf_angefordert", "uebersicht", "portal"]
+    assert felder[felder.index("uebersicht") - 1 :] == ["lauf_angefordert", "uebersicht", "portal", "anzeige"]
 
 
 # --- A2 Task 6: der Tick mit Autonomie und Not-Aus ---------------------------------------------
@@ -1701,6 +1711,7 @@ class _Lage:
         *,
         autonom: bool = False,
         not_aus_umgebung: bool = False,
+        anzeige: AnzeigeAbruf | None = None,
     ) -> TickBericht:
         return asyncio.run(
             tick_und_zustellen(
@@ -1712,6 +1723,7 @@ class _Lage:
                 jetzt=jetzt,
                 autonom=autonom,
                 not_aus_umgebung=not_aus_umgebung,
+                anzeige=anzeige,
             )
         )
 
@@ -3046,3 +3058,127 @@ def test_naechste_kommandozeile_ist_die_zeile_des_claims(tmp_path: Path) -> None
             betrieb._naechste_kommandozeile(repository, datetime(2026, 11, 3, 8, 0))
     finally:
         repository.connection.close()
+
+
+# --- Anzeige-Pruefung im Tick (Task 8) -------------------------------------------------------
+
+
+def test_tick_prueft_anzeigen_auch_bei_not_aus(lage: _Lage, tmp_path: Path) -> None:
+    hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+    lage.tick()
+    not_aus.not_aus_setzen(lage.repository, an=True, von="felix", grund=None)
+    netz = Netz(status=200)
+
+    bericht = lage.tick(anzeige=AnzeigeAbruf(netz.aufloeser, netz.abrufer))
+
+    assert bericht.not_aus is True
+    assert bericht.anzeige == AnzeigeBericht(geprueft=1, abgebrochen=0, fehler=0)
+    assert '"anzeige":{"abgebrochen":0,"fehler":0,"geprueft":1}' in bericht.als_json()
+    assert len(netz.abrufe) == 1
+
+
+def test_tick_bricht_eine_offline_karte_ab_ohne_versand(lage: _Lage, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+    lage.tick()
+    mails_vorher = len(lage.mails())
+    jetzt = datetime.now(timezone.utc)
+    anzeige_pruefung.vermerken(
+        lage.repository,
+        application_id,
+        fassung=1,
+        adresse="https://jobs.example.test/stelle/1",
+        ergebnis="weg",
+        code="410",
+        am=jetzt - timedelta(hours=6),
+    )
+    assert [k.application_id for k in pult_daten.offene_anzeigen(lage.repository)] == [application_id]
+    netz = Netz(status=410)
+
+    bericht = lage.tick(jetzt=jetzt, anzeige=AnzeigeAbruf(netz.aufloeser, netz.abrufer))
+
+    assert bericht.anzeige == AnzeigeBericht(geprueft=1, abgebrochen=1, fehler=0)
+    assert len(netz.abrufe) == 1
+    assert len(lage.ereignisse(application_id, "anzeige.offline")) == 1
+    assert pult_daten.offene_anzeigen(lage.repository) == []
+    assert len(lage.mails()) == mails_vorher
+    assert not lage.ereignisse(application_id, "send.approve")
+
+
+def test_tick_ohne_anzeige_fragt_nichts_ab(lage: _Lage, tmp_path: Path) -> None:
+    hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+
+    bericht = lage.tick()
+    bericht = lage.tick()
+
+    assert bericht.anzeige is None
+    assert "anzeige" not in json.loads(bericht.als_json())
+    n = lage.repository.connection.execute("SELECT COUNT(*) FROM anzeige_pruefungen").fetchone()[0]
+    assert n == 0
+
+
+def test_schleife_uebergibt_den_echten_abruf(tmp_path: Path, monkeypatch) -> None:
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    gesehen: list[object] = []
+
+    async def tick(*_werte: object, **optionen: object) -> TickBericht:
+        gesehen.append(optionen.get("anzeige", "fehlt"))
+        return _LEERLAUF
+
+    monkeypatch.setattr(betrieb, "tick_und_zustellen", tick)
+
+    assert betrieb.schleife(umgebung, einmal=True, ausgabe=io.StringIO()) == 0
+
+    assert len(gesehen) == 1 and isinstance(gesehen[0], AnzeigeAbruf)
+
+
+def test_ein_gescheiterter_anzeige_schritt_haelt_den_tick_nicht_auf(
+    lage: _Lage, tmp_path: Path, monkeypatch
+) -> None:
+    hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+
+    def kaputt(*_werte: object, **_optionen: object) -> None:
+        raise RuntimeError("geheimer Text")
+
+    monkeypatch.setattr(anzeige_pruefung, "pruefen_schritt", kaputt)
+
+    bericht = lage.tick(anzeige=AnzeigeAbruf())
+
+    assert bericht.anzeige is None and bericht.code == "awaiting_documents_approval"
+
+
+def test_cli_tick_fragt_im_test_nie_das_netz(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Die Wache in conftest.py: `schleife` laeuft mit ihrem echten Abruf, aber es gibt keinen
+    DNS-Aufruf; die Pruefung der offenen Karte ist `unklar`."""
+    import socket
+
+    aufrufe: list[str] = []
+
+    def kein_dns(host: object, *_werte: object, **_optionen: object) -> None:
+        aufrufe.append(str(host))
+        raise AssertionError("DNS im Test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", kein_dns)
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _eingereicht(repository)
+    repository.connection.close()
+    _umgebung_setzen(monkeypatch, umgebung)
+    monkeypatch.setattr(
+        betrieb, "werkstatt", lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil)
+    )
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 0
+
+    assert aufrufe == []
+    zeile = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert zeile["anzeige"] == {"abgebrochen": 0, "fehler": 0, "geprueft": 1}
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    try:
+        (ergebnis,) = repository.connection.execute(
+            "SELECT ergebnis FROM anzeige_pruefungen"
+        ).fetchone()
+    finally:
+        repository.connection.close()
+    assert ergebnis == "unklar"

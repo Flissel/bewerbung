@@ -17,7 +17,7 @@ Die Abschnitte (`uebersicht_bauen`), jeweils fuer den Berliner Tag `tag`:
                                               vergeben sind und sie nicht erst morgen faellig
                                               werden
     Empfaenger pruefen                        Stand `empfaenger_pruefen`, mit lesbarem Grund
-    Offene Fragen                             Stand `offene_fragen`, mit dem Verfallstag
+    Offene Fragen                             Stand `offene_fragen` (sie verfallen nicht mehr)
     Braucht dich                              Hermes-Fassungen, die die Autonomie nicht entscheiden
                                               kann (Stand `nicht_autonom`: Portal-Ziel, keine
                                               Pruefnotiz, Ziel nicht lesbar), mit lesbarem Grund;
@@ -27,7 +27,10 @@ Die Abschnitte (`uebersicht_bauen`), jeweils fuer den Berliner Tag `tag`:
                                               nie)
     Gestoppt oder verfallen                   Ablehnungen des Tages (`approval.consumed` mit
                                               `application.archive`, Grund aus dem Pult) und
-                                              `autonom.verfallen`
+                                              `autonom.verfallen` (alte Ereignisse; die Autonomie lehnt
+                                              seit 21.11.2026 nicht mehr ab)
+    Anzeige offline                           eine Zaehlzeile: Bewerbungen, die die Zentrale des Tages
+                                              abbrach, weil die Anzeige offline ist (`anzeige.offline`)
     Antworten heute                           eingeordnete Mails des Tages ausser `fremd`
     Sofort-Nachricht nicht sicher zugestellt  reserviert, aber nicht als gesendet vermerkt,
                                               seit mehr als `SOFORT_UNKLAR_NACH`; an jedem Tag,
@@ -53,6 +56,7 @@ steht darum in `_GRUND_EREIGNIS`, ein Test haelt beide gleich.
 from __future__ import annotations
 
 import logging
+import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Protocol
 from urllib.parse import quote
@@ -69,7 +73,13 @@ from bewerbung.zentrale.autonomie import (
 )
 from bewerbung.zentrale.datenbank import ZentraleRepository, _decode_payload, schreibtransaktion
 from bewerbung.zentrale.durchsicht import berliner_zeit
-from bewerbung.zentrale.freigaben import _COMMAND_TYPES, AKTEUR_AUTONOM, AKTEUR_PRAEFIX
+from bewerbung.zentrale.freigaben import (
+    _COMMAND_TYPES,
+    ANZEIGE_OFFLINE,
+    AKTEUR_ANZEIGE,
+    AKTEUR_AUTONOM,
+    AKTEUR_PRAEFIX,
+)
 from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.not_aus import NotAus
 from bewerbung.zentrale.pult_daten import _versand_an
@@ -128,7 +138,7 @@ ART_TEXT = {
     "feedback": "Feedback",
     "unklar": "Unklar",
 }
-# Die Gruende der Autonomie, eine Bewerbung abzulehnen (`freigaben.AutonomGrund`).
+# Die Gruende alter `autonom.verfallen`-Ereignisse (die Autonomie lehnt nicht mehr ab).
 VERFALLEN_TEXT = {
     "offene_fragen_verfallen": (
         f"offene Fragen nicht innerhalb von {FRAGEN_VERFALL.days} Tagen beantwortet"
@@ -143,6 +153,7 @@ EMPFAENGER = "Empfänger prüfen"
 FRAGEN = "Offene Fragen"
 BRAUCHT_DICH = "Braucht dich"
 GESTOPPT = "Gestoppt oder verfallen"
+ANZEIGE_OFFLINE_TITEL = "Anzeige offline"
 ANTWORTEN = "Antworten heute"
 SOFORT_UNKLAR = "Sofort-Nachricht nicht sicher zugestellt"
 NOT_AUS = "Not-Aus"
@@ -324,11 +335,7 @@ def _wartende(repository: ZentraleRepository, tag: date, stand: datetime) -> _Wa
                 grund = GRUND_TEXT.get(lage.grund or "", "Grund unklar")
                 ergebnis.empfaenger.append(f"- {_mit_adresse(stelle, lage.an)}: {grund}")
             elif lage.stand == "offene_fragen":
-                seit = _zeit(lage.fragen_seit)
-                verfall = ""
-                if seit is not None:
-                    verfall = f" (verfällt am {berliner_zeit(seit + FRAGEN_VERFALL):%d.%m.})"
-                ergebnis.fragen.append(f"- {stelle}{verfall}")
+                ergebnis.fragen.append(f"- {stelle}")
             elif lage.stand == "nach_feedback":
                 ergebnis.braucht_dich.append(f"- {stelle}: nach deinem Feedback – bitte selbst freigeben")
             elif lage.stand == "nicht_autonom" and lage.grund in NICHT_AUTONOM_TEXT:
@@ -344,38 +351,64 @@ def _wartende(repository: ZentraleRepository, tag: date, stand: datetime) -> _Wa
     return ergebnis
 
 
-def _gestoppt(repository: ZentraleRepository, tag: date) -> list[str]:
-    """Ablehnungen des Tages und Verfall durch die Autonomie, chronologisch. Eine Ablehnung der
-    Autonomie schreibt ein `approval.consumed` und `VERFALLEN`: sie steht nur als Verfall da."""
+def _ereignisse_des_tages(
+    repository: ZentraleRepository, tag: date, *arten: str
+) -> list[tuple[datetime, sqlite3.Row]]:
+    """Die Ereignisse dieser Arten am Berliner Tag `tag`, nach Ereignis-Nummer: je Zeile die Zeit
+    und die Spalten von `events` und `applications` (Firma, Rolle)."""
     von, bis = _fenster(tag)
     zeilen = repository.connection.execute(
-        """
+        f"""
         SELECT e.event_id, e.application_id, e.event_type, e.actor, e.payload_json, e.created_at,
                a.company, a.role
         FROM events AS e
         JOIN applications AS a ON a.application_id = e.application_id
-        WHERE e.event_type IN (?, ?) AND substr(e.created_at, 1, 10) BETWEEN ? AND ?
+        WHERE e.event_type IN ({", ".join("?" for _ in arten)})
+          AND substr(e.created_at, 1, 10) BETWEEN ? AND ?
         ORDER BY e.event_id
         """,
-        (_VERBRAUCHT, VERFALLEN, von, bis),
+        (*arten, von, bis),
     ).fetchall()
-    gefunden: list[tuple[datetime, int, str]] = []
+    gefunden: list[tuple[datetime, sqlite3.Row]] = []
     for zeile in zeilen:
         zeit = _zeit(zeile["created_at"])
-        if zeit is None or berliner_zeit(zeit).date() != tag:
-            continue
+        if zeit is not None and berliner_zeit(zeit).date() == tag:
+            gefunden.append((zeit, zeile))
+    return gefunden
+
+
+def _gestoppt(repository: ZentraleRepository, tag: date) -> list[str]:
+    """Ablehnungen des Tages und alter Verfall durch die Autonomie, chronologisch. Eine Ablehnung
+    der Autonomie schreibt ein `approval.consumed` und `VERFALLEN`: sie steht nur als Verfall da.
+    Der Verbrauch des Akteurs `AKTEUR_ANZEIGE` zaehlt der Abschnitt `ANZEIGE_OFFLINE_TITEL`."""
+    gefunden: list[tuple[datetime, int, str]] = []
+    for zeit, zeile in _ereignisse_des_tages(repository, tag, _VERBRAUCHT, VERFALLEN):
         nutzlast = _nutzlast(zeile["payload_json"])
         stelle = _stelle(zeile["company"], zeile["role"])
         if zeile["event_type"] == VERFALLEN:
             grund = VERFALLEN_TEXT.get(str(nutzlast.get("grund")), "")
             text = f"{stelle}: verfallen" + (f", {grund}" if grund else "")
-        elif nutzlast.get("command_type") == _ARCHIV and zeile["actor"] != AKTEUR_AUTONOM:
+        elif nutzlast.get("command_type") == _ARCHIV and zeile["actor"] not in (
+            AKTEUR_AUTONOM,
+            AKTEUR_ANZEIGE,
+        ):
             grund = _stopp_grund(repository, zeile["application_id"], zeile["event_id"])
             text = f"{stelle}: gestoppt" + (f", Grund: {grund}" if grund else "")
         else:
             continue
         gefunden.append((zeit, zeile["event_id"], f"- {text}"))
     return [text for _zeit_, _ereignis, text in sorted(gefunden)]
+
+
+def _anzeige_offline(repository: ZentraleRepository, tag: date) -> list[str]:
+    """Eine Zaehlzeile zu den Bewerbungen, die die Zentrale am Tag abbrach, weil die Anzeige nicht
+    mehr online ist; leer ohne Abbruch."""
+    anzahl = len(_ereignisse_des_tages(repository, tag, ANZEIGE_OFFLINE))
+    if anzahl == 0:
+        return []
+    if anzahl == 1:
+        return ["- 1 Bewerbung abgebrochen, die Anzeige ist nicht mehr online"]
+    return [f"- {anzahl} Bewerbungen abgebrochen, die Anzeigen sind nicht mehr online"]
 
 
 def _stopp_grund(repository: ZentraleRepository, application_id: str, event_id: int) -> str:
@@ -492,6 +525,7 @@ def uebersicht_bauen(
         (FRAGEN, wartende.fragen),
         (BRAUCHT_DICH, wartende.braucht_dich),
         (GESTOPPT, _gestoppt(repository, tag)),
+        (ANZEIGE_OFFLINE_TITEL, _anzeige_offline(repository, tag)),
         (ANTWORTEN, antworten_heute),
         (SOFORT_UNKLAR, _sofort_unklar(repository, stand)),
         (NOT_AUS, _not_aus_zeilen(not_aus)),

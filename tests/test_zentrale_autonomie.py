@@ -1114,11 +1114,12 @@ def test_not_aus_haelt_alles(repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr
     bilanz = _schritt(repo, uhr, ablauf, not_aus=True)
 
     assert bilanz.freigegeben == 0 and bilanz.versendet == 0 and bilanz.not_aus is True
-    # Vermerken und Verfall laufen weiter.
-    assert bilanz == BILANZ(vermerkt=1, verfallen=1, not_aus=True)
+    # Vermerken laeuft weiter; die offenen Fragen verfallen nicht mehr.
+    assert bilanz == BILANZ(vermerkt=1, not_aus=True)
     assert _verbucht(repo, faellig) == []
     assert _ereignisse(repo, neu, autonomie.BEREIT) != []
-    assert [k.application_id for k in _kommandos(repo, "application.archive")] == [ablaufend]
+    assert _kommandos(repo, "application.archive") == []
+    assert _ereignisse(repo, ablaufend, autonomie.VERFALLEN) == []
 
     # Nach dem Loesen geht die faellige Bewerbung raus (die neue wartet ihre vier Stunden ab).
     geloest = _schritt(repo, uhr, ablauf + timedelta(minutes=1))
@@ -1288,107 +1289,40 @@ def test_versand_geht_den_neuen_freigaben_voran(
     assert _verbucht(repo, neu) == []
 
 
-# --- Verfall ------------------------------------------------------------------------------
+# --- Kein Verfall mehr --------------------------------------------------------------------
 
 
-def test_verfall_nach_sieben_tagen(repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr) -> None:
+def test_offene_fragen_verfallen_nicht_mehr(
+    repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr
+) -> None:
     application_id = hermes_fassung_anlegen(repo, tmp_path, fragen=FRAGEN)
     seit = _seit(repo, application_id)
 
-    # Seit 6 Tagen und 23 Stunden: nichts.
-    fast = _schritt(repo, uhr, seit + timedelta(days=6, hours=23))
-    assert fast.verfallen == 0
-    assert fast == BILANZ()
+    bilanz = _schritt(repo, uhr, seit + timedelta(days=30))
+
+    assert bilanz.verfallen == 0
+    assert bilanz == BILANZ()
+    assert autonomie.bereitschaft(repo, application_id).stand == "offene_fragen"
     assert _kommandos(repo, "application.archive") == []
-
-    # Seit 7 Tagen: archiviert, mit Grund.
-    soweit = _schritt(repo, uhr, seit + timedelta(days=7))
-    assert soweit.verfallen == 1
-    assert soweit == BILANZ(verfallen=1)
-    (kommando,) = _kommandos(repo, "application.archive")
-    assert kommando.application_id == application_id
-    (verfallen,) = _ereignisse(repo, application_id, autonomie.VERFALLEN)
-    assert verfallen.actor == "zentrale:autonom"
-    assert verfallen.payload == {"fassung": 1, "grund": "offene_fragen_verfallen"}
-    assert verfallen.payload["grund"] == "offene_fragen_verfallen"
-    assert _verbucht(repo, application_id) == [("application.archive", "zentrale:autonom")]
-    assert _lebendig(repo, application_id, "documents") == 0
-
-    # Zweimal laufen: kein zweiter Verfall, kein Fehler.
-    assert _schritt(repo, uhr, seit + timedelta(days=7, minutes=1)) == BILANZ()
-    assert len(_ereignisse(repo, application_id, autonomie.VERFALLEN)) == 1
-
-    # Die Runtime archiviert; danach ist die Bewerbung nicht mehr wartend.
-    ergebnis = tick(werkstatt_runtime(repo, artefakte_wurzel(tmp_path), profil_pfad(tmp_path)))
-    assert ergebnis.code == "completed"
+    assert _ereignisse(repo, application_id, autonomie.VERFALLEN) == []
+    assert _lebendig(repo, application_id, "documents") > 0
     bewerbung = repo.get_application(application_id)
-    assert bewerbung is not None and bewerbung.status is ApplicationStatus.ARCHIVIERT
-    assert _schritt(repo, uhr, seit + timedelta(days=30)) == BILANZ()
+    assert bewerbung is not None
+    assert bewerbung.status is ApplicationStatus.WARTET_AUF_UNTERLAGENFREIGABE
 
 
-def test_verfall_nur_mit_offenen_fragen(
-    repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr
-) -> None:
-    ohne_fragen = hermes_fassung_anlegen(repo, tmp_path)
-    beantwortet = _firma(repo, tmp_path, 2, fragen=("Umzug möglich?",))
-    fremd = _firma(repo, tmp_path, 3, fragen=("Umzug möglich?",), entwurf_von="betreiber")
-    pruefnotiz.antworten_erfassen(
-        repo, beantwortet, fassung=1, antworten=[("f1", "Ja")], von="felix"
-    )
-    spaet = datetime.now(timezone.utc) + timedelta(days=8)
-
-    bilanz = _schritt(repo, uhr, spaet)
-
-    # Nichts verfaellt: Die Bewerbung ohne Fragen und die beantwortete wurden bereit (vermerkt),
-    # die mit Betreiber-Entwurf ist keine Sache der Autonomie.
-    assert bilanz == BILANZ(vermerkt=2)
-    assert _kommandos(repo, "application.archive") == []
-    assert _ereignisse(repo, fremd, autonomie.VERFALLEN) == []
-    assert _ereignisse(repo, ohne_fragen, autonomie.VERFALLEN) == []
-    assert _ereignisse(repo, beantwortet, autonomie.VERFALLEN) == []
-
-
-def test_verfall_teilweise_beantwortet_laeuft_weiter(
-    repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr
-) -> None:
-    application_id = hermes_fassung_anlegen(repo, tmp_path, fragen=FRAGEN)
-    pruefnotiz.antworten_erfassen(
-        repo, application_id, fassung=1, antworten=[("f1", "Fuenf Jahre")], von="felix"
-    )
-
-    bilanz = _schritt(repo, uhr, _seit(repo, application_id) + timedelta(days=7))
-
-    assert bilanz == BILANZ(verfallen=1)
-
-
-def test_verfall_laeuft_auch_unter_not_aus(
-    repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr
-) -> None:
-    application_id = hermes_fassung_anlegen(repo, tmp_path, fragen=FRAGEN)
-
-    bilanz = _schritt(repo, uhr, _seit(repo, application_id) + timedelta(days=7), not_aus=True)
-
-    assert bilanz == BILANZ(verfallen=1, not_aus=True)
-
-
-@pytest.mark.parametrize("teil", ["unterlagen", "verfall"])
-def test_neuere_fassung_erbt_weder_vermerk_noch_verfall(
+def test_neuere_fassung_erbt_den_vermerk_nicht(
     repo: ZentraleRepository,
     tmp_path: Path,
     uhr: _Uhr,
     monkeypatch: pytest.MonkeyPatch,
-    teil: str,
 ) -> None:
-    """Vermerk (vier Stunden) und offene Fragen gehoeren zu einer Fassung. Wechselt die Fassung
-    zwischen dem Lesen der Bereitschaft und dem der Freigabe (hier: Die Bereitschaft nennt eine
-    andere Fassung als die lebendige Freigabe), wird nichts verbraucht."""
-    fragen = ("Umzug möglich?",) if teil == "verfall" else ()
-    application_id = hermes_fassung_anlegen(repo, tmp_path, fragen=fragen)
-    if teil == "unterlagen":
-        _schritt(repo, uhr, JETZT)
-        jetzt = FAELLIG
-    else:
-        jetzt = _seit(repo, application_id) + timedelta(days=7)
+    """Der Vermerk (vier Stunden) gehoert zu einer Fassung. Wechselt die Fassung zwischen dem
+    Lesen der Bereitschaft und dem der Freigabe (hier: Die Bereitschaft nennt eine andere Fassung
+    als die lebendige Freigabe), wird nichts verbraucht."""
+    application_id = hermes_fassung_anlegen(repo, tmp_path)
+    _schritt(repo, uhr, JETZT)
+    jetzt = FAELLIG
     echt = autonomie.bereitschaft
 
     def veraltet(repository: ZentraleRepository, kennung: str):
@@ -1503,26 +1437,6 @@ def test_fehler_beim_versand_freigeben_haelt_den_schritt_nicht_auf(
     monkeypatch.setattr(freigaben, "autonom_versand_freigeben", echt)
     assert _schritt(repo, uhr, jetzt + timedelta(minutes=1)) == BILANZ(versendet=1)
     assert [k.application_id for k in _kommandos(repo, "send.approve")] == [lage.application_id]
-
-
-def test_fehler_beim_verfall_haelt_die_anderen_nicht_auf(
-    repo: ZentraleRepository, tmp_path: Path, uhr: _Uhr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    erste = hermes_fassung_anlegen(repo, tmp_path, fragen=FRAGEN)
-    zweite = _firma(repo, tmp_path, 2, fragen=FRAGEN)
-    echt = freigaben.autonom_ablehnen
-
-    def ablehnen(repository: ZentraleRepository, application_id: str, **werte: object):
-        if application_id == erste:
-            raise RuntimeError("kaputt")
-        return echt(repository, application_id, **werte)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(freigaben, "autonom_ablehnen", ablehnen)
-
-    bilanz = _schritt(repo, uhr, _seit(repo, zweite) + timedelta(days=7))
-
-    assert bilanz == BILANZ(verfallen=1, fehler=1)
-    assert [k.application_id for k in _kommandos(repo, "application.archive")] == [zweite]
 
 
 def test_unlesbare_liste_haelt_den_schritt_nicht_auf(

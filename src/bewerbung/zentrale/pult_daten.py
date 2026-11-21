@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 from dataclasses import dataclass, fields
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -39,6 +40,7 @@ from bewerbung.portal.protokoll import auftrag_lesen, lebenszeichen_lesen
 
 from bewerbung.zentrale import (
     aenderungen,
+    anzeige_pruefung,
     autonomie,
     durchsicht,
     entwuerfe,
@@ -51,7 +53,9 @@ from bewerbung.zentrale import (
 from bewerbung.zentrale.datenbank import ZentraleRepository, _utc_now
 from bewerbung.zentrale.freigaben import (
     _LEBENDIG_PARAMETER,
+    AKTEUR_ANZEIGE,
     AKTEUR_PRAEFIX,
+    ANZEIGE_OFFLINE,
     PultAblehnung,
     _lebendig_und_aktuell_sql,
     _lebendige_freigabe,
@@ -128,9 +132,8 @@ class PultKarte:
     `grund` ist bei `empfaenger_pruefen` der Grund der Empfaenger-Regel (etwa
     `domain_unbelegt`), sonst None; `faellig_am` ist bei `bereit` der Moment, ab dem die
     Unterlagen autonom freigegeben werden duerfen (None, solange der Tick noch keinen
-    Vermerk geschrieben hat); `verfaellt_am` ist bei `offene_fragen` der Moment, ab dem
-    die Bewerbung wegen unbeantworteter Fragen abgelehnt wird (Pruefnotiz +
-    `FRAGEN_VERFALL`), sonst None. Zeiten sind UTC-ISO. `autonom` ist None, wenn die
+    Vermerk geschrieben hat); `verfaellt_am` ist seit 21.11.2026 immer None (offene Fragen
+    verfallen nicht mehr; der Schluessel bleibt fuer aeltere Gegenstuecke). Zeiten sind UTC-ISO. `autonom` ist None, wenn die
     Autonomie aus ist (`BEWERBUNG_AUTONOM`), wenn die Fassung nicht autonom laufen kann
     (`nicht_autonom`: nicht von Hermes, Portal, ohne Pruefnotiz) und wenn ihr Stand nicht
     lesbar ist (die Karte bleibt, der Grund steht im Protokoll).
@@ -149,7 +152,10 @@ class PultKarte:
     Rohgrund des Workers), `grund` (der Code fuer "bewirb dich selbst", nur in
     `selbst_bewerben`, sonst None; `portal_grund`), `worker` ({laeuft, seit} aus dem
     Lebenszeichen, None ohne Meldungsordner) und `angaben` (was Felix selbst eintippt,
-    nur in `selbst_bewerben`: [{feld, wert, quelle}], `deine_angaben`)."""
+    nur in `selbst_bewerben`: [{feld, wert, quelle}], `deine_angaben`).
+    `anzeige` ist der letzte Pruefstand der Anzeige (`anzeige_pruefung.darstellung`:
+    letzte, code, geprueft_am, offline, naechste_ab), None ohne Pruefung oder wenn er
+    sich nicht lesen laesst."""
 
     application_id: str
     firma: str
@@ -173,6 +179,7 @@ class PultKarte:
     portal: dict[str, object] | None = None
     ueberarbeitung: dict[str, object] | None = None
     abweichungen: tuple[str, ...] | None = None
+    anzeige: dict[str, object] | None = None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -198,7 +205,11 @@ class PultVerlauf:
     die Mail geht: die mit der Freigabe bestaetigte (das juengste
     `versand.ziel_bestaetigt` dieser Fassung), solange danach kein Ziel gesetzt
     wurde, sonst und ohne Bestaetigung die des aktuellen Versandziels; beim
-    Portal, ohne Adresse und bei einem nicht lesbaren Ziel None."""
+    Portal, ohne Adresse und bei einem nicht lesbaren Ziel None.
+
+    `grund` ist bei einer Entscheidung der Zentrale (Akteur `zentrale:anzeige`) der Code
+    `anzeige_offline`, sonst None; `anzeige_status` ist dann der Statuscode (404 oder
+    410) aus dem juengsten `anzeige.offline` der Bewerbung, sonst None."""
 
     application_id: str
     firma: str
@@ -211,6 +222,8 @@ class PultVerlauf:
     anzeige_url: str | None
     ausgang: str
     versand_an: str | None
+    grund: str | None = None
+    anzeige_status: int | None = None
 
     def als_dict(self) -> dict[str, object]:
         return _als_dict(self)
@@ -343,11 +356,6 @@ def _autonom(repository: ZentraleRepository, application_id: str) -> dict[str, o
         stand = autonomie.bereitschaft(repository, application_id)
         if stand.stand == "nicht_autonom":
             return None
-        verfaellt_am = None
-        if stand.stand == "offene_fragen" and stand.fragen_seit is not None:
-            # Dieselbe Rechnung wie der Verfall in `autonomie.autonom_schritt`.
-            verfall = autonomie._gespeicherte_zeit(stand.fragen_seit) + autonomie.FRAGEN_VERFALL
-            verfaellt_am = verfall.astimezone(timezone.utc).isoformat()
     except Exception as fehler:  # noqa: BLE001 - ein kaputter Stand haelt die Liste nicht auf
         _LOG.warning(
             "Autonomie-Stand zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
@@ -357,7 +365,7 @@ def _autonom(repository: ZentraleRepository, application_id: str) -> dict[str, o
         "stand": stand.stand,
         "grund": stand.grund,
         "faellig_am": stand.faellig_am,
-        "verfaellt_am": verfaellt_am,
+        "verfaellt_am": None,
     }
 
 
@@ -420,17 +428,12 @@ def offene_bewerbungen(
         wurzel = None if artifact_root is None else Path(artifact_root).resolve(strict=True)
     except (OSError, ValueError):
         wurzel = None
-    zeilen = repository.connection.execute(
-        _OFFENE_KARTEN_SQL, (_WARTET, *_LEBENDIG_PARAMETER)
-    ).fetchall()
     # Das neueste offene Feedback je Bewerbung; `offenes_feedback` liefert nur das
     # zur aktuellen Fassung und das aelteste zuerst, der letzte Eintrag gewinnt.
     feedback_seit = _feedback_seit(repository)
     karten: list[PultKarte] = []
-    for zeile in zeilen:
+    for zeile in _offene_zeilen(repository):
         application_id = zeile["application_id"]
-        if _schon_entschieden(repository, application_id) is not None:
-            continue
         fassung = zeile["artifact_version"]
         entwurf = _entwurf(repository, application_id, fassung)
         karten.append(
@@ -458,9 +461,38 @@ def offene_bewerbungen(
                 autonom=_autonom(repository, application_id) if autonom else None,
                 ueberarbeitung=_stand_sicher(repository, application_id),
                 abweichungen=_abweichungen_sicher(repository, application_id, fassung),
+                anzeige=_anzeige_sicher(repository, application_id),
             )
         )
     return karten
+
+
+def _offene_zeilen(repository: ZentraleRepository) -> list[sqlite3.Row]:
+    """Die Zeilen der offenen Unterlagen-Karten: `_OFFENE_KARTEN_SQL` ohne die, ueber deren
+    aktuelle Fassung schon entschieden ist. Gemeinsame Auswahl von `offene_bewerbungen` und
+    `offene_anzeigen`."""
+    zeilen = repository.connection.execute(
+        _OFFENE_KARTEN_SQL, (_WARTET, *_LEBENDIG_PARAMETER)
+    ).fetchall()
+    return [
+        zeile
+        for zeile in zeilen
+        if _schon_entschieden(repository, zeile["application_id"]) is None
+    ]
+
+
+def _anzeige_sicher(
+    repository: ZentraleRepository, application_id: str
+) -> dict[str, object] | None:
+    """`anzeige_pruefung.darstellung` fuer die Karte: scheitert das Lesen, fehlt nur dieser
+    Stand (das Protokoll nennt die Bewerbung und den Typ der Ausnahme)."""
+    try:
+        return anzeige_pruefung.darstellung(repository, application_id)
+    except Exception as fehler:  # noqa: BLE001 - ein kaputter Stand haelt die Liste nicht auf
+        _LOG.warning(
+            "Pruefstand der Anzeige zu %s nicht lesbar (%s)", application_id, type(fehler).__name__
+        )
+        return None
 
 
 
@@ -822,6 +854,57 @@ def fenster_belegt_von(
     return None
 
 
+def _portal_lauf(
+    repository: ZentraleRepository, zeile: sqlite3.Row
+) -> portal_laeufe.PortalLauf | None:
+    """Der aktive Portal-Lauf der Zeile, wenn er zur aktuellen Fassung gehoert, sonst None.
+    Gemeinsame Auswahl von `portal_karten` und `offene_anzeigen`."""
+    lauf = portal_laeufe.aktiver_lauf(repository, zeile["application_id"])
+    if lauf is None or lauf.artifact_version != zeile["artifact_version"]:
+        return None
+    return lauf
+
+
+def offene_anzeigen(repository: ZentraleRepository) -> list[anzeige_pruefung.Kandidat]:
+    """Die Bewerbungen, die `offene_bewerbungen` und `portal_karten` als Karte zeigen, fuer die
+    Pruefung ihrer Anzeige: dieselben Abfragen und Filter (`_OFFENE_KARTEN_SQL` ohne schon
+    Entschiedene, `_PORTAL_KARTEN_SQL` mit aktivem Lauf der aktuellen Fassung), aber ohne die
+    Karten zu bauen. `url` ist die rohe `jobs.url`, `portal` nur bei Portal-Karten wahr. Eine
+    kaputte Portal-Zeile faellt weg wie in `portal_karten`. Nur lesend."""
+    kandidaten = [
+        anzeige_pruefung.Kandidat(
+            application_id=zeile["application_id"],
+            fassung=zeile["artifact_version"],
+            bindung=zeile["bindung"],
+            url=zeile["url"],
+            portal=False,
+        )
+        for zeile in _offene_zeilen(repository)
+    ]
+    for zeile in repository.connection.execute(_PORTAL_KARTEN_SQL, (_WARTET_VERSAND,)).fetchall():
+        lauf = None
+        try:
+            lauf = _portal_lauf(repository, zeile)
+            if lauf is None:
+                continue
+            kandidaten.append(
+                anzeige_pruefung.Kandidat(
+                    application_id=zeile["application_id"],
+                    fassung=zeile["artifact_version"],
+                    bindung=zeile["bindung"],
+                    url=zeile["url"],
+                    portal=True,
+                )
+            )
+        except Exception as fehler:  # noqa: BLE001 - eine kaputte Zeile haelt die Liste nicht auf
+            _LOG.warning(
+                "Portal-Karte zu Lauf %s nicht lesbar (%s)",
+                "-" if lauf is None else lauf.lauf_id,
+                type(fehler).__name__,
+            )
+    return kandidaten
+
+
 def portal_karten(
     repository: ZentraleRepository,
     *,
@@ -845,9 +928,9 @@ def portal_karten(
         lauf = None
         try:
             application_id = zeile["application_id"]
-            lauf = portal_laeufe.aktiver_lauf(repository, application_id)
+            lauf = _portal_lauf(repository, zeile)
             fassung = zeile["artifact_version"]
-            if lauf is None or lauf.artifact_version != fassung:
+            if lauf is None:
                 continue
             belegt = fenster_belegt_von(repository, ausser_lauf=lauf.lauf_id)
             entwurf = _entwurf(repository, application_id, fassung)
@@ -881,6 +964,7 @@ def portal_karten(
                     ),
                     ueberarbeitung=_stand_sicher(repository, application_id, jetzt=jetzt),
                     abweichungen=_abweichungen_sicher(repository, application_id, fassung),
+                    anzeige=_anzeige_sicher(repository, application_id),
                 )
             )
         except Exception as fehler:  # noqa: BLE001 - eine kaputte Karte haelt die Liste nicht auf
@@ -961,9 +1045,11 @@ def entschiedene_bewerbungen(
         FROM events AS e
         JOIN applications AS a ON a.application_id = e.application_id
         LEFT JOIN jobs AS j ON j.job_id = a.job_id
-        WHERE e.event_type = 'approval.consumed' AND e.actor GLOB 'sales-ui:*'
+        WHERE e.event_type = 'approval.consumed'
+          AND (e.actor GLOB 'sales-ui:*' OR e.actor = :akteur_anzeige)
         ORDER BY e.event_id DESC
-        """
+        """,
+        {"akteur_anzeige": AKTEUR_ANZEIGE},
     )
     for zeile in ereignisse:
         nutzlast = durchsicht._nutzlast(zeile["payload_json"])
@@ -981,6 +1067,7 @@ def entschiedene_bewerbungen(
         ).fetchone()
         if freigabe is None:
             continue
+        von_anzeige = zeile["actor"] == AKTEUR_ANZEIGE
         verlauf.append(
             PultVerlauf(
                 application_id=zeile["application_id"],
@@ -996,11 +1083,29 @@ def entschiedene_bewerbungen(
                 versand_an=_versand_an(
                     repository, zeile["application_id"], freigabe["artifact_version"]
                 ),
+                grund="anzeige_offline" if von_anzeige else None,
+                anzeige_status=_anzeige_status(repository, zeile["application_id"])
+                if von_anzeige
+                else None,
             )
         )
         if len(verlauf) == grenze:
             break
     return verlauf
+
+
+def _anzeige_status(repository: ZentraleRepository, application_id: str) -> int | None:
+    """Der Statuscode (404 oder 410) aus dem juengsten `anzeige.offline` der Bewerbung; None,
+    wenn es keins gibt oder `status` keine ganze Zahl ist."""
+    zeile = repository.connection.execute(
+        "SELECT payload_json FROM events WHERE application_id = ? AND event_type = ? "
+        "ORDER BY event_id DESC LIMIT 1",
+        (application_id, ANZEIGE_OFFLINE),
+    ).fetchone()
+    if zeile is None:
+        return None
+    status = durchsicht._nutzlast(zeile["payload_json"]).get("status")
+    return status if type(status) is int else None
 
 
 def _ausgang(repository: ZentraleRepository, application_id: str, status: str) -> str:

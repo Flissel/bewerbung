@@ -23,11 +23,16 @@ AKTEUR_PRAEFIX = "sales-ui:"
 # Akteur der autonomen Freigaben und Vermerke (A2, `autonomie`): keine Person im Pult, darum
 # ohne den Pult-Praefix.
 AKTEUR_AUTONOM = "zentrale:autonom"
-# Das Ereignis, mit dem die Autonomie eine wartende Bewerbung ablehnt (`autonom_ablehnen`):
-# {fassung, grund}. `autonomie` uebernimmt den Namen von hier, wie `AKTEUR_AUTONOM`.
+# Das Ereignis, mit dem die Autonomie bis zum 21.11.2026 eine wartende Bewerbung ablehnte:
+# {fassung, grund}. Es wird nicht mehr geschrieben; alte Ereignisse bleiben lesbar.
 VERFALLEN = "autonom.verfallen"
 # Grund des Widerrufs der Geschwister einer autonomen Entscheidung (statt `entschieden_im_pult`).
 _WIDERRUF_AUTONOM = "entschieden_autonom"
+# Akteur des Abbruchs, wenn die Anzeige einer Stelle offline ist (`anzeige_offline_ablehnen`), das
+# Ereignis dazu {fassung, status, erste_am, zweite_am} und der Widerrufsgrund der Geschwister.
+AKTEUR_ANZEIGE = "zentrale:anzeige"
+ANZEIGE_OFFLINE = "anzeige.offline"
+_WIDERRUF_ANZEIGE = "anzeige_offline"
 # `ueberarbeitung.FEEDBACK_ERFASST`; `ueberarbeitung` importiert dieses Modul, darum steht der Name
 # hier noch einmal (ein Test haelt beide gleich).
 _FEEDBACK_ERFASST = "feedback.erfasst"
@@ -87,8 +92,6 @@ PultGrund = Literal[
     "nicht_mehr_offen",
 ]
 _PULT_ENTSCHEIDUNGEN: tuple[PultEntscheidung, ...] = ("approve", "reject")
-# Der einzige Grund, aus dem die Autonomie eine Bewerbung ablehnt.
-AutonomGrund = Literal["offene_fragen_verfallen"]
 # Was eine Stufen-Pruefung der tokenlosen Wege nach Verbrauch und Widerruf noch tut.
 _Danach = Callable[[], None]
 
@@ -401,7 +404,7 @@ def _ohne_token_verbrauchen(
 ) -> CommandRecord:
     """Der eine Waechter der tokenlosen Wege (`entscheiden_ohne_token`,
     `versand_freigeben_ohne_token`, `versand_ablehnen_ohne_token` und die autonomen Wege
-    `autonom_unterlagen_freigeben`, `autonom_versand_freigeben`, `autonom_ablehnen`): alles in
+    `autonom_unterlagen_freigeben`, `autonom_versand_freigeben`, `anzeige_offline_ablehnen`): alles in
     einer Transaktion unter `BEGIN IMMEDIATE`, jede Ausnahme rollt alles zurueck.
 
     Reihenfolge: unbekannte Bewerbung KeyError; PultAblehnung `nicht_offen`
@@ -769,40 +772,50 @@ def autonom_versand_freigeben(
     )
 
 
-def autonom_ablehnen(
+def anzeige_offline_ablehnen(
     repository: ZentraleRepository,
     application_id: str,
     *,
     artifact_version: int,
     binding_sha256: str,
-    grund: AutonomGrund,
+    status: int,
+    erste_am: str,
+    zweite_am: str,
 ) -> CommandRecord:
-    """Die Autonomie lehnt die Unterlagen einer Fassung ab (A2: offene Fragen blieben sieben
-    Tage unbeantwortet): Akteur `AKTEUR_AUTONOM`. Verbraucht die lebendige
-    documents/reject-Freigabe (Kommando `application.archive` und `approval.consumed`; die
-    Geschwister sind widerrufen, Grund `entschieden_autonom`) und schreibt danach das
-    Ereignis `VERFALLEN` {fassung, grund} — in einer Transaktion unter `BEGIN IMMEDIATE`;
-    scheitert eines davon, bleibt alles beim alten.
+    """Die Zentrale bricht eine Bewerbung ab, deren Anzeige offline ist (zwei eindeutige 404/410
+    im Abstand von mindestens sechs Stunden; das prueft der Aufrufer): Akteur `AKTEUR_ANZEIGE`.
+    Verbraucht die lebendige documents/reject-Freigabe (Kommando `application.archive` und
+    `approval.consumed`; die Geschwister sind widerrufen, Grund `anzeige_offline`) und schreibt
+    danach das Ereignis `ANZEIGE_OFFLINE` {fassung, status, erste_am, zweite_am} — in einer
+    Transaktion unter `BEGIN IMMEDIATE`; scheitert eines davon, bleibt alles beim alten.
+    Verschickt nie etwas.
 
-    Pruefreihenfolge wie `entscheiden_ohne_token`: unbekannte Bewerbung KeyError; dann
-    PultAblehnung mit `nicht_offen`, `fassung_veraltet`, `schon_entschieden` (hat Felix
-    schon entschieden, ist die Frist keine Sache der Autonomie mehr); dann `nicht_offen`, wenn
-    die Bewerbung je Feedback bekam (`_nie_nach_feedback`, Spec §7.6). Ob die Fragen wirklich
-    so lange offen waren, prueft der Aufrufer (`autonomie.autonom_schritt`). Ein anderer
-    `grund` als `offene_fragen_verfallen`, eine Fassung, die keine ganze Zahl ist, oder
-    eine Bindung, die kein Text ist, sind ein ApprovalError vor jedem Zugriff."""
+    Anders als die autonomen Wege ohne die Sperre nach Feedback: Ist die Anzeige weg, zaehlt
+    das Feedback nicht mehr. Hat Felix schon entschieden oder ist die Fassung veraltet, hebt die
+    Pruefung PultAblehnung (`schon_entschieden`, `nicht_offen`, `fassung_veraltet`); der Aufrufer
+    nimmt das als „nichts zu tun“. Ein `status` ausser 404/410 (auch ein bool), Zeiten, die kein
+    nichtleerer Text sind, eine Fassung, die keine ganze Zahl ist, oder eine Bindung, die kein
+    Text ist, sind ein ApprovalError vor jedem Zugriff."""
+    if type(status) is not int or status not in (404, 410):
+        raise ApprovalError("Die Anzeige gilt nur bei 404 oder 410 als offline")
+    for zeit in (erste_am, zweite_am):
+        if not isinstance(zeit, str) or not zeit:
+            raise ApprovalError("Die Pruefzeiten muessen ein Text sein")
     _fassung_und_bindung_pruefen(artifact_version, binding_sha256)
-    if grund != "offene_fragen_verfallen":
-        raise ApprovalError("Unbekannter Grund fuer das autonome Ablehnen")
 
-    def verfall_vermerken(bewerbung: ApplicationRecord) -> _Danach:
+    def offline_vermerken(bewerbung: ApplicationRecord) -> _Danach:
         def vermerken() -> None:
             repository._insert_event(
                 application_id,
                 bewerbung.run_id,
-                VERFALLEN,
-                AKTEUR_AUTONOM,
-                {"fassung": artifact_version, "grund": grund},
+                ANZEIGE_OFFLINE,
+                AKTEUR_ANZEIGE,
+                {
+                    "fassung": artifact_version,
+                    "status": status,
+                    "erste_am": erste_am,
+                    "zweite_am": zweite_am,
+                },
                 _utc_now(),
             )
 
@@ -815,10 +828,9 @@ def autonom_ablehnen(
         entscheidung="reject",
         artifact_version=artifact_version,
         binding_sha256=binding_sha256,
-        actor=AKTEUR_AUTONOM,
-        vorab=_nie_nach_feedback(repository, application_id),
-        zuletzt=verfall_vermerken,
-        widerruf_grund=_WIDERRUF_AUTONOM,
+        actor=AKTEUR_ANZEIGE,
+        zuletzt=offline_vermerken,
+        widerruf_grund=_WIDERRUF_ANZEIGE,
     )
 
 
@@ -842,7 +854,7 @@ def offene_freigabe(
     """Die lebendige Freigabe dieser Stufe und Entscheidung fuer die aktuelle Fassung
     (`_lebendige_freigabe`), wenn ueber die Fassung dieser Stufe noch nicht entschieden ist
     (`_schon_entschieden`: nichts verbraucht, kein Kommando offen); sonst None. Das, was
-    `autonom_unterlagen_freigeben`, `autonom_versand_freigeben` und `autonom_ablehnen`
+    `autonom_unterlagen_freigeben`, `autonom_versand_freigeben` und `anzeige_offline_ablehnen`
     verbrauchen koennen. Nur lesend; massgeblich bleibt die Pruefung in der Transaktion
     des Verbrauchs."""
     if _schon_entschieden(repository, application_id, stage=stage) is not None:

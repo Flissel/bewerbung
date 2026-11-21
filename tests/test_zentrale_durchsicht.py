@@ -1074,6 +1074,7 @@ def test_tick_cli_zaehlt_die_durchsicht_und_nennt_keine_adresse(
         "autonom_fehler": 0,
         "lauf_angefordert": False,
         "uebersicht": None,
+        "anzeige": {"abgebrochen": 0, "fehler": 0, "geprueft": 1},
     }
     assert "@" not in erfasst.out + erfasst.err
     assert len(_mails_an(smtp, PRUEFER)) == 1

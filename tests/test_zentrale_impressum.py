@@ -1328,6 +1328,10 @@ def test_https_get_der_wachhund_wird_nach_dem_abruf_abgestellt(
     assert tls["socket"].getrennt == []  # type: ignore[attr-defined]
 
 
+# conftest.py ersetzt `impressum._dns` je Test durch eine Wache; hier die echte Funktion.
+_ECHTES_DNS = impressum._dns
+
+
 def test_dns_liefert_jede_adresse_einmal_in_der_reihenfolge(monkeypatch: pytest.MonkeyPatch) -> None:
     def getaddrinfo(host: str, port: int, **_kw: object) -> list[tuple[object, ...]]:
         assert (host, port) == ("firma.de", 443)
@@ -1339,7 +1343,7 @@ def test_dns_liefert_jede_adresse_einmal_in_der_reihenfolge(monkeypatch: pytest.
 
     monkeypatch.setattr(impressum.socket, "getaddrinfo", getaddrinfo)
 
-    assert impressum._dns("firma.de") == ["2606:4700::1111", OEFFENTLICH]
+    assert _ECHTES_DNS("firma.de") == ["2606:4700::1111", OEFFENTLICH]
 
 
 # --- Das Werkzeug ------------------------------------------------------------------------------------
@@ -1729,3 +1733,19 @@ def test_werkzeug_beantwortet_nur_mit_allgemeinen_saetzen_nie_mit_dem_text_des_n
     assert fehler.value.code == "kein_impressum"
     assert geheim not in str(fehler.value) and "10.0.0.5" not in str(fehler.value)
     assert geheim not in str(_geholt(repo, application_id)[0].payload)
+
+
+def test_https_get_mit_eigenem_user_agent_liest_keinen_rumpf(tls: dict[str, object]) -> None:
+    tls["antwort"] = _http("200 OK", ["Content-Type: text/html", "Content-Length: 5"], b"hallo")
+
+    status, _kopf, rumpf = impressum._https_get(
+        "https://jobs.example.org/4711",
+        "jobs.example.org",
+        OEFFENTLICH,
+        user_agent="bewerbung-zentrale/1 (+anzeige)",
+        rumpf_lesen=False,
+    )
+
+    assert (status, rumpf) == (200, b"")
+    zeilen = tls["socket"].gesendet.decode("ascii").split("\r\n")  # type: ignore[attr-defined]
+    assert "User-Agent: bewerbung-zentrale/1 (+anzeige)" in zeilen
