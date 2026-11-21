@@ -64,9 +64,14 @@ def _status_abrufen(url: str, host: str, ip: str) -> int:
     return impressum._https_get(url, host, ip, user_agent=USER_AGENT, rumpf_lesen=False)[0]
 
 
+def _aufloesen(host: str) -> list[str]:
+    """Der echte Aufloeser; `impressum._dns` wird zur Laufzeit nachgeschlagen."""
+    return impressum._dns(host)
+
+
 @dataclass(frozen=True)
 class AnzeigeAbruf:
-    aufloeser: impressum.Aufloeser = impressum._dns
+    aufloeser: impressum.Aufloeser = _aufloesen
     abrufer: StatusAbrufer = _status_abrufen
 
 
@@ -184,10 +189,11 @@ def vermerken(
         raise ValueError("ungueltiger Code")
     if (
         not isinstance(adresse, str)
-        or not adresse.startswith("https://")
+        or not adresse.lower().startswith("https://")
         or len(adresse) > MAX_ADRESSE
     ):
         raise ValueError("ungueltige Adresse")
+    adresse = "https://" + adresse[8:]  # die Tabelle prueft das Schema gross/klein-genau
     zeit = am.astimezone(timezone.utc).isoformat()
     with schreibtransaktion(repository) as verbindung:
         verbindung.execute(

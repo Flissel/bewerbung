@@ -76,14 +76,6 @@ _FREIGABE_LINK = re.compile(
 )
 
 
-@pytest.fixture(autouse=True)
-def _schleife_ohne_netz(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Die Schleife baut sonst den echten Abruf und fragte Anzeigen im Netz ab: Hier bleibt der
-    Anzeige-Schritt der Schleife aus (`anzeige=None`); die Tests des Schritts reichen einen
-    Netz-Abruf selbst durch."""
-    monkeypatch.setattr(anzeige_pruefung, "AnzeigeAbruf", lambda: None)
-
-
 def _text(nachricht) -> str:
     return nachricht.get_body(preferencelist=("plain",)).get_content()
 
@@ -228,6 +220,7 @@ def test_tick_cli_gibt_nur_codes_aus_und_stellt_zu(tmp_path: Path, monkeypatch, 
         "lauf_angefordert": False,
         # A2 Task 7: der Code der Tagesuebersicht (ohne Autonomie nie faellig).
         "uebersicht": None,
+        "anzeige": {"abgebrochen": 0, "fehler": 0, "geprueft": 1},
     }
     ((nachricht, _von, _an),) = gesendete_nachrichten(smtp)
     _approval_id, token = _FREIGABE_LINK.search(_text(nachricht)).groups()
@@ -712,6 +705,7 @@ def test_echte_werkstatt_prueft_gegen_das_profil(tmp_path: Path, monkeypatch, ca
         "autonom_fehler": 0,
         "lauf_angefordert": False,
         "uebersicht": None,
+        "anzeige": {"abgebrochen": 0, "fehler": 0, "geprueft": 0},
     }
     assert gesendete_nachrichten(smtp) == []
     repository = ZentraleRepository.open(umgebung.datenbank)
@@ -3097,7 +3091,6 @@ def test_tick_ohne_anzeige_fragt_nichts_ab(lage: _Lage, tmp_path: Path) -> None:
 def test_schleife_uebergibt_den_echten_abruf(tmp_path: Path, monkeypatch) -> None:
     smtp_attrappe(monkeypatch)
     umgebung = betriebsumgebung(tmp_path)
-    monkeypatch.setattr(anzeige_pruefung, "AnzeigeAbruf", AnzeigeAbruf)
     gesehen: list[object] = []
 
     async def tick(*_werte: object, **optionen: object) -> TickBericht:
@@ -3124,3 +3117,40 @@ def test_ein_gescheiterter_anzeige_schritt_haelt_den_tick_nicht_auf(
     bericht = lage.tick(anzeige=AnzeigeAbruf())
 
     assert bericht.anzeige is None and bericht.code == "awaiting_documents_approval"
+
+
+def test_cli_tick_fragt_im_test_nie_das_netz(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Die Wache in conftest.py: `schleife` laeuft mit ihrem echten Abruf, aber es gibt keinen
+    DNS-Aufruf; die Pruefung der offenen Karte ist `unklar`."""
+    import socket
+
+    aufrufe: list[str] = []
+
+    def kein_dns(host: object, *_werte: object, **_optionen: object) -> None:
+        aufrufe.append(str(host))
+        raise AssertionError("DNS im Test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", kein_dns)
+    smtp_attrappe(monkeypatch)
+    umgebung = betriebsumgebung(tmp_path)
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    _eingereicht(repository)
+    repository.connection.close()
+    _umgebung_setzen(monkeypatch, umgebung)
+    monkeypatch.setattr(
+        betrieb, "werkstatt", lambda u, r: werkstatt_attrappe(r, u.artefakte, u.profil)
+    )
+
+    assert cli.main(["zentrale-tick", "--einmal"]) == 0
+
+    assert aufrufe == []
+    zeile = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert zeile["anzeige"] == {"abgebrochen": 0, "fehler": 0, "geprueft": 1}
+    repository = ZentraleRepository.open(umgebung.datenbank)
+    try:
+        (ergebnis,) = repository.connection.execute(
+            "SELECT ergebnis FROM anzeige_pruefungen"
+        ).fetchone()
+    finally:
+        repository.connection.close()
+    assert ergebnis == "unklar"

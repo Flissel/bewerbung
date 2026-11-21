@@ -159,7 +159,8 @@ def test_echter_abruf_nutzt_die_gehaerteten_helfer(monkeypatch: pytest.MonkeyPat
         return 404, {}, b""
 
     monkeypatch.setattr(impressum, "_https_get", falsch_get)
-    assert AnzeigeAbruf().aufloeser is impressum._dns
+    monkeypatch.setattr(impressum, "_dns", lambda host: ["93.184.216.34"])
+    assert AnzeigeAbruf().aufloeser("a.example.org") == ["93.184.216.34"]
     assert AnzeigeAbruf().abrufer("https://a.example.org/", "a.example.org", "93.184.216.34") == 404
     assert gesehen == {"user_agent": "bewerbung-zentrale/1 (+anzeige)", "rumpf_lesen": False}
 
@@ -530,7 +531,8 @@ def test_felix_entscheidet_vorher_kein_fehler(pult) -> None:  # type: ignore[no-
 
 
 def test_fehler_bei_einer_haelt_die_andere_nicht_auf(repo, caplog) -> None:  # type: ignore[no-untyped-def]
-    unbekannt = _kandidat(1, application_id="gibt-es-nicht")
+    # "a-..." sortiert vor "bw-...": der fehlerhafte Kandidat kommt zuerst dran.
+    unbekannt = _kandidat(1, application_id="a-gibt-es-nicht")
     echt = _kandidat(2, application_id=repo.bid)  # type: ignore[attr-defined]
     netz = Netz(status=200)
 
@@ -538,10 +540,46 @@ def test_fehler_bei_einer_haelt_die_andere_nicht_auf(repo, caplog) -> None:  # t
         bericht = pruefen_schritt(repo, [unbekannt, echt], abruf=netz.abruf(), jetzt=T0)
 
     assert bericht.fehler == 1
-    assert len(netz.abrufe) == 2
+    assert [a[0] for a in netz.abrufe] == [
+        "https://jobs.example.test/stelle/1",
+        "https://jobs.example.test/stelle/2",
+    ]
     assert lage(repo, repo.bid).letzte_pruefung is not None  # type: ignore[attr-defined]
     text = " ".join(r.getMessage() for r in caplog.records)
-    assert "gibt-es-nicht" in text and "IntegrityError" in text
+    assert "a-gibt-es-nicht" in text and "IntegrityError" in text
     assert "jobs.example.test" not in text
 
 
+
+
+def test_fehler_im_ersten_durchlauf_haelt_den_naechsten_nicht_auf(repo, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Ein schon offener, aber nicht abbrechbarer Kandidat (kein Abruf) wirft; der naechste wird
+    trotzdem geprueft."""
+    offen = _kandidat(1, application_id=repo.bid, portal=False)  # type: ignore[attr-defined]
+    _weg(repo, repo.bid, -12, -6)  # type: ignore[attr-defined]
+    zweiter = neue_bewerbung(repo, url="https://jobs.example.test/stelle/2", firma="F2")
+    echt = _kandidat(2, application_id=zweiter)
+
+    def kaputt(*_werte: object, **_optionen: object) -> None:
+        raise RuntimeError("geheimer Text")
+
+    monkeypatch.setattr(anzeige_pruefung.freigaben, "anzeige_offline_ablehnen", kaputt)
+    netz = Netz(status=200)
+
+    bericht = pruefen_schritt(repo, [offen, echt], abruf=netz.abruf(), jetzt=T0)
+
+    assert bericht == AnzeigeBericht(geprueft=1, abgebrochen=0, fehler=1)
+    assert len(netz.abrufe) == 1
+
+
+def test_grosse_schreibweise_des_schemas_wird_einmal_je_zeitpunkt_gepruefft(repo) -> None:  # type: ignore[no-untyped-def]
+    karte = _kandidat(1, application_id=repo.bid, url="HTTPS://Jobs.Example.test/x")  # type: ignore[attr-defined]
+    netz = Netz(status=200)
+
+    erste = pruefen_schritt(repo, [karte], abruf=netz.abruf(), jetzt=T0)
+    zweite = pruefen_schritt(repo, [karte], abruf=netz.abruf(), jetzt=T0)
+
+    assert erste == AnzeigeBericht(geprueft=1)
+    assert zweite == AnzeigeBericht()
+    assert len(netz.abrufe) == 1
+    assert lage(repo, repo.bid).letzte_pruefung == T0  # type: ignore[attr-defined]
