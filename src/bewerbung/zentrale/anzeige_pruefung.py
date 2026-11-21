@@ -91,8 +91,10 @@ def pruefbare_adresse(url: object) -> tuple[str, str] | None:
         return None
     if port not in (None, 443) or not host:
         return None
-    host = host.lower().rstrip(".")
-    if not host:
+    # Der Name in der Form, in der er aufgeloest, im SNI und im Host-Header steht (IDNA).
+    # Alles danach (Sperrliste, IP-Literal) prueft diese Form, nicht die rohe Schreibweise.
+    host = impressum._host_normal(host.rstrip("."))
+    if host is None:
         return None
     try:
         ipaddress.ip_address(host)
@@ -108,9 +110,11 @@ def pruefbare_adresse(url: object) -> tuple[str, str] | None:
 
 def _abfrage(url: str, host: str, abruf: AnzeigeAbruf) -> tuple[Ergebnis, str]:
     try:
-        adressen = impressum._oeffentliche_adressen(host, abruf.aufloeser)
+        adressen = impressum._oeffentliche_adressen(host, abruf.aufloeser, still=True)
     except impressum.ImpressumFehler:
         return "unklar", "nicht_oeffentlich"
+    except Exception:
+        return "unklar", "dns"
     if not adressen:
         return "unklar", "dns"
     try:

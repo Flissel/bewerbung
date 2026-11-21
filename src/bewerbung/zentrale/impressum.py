@@ -270,18 +270,21 @@ def _oeffentliche_ip(eintrag: str) -> str:
     return str(ip)
 
 
-def _oeffentliche_adressen(host: str, aufloeser: Aufloeser) -> list[str]:
+def _oeffentliche_adressen(host: str, aufloeser: Aufloeser, *, still: bool = False) -> list[str]:
     """Alle Adressen des Hosts, jede geprueft. Eine einzige nicht oeffentliche genuegt fuer
-    `nicht_oeffentlich`. Ein Name, der sich nicht aufloesen laesst, hat keine (leere Liste)."""
+    `nicht_oeffentlich`. Ein Name, der sich nicht aufloesen laesst, hat keine (leere Liste).
+    Mit `still=True` (Anzeige-Abfrage) schreibt diese Funktion nichts ins Log."""
     try:
         roh = list(aufloeser(host))
     except OSError as fehler:
-        _LOG.warning("Impressum: Name nicht aufzuloesen (%s) host=%s", type(fehler).__name__, host)
+        if not still:
+            _LOG.warning("Impressum: Name nicht aufzuloesen (%s) host=%s", type(fehler).__name__, host)
         return []
     try:
         return [_oeffentliche_ip(eintrag) for eintrag in roh]
     except ImpressumFehler:
-        _LOG.warning("Impressum: Adresse nicht oeffentlich, nichts abgerufen host=%s adressen=%r", host, roh)
+        if not still:
+            _LOG.warning("Impressum: Adresse nicht oeffentlich, nichts abgerufen host=%s adressen=%r", host, roh)
         raise
 
 

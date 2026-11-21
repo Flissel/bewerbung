@@ -74,6 +74,16 @@ def test_einordnen(status: int, erwartet: str) -> None:
         "https:///nur-pfad",
         "https://jobs.example.org/\u00a0x",
         "https://jobs.example.org/\tx",
+        "https://\uff4c\uff49\uff4e\uff4b\uff45\uff44\uff49\uff4e.com/jobs/1",
+        "https://www.linkedin\u3002com/x",
+        "https://\u017ftepstone.de/x",
+        "https://\u24c1inkedin.com/x",
+        "https://INDEED\uff0ecom/x",
+        "https://a..example.org/x",
+        "https://.example.org/x",
+        "https://1572395042/x",
+        "https://0x5db8d822/x",
+        "https://" + "a" * 64 + ".example.org/x",
     ],
 )
 def test_nie_pruefbar(url: object) -> None:
@@ -137,6 +147,28 @@ def test_echter_abruf_nutzt_die_gehaerteten_helfer(monkeypatch: pytest.MonkeyPat
     assert AnzeigeAbruf().aufloeser is impressum._dns
     assert AnzeigeAbruf().abrufer("https://a.example.org/", "a.example.org", "93.184.216.34") == 404
     assert gesehen == {"user_agent": "bewerbung-zentrale/1 (+anzeige)", "rumpf_lesen": False}
+
+
+def test_aufloeser_mit_unicodefehler_ist_unklar_dns() -> None:
+    def kaputt(host: str) -> list[str]:
+        raise UnicodeError("label empty")
+
+    netz = Netz()
+    assert abfragen("https://a.example.org/", "a.example.org", AnzeigeAbruf(kaputt, netz.abrufer)) == ("unklar", "dns")
+    assert netz.abrufe == []
+
+
+def test_anzeige_pfad_loggt_keine_ip(caplog: pytest.LogCaptureFixture) -> None:
+    netz = Netz(ips=("10.0.0.1",))
+    with caplog.at_level("DEBUG"):
+        abfragen("https://jobs.example.org/1", "jobs.example.org", netz.abruf())
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "10.0.0.1" not in text and "adressen" not in text
+
+
+def test_normalisierter_host_wird_zurueckgegeben() -> None:
+    gefunden = pruefbare_adresse("https://B\u00fccher.example.org/x?y=1")
+    assert gefunden == ("https://B\u00fccher.example.org/x?y=1", "xn--bcher-kva.example.org")
 
 
 def test_log_enthaelt_nur_host_und_code(caplog: pytest.LogCaptureFixture) -> None:
