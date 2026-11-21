@@ -359,3 +359,189 @@ def test_verlauf_gilt_ueber_alle_fassungen(repo) -> None:  # type: ignore[no-unt
             am=T0 + timedelta(hours=stunden),
         )
     assert lage(repo, repo.bid).offline
+
+
+# --- Der Pruefschritt im Tick (Task 8) ------------------------------------------------------
+
+
+from test_zentrale_pult_daten import (  # noqa: E402,F401  (Fixtures `pult`, `portal`)
+    _bindung,
+    _entscheiden,
+    _ereignisse,
+    _portal_bereit,
+    pult,
+    portal,
+)
+
+from bewerbung.zentrale import pult_daten  # noqa: E402
+from bewerbung.zentrale.anzeige_pruefung import AnzeigeBericht, Kandidat, pruefen_schritt  # noqa: E402
+
+ADRESSE = "https://jobs.example.test/stelle/1"
+
+
+def _weg(repository: ZentraleRepository, application_id: str, *stunden: int, code: str = "410") -> None:
+    for h in stunden:
+        vermerken(
+            repository,
+            application_id,
+            fassung=1,
+            adresse=ADRESSE,
+            ergebnis="weg",
+            code=code,
+            am=T0 + timedelta(hours=h),
+        )
+
+
+def _schritt(pult, netz, **optionen):  # type: ignore[no-untyped-def]
+    kandidaten = optionen.pop("kandidaten", None)
+    if kandidaten is None:
+        kandidaten = pult_daten.offene_anzeigen(pult.repository)
+    return pruefen_schritt(pult.repository, kandidaten, abruf=netz.abruf(), jetzt=T0, **optionen)
+
+
+def test_zweites_weg_bricht_die_unterlagen_karte_ab(pult) -> None:  # type: ignore[no-untyped-def]
+    _weg(pult.repository, pult.application_id, -6)
+    netz = Netz(status=410)
+
+    bericht = _schritt(pult, netz)
+
+    assert bericht == AnzeigeBericht(geprueft=1, abgebrochen=1, fehler=0)
+    (offline,) = _ereignisse(pult, "anzeige.offline")
+    assert offline.payload["status"] == 410
+    verbraucht = _ereignisse(pult, "approval.consumed")
+    assert [e.actor for e in verbraucht] == ["zentrale:anzeige"]
+    assert pult_daten.offene_anzeigen(pult.repository) == []
+
+
+def test_schon_offline_bricht_ohne_abfrage_ab(pult) -> None:  # type: ignore[no-untyped-def]
+    _weg(pult.repository, pult.application_id, -12, -6)
+    netz = Netz(status=410)
+
+    bericht = _schritt(pult, netz)
+
+    assert netz.abrufe == []
+    assert bericht.abgebrochen == 1 and bericht.fehler == 0
+
+
+def test_portal_karte_wird_nie_abgebrochen(portal) -> None:  # type: ignore[no-untyped-def]
+    p = portal()
+    _portal_bereit(p)
+    _weg(p.repository, p.application_id, -6)
+    netz = Netz(status=404)
+
+    bericht = pruefen_schritt(
+        p.repository, pult_daten.offene_anzeigen(p.repository), abruf=netz.abruf(), jetzt=T0
+    )
+
+    assert bericht.abgebrochen == 0 and bericht.fehler == 0
+    assert not [e for e in p.repository.list_events(p.application_id) if e.event_type == "anzeige.offline"]
+    assert lage(p.repository, p.application_id).offline
+
+
+def test_unklar_bricht_nie_ab(pult) -> None:  # type: ignore[no-untyped-def]
+    _weg(pult.repository, pult.application_id, -6)
+
+    bericht = _schritt(pult, Netz(status=503))
+
+    assert bericht.abgebrochen == 0
+    stand = lage(pult.repository, pult.application_id)
+    assert not stand.offline
+    zeile = pult.repository.connection.execute(
+        "SELECT ergebnis FROM anzeige_pruefungen WHERE application_id = ? ORDER BY pruefung_id DESC",
+        (pult.application_id,),
+    ).fetchone()
+    assert zeile[0] == "unklar"
+
+
+def _kandidat(nr: int, **werte: object) -> Kandidat:
+    angaben: dict[str, object] = {
+        "application_id": f"a{nr}",
+        "fassung": 1,
+        "bindung": "b",
+        "url": f"https://jobs.example.test/stelle/{nr}",
+        "portal": True,
+        **werte,
+    }
+    return Kandidat(**angaben)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def drei(repo) -> list[Kandidat]:  # type: ignore[no-untyped-def]
+    """Drei Bewerbungen in der Datenbank (a1..a3), keine vorher geprueft."""
+    ids = [repo.bid]  # type: ignore[attr-defined]
+    ids += [neue_bewerbung(repo, url=f"https://jobs.example.test/stelle/{n}", firma=f"F{n}") for n in (2, 3)]
+    return [_kandidat(n, application_id=i) for n, i in enumerate(ids, start=1)]
+
+
+def test_hoechstens_zwei_je_tick_nie_gepruefte_zuerst(repo, drei) -> None:  # type: ignore[no-untyped-def]
+    # Zwei sind schon vor 20 h bzw. 13 h geprueft (online, faellig), die dritte nie.
+    for kandidat, stunden in zip(drei[:2], (-20, -13)):
+        vermerken(
+            repo, kandidat.application_id, fassung=1, adresse=ADRESSE,
+            ergebnis="online", code="200", am=T0 + timedelta(hours=stunden),
+        )
+    netz = Netz(status=200)
+
+    bericht = pruefen_schritt(repo, list(reversed(drei)), abruf=netz.abruf(), jetzt=T0)
+
+    assert bericht.geprueft == 2
+    assert [a[0] for a in netz.abrufe] == [
+        "https://jobs.example.test/stelle/3",
+        "https://jobs.example.test/stelle/1",
+    ]
+
+
+def test_nach_45_sekunden_keine_neue_abfrage(repo, drei) -> None:  # type: ignore[no-untyped-def]
+    netz = Netz(status=200)
+    zeiten = iter([0.0, 0.0, 46.0])
+
+    bericht = pruefen_schritt(repo, drei, abruf=netz.abruf(), jetzt=T0, uhr=lambda: next(zeiten))
+
+    assert bericht.geprueft == 1
+    assert len(netz.abrufe) == 1
+
+
+def test_nicht_pruefbare_anzeige_wird_nie_angefragt(pult) -> None:  # type: ignore[no-untyped-def]
+    with pult.repository.connection:
+        pult.repository.connection.execute(
+            "UPDATE jobs SET url = 'https://de.linkedin.com/jobs/1'"
+        )
+    netz = Netz()
+
+    bericht = _schritt(pult, netz)
+
+    assert netz.gefragt == [] and netz.abrufe == []
+    assert bericht == AnzeigeBericht()
+    n = pult.repository.connection.execute("SELECT COUNT(*) FROM anzeige_pruefungen").fetchone()[0]
+    assert n == 0
+
+
+def test_felix_entscheidet_vorher_kein_fehler(pult) -> None:  # type: ignore[no-untyped-def]
+    kandidaten = pult_daten.offene_anzeigen(pult.repository)
+    assert len(kandidaten) == 1
+    _entscheiden(pult)
+    _weg(pult.repository, pult.application_id, -6)
+    netz = Netz(status=410)
+
+    bericht = _schritt(pult, netz, kandidaten=kandidaten)
+
+    assert bericht.abgebrochen == 0 and bericht.fehler == 0
+    assert not _ereignisse(pult, "anzeige.offline")
+
+
+def test_fehler_bei_einer_haelt_die_andere_nicht_auf(repo, caplog) -> None:  # type: ignore[no-untyped-def]
+    unbekannt = _kandidat(1, application_id="gibt-es-nicht")
+    echt = _kandidat(2, application_id=repo.bid)  # type: ignore[attr-defined]
+    netz = Netz(status=200)
+
+    with caplog.at_level("WARNING"):
+        bericht = pruefen_schritt(repo, [unbekannt, echt], abruf=netz.abruf(), jetzt=T0)
+
+    assert bericht.fehler == 1
+    assert len(netz.abrufe) == 2
+    assert lage(repo, repo.bid).letzte_pruefung is not None  # type: ignore[attr-defined]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "gibt-es-nicht" in text and "IntegrityError" in text
+    assert "jobs.example.test" not in text
+
+

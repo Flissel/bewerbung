@@ -134,6 +134,7 @@ from bewerbung.control.contracts import (
 )
 from bewerbung.control.runtime import ControlRuntime, PortalBindingProvider, TickResult
 from bewerbung.control.store import _validate_claimable_command
+from bewerbung.zentrale import anzeige_pruefung as _anzeige_pruefung
 from bewerbung.zentrale import antworten as _antworten
 from bewerbung.zentrale import autonomie as _autonomie
 from bewerbung.zentrale import durchsicht
@@ -595,6 +596,9 @@ class TickBericht:
     portal: was `portal_weg.portal_schritt` in diesem Tick tat (Portal-Abgabe Teil 1); None
     ohne Portal-Weg oder wenn der Schritt an einer Ausnahme scheiterte. Die JSON-Zeile traegt
     den Schluessel nur, wenn er gesetzt ist.
+    anzeige: was der Pruefschritt der Anzeigen in diesem Tick tat (geprueft, abgebrochen,
+    fehler); None ohne `anzeige` oder wenn der Schritt scheiterte. Die JSON-Zeile traegt den
+    Schluessel nur, wenn er gesetzt ist.
     Neue Felder kommen hinten an und haben einen Default."""
 
     code: str
@@ -629,6 +633,7 @@ class TickBericht:
     lauf_angefordert: bool = False
     uebersicht: str | None = None
     portal: _portal_weg.PortalBericht | None = None
+    anzeige: _anzeige_pruefung.AnzeigeBericht | None = None
 
     def als_json(self) -> str:
         daten: dict[str, object] = {
@@ -675,6 +680,8 @@ class TickBericht:
             ]
         if self.portal is not None:
             daten["portal"] = asdict(self.portal)
+        if self.anzeige is not None:
+            daten["anzeige"] = asdict(self.anzeige)
         return json.dumps(daten, sort_keys=True, separators=(",", ":"))
 
 
@@ -932,6 +939,7 @@ async def tick_und_zustellen(
     autonom: bool = False,
     not_aus_umgebung: bool = False,
     portal: _portal_weg.PortalPfade | None = None,
+    anzeige: _anzeige_pruefung.AnzeigeAbruf | None = None,
 ) -> TickBericht:
     """Ein Tick, dann Zustellung der neuen Freigaben, Nachzustellung und
     (mit eingerichteter Pruefadresse) die faelligen Durchsichten.
@@ -985,7 +993,13 @@ async def tick_und_zustellen(
     (antworten.antworten_pflegen): nach 30 Tagen ohne Antwort das Ereignis
     antwort.keine und hoechstens eine Sofort-Nachricht je eingeordneter
     Einladung, Testaufgabe oder Rueckfrage an Felix' eigene Adresse. Reserviert
-    wird vor dem Senden und nie wiederholt; die Zaehler stehen im Bericht."""
+    wird vor dem Senden und nie wiederholt; die Zaehler stehen im Bericht.
+
+    Mit `anzeige` prueft der Tick danach die Anzeigen der offenen Karten
+    (anzeige_pruefung.pruefen_schritt): hoechstens zwei Abfragen, nie laenger als 45 s, auch bei
+    Not-Aus und unabhaengig von Autonomie und Portal. Eine Unterlagen-Karte, deren Anzeige zweimal
+    im Abstand von mindestens sechs Stunden 404/410 meldet, bricht er ab; Portal-Karten nur
+    pruefen. Ein Fehler des Schritts haelt den Tick nicht auf."""
     not_aus_stand = _not_aus.not_aus_lesen(repository, umgebung=not_aus_umgebung)
     not_aus = not_aus_stand.an
     zurueckhalten = _bis_zum_go(repository) if benachrichtiger.durchsicht_eingerichtet else None
@@ -1053,6 +1067,16 @@ async def tick_und_zustellen(
     )
     gelesen = _eingang_lesen(repository, eingang, zeitpunkt)
     antwortlage = _antworten.antworten_pflegen(repository, benachrichtiger, jetzt=zeitpunkt)
+    anzeige_bericht: _anzeige_pruefung.AnzeigeBericht | None = None
+    if anzeige is not None:
+        try:
+            from bewerbung.zentrale import pult_daten as _pult_daten  # Import-Kreis, wie autonomie
+
+            anzeige_bericht = _anzeige_pruefung.pruefen_schritt(
+                repository, _pult_daten.offene_anzeigen(repository), abruf=anzeige, jetzt=zeitpunkt
+            )
+        except Exception as ausnahme:  # noqa: BLE001 - die Anzeige-Pruefung haelt den Tick nie auf
+            _LOG.warning("Anzeige: Schritt im Tick gescheitert (%s)", type(ausnahme).__name__)
     bilanz = _autonomie.AutonomBilanz()
     lauf_angefordert = False
     uebersicht: str | None = None
@@ -1102,6 +1126,7 @@ async def tick_und_zustellen(
         lauf_angefordert=lauf_angefordert,
         uebersicht=uebersicht,
         portal=portal_bericht,
+        anzeige=anzeige_bericht,
     )
 
 
@@ -1167,6 +1192,7 @@ def schleife(
                         autonom=umgebung.autonom,
                         not_aus_umgebung=umgebung.not_aus_umgebung,
                         portal=umgebung.portal_pfade(),
+                        anzeige=_anzeige_pruefung.AnzeigeAbruf(),
                     )
                 )
                 ziel.write(bericht.als_json() + "\n")

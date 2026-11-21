@@ -31,12 +31,14 @@ UMGEBUNGSVARIABLE = "BEWERBUNG_HERZSCHLAG"
 # (render.LIBREOFFICE_TIMEOUT_S = 180 s: Anschreiben des Kommandos und
 # Lebenslauf fuer die Durchsicht) + 60 s fuer die Zustellung (SMTP-Zeitlimit
 # 30 s je Mail) + 22,5 s fuer den IMAP-Eingang (eingang.IMAP_HOECHSTDAUER_S:
-# Frist 20 s, letzter Befehl hoechstens 0,5 s darueber, Abmelden 2 s) = 532,5 s,
-# aufgerundet auf die naechste Zehnerstelle darueber: ein langsamer Tick mit
-# zwei Umwandlungen, Mails und Postfach ist noch kein Haenger. Bleibt unter der
-# Lease (betrieb.LEASE_SEKUNDEN = 900 s).
+# Frist 20 s, letzter Befehl hoechstens 0,5 s darueber, Abmelden 2 s) + 45 s
+# Startgrenze des Anzeige-Schritts (anzeige_pruefung.SCHRITT_FRIST_S) + 20 s Frist der
+# letzten Abfrage (impressum.ABRUF_FRIST) = 597,5 s, aufgerundet auf die naechste
+# Zehnerstelle darueber: ein langsamer Tick mit zwei Umwandlungen, Mails, Postfach
+# und Anzeige-Pruefung ist noch kein Haenger. Bleibt unter der Lease
+# (betrieb.LEASE_SEKUNDEN = 900 s).
 # Als Zahl, nicht berechnet: der Healthcheck importiert nichts Schweres.
-HOECHSTALTER_S = 540
+HOECHSTALTER_S = 600
 MAX_FEHLER_IN_FOLGE = 5
 
 

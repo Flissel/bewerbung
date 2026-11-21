@@ -27,13 +27,14 @@ import http.client
 import ipaddress
 import logging
 import ssl
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
 
-from bewerbung.zentrale import impressum
+from bewerbung.zentrale import freigaben, impressum
 from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 
 _LOG = logging.getLogger(__name__)
@@ -266,3 +267,96 @@ def darstellung(repository: ZentraleRepository, application_id: str) -> dict[str
         "offline": stand.offline,
         "naechste_ab": stand.naechste_ab.isoformat() if stand.naechste_ab is not None else None,
     }
+
+
+MAX_JE_TICK = 2
+SCHRITT_FRIST_S = 45.0
+
+
+@dataclass(frozen=True)
+class AnzeigeBericht:
+    """Was der Pruefschritt eines Ticks tat."""
+
+    geprueft: int = 0
+    abgebrochen: int = 0
+    fehler: int = 0
+
+
+def _abbrechen(repository: ZentraleRepository, kandidat: Kandidat, stand: Lage) -> bool:
+    """Bricht die Unterlagen-Karte ab. Wahr bei Erfolg; Felix' frueherer Entscheid oder eine
+    neuere Fassung (`PultAblehnung`) ist nichts zu tun, kein Fehler."""
+    assert stand.eindeutig_code is not None and stand.erste_weg is not None
+    assert stand.zweite_weg is not None
+    try:
+        freigaben.anzeige_offline_ablehnen(
+            repository,
+            kandidat.application_id,
+            artifact_version=kandidat.fassung,
+            binding_sha256=kandidat.bindung,
+            status=int(stand.eindeutig_code),
+            erste_am=stand.erste_weg.isoformat(),
+            zweite_am=stand.zweite_weg.isoformat(),
+        )
+    except freigaben.PultAblehnung as ablehnung:
+        _LOG.info("Anzeige: %s nicht abgebrochen (%s)", kandidat.application_id, ablehnung.grund)
+        return False
+    return True
+
+
+def pruefen_schritt(
+    repository: ZentraleRepository,
+    kandidaten: Sequence[Kandidat],
+    *,
+    abruf: AnzeigeAbruf,
+    jetzt: datetime,
+    uhr: Callable[[], float] = time.monotonic,
+) -> AnzeigeBericht:
+    """Der Pruefschritt im Tick: bricht schon offene Unterlagen-Karten ab, fragt die faelligen
+    Anzeigen ab (hoechstens `MAX_JE_TICK`, keine neue nach `SCHRITT_FRIST_S`) und bricht eine
+    Unterlagen-Karte ab, die dadurch offline ist. Portal-Karten werden nur geprueft."""
+    geprueft = abgebrochen = fehler = 0
+    faellige: list[tuple[Kandidat, str, str, Lage]] = []
+    for kandidat in kandidaten:
+        try:
+            ziel = pruefbare_adresse(kandidat.url)
+            if ziel is None:
+                continue
+            stand = lage(repository, kandidat.application_id)
+            if not kandidat.portal and stand.offline:
+                abgebrochen += _abbrechen(repository, kandidat, stand)
+            elif faellig(stand, jetzt):
+                faellige.append((kandidat, ziel[0], ziel[1], stand))
+        except Exception as ausnahme:  # noqa: BLE001 - ein Kandidat haelt die anderen nicht auf
+            fehler += 1
+            _LOG.warning(
+                "Anzeige: %s fehlgeschlagen (%s)", kandidat.application_id, type(ausnahme).__name__
+            )
+    # Am laengsten faellig zuerst: nie Geprueftes (None), dann nach naechster Faelligkeit.
+    faellige.sort(
+        key=lambda f: (f[3].naechste_ab is not None, f[3].naechste_ab or jetzt, f[0].application_id)
+    )
+    start = uhr()
+    for kandidat, adresse, host, _stand in faellige[:MAX_JE_TICK]:
+        if uhr() - start >= SCHRITT_FRIST_S:
+            break
+        try:
+            ergebnis, code = abfragen(adresse, host, abruf)
+            vermerken(
+                repository,
+                kandidat.application_id,
+                fassung=kandidat.fassung,
+                adresse=adresse,
+                ergebnis=ergebnis,
+                code=code,
+                am=jetzt,
+            )
+            geprueft += 1
+            neu = lage(repository, kandidat.application_id)
+            if not kandidat.portal and neu.offline:
+                abgebrochen += _abbrechen(repository, kandidat, neu)
+        except Exception as ausnahme:  # noqa: BLE001 - ein Kandidat haelt die anderen nicht auf
+            fehler += 1
+            _LOG.warning(
+                "Anzeige: %s fehlgeschlagen (%s)", kandidat.application_id, type(ausnahme).__name__
+            )
+    return AnzeigeBericht(geprueft=geprueft, abgebrochen=abgebrochen, fehler=fehler)
