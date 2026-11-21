@@ -29,10 +29,12 @@ import logging
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
 
 from bewerbung.zentrale import impressum
+from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 
 _LOG = logging.getLogger(__name__)
 
@@ -138,3 +140,129 @@ def abfragen(url: str, host: str, abruf: AnzeigeAbruf) -> tuple[Ergebnis, str]:
     ergebnis, code = _abfrage(url, host, abruf)
     _LOG.info("Anzeige: %s %s", host, code)
     return ergebnis, code
+
+
+# --- Pruefungen speichern und lesen (Schema 14) -------------------------------------
+
+TAKT = timedelta(hours=12)
+WEG_ABSTAND = timedelta(hours=6)
+_CODE_MAX = 40
+
+
+@dataclass(frozen=True)
+class Lage:
+    """Der aus den gespeicherten Zeilen abgeleitete Stand einer Anzeige."""
+
+    letzte_pruefung: datetime | None
+    letzte_eindeutig: Literal["online", "weg"] | None
+    eindeutig_code: str | None
+    offline: bool
+    erste_weg: datetime | None
+    zweite_weg: datetime | None
+    naechste_ab: datetime | None
+
+
+def vermerken(
+    repository: ZentraleRepository,
+    application_id: str,
+    *,
+    fassung: int,
+    adresse: str,
+    ergebnis: Ergebnis,
+    code: str,
+    am: datetime,
+) -> None:
+    """Eine Pruefung anhaengen, in einer eigenen Schreibtransaktion. Ungueltige Eingaben
+    (`am` ohne Zeitzone, unbekanntes Ergebnis, Code leer oder laenger als 40, Adresse nicht
+    `https://` oder laenger als `MAX_ADRESSE`) sind ValueError, vor jedem Schreiben."""
+    if not isinstance(am, datetime) or am.tzinfo is None or am.utcoffset() is None:
+        raise ValueError("am braucht eine Zeitzone")
+    if ergebnis not in ("online", "weg", "unklar"):
+        raise ValueError("unbekanntes Ergebnis")
+    if not isinstance(code, str) or not 1 <= len(code) <= _CODE_MAX:
+        raise ValueError("ungueltiger Code")
+    if (
+        not isinstance(adresse, str)
+        or not adresse.startswith("https://")
+        or len(adresse) > MAX_ADRESSE
+    ):
+        raise ValueError("ungueltige Adresse")
+    zeit = am.astimezone(timezone.utc).isoformat()
+    with schreibtransaktion(repository) as verbindung:
+        verbindung.execute(
+            "INSERT INTO anzeige_pruefungen"
+            "(application_id, fassung, adresse, geprueft_am, ergebnis, code) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (application_id, fassung, adresse, zeit, ergebnis, code),
+        )
+
+
+def _zeit(wert: object) -> datetime | None:
+    if not isinstance(wert, str):
+        return None
+    try:
+        zeit = datetime.fromisoformat(wert)
+    except ValueError:
+        return None
+    if zeit.tzinfo is None or zeit.utcoffset() is None:
+        return None
+    return zeit.astimezone(timezone.utc)
+
+
+def lage(repository: ZentraleRepository, application_id: str) -> Lage:
+    """Stand der Anzeige aus den Zeilen der Bewerbung, nach `pruefung_id`. Eine Zeile mit
+    unlesbarer oder zeitzonenloser Zeit faellt ganz weg."""
+    zeilen = repository.connection.execute(
+        "SELECT geprueft_am, ergebnis, code FROM anzeige_pruefungen "
+        "WHERE application_id = ? ORDER BY pruefung_id",
+        (application_id,),
+    ).fetchall()
+    letzte: datetime | None = None
+    eindeutig: list[tuple[datetime, str, str]] = []
+    for zeile in zeilen:
+        zeit = _zeit(zeile[0])
+        if zeit is None:
+            continue
+        letzte = zeit
+        if zeile[1] in ("online", "weg"):
+            eindeutig.append((zeit, zeile[1], zeile[2]))
+    letzte_art = eindeutig[-1][1] if eindeutig else None
+    code = eindeutig[-1][2] if eindeutig else None
+    offline = False
+    erste: datetime | None = None
+    zweite: datetime | None = None
+    if len(eindeutig) >= 2:
+        vorletzte, jetzt = eindeutig[-2], eindeutig[-1]
+        if vorletzte[1] == "weg" and jetzt[1] == "weg" and jetzt[0] - vorletzte[0] >= WEG_ABSTAND:
+            offline, erste, zweite = True, vorletzte[0], jetzt[0]
+    naechste = None
+    if letzte is not None:
+        naechste = letzte + (WEG_ABSTAND if letzte_art == "weg" else TAKT)
+    return Lage(
+        letzte_pruefung=letzte,
+        letzte_eindeutig=letzte_art,  # type: ignore[arg-type]
+        eindeutig_code=code,
+        offline=offline,
+        erste_weg=erste,
+        zweite_weg=zweite,
+        naechste_ab=naechste,
+    )
+
+
+def faellig(lage: Lage, jetzt: datetime) -> bool:
+    """Wahr ohne Pruefung oder wenn `jetzt` die naechste Pruefung erreicht hat."""
+    return lage.naechste_ab is None or jetzt >= lage.naechste_ab
+
+
+def darstellung(repository: ZentraleRepository, application_id: str) -> dict[str, object] | None:
+    """Die Angaben fuer die Karte; ohne Pruefung None. Zeiten sind UTC-ISO."""
+    stand = lage(repository, application_id)
+    if stand.letzte_pruefung is None:
+        return None
+    return {
+        "letzte": stand.letzte_eindeutig,
+        "code": stand.eindeutig_code,
+        "geprueft_am": stand.letzte_pruefung.isoformat(),
+        "offline": stand.offline,
+        "naechste_ab": stand.naechste_ab.isoformat() if stand.naechste_ab is not None else None,
+    }

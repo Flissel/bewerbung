@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import http.client
+import sqlite3
 import ssl
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
+from bot_hilfen import neue_bewerbung
 
 from bewerbung.zentrale import anzeige_pruefung, impressum
-from bewerbung.zentrale.anzeige_pruefung import AnzeigeAbruf, abfragen, einordnen, pruefbare_adresse
+from bewerbung.zentrale.anzeige_pruefung import (
+    AnzeigeAbruf,
+    abfragen,
+    darstellung,
+    einordnen,
+    faellig,
+    lage,
+    pruefbare_adresse,
+    vermerken,
+)
+from bewerbung.zentrale.datenbank import ZentraleRepository
 
 
 class Netz:
@@ -176,3 +191,171 @@ def test_log_enthaelt_nur_host_und_code(caplog: pytest.LogCaptureFixture) -> Non
     with caplog.at_level("INFO", logger="bewerbung.zentrale.anzeige_pruefung"):
         abfragen("https://jobs.example.org/geheim?x=1", "jobs.example.org", netz.abruf())
     assert [r.getMessage() for r in caplog.records] == ["Anzeige: jobs.example.org 410"]
+
+
+# --- Pruefungen speichern und lesen (Schema 14) -------------------------------------
+
+T0 = datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Iterator[ZentraleRepository]:
+    repository = ZentraleRepository.open(tmp_path / "z.sqlite3")
+    repository.bid = neue_bewerbung(repository)  # type: ignore[attr-defined]
+    try:
+        yield repository
+    finally:
+        repository.connection.close()
+
+
+def _reihe(repo: ZentraleRepository, *zeilen: tuple[int, str, str]) -> None:
+    for stunden, ergebnis, code in zeilen:
+        vermerken(
+            repo,
+            repo.bid,  # type: ignore[attr-defined]
+            fassung=1,
+            adresse="https://jobs.example.org/1",
+            ergebnis=ergebnis,  # type: ignore[arg-type]
+            code=code,
+            am=T0 + timedelta(hours=stunden),
+        )
+
+
+def test_ohne_pruefung_faellig_ohne_darstellung(repo) -> None:  # type: ignore[no-untyped-def]
+    ergebnis = lage(repo, repo.bid)
+    assert ergebnis.letzte_pruefung is None and not ergebnis.offline and faellig(ergebnis, T0)
+    assert darstellung(repo, repo.bid) is None
+
+
+def test_online_naechste_nach_12_stunden(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "online", "200"))
+    ergebnis = lage(repo, repo.bid)
+    assert ergebnis.naechste_ab == T0 + timedelta(hours=12)
+    assert not faellig(ergebnis, T0 + timedelta(hours=11, minutes=59))
+    assert faellig(ergebnis, T0 + timedelta(hours=12))
+
+
+def test_nach_weg_naechste_nach_6_stunden(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"))
+    ergebnis = lage(repo, repo.bid)
+    assert (ergebnis.naechste_ab, ergebnis.offline) == (T0 + timedelta(hours=6), False)
+
+
+def test_zweimal_weg_mit_6_stunden_ist_offline(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"), (6, "weg", "410"))
+    ergebnis = lage(repo, repo.bid)
+    assert (ergebnis.offline, ergebnis.erste_weg, ergebnis.zweite_weg, ergebnis.eindeutig_code) == (
+        True,
+        T0,
+        T0 + timedelta(hours=6),
+        "410",
+    )
+
+
+def test_zweimal_weg_unter_6_stunden_ist_nicht_offline(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"), (5, "weg", "410"))
+    assert not lage(repo, repo.bid).offline
+
+
+def test_unklar_dazwischen_zaehlt_nicht(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"), (3, "unklar", "503"), (6, "weg", "404"))
+    ergebnis = lage(repo, repo.bid)
+    assert ergebnis.offline and ergebnis.eindeutig_code == "404"
+
+
+def test_online_dazwischen_setzt_zurueck(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"), (6, "online", "200"), (12, "weg", "410"))
+    assert not lage(repo, repo.bid).offline
+
+
+def test_unklar_nach_weg_wiederholt_nach_6_stunden(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"), (6, "unklar", "zeitlimit"))
+    assert lage(repo, repo.bid).naechste_ab == T0 + timedelta(hours=12)
+
+
+def test_nur_unklar(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "unklar", "403"))
+    ergebnis = lage(repo, repo.bid)
+    assert (ergebnis.letzte_eindeutig, ergebnis.naechste_ab) == (None, T0 + timedelta(hours=12))
+
+
+def test_darstellung(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"))
+    assert darstellung(repo, repo.bid) == {
+        "letzte": "weg",
+        "code": "410",
+        "geprueft_am": T0.isoformat(),
+        "offline": False,
+        "naechste_ab": (T0 + timedelta(hours=6)).isoformat(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("spalte", "wert"), [("ergebnis", "kaputt"), ("adresse", "http://x.example.org/")]
+)
+def test_tabelle_weist_falsches_ab(repo, spalte, wert) -> None:  # type: ignore[no-untyped-def]
+    werte = {"ergebnis": "online", "adresse": "https://x.example.org/"} | {spalte: wert}
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.connection.execute(
+            "INSERT INTO anzeige_pruefungen(application_id, fassung, adresse, geprueft_am,"
+            " ergebnis, code) VALUES (?, 1, ?, ?, ?, '200')",
+            (repo.bid, werte["adresse"], T0.isoformat(), werte["ergebnis"]),
+        )
+
+
+def test_zeit_ohne_zeitzone_ist_valueerror_und_schreibt_nichts(repo) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError):
+        vermerken(
+            repo,
+            repo.bid,
+            fassung=1,
+            adresse="https://x.example.org/",
+            ergebnis="online",
+            code="200",
+            am=datetime(2026, 11, 21, 8, 0),
+        )
+    assert repo.connection.execute("SELECT COUNT(*) FROM anzeige_pruefungen").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "falsch",
+    [
+        {"ergebnis": "kaputt"},
+        {"code": ""},
+        {"code": "x" * 41},
+        {"adresse": "http://x.example.org/"},
+        {"adresse": "https://x.example.org/" + "a" * 2000},
+    ],
+)
+def test_vermerken_prueft_vor_dem_schreiben(repo, falsch) -> None:  # type: ignore[no-untyped-def]
+    werte = {"adresse": "https://x.example.org/", "ergebnis": "online", "code": "200"} | falsch
+    with pytest.raises(ValueError):
+        vermerken(repo, repo.bid, fassung=1, am=T0, **werte)
+    assert repo.connection.execute("SELECT COUNT(*) FROM anzeige_pruefungen").fetchone()[0] == 0
+
+
+def test_unlesbare_zeit_faellt_weg(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "online", "200"))
+    for zeit in ("kaputt", "2026-11-21T20:00:00"):
+        repo.connection.execute(
+            "INSERT INTO anzeige_pruefungen(application_id, fassung, adresse, geprueft_am,"
+            " ergebnis, code) VALUES (?, 1, 'https://x.example.org/', ?, 'weg', '410')",
+            (repo.bid, zeit),
+        )
+    repo.connection.commit()
+    ergebnis = lage(repo, repo.bid)
+    assert (ergebnis.letzte_pruefung, ergebnis.letzte_eindeutig) == (T0, "online")
+
+
+def test_verlauf_gilt_ueber_alle_fassungen(repo) -> None:  # type: ignore[no-untyped-def]
+    for fassung, stunden in ((1, 0), (2, 6)):
+        vermerken(
+            repo,
+            repo.bid,
+            fassung=fassung,
+            adresse="https://x.example.org/",
+            ergebnis="weg",
+            code="410",
+            am=T0 + timedelta(hours=stunden),
+        )
+    assert lage(repo, repo.bid).offline

@@ -721,7 +721,7 @@ def test_healthz_meldet_schema_version(client: TestClient) -> None:
         200,
         {"status": "ok", "schema_version": SCHEMA_VERSION},
     )
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
 
 
 def test_healthz_ohne_schluessel_ist_offen(datenbank: Path, umgebung: AgentUmgebung) -> None:

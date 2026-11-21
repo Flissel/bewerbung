@@ -21,7 +21,7 @@ def test_initialize_schema_creates_core_tables(tmp_path: Path) -> None:
         )
     }
 
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
     assert {
         "schema_migrations",
         "jobs",
@@ -92,8 +92,8 @@ def test_initialize_schema_adds_decision_binding_to_existing_v1_database(
         )
     ]
     assert "approved_decision" in columns
-    assert SCHEMA_VERSION == 13
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert SCHEMA_VERSION == 14
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
 
 def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempotently(
@@ -184,7 +184,7 @@ def test_initialize_schema_upgrades_real_v2_evidence_without_data_loss_idempoten
         "legacy",
         0,
     )
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
 
 def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
@@ -251,7 +251,7 @@ def test_initialize_schema_upgrades_v3_commands_without_data_loss_idempotently(
         "result_code", "last_error_code",
     } <= columns
     assert tuple(row) == ("command-1", 0, None, None)
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
 
 def test_v4_migration_rolls_back_all_changes_when_table_creation_fails(
@@ -368,7 +368,7 @@ def test_v5_migration_preserves_v4_approval_and_is_idempotent(tmp_path: Path) ->
     assert 'WHERECONSUMED_ATISNULLANDREVOKED_ATISNULL' in normalized_index_sql
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
 
 def test_v5_migration_rolls_back_columns_index_and_marker_on_late_failure(
@@ -655,7 +655,7 @@ def test_concurrent_repository_open_upgrades_v3_without_locking(
                     executor.map(lambda _unused: open_from_separate_connection(), range(2))
                 )
 
-        assert versions == [13, 13]
+        assert versions == [14, 14]
 
 
 @pytest.mark.parametrize(
@@ -786,7 +786,7 @@ def _v6_herstellen(connection: sqlite3.Connection) -> None:
         'lauf_schritte', 'lauf_bewertungen', 'agent_puls', 'laeufe',
     ):
         connection.execute(f'DROP TABLE {tabelle}')
-    connection.execute('DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13)')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12, 13, 14)')
     connection.commit()
 
 
@@ -879,7 +879,7 @@ def test_v5_datenbank_wird_verlustfrei_auf_6_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     assert [
         tuple(row)
         for row in connection.execute(
@@ -1117,7 +1117,7 @@ def test_v6_datenbank_wird_verlustfrei_auf_7_gehoben(tmp_path: Path) -> None:
     assert nachher == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     assert [
         tuple(row) for row in connection.execute('SELECT lauf_id, status, ziel FROM laeufe')
     ] == [('hl-20261027-a1b2c3', 'angefordert', 5)]
@@ -1219,7 +1219,7 @@ def _lauf_schritte_vor_12_herstellen(connection: sqlite3.Connection) -> None:
         connection.execute(
             "UPDATE sqlite_sequence SET seq = ? WHERE name = 'lauf_schritte'", (zaehler['seq'],)
         )
-    connection.execute('DELETE FROM schema_migrations WHERE version IN (12, 13)')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (12, 13, 14)')
     connection.commit()
 
 
@@ -1246,7 +1246,7 @@ def _v7_herstellen(connection: sqlite3.Connection) -> None:
     if zeilen:
         platzhalter = ', '.join('?' for _ in zeilen[0])
         connection.executemany(f'INSERT INTO lauf_schritte VALUES ({platzhalter})', zeilen)
-    connection.execute('DELETE FROM schema_migrations WHERE version IN (8, 9, 10, 11, 12, 13)')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (8, 9, 10, 11, 12, 13, 14)')
     connection.commit()
 
 
@@ -1381,7 +1381,7 @@ def test_migration_7_nach_8_verlustfrei(tmp_path: Path) -> None:
     } == vorher
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     assert [
         (row['name'], row['type'], row['notnull'], row['pk'])
         for row in connection.execute('PRAGMA table_info(lauf_schritte)')
@@ -1463,7 +1463,7 @@ def _v8_herstellen(connection: sqlite3.Connection) -> None:
     connection.execute('DROP TABLE not_aus')
     connection.execute('DROP TABLE tagesuebersichten')
     _lauf_schritte_vor_12_herstellen(connection)
-    connection.execute('DELETE FROM schema_migrations WHERE version IN (9, 10, 11, 12, 13)')
+    connection.execute('DELETE FROM schema_migrations WHERE version IN (9, 10, 11, 12, 13, 14)')
     connection.commit()
 
 
@@ -1556,7 +1556,7 @@ def test_schema_9_aus_8(tmp_path: Path) -> None:
     } >= {'not_aus', 'tagesuebersichten'}
     assert [row['version'] for row in connection.execute(
         'SELECT version FROM schema_migrations ORDER BY version'
-    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    )] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     assert {
         tabelle: _zeilen_vor_12(connection, tabelle)
         for tabelle in tabellen
@@ -1608,7 +1608,7 @@ def test_migration_11_fuegt_portal_spalten_hinzu(tmp_path: Path) -> None:
     initialize_schema(connection)
     initialize_schema(connection)  # zweimal migrieren ist idempotent
 
-    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 13
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 14
     zeile = connection.execute(
         'SELECT modus, fenster_phase, selbst_grund, fuell_fehler FROM portal_laeufe'
     ).fetchone()
@@ -1643,7 +1643,7 @@ def test_migration_12_fuegt_formular_adresse_hinzu(tmp_path: Path) -> None:
     initialize_schema(connection)
     initialize_schema(connection)  # zweimal migrieren ist idempotent
 
-    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 13
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 14
     zeile = connection.execute('SELECT * FROM portal_laeufe').fetchone()
     assert tuple(zeile)[:len(vorher)] == vorher  # Zeile unveraendert
     assert (zeile['formular_adresse'], zeile['formular_adresse_art']) == (None, None)
@@ -1702,8 +1702,8 @@ def _feedback_event_anlegen(connection: sqlite3.Connection) -> int:
     return cursor.lastrowid
 
 
-def test_schema_version_ist_13() -> None:
-    assert schema.SCHEMA_VERSION == 13
+def test_schema_version_ist_14() -> None:
+    assert schema.SCHEMA_VERSION == 14
 
 
 def test_ueberarbeiten_schritt_ohne_lauf_mit_bewerbung_und_feedback(tmp_path: Path) -> None:
@@ -1783,7 +1783,7 @@ def test_migration_11_nach_12_verlustfrei(tmp_path: Path) -> None:
     ]
     assert [zeile[:-1] for zeile in nachher] == vorher
     assert [zeile[-1] for zeile in nachher] == [None, None, None]
-    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 13
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 14
     assert [
         (row['name'], row['type'], row['notnull'], row['pk'])
         for row in connection.execute('PRAGMA table_info(lauf_schritte)')
@@ -1797,3 +1797,42 @@ def test_migration_11_nach_12_verlustfrei(tmp_path: Path) -> None:
     _schritt_einfuegen(connection, art='auswerten', lauf_id=None)
     connection.commit()
     assert connection.execute('SELECT MAX(schritt_id) FROM lauf_schritte').fetchone()[0] == 5
+
+
+def test_migration_14_legt_anzeige_pruefungen_an_und_ist_wiederholbar(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / 'zentrale.sqlite3')
+    initialize_schema(connection)
+    initialize_schema(connection)
+    assert [row[0] for row in connection.execute(
+        'SELECT version FROM schema_migrations ORDER BY version'
+    )].count(14) == 1
+    spalten = [row['name'] for row in connection.execute('PRAGMA table_info(anzeige_pruefungen)')]
+    assert spalten == [
+        'pruefung_id', 'application_id', 'fassung', 'adresse', 'geprueft_am', 'ergebnis', 'code',
+    ]
+    assert connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name = 'anzeige_pruefungen_bewerbung'"
+    ).fetchone()[0] == 1
+
+
+def test_migration_14_von_stand_13_ohne_datenverlust(tmp_path: Path) -> None:
+    connection = open_database(tmp_path / 'zentrale.sqlite3')
+    initialize_schema(connection)
+    # Stand von Schema 13: ohne Tabelle und ohne Vermerk 14, aber mit Daten.
+    connection.execute('DROP TABLE anzeige_pruefungen')
+    connection.execute('DELETE FROM schema_migrations WHERE version = 14')
+    connection.execute(
+        "INSERT INTO portal_laeufe (lauf_id, application_id, artifact_version, formular_url,"
+        " zustand, erstellt, geaendert) VALUES ('pl-" + 'a' * 20 + "', 'app-1', 1,"
+        " 'https://portal.example/apply', 'bereit', 'jetzt', 'jetzt')"
+    )
+    connection.commit()
+    vorher = tuple(connection.execute('SELECT * FROM portal_laeufe').fetchone())
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 13
+
+    initialize_schema(connection)
+    initialize_schema(connection)
+
+    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 14
+    assert tuple(connection.execute('SELECT * FROM portal_laeufe').fetchone()) == vorher
+    assert connection.execute('SELECT COUNT(*) FROM anzeige_pruefungen').fetchone()[0] == 0
