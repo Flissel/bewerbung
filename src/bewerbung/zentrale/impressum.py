@@ -377,14 +377,24 @@ def _lies_begrenzt(antwort: http.client.HTTPResponse, roh: socket.socket, ende: 
     return b"".join(teile)
 
 
-def _https_get(url: str, host: str, ip: str) -> tuple[int, dict[str, str], bytes]:
+def _https_get(
+    url: str,
+    host: str,
+    ip: str,
+    *,
+    user_agent: str = USER_AGENT,
+    rumpf_lesen: bool = True,
+) -> tuple[int, dict[str, str], bytes]:
     """Ein GET von `url` ueber HTTPS, verbunden mit `ip`. Status, Kopfzeilen (Namen klein; bei
     Wiederholung gilt die erste) und der Rumpf, der bei Status 200 gelesen wird - hoechstens
     `MAX_RUMPF` + 1 Byte, damit der Aufrufer ein Ueberschreiten merkt.
 
     Das Ganze hat `ABRUF_FRIST` Sekunden, vom Verbindungsaufbau bis zum letzten Byte: Ein Wachhund
     trennt die Verbindung an der Frist (auch im Handshake oder in den Kopfzeilen, wo ein
-    Gegenueber sonst Byte fuer Byte tropfen koennte). Die Folge ist `TimeoutError`."""
+    Gegenueber sonst Byte fuer Byte tropfen koennte). Die Folge ist `TimeoutError`.
+
+    `user_agent` ersetzt den Standard; mit `rumpf_lesen=False` ist der Rumpf immer leer und es
+    wird nichts davon gelesen."""
     teile = urlsplit(url)
     pfad = (teile.path or "/") + (f"?{teile.query}" if teile.query else "")
     ende = time.monotonic() + ABRUF_FRIST
@@ -398,7 +408,7 @@ def _https_get(url: str, host: str, ip: str) -> tuple[int, dict[str, str], bytes
             "GET",
             pfad,
             headers={
-                "User-Agent": USER_AGENT,
+                "User-Agent": user_agent,
                 "Accept": "text/html,application/xhtml+xml;q=0.9",
                 "Accept-Language": "de,en;q=0.5",
                 "Connection": "close",
@@ -411,7 +421,7 @@ def _https_get(url: str, host: str, ip: str) -> tuple[int, dict[str, str], bytes
         kopf: dict[str, str] = {}
         for name, wert in antwort.getheaders():
             kopf.setdefault(name.lower(), wert)
-        rumpf = _lies_begrenzt(antwort, roh, ende) if antwort.status == 200 else b""
+        rumpf = _lies_begrenzt(antwort, roh, ende) if rumpf_lesen and antwort.status == 200 else b""
         if verbindung.abgelaufen.is_set():
             # Der Wachhund hat getrennt: was angekommen ist, ist abgeschnitten.
             raise TimeoutError("Abruf dauert zu lange")
