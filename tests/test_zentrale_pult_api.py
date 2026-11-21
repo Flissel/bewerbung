@@ -31,12 +31,16 @@ from bot_hilfen import (
 from fastapi.testclient import TestClient
 
 from bewerbung.control.runtime import TickResult
-from bewerbung.zentrale import autonomie
+from bewerbung.zentrale import anzeige_pruefung, autonomie
 from bewerbung.zentrale import pult as pult_modul
 from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen, entwurf_fuer_version
-from bewerbung.zentrale.freigaben import ApprovalError, ueberarbeitung_ausloesen
+from bewerbung.zentrale.freigaben import (
+    ApprovalError,
+    anzeige_offline_ablehnen,
+    ueberarbeitung_ausloesen,
+)
 from bewerbung.zentrale.laeufe import (
     PULS_AGENT,
     LaufFehler,
@@ -663,7 +667,9 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "portal",
         "ueberarbeitung",
         "abweichungen",
+        "anzeige",
     }
+    assert karte["anzeige"] is None
     assert karte["ueberarbeitung"] is None and karte["abweichungen"] is None
     assert set(karte["versand"]) == {"kanal", "an", "warnung"}
     assert karte["pruefnotiz"] is None
@@ -686,7 +692,10 @@ def test_vertrag_von_karte_und_verlauf(pult: _Pult) -> None:
         "anzeige_url",
         "ausgang",
         "versand_an",
+        "grund",
+        "anzeige_status",
     }
+    assert verlauf["grund"] is None and verlauf["anzeige_status"] is None
 
 
 def test_karte_zeigt_versandziel_und_freemail_warnung(pult: _Pult) -> None:
@@ -1949,3 +1958,43 @@ def test_not_aus_api_bot_env(tmp_path: Path) -> None:
     # Setzen im Pult ändert an der Antwort nichts: bot.env bleibt die Quelle.
     gesetzt = client.post(NOT_AUS, headers=K, json={"an": True, "von": "felix", "grund": "Urlaub"})
     assert (gesetzt.status_code, gesetzt.json()) == (200, aus_der_umgebung)
+
+
+def test_offene_karte_traegt_den_pruefstand_der_anzeige(pult: _Pult) -> None:
+    assert "anzeige" in _karte(pult) and _karte(pult)["anzeige"] is None
+    repository = ZentraleRepository.open(pult.datenbank)
+    try:
+        anzeige_pruefung.vermerken(
+            repository,
+            pult.application_id,
+            fassung=1,
+            adresse="https://jobs.example.test/stelle/1",
+            ergebnis="online",
+            code="200",
+            am=datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc),
+        )
+        erwartet = anzeige_pruefung.darstellung(repository, pult.application_id)
+    finally:
+        repository.connection.close()
+    assert erwartet is not None
+    assert _karte(pult)["anzeige"] == erwartet
+
+
+def test_verlauf_traegt_grund_und_anzeige_status_des_abbruchs(pult: _Pult) -> None:
+    repository = ZentraleRepository.open(pult.datenbank)
+    try:
+        anzeige_offline_ablehnen(
+            repository,
+            pult.application_id,
+            artifact_version=1,
+            binding_sha256=_karte(pult)["bindung"],
+            status=410,
+            erste_am="2026-11-21T08:00:00+00:00",
+            zweite_am="2026-11-21T14:00:00+00:00",
+        )
+    finally:
+        repository.connection.close()
+    (verlauf,) = pult.client.get(f"{BASIS}?status=entschieden", headers=K).json()["bewerbungen"]
+    assert verlauf["grund"] == "anzeige_offline"
+    assert verlauf["anzeige_status"] == 410
+    assert verlauf["entscheidung"] == "reject"

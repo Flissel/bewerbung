@@ -31,10 +31,17 @@ from bot_hilfen import (
     werkstatt_runtime,
 )
 
+from test_zentrale_portal_weg import (  # noqa: F401  (Fixture `portal`)
+    JETZT as PORTAL_JETZT,
+    ZEILEN as PORTAL_ZEILEN,
+    portal,
+)
+
 from bewerbung import cli
 from bewerbung.control.runtime import TickResult
 from bewerbung.zentrale import (
     aenderungen,
+    anzeige_pruefung,
     autonomie,
     durchsicht,
     entwuerfe,
@@ -48,7 +55,9 @@ from bewerbung.zentrale.bedienung import archivieren
 from bewerbung.zentrale.datenbank import ZentraleRepository, schreibtransaktion
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
 from bewerbung.zentrale.freigaben import (
+    AKTEUR_ANZEIGE,
     PultAblehnung,
+    anzeige_offline_ablehnen,
     approval_binding_by_id,
     consume_approval,
     entscheiden_ohne_token,
@@ -61,9 +70,12 @@ from bewerbung.zentrale.pult_daten import (
     feedback_erfassen,
     lauf_darstellung,
     lauf_uebersicht_darstellung,
+    offene_anzeigen,
     offene_bewerbungen,
     offenes_feedback,
+    portal_karten,
 )
+from bewerbung.zentrale.modelle import ApplicationStatus
 from bewerbung.zentrale.versandziel import (
     FREEMAIL_WARNUNG,
     versandziel_lesen,
@@ -601,6 +613,8 @@ def test_verlauf_als_dict_ist_json_und_ohne_geheimnisse(pult: _Pult) -> None:
         "anzeige_url",
         "ausgang",
         "versand_an",
+        "grund",
+        "anzeige_status",
     }
     assert daten["anzeige_url"] == "https://jobs.example.test/stelle/1"
     assert (daten["ausgang"], daten["versand_an"]) == ("offen", None)
@@ -1733,7 +1747,12 @@ def test_karte_autonom_als_dict_ist_json(hermes: ZentraleRepository, tmp_path: P
     daten = karte.als_dict()
 
     assert set(daten) == {f.name for f in fields(PultKarte)}
-    assert [f.name for f in fields(PultKarte)][-3:] == ["portal", "ueberarbeitung", "abweichungen"]
+    assert [f.name for f in fields(PultKarte)][-4:] == [
+        "portal",
+        "ueberarbeitung",
+        "abweichungen",
+        "anzeige",
+    ]
     assert isinstance(daten["autonom"], dict) and daten["autonom"] is not karte.autonom
     assert json.loads(json.dumps(daten, ensure_ascii=False)) == daten
 
@@ -2098,3 +2117,191 @@ def test_kaputter_stand_oder_abweichungen_halten_die_liste_nicht_auf(
     assert heil is not None and heil["stand"] == "wartet"
     assert "geheimer Text" not in caplog.text
     assert caplog.text.count("RuntimeError") == 2
+
+
+AUSGANG_NACH_ABBRUCH = "abgelehnt"
+
+
+# --- Pruefstand der Anzeige an der Karte, Kandidaten, Abbruch im Verlauf -------------------
+
+
+def _portal_bereit(p) -> None:  # type: ignore[no-untyped-def]
+    """Der Portal-Lauf nach der Meldung `vorbereitet`: eine Portal-Karte steht."""
+    p.vorbereitet()
+    p.melden("vorbereitet", hindernis="keins", feldtabelle=PORTAL_ZEILEN, fragen=())
+    p.tick()
+
+
+def _bindung_von(repository: ZentraleRepository, application_id: str) -> str:
+    zeile = repository.connection.execute(
+        "SELECT b.sha256 AS sha FROM applications AS a "
+        "JOIN artifacts AS b ON b.application_id = a.application_id "
+        "AND b.kind = 'approval-binding' AND b.version = a.artifact_version "
+        "WHERE a.application_id = ?",
+        (application_id,),
+    ).fetchone()
+    return str(zeile["sha"])
+
+
+def _vermerken(repository: ZentraleRepository, application_id: str, **werte: object) -> None:
+    angaben: dict[str, object] = {
+        "fassung": 1,
+        "adresse": "https://jobs.example.test/stelle/1",
+        "ergebnis": "online",
+        "code": "200",
+        "am": datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc),
+        **werte,
+    }
+    anzeige_pruefung.vermerken(repository, application_id, **angaben)  # type: ignore[arg-type]
+
+
+def test_offene_anzeigen_sind_genau_die_offenen_karten(portal) -> None:  # type: ignore[no-untyped-def]
+    p = portal()
+    _portal_bereit(p)
+    repository, artefakte, profil = p.repository, p.umgebung.artefakte, p.umgebung.profil
+    offen, _ = _vorlegen(
+        repository, artefakte, profil, url="https://jobs.example.test/stelle/zwei", firma="Zwei AG"
+    )
+    entschieden, _ = _vorlegen(
+        repository, artefakte, profil, url="https://jobs.example.test/stelle/drei", firma="Drei AG"
+    )
+    versand, _ = _vorlegen(
+        repository, artefakte, profil, url="https://jobs.example.test/stelle/vier", firma="Vier AG"
+    )
+    entscheiden_ohne_token(
+        repository,
+        entschieden,
+        entscheidung="approve",
+        artifact_version=1,
+        binding_sha256=_bindung_von(repository, entschieden),
+        actor="sales-ui:felix",
+    )
+    with repository.connection:
+        repository.connection.execute(
+            "UPDATE applications SET status = ? WHERE application_id = ?",
+            (ApplicationStatus.WARTET_AUF_ABSENDEFREIGABE.value, versand),
+        )
+
+    karten = offene_bewerbungen(repository, artifact_root=artefakte) + portal_karten(
+        repository, artifact_root=artefakte, jetzt=PORTAL_JETZT
+    )
+    kandidaten = offene_anzeigen(repository)
+
+    erwartet = {k.application_id for k in karten}
+    assert erwartet == {p.application_id, offen}
+    assert {k.application_id for k in kandidaten} == erwartet
+    assert len(kandidaten) == len(karten) == 2
+    for kandidat in kandidaten:
+        assert isinstance(kandidat, anzeige_pruefung.Kandidat)
+        karte = next(k for k in karten if k.application_id == kandidat.application_id)
+        assert (kandidat.fassung, kandidat.bindung) == (karte.fassung, karte.bindung)
+        assert kandidat.portal is (karte.portal is not None)
+        url = repository.connection.execute(
+            "SELECT j.url FROM applications AS a JOIN jobs AS j ON j.job_id = a.job_id "
+            "WHERE a.application_id = ?",
+            (kandidat.application_id,),
+        ).fetchone()[0]
+        assert kandidat.url == url
+    assert {k.application_id: k.portal for k in kandidaten} == {p.application_id: True, offen: False}
+
+
+def test_offene_anzeigen_ueberspringt_eine_kaputte_portal_zeile(portal) -> None:  # type: ignore[no-untyped-def]
+    p = portal()
+    _portal_bereit(p)
+    assert [k.application_id for k in offene_anzeigen(p.repository)] == [p.application_id]
+    with p.repository.connection:
+        p.repository.connection.execute(
+            "UPDATE portal_laeufe SET fragen = ? WHERE lauf_id = ?", ('[{"x": 1}]', p.lauf_id)
+        )
+    assert portal_karten(p.repository, artifact_root=None, jetzt=PORTAL_JETZT) == []
+    assert offene_anzeigen(p.repository) == []
+
+
+def test_karte_ohne_pruefung_hat_anzeige_none_und_den_schluessel(pult: _Pult) -> None:
+    karte = _karte(pult)
+    assert karte.anzeige is None
+    daten = karte.als_dict()
+    assert "anzeige" in daten and daten["anzeige"] is None
+
+
+def test_karte_traegt_den_pruefstand(pult: _Pult) -> None:
+    _vermerken(pult.repository, pult.application_id)
+    erwartet = anzeige_pruefung.darstellung(pult.repository, pult.application_id)
+    assert erwartet is not None
+    karte = _karte(pult)
+    assert karte.anzeige == erwartet
+    assert karte.als_dict()["anzeige"] == erwartet
+
+
+def test_portal_karte_traegt_den_pruefstand(portal) -> None:  # type: ignore[no-untyped-def]
+    p = portal()
+    _portal_bereit(p)
+    (karte,) = portal_karten(p.repository, artifact_root=None, jetzt=PORTAL_JETZT)
+    assert karte.anzeige is None and "anzeige" in karte.als_dict()
+    _vermerken(p.repository, p.application_id, fassung=p.fassung())
+    erwartet = anzeige_pruefung.darstellung(p.repository, p.application_id)
+    assert erwartet is not None
+    (karte,) = portal_karten(p.repository, artifact_root=None, jetzt=PORTAL_JETZT)
+    assert karte.anzeige == erwartet
+
+
+def test_ein_kaputter_pruefstand_haelt_die_karte_nicht_auf(
+    pult: _Pult, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def kaputt(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("geheimer Text")
+
+    monkeypatch.setattr(anzeige_pruefung, "darstellung", kaputt)
+    with caplog.at_level(logging.WARNING):
+        karte = _karte(pult)
+    assert karte.anzeige is None
+    assert "RuntimeError" in caplog.text and "geheimer Text" not in caplog.text
+
+
+def test_verlauf_zeigt_den_abbruch_mit_grund(pult: _Pult) -> None:
+    andere, _ = _vorlegen(
+        pult.repository,
+        pult.artefakte,
+        pult.profil,
+        url="https://jobs.example.test/stelle/zwei",
+        firma="Zwei AG",
+    )
+    entscheiden_ohne_token(
+        pult.repository,
+        andere,
+        entscheidung="approve",
+        artifact_version=1,
+        binding_sha256=_bindung_von(pult.repository, andere),
+        actor="sales-ui:felix",
+    )
+    anzeige_offline_ablehnen(
+        pult.repository,
+        pult.application_id,
+        artifact_version=1,
+        binding_sha256=_bindung(pult),
+        status=404,
+        erste_am="2026-11-21T08:00:00+00:00",
+        zweite_am="2026-11-21T14:00:00+00:00",
+    )
+
+    # Vor dem Tick steht das Kommando noch aus: der Ausgang ist wie bei Felix' eigener Ablehnung "offen".
+    (vorher,) = [
+        e for e in entschiedene_bewerbungen(pult.repository) if e.application_id == pult.application_id
+    ]
+    assert vorher.ausgang == "offen"
+    for _ in range(3):  # ein Kommando je Tick; die Freigabe der anderen Bewerbung liegt davor
+        tick(werkstatt_runtime(pult.repository, pult.artefakte, pult.profil))
+    verlauf = {e.application_id: e for e in entschiedene_bewerbungen(pult.repository)}
+
+    abbruch = verlauf[pult.application_id]
+    assert abbruch.entscheidung == "reject"
+    assert abbruch.von == AKTEUR_ANZEIGE
+    assert abbruch.grund == "anzeige_offline"
+    assert abbruch.anzeige_status == 404
+    assert abbruch.ausgang == AUSGANG_NACH_ABBRUCH
+    eigene = verlauf[andere]
+    assert eigene.entscheidung == "approve"
+    assert eigene.grund is None and eigene.anzeige_status is None
+    daten = abbruch.als_dict()
+    assert daten["grund"] == "anzeige_offline" and daten["anzeige_status"] == 404
+    assert eigene.als_dict()["grund"] is None and "anzeige_status" in eigene.als_dict()
