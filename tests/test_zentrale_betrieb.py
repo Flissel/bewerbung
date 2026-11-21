@@ -48,6 +48,7 @@ from bewerbung.zentrale import (
     impressum,
     laeufe,
     not_aus,
+    pult_daten,
     tagesuebersicht,
     zustellung,
 )
@@ -3074,6 +3075,33 @@ def test_tick_prueft_anzeigen_auch_bei_not_aus(lage: _Lage, tmp_path: Path) -> N
     assert bericht.anzeige == AnzeigeBericht(geprueft=1, abgebrochen=0, fehler=0)
     assert '"anzeige":{"abgebrochen":0,"fehler":0,"geprueft":1}' in bericht.als_json()
     assert len(netz.abrufe) == 1
+
+
+def test_tick_bricht_eine_offline_karte_ab_ohne_versand(lage: _Lage, tmp_path: Path) -> None:
+    application_id = hermes_fassung_anlegen(lage.repository, tmp_path, verarbeiten=False)
+    lage.tick()
+    mails_vorher = len(lage.mails())
+    jetzt = datetime.now(timezone.utc)
+    anzeige_pruefung.vermerken(
+        lage.repository,
+        application_id,
+        fassung=1,
+        adresse="https://jobs.example.test/stelle/1",
+        ergebnis="weg",
+        code="410",
+        am=jetzt - timedelta(hours=6),
+    )
+    assert [k.application_id for k in pult_daten.offene_anzeigen(lage.repository)] == [application_id]
+    netz = Netz(status=410)
+
+    bericht = lage.tick(jetzt=jetzt, anzeige=AnzeigeAbruf(netz.aufloeser, netz.abrufer))
+
+    assert bericht.anzeige == AnzeigeBericht(geprueft=1, abgebrochen=1, fehler=0)
+    assert len(netz.abrufe) == 1
+    assert len(lage.ereignisse(application_id, "anzeige.offline")) == 1
+    assert pult_daten.offene_anzeigen(lage.repository) == []
+    assert len(lage.mails()) == mails_vorher
+    assert not lage.ereignisse(application_id, "send.approve")
 
 
 def test_tick_ohne_anzeige_fragt_nichts_ab(lage: _Lage, tmp_path: Path) -> None:

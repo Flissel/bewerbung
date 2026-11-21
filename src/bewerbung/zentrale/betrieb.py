@@ -62,7 +62,7 @@ wiederholt, sondern erscheint nach 10 Minuten als sofort_unklar.
 Autonomer Versand (A2): BEWERBUNG_AUTONOM=an schaltet ihn ein (`aus`, leer oder
 fehlend: wie bisher; jeder andere Wert beendet den Start mit Exit 2). Der Tick
 ruft dann am Ende `autonomie.autonom_schritt` (Vermerke, Freigaben nach vier
-Stunden, Tagesgrenze, Verfall) und fordert einmal je Berliner Tag den Hermes-Lauf
+Stunden, Tagesgrenze) und fordert einmal je Berliner Tag den Hermes-Lauf
 an (`laeufe.taeglicher_lauf`). Die Autonomie umgeht das GO der Pruefadresse und
 verlangt den Mail-Weg samt Hinweis in der Mail; darum startet der Tick mit `an`
 nur, wenn BEWERBUNG_VERSAND=email ist, BENACHRICHTIGUNG_DURCHSICHT_AN fehlt und die
@@ -996,7 +996,7 @@ async def tick_und_zustellen(
     wird vor dem Senden und nie wiederholt; die Zaehler stehen im Bericht.
 
     Mit `anzeige` prueft der Tick danach die Anzeigen der offenen Karten
-    (anzeige_pruefung.pruefen_schritt): hoechstens zwei Abfragen, nie laenger als 45 s, auch bei
+    (anzeige_pruefung.pruefen_schritt): hoechstens zwei Abfragen, keine neue Abfrage nach 45 s (Startgrenze; gebunden durch 45 s + ABRUF_FRIST), auch bei
     Not-Aus und unabhaengig von Autonomie und Portal. Eine Unterlagen-Karte, deren Anzeige zweimal
     im Abstand von mindestens sechs Stunden 404/410 meldet, bricht er ab; Portal-Karten nur
     pruefen. Ein Fehler des Schritts haelt den Tick nicht auf."""

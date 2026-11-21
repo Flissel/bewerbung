@@ -1978,6 +1978,7 @@ def test_offene_karte_traegt_den_pruefstand_der_anzeige(pult: _Pult) -> None:
         repository.connection.close()
     assert erwartet is not None
     assert _karte(pult)["anzeige"] == erwartet
+    assert _karte(pult)["anzeige"]["eindeutig_am"] == "2026-11-21T08:00:00+00:00"
 
 
 def test_verlauf_traegt_grund_und_anzeige_status_des_abbruchs(pult: _Pult) -> None:

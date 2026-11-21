@@ -162,6 +162,7 @@ class Lage:
     letzte_pruefung: datetime | None
     letzte_eindeutig: Literal["online", "weg"] | None
     eindeutig_code: str | None
+    eindeutig_am: datetime | None
     offline: bool
     erste_weg: datetime | None
     zweite_weg: datetime | None
@@ -235,6 +236,7 @@ def lage(repository: ZentraleRepository, application_id: str) -> Lage:
             eindeutig.append((zeit, zeile[1], zeile[2]))
     letzte_art = eindeutig[-1][1] if eindeutig else None
     code = eindeutig[-1][2] if eindeutig else None
+    eindeutig_am = eindeutig[-1][0] if eindeutig else None
     offline = False
     erste: datetime | None = None
     zweite: datetime | None = None
@@ -244,11 +246,13 @@ def lage(repository: ZentraleRepository, application_id: str) -> Lage:
             offline, erste, zweite = True, vorletzte[0], jetzt[0]
     naechste = None
     if letzte is not None:
-        naechste = letzte + (WEG_ABSTAND if letzte_art == "weg" else TAKT)
+        # Offline-Karten laufen im 12-Stunden-Takt weiter (Spec 6.4), vor der 6-Stunden-Regel.
+        naechste = letzte + (TAKT if offline or letzte_art != "weg" else WEG_ABSTAND)
     return Lage(
         letzte_pruefung=letzte,
         letzte_eindeutig=letzte_art,  # type: ignore[arg-type]
         eindeutig_code=code,
+        eindeutig_am=eindeutig_am,
         offline=offline,
         erste_weg=erste,
         zweite_weg=zweite,
@@ -270,6 +274,7 @@ def darstellung(repository: ZentraleRepository, application_id: str) -> dict[str
         "letzte": stand.letzte_eindeutig,
         "code": stand.eindeutig_code,
         "geprueft_am": stand.letzte_pruefung.isoformat(),
+        "eindeutig_am": stand.eindeutig_am.isoformat() if stand.eindeutig_am is not None else None,
         "offline": stand.offline,
         "naechste_ab": stand.naechste_ab.isoformat() if stand.naechste_ab is not None else None,
     }

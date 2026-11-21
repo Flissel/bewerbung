@@ -286,9 +286,36 @@ def test_darstellung(repo) -> None:  # type: ignore[no-untyped-def]
         "letzte": "weg",
         "code": "410",
         "geprueft_am": T0.isoformat(),
+        "eindeutig_am": T0.isoformat(),
         "offline": False,
         "naechste_ab": (T0 + timedelta(hours=6)).isoformat(),
     }
+
+
+def test_eindeutig_am_ist_die_zeit_des_letzten_eindeutigen_ergebnisses(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (-12, "online", "200"), (0, "unklar", "403"))
+    stand = lage(repo, repo.bid)
+    assert stand.eindeutig_am == T0 - timedelta(hours=12)
+    angaben = darstellung(repo, repo.bid)
+    assert angaben is not None
+    assert angaben["letzte"] == "online"
+    assert angaben["eindeutig_am"] == (T0 - timedelta(hours=12)).isoformat()
+    assert angaben["geprueft_am"] == T0.isoformat()
+
+
+def test_nur_unklar_hat_kein_eindeutig_am(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "unklar", "403"))
+    angaben = darstellung(repo, repo.bid)
+    assert angaben is not None and angaben["eindeutig_am"] is None
+
+
+def test_offline_prueft_im_12_stunden_takt(repo) -> None:  # type: ignore[no-untyped-def]
+    _reihe(repo, (0, "weg", "410"), (6, "weg", "410"))
+    stand = lage(repo, repo.bid)
+    zweite = T0 + timedelta(hours=6)
+    assert stand.offline and stand.naechste_ab == zweite + timedelta(hours=12)
+    assert not faellig(stand, zweite + timedelta(hours=6))
+    assert faellig(stand, zweite + timedelta(hours=12))
 
 
 @pytest.mark.parametrize(
@@ -583,3 +610,10 @@ def test_grosse_schreibweise_des_schemas_wird_einmal_je_zeitpunkt_gepruefft(repo
     assert zweite == AnzeigeBericht()
     assert len(netz.abrufe) == 1
     assert lage(repo, repo.bid).letzte_pruefung == T0  # type: ignore[attr-defined]
+
+
+def test_wache_sperrt_auch_den_direkt_importierten_abruf_ohne_dns() -> None:
+    """conftest.py: Der Standard-Aufloeser eines selbst gebauten `AnzeigeAbruf` fragt kein DNS."""
+    abruf = AnzeigeAbruf(abrufer=Netz().abrufer)
+    with pytest.raises(AssertionError):
+        abruf.aufloeser("jobs.example.org")

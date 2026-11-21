@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from bewerbung.zentrale import anzeige_pruefung
+from bewerbung.zentrale import anzeige_pruefung, impressum
 
 
 @pytest.fixture(autouse=True)
@@ -24,3 +24,10 @@ def _anzeige_pruefung_ohne_netz(monkeypatch: pytest.MonkeyPatch) -> None:
         return echt(aufloeser=lambda _host: [], abrufer=verboten)
 
     monkeypatch.setattr(anzeige_pruefung, "AnzeigeAbruf", ohne_netz)
+
+    # Auch ein direkt importierter `AnzeigeAbruf` oder `AnzeigeAbruf(abrufer=...)` behaelt den
+    # Standard-Aufloeser `_aufloesen`; der schlaegt `impressum._dns` zur Laufzeit nach.
+    def kein_dns(host: str) -> list[str]:
+        raise AssertionError("DNS im Test ohne eigenen Aufloeser")
+
+    monkeypatch.setattr(impressum, "_dns", kein_dns)

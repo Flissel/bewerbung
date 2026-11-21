@@ -1328,6 +1328,10 @@ def test_https_get_der_wachhund_wird_nach_dem_abruf_abgestellt(
     assert tls["socket"].getrennt == []  # type: ignore[attr-defined]
 
 
+# conftest.py ersetzt `impressum._dns` je Test durch eine Wache; hier die echte Funktion.
+_ECHTES_DNS = impressum._dns
+
+
 def test_dns_liefert_jede_adresse_einmal_in_der_reihenfolge(monkeypatch: pytest.MonkeyPatch) -> None:
     def getaddrinfo(host: str, port: int, **_kw: object) -> list[tuple[object, ...]]:
         assert (host, port) == ("firma.de", 443)
@@ -1339,7 +1343,7 @@ def test_dns_liefert_jede_adresse_einmal_in_der_reihenfolge(monkeypatch: pytest.
 
     monkeypatch.setattr(impressum.socket, "getaddrinfo", getaddrinfo)
 
-    assert impressum._dns("firma.de") == ["2606:4700::1111", OEFFENTLICH]
+    assert _ECHTES_DNS("firma.de") == ["2606:4700::1111", OEFFENTLICH]
 
 
 # --- Das Werkzeug ------------------------------------------------------------------------------------
