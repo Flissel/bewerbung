@@ -387,3 +387,26 @@ def test_lesefehler_auf_der_anzeige_browser_tot_wirft(fehler):
     seite = _Seite({ANZEIGE: _FORMULAR}, ANZEIGE, fehler_beim_lesen={ANZEIGE: fehler})
     with pytest.raises(type(fehler)):
         formular_finden(seite, ANZEIGE)
+
+
+@pytest.mark.parametrize(
+    "ziel",
+    [
+        "https://www.linkedin.com/jobs/view/1/apply",
+        "https://ｌｉｎｋｅｄｉｎ.com/apply",
+        "https://www.linkedin。com/apply",
+        "https://ſtepstone.de/apply",
+        "https://INDEED．com/apply",
+    ],
+)
+def test_kein_sprung_auf_verbotenen_host(ziel):
+    seite = _Seite({ANZEIGE: f'<a href="{ziel}">Jetzt bewerben</a>'}, ANZEIGE)
+    assert formular_finden(seite, ANZEIGE) == Fundstelle()
+    assert seite.besucht == []
+
+
+def test_sprung_auf_den_ersten_erlaubten_kandidaten():
+    html = '<a href="https://de.indeed.com/apply">Jetzt bewerben</a>' + APPLY_LINK
+    seite = _Seite({ANZEIGE: html, APPLY: _FORMULAR}, ANZEIGE)
+    assert formular_finden(seite, ANZEIGE) == Fundstelle(APPLY, APPLY, "formular")
+    assert seite.besucht == [APPLY]

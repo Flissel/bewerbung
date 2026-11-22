@@ -515,3 +515,21 @@ def test_doppelter_link_behaelt_die_beste_stufe():
         "https://firma.softgarden.io/job/1",
         "https://jobs.beispiel.de/andere/apply",
     ]
+
+
+def test_kandidaten_ueberspringen_verbotene_hosts():
+    """LinkedIn, StepStone und Indeed werden nie angefragt, auch nicht als Bewerbungslink und
+    auch nicht in Unicode-Schreibweise (geprueft wird der Host, wie Chromium ihn anspricht)."""
+    html = (
+        '<a href="https://www.linkedin.com/jobs/view/1/apply">Jetzt bewerben</a>'
+        '<a href="https://de.indeed.com/applystart?jk=1">Jetzt bewerben</a>'
+        '<a href="https://www.stepstone.de/x/apply">Mehr</a>'
+        '<a href="https://ｌｉｎｋｅｄｉｎ.com/apply">Apply</a>'
+        '<a href="https://www.linkedin。com/apply">Apply</a>'
+        '<a href="https://ſtepstone.de/apply">Apply</a>'
+        '<a href="https://INDEED．com/apply">Apply</a>'
+        '<a href="/stelle/7/apply">Mehr</a>'
+    )
+    assert _kandidaten(html, "https://jobs.beispiel.de/stelle/7") == [
+        "https://jobs.beispiel.de/stelle/7/apply"
+    ]
