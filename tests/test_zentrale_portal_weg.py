@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from pypdf import PdfReader, PdfWriter
@@ -83,6 +84,7 @@ from bewerbung.zentrale.portal_weg import (
     abgeschickt_verbuchen,
     _anzeige,
     _portal_adresse,
+    _verboten,
     ist_portal_bewerbung,
     portal_bindung,
     portal_freigaben_aussondern,
@@ -98,6 +100,15 @@ PORTAL_URL = "https://www.arbeitnow.com/jobs/companies/beispiel-gmbh/automation-
 # Was der Worker oeffnet: die Anzeige ohne Fragment, die Query bleibt (Ruling R10).
 FORMULAR_URL = PORTAL_URL + "?utm_source=feed"
 PORTAL_HOST = "www.arbeitnow.com"
+# Schreibweisen, die Browser, Resolver, SNI und http.client per IDNA (NFKC, Gross/klein,
+# Unicode-Punkte) auf einen verbotenen Host abbilden (gefunden 21.11.2026).
+UNICODE_VERBOTEN = (
+    "https://ｌｉｎｋｅｄｉｎ.com/jobs/1",  # Vollbreite
+    "https://www.linkedin。com/x",  # ideographischer Punkt
+    "https://ſtepstone.de/x",  # langes s
+    "https://Ⓛinkedin.com/x",  # eingekreistes L
+    "https://INDEED．com/x",  # vollbreiter Punkt
+)
 PORTAL_EMAIL = "bewerbung@example.org"
 PULT = "sales-ui:felix"
 JETZT = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
@@ -441,6 +452,7 @@ def test_portal_bindung_nur_fuer_portal_mit_https_anzeige(repo: ZentraleReposito
         "https://de.indeed.com/viewjob?jk=5",
         "https://indeed.de/job/6",
         "https://WWW.LinkedIn.com/jobs/view/7",
+        *UNICODE_VERBOTEN,
     ],
 )
 def test_verbotene_hosts_bekommen_nie_eine_bindung_und_nie_einen_auftrag(
@@ -472,6 +484,38 @@ def test_verbotene_hosts_bekommen_nie_eine_bindung_und_nie_einen_auftrag(
     assert uebergabe.prepare(gebaut).outcome == "blocked_before_effect"
     assert not (tmp_path / "auftraege").exists()
     assert set(VERBOTENE_HOSTS) == {"linkedin.com", "stepstone.de", "indeed.com", "indeed.de"}
+
+
+@pytest.mark.parametrize("url", UNICODE_VERBOTEN)
+def test_unicode_schreibweise_eines_verbotenen_hosts_ist_verboten(url: str) -> None:
+    """Geprueft wird der Host, den Browser und Resolver ansprechen, nicht seine Schreibweise."""
+    host = urlsplit(url).hostname
+    assert host is not None and not host.isascii()
+    assert _verboten(host)
+    assert _portal_adresse(url) is None
+
+
+@pytest.mark.parametrize(
+    "host", ["linkedin.com。", "10.0.0.1", "localhost", "jobs_intern.example.test", ""]
+)
+def test_host_der_sich_nicht_als_domain_pruefen_laesst_gilt_als_verboten(host: str) -> None:
+    assert _verboten(host)
+
+
+def test_portal_adresse_traegt_den_host_so_wie_er_angesprochen_wird() -> None:
+    """Bindung und Auftrag tragen den geprueften ASCII-Host (IDN als Punycode), nicht die
+    Schreibweise der Anzeige: Der Worker oeffnet genau das, was geprueft wurde."""
+    assert _portal_adresse("https://Karriere.Bücher．de:8443/stelle/1?quelle=feed#x") == (
+        "https://karriere.xn--bcher-kva.de:8443/stelle/1",
+        "karriere.xn--bcher-kva.de",
+    )
+    # ASCII-Hosts, wie sie schon in Bindungen stehen, bleiben, wie sie sind.
+    assert _portal_adresse(ANZEIGE) == (PORTAL_URL, PORTAL_HOST)
+    # Der Punkt am Ende faellt weg: derselbe Host.
+    assert _portal_adresse("https://www.arbeitnow.com./jobs/1") == (
+        "https://www.arbeitnow.com/jobs/1",
+        PORTAL_HOST,
+    )
 
 
 def test_weichen_bindung_nimmt_ohne_portal_die_andere(repo: ZentraleRepository) -> None:
@@ -599,6 +643,16 @@ def test_formular_url_behaelt_die_query_der_anzeige(portal) -> None:
     )
     assert gebunden is not None
     assert (gebunden.portal_url, gebunden.portal_host) == ("https://ats.example/job", "ats.example")
+
+
+def test_idn_anzeige_gibt_dem_worker_den_punycode_host(portal) -> None:
+    """Der Worker oeffnet den geprueften ASCII-Host, nicht die Schreibweise der Anzeige."""
+    p = portal(anzeige="https://Karriere.Bücher．de/stelle/1?quelle=feed#x")
+    lauf = p.vorbereitet()
+
+    assert lauf.formular_url == "https://karriere.xn--bcher-kva.de/stelle/1?quelle=feed"
+    (auftrag,) = auftraege_lesen(p.auftraege)
+    assert auftrag.formular_url == lauf.formular_url
 
 
 @pytest.mark.parametrize(
@@ -1754,6 +1808,33 @@ def test_adresse_auf_verbotenem_host_wird_verworfen(portal, adresse, caplog) -> 
     assert "/apply" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("adresse", "host"),
+    [
+        ("https://www.ｌｉｎｋｅｄｉｎ.com/login?session=geheim", "www.linkedin.com"),
+        ("https://ſtepstone.de/login?session=geheim", "stepstone.de"),
+        ("https://de.INDEED．com/login?session=geheim", "de.indeed.com"),
+    ],
+)
+def test_unicode_adresse_auf_verbotenem_host_wird_verworfen(portal, adresse, host, caplog) -> None:
+    """Auch der Worker meldet eine Schreibweise nicht an der Pruefung vorbei; im Log steht der
+    Host, wie er angesprochen wird."""
+    caplog.set_level(logging.INFO)
+    p = portal()
+    p.vorbereitet()
+    p.melden(
+        "vorbereitet",
+        feldtabelle=ZEILEN,
+        formular_adresse=adresse,
+        formular_adresse_art="link",
+    )
+    p.tick()
+    assert p.lauf().zustand == "bereit"
+    assert _adressen(p) == (None, None)
+    assert host in caplog.text and "verbotener_host" in caplog.text and p.lauf_id in caplog.text
+    assert "geheim" not in caplog.text and "/login" not in caplog.text
+
+
 def test_system_ohne_bekanntes_system_wird_link(portal) -> None:
     p = portal()
     p.vorbereitet()
@@ -1923,9 +2004,10 @@ def test_versand_ans_portal_ist_wahr_genau_wenn_die_bindung_existiert(repo: Zent
     zu_lang = neue_bewerbung(repo, kanal="portal", url=_ZU_LANG, firma="Lang AG")
     unterstrich = neue_bewerbung(repo, kanal="portal", url=_UNTERSTRICH, firma="Strich AG")
 
-    # Die letzten beiden bestehen `_portal_adresse`, die Bindung lehnt sie ab.
-    for nur_adresse in (zu_lang, unterstrich):
-        assert _portal_adresse(_anzeige(repo, nur_adresse)) is not None
+    # Die zu lange Adresse besteht `_portal_adresse`, erst die Bindung lehnt sie ab; der Host mit
+    # Unterstrich ist keine Domain und scheitert schon an `_portal_adresse`.
+    assert _portal_adresse(_anzeige(repo, zu_lang)) is not None
+    assert _portal_adresse(_anzeige(repo, unterstrich)) is None
     erwartet = {
         wirklich: True,
         mail: False,
