@@ -1,6 +1,6 @@
 """Sperre fuer den Portal-Browser.
 
-Zwei voneinander unabhaengige Regeln, beide am Playwright-BrowserContext:
+Drei voneinander unabhaengige Regeln, alle am Playwright-BrowserContext:
 
 1. Bis zur Freigabe verlaesst nichts von Felix den Browser: jede Anfrage
    ausser GET, HEAD und OPTIONS wird abgebrochen. Ausgenommen ist nur die
@@ -15,6 +15,14 @@ Zwei voneinander unabhaengige Regeln, beide am Playwright-BrowserContext:
    Laesst sich der Name nicht aufloesen, geht nichts raus (R46). DNS-Rebinding
    zwischen dieser Pruefung und Chromiums eigener Aufloesung schliesst erst die
    Netzregel (T13).
+3. LinkedIn, StepStone und Indeed (`VERBOTENE_HOSTS`, auch Subdomains) werden nie
+   angefragt - auch nicht per GET, auch nicht nach der Freigabe, auch keine
+   Unterressource und keine Weiterleitung. Geprueft wird der Host, wie Chromium
+   ihn anspricht (`_host_angesprochen`: IDNA, also `ｌｉｎｋｅｄｉｎ.com` oder
+   `INDEED．com` auf ASCII), vor jeder Aufloesung. Ein Host, den IDNA nicht
+   abbildet, laesst sich nicht pruefen und gilt als verboten. Die Liste steht auch
+   in `zentrale.portal_weg` und `zentrale.anzeige_pruefung`; der Worker importiert
+   die Zentrale nicht, ein Test haelt alle drei gleich.
 
 Das Modul veraendert weder Header noch User-Agent noch Fingerabdruecke und
 importiert Playwright nicht. Logs nennen nur Hosts und Methoden, nie
@@ -32,9 +40,11 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _LOG = logging.getLogger(__name__)
+
+VERBOTENE_HOSTS = ("linkedin.com", "stepstone.de", "indeed.com", "indeed.de")  # auch Subdomains
 
 Entscheidung = Literal["weiter", "abbrechen"]
 Ziel = Literal["extern", "intern", "unaufloesbar"]
@@ -52,7 +62,7 @@ _AUFLOESEN_S = 5.0  # Frist fuer eine Aufloesung; danach gilt der Name als unauf
 _MERKEN_S = 60.0  # aufgeloeste Namen
 _MERKEN_FEHLER_S = 5.0  # Namen, deren Aufloesung scheiterte
 _MERKEN_MAX = 512
-_WARNEN_S = 60.0  # Warnung "intern" je Host hoechstens so oft (R63, DNS-Sinkholes)
+_WARNEN_S = 60.0  # Meldung "intern"/"verboten" je Host hoechstens so oft (R63, DNS-Sinkholes)
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sperre-dns")
 
 
@@ -108,6 +118,44 @@ def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         return None
 
 
+def _host_angesprochen(roh: str) -> str | None:
+    """Der Host, wie Chromium ihn anspricht: Prozentzeichen dekodiert, klein, IDNA mit NFKC
+    (Vollbreite, langes s, Unicode-Punkte auf ASCII, IDN als Punycode), ohne Punkt am Ende. Wie
+    `zentrale.impressum._host_normal` (ein Test haelt beide gleich), nur ohne deren Domain-Pruefung:
+    Ob der Host eine Domain ist, entscheiden hier die anderen Regeln. None, wenn IDNA ihn nicht
+    abbildet."""
+    host = unquote(roh).strip().lower()
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    return host.rstrip(".")
+
+
+def _verbotener_host(url: str) -> str | None:
+    """Der Host (fuers Log), wenn die Adresse nicht angefragt werden darf: Er liegt in
+    `VERBOTENE_HOSTS` (auch als Subdomain) oder laesst sich nicht pruefen. None sonst, auch fuer
+    Adressen ohne Host (data:, blob:, about:)."""
+    try:
+        roh = urlsplit(url).hostname or ""
+    except ValueError:
+        return "<unlesbar>"
+    if not roh:
+        return None
+    host = _host_angesprochen(roh)
+    if host is None:
+        return roh
+    if any(host == name or host.endswith("." + name) for name in VERBOTENE_HOSTS):
+        return host
+    return None
+
+
+def verboten(url: str) -> bool:
+    """Ob die Adresse auf LinkedIn, StepStone oder Indeed zeigt (Regel 3). Fuer jeden, der eine
+    Adresse waehlt, bevor der Browser sie anfragt (etwa `aufloesen._kandidaten`)."""
+    return _verbotener_host(url) is not None
+
+
 def _adresse_intern(adresse: str) -> bool:
     try:
         return _ip_intern(ipaddress.ip_address(adresse))
@@ -129,6 +177,7 @@ class Sperre:
         self._gemerkt: dict[str, tuple[Ziel, float]] = {}
         self._fest: dict[str, Ziel] = {}  # bis `neuer_lauf` festgehalten (Formular-Host, R62)
         self._gewarnt: dict[str, float] = {}  # Host -> letzte Warnung "intern" (R63)
+        self._verboten_gemeldet: dict[str, float] = {}  # Host -> letzte Meldung "verboten"
         self.offen: bool = False
         self.erfolg: bool = False
         self.gesperrte: list[GesperrteAnfrage] = []
@@ -234,15 +283,26 @@ class Sperre:
         Minute, sonst nur Debug (ein DNS-Sinkhole liefert sonst eine Warnung je Anfrage, R63).
         Nennt nur den Host."""
         host = _host_fuer_log(url)
+        stufe = logging.WARNING if self._selten(self._gewarnt, host) else logging.DEBUG
+        _LOG.log(stufe, "%s abgebrochen: Host %s", was, host)
+
+    def verboten_melden(self, methode: str, host: str) -> None:
+        """Meldet, dass eine Anfrage an einen verbotenen Host abgebrochen wurde (Regel 3); je Host
+        hoechstens einmal pro Minute als INFO, sonst nur Debug (ein Insight-Pixel fragt je Seite
+        mehrmals). Nennt nur Methode und Host."""
+        stufe = logging.INFO if self._selten(self._verboten_gemeldet, host) else logging.DEBUG
+        _LOG.log(stufe, "Sperre: %s an verbotenen Host %s abgebrochen", methode.upper(), host)
+
+    def _selten(self, zuletzt_je_host: dict[str, float], host: str) -> bool:
+        """True, wenn fuer `host` seit `_WARNEN_S` keine Meldung kam; merkt sich dann jetzt."""
         jetzt = self._uhr()
-        zuletzt = self._gewarnt.get(host)
+        zuletzt = zuletzt_je_host.get(host)
         if zuletzt is not None and jetzt - zuletzt < _WARNEN_S:
-            _LOG.debug("%s abgebrochen: Host %s", was, host)
-            return
-        if len(self._gewarnt) >= _MERKEN_MAX:
-            self._gewarnt.clear()
-        self._gewarnt[host] = jetzt
-        _LOG.warning("%s abgebrochen: Host %s", was, host)
+            return False
+        if len(zuletzt_je_host) >= _MERKEN_MAX:
+            zuletzt_je_host.clear()
+        zuletzt_je_host[host] = jetzt
+        return True
 
     def _aufloesen(self, host: str) -> Ziel:
         try:
@@ -258,7 +318,7 @@ class Sperre:
 
     def entscheide(self, methode: str, url: str) -> Entscheidung:
         methode = methode.upper()
-        if self.ist_intern(url):
+        if self.ist_intern(url) or verboten(url):
             return "abbrechen"
         try:
             schema, host, pfad = _host_von(url)
@@ -312,6 +372,11 @@ def an_kontext_haengen(
     def _route(route) -> None:  # noqa: ANN001 - Playwright-Route, hier ohne Import
         methode = route.request.method
         url = route.request.url
+        verbotener_host = _verbotener_host(url)
+        if verbotener_host is not None:  # Regel 3 zuerst: ein verbotener Name wird nicht aufgeloest
+            sperre.verboten_melden(methode, verbotener_host)
+            route.abort("blockedbyclient")
+            return
         ziel = sperre.ziel_pruefen(url)
         if ziel == "intern":
             sperre.intern_warnen("Interner Zugriffsversuch", url)
@@ -331,6 +396,11 @@ def an_kontext_haengen(
 
     def _websocket(ws) -> None:  # noqa: ANN001
         url = ws.url
+        verbotener_host = _verbotener_host(url)
+        if verbotener_host is not None:
+            sperre.verboten_melden("WEBSOCKET", verbotener_host)
+            ws.close()
+            return
         ziel = sperre.ziel_pruefen(url)
         if ziel != "extern":
             if ziel == "intern":

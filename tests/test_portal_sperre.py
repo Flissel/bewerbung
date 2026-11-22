@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 import pytest
 
 from bewerbung.portal import sperre as sperre_modul
@@ -502,3 +504,137 @@ def test_system_aufloeser_bricht_nach_der_frist_ab(monkeypatch):
             sperre_modul._system_aufloeser("example.com")
     finally:
         frei.set()
+
+
+# --- Verbotene Hosts (LinkedIn, StepStone, Indeed) ----------------------------------------------
+
+VERBOTEN_ASCII = (
+    "https://linkedin.com/jobs",
+    "https://www.linkedin.com/jobs/view/1?trk=x#frag",
+    "https://px.ads.linkedin.com/collect?pid=1",  # Unterressource (Insight-Pixel)
+    "https://www.stepstone.de/stellenangebote--1.html",
+    "https://de.indeed.com/viewjob?jk=1",
+    "https://indeed.de/",
+    "https://LINKEDIN.COM./x",
+    "http://a_b.linkedin.com/x",  # Unterstrich: keine saubere Domain, aber Subdomain
+)
+VERBOTEN_UNICODE = (
+    "https://ｌｉｎｋｅｄｉｎ.com/jobs/1",  # Vollbreite
+    "https://www.linkedin。com/x",  # ideographischer Punkt
+    "https://ſtepstone.de/x",  # langes s
+    "https://INDEED．com/x",  # vollbreiter Punkt
+    "https://Ⓛinkedin.com/x",  # eingekreistes L
+    "https://linked%69n.com/x",  # Chromium dekodiert Prozentzeichen im Host
+)
+NICHT_VERBOTEN = (
+    "https://linkedin.com.example.org/",
+    "https://notlinkedin.com/",
+    "https://stepstone.de.example.org/apply",
+    "https://indeed.co/",
+    "https://example.com/?weiter=linkedin.com",
+    "https://example.com/linkedin.com/apply",
+    "https://indeed.com@example.com/",  # Nutzer im netloc, Host ist example.com
+    "https://boards.greenhouse.io/x",
+    "data:text/html,linkedin.com",
+    "about:blank",
+)
+
+
+def test_verbotene_hosts_wie_in_der_zentrale():
+    """Dieselbe Liste an drei Stellen: Der Worker importiert die Zentrale nicht."""
+    from bewerbung.zentrale import anzeige_pruefung, portal_weg
+
+    assert sperre_modul.VERBOTENE_HOSTS == portal_weg.VERBOTENE_HOSTS
+    assert sperre_modul.VERBOTENE_HOSTS == anzeige_pruefung.VERBOTENE_HOSTS
+
+
+@pytest.mark.parametrize("url", VERBOTEN_ASCII + VERBOTEN_UNICODE)
+def test_verbotener_host_wird_erkannt_wie_chromium_ihn_anspricht(url):
+    assert sperre_modul.verboten(url)
+
+
+@pytest.mark.parametrize("url", NICHT_VERBOTEN)
+def test_andere_hosts_sind_nicht_verboten(url):
+    assert not sperre_modul.verboten(url)
+
+
+@pytest.mark.parametrize(
+    "url", ["https://a..linkedin.com/", "https://" + "a" * 64 + ".example.com/"]
+)
+def test_host_den_idna_nicht_abbildet_gilt_als_verboten(url):
+    """Nicht pruefbar heisst: nichts geht raus."""
+    assert sperre_modul.verboten(url)
+
+
+@pytest.mark.parametrize("roh", [urlsplit(u).hostname for u in VERBOTEN_UNICODE[:5]])
+def test_host_normal_wie_in_der_zentrale(roh):
+    from bewerbung.zentrale import impressum
+
+    assert sperre_modul._host_angesprochen(roh) == impressum._host_normal(roh)
+
+
+@pytest.mark.parametrize("url", VERBOTEN_ASCII + VERBOTEN_UNICODE)
+@pytest.mark.parametrize("methode", ["GET", "HEAD", "OPTIONS", "POST"])
+def test_verbotener_host_wird_immer_abgebrochen(url, methode):
+    """Auch lesend, auch nach der Freigabe; zaehlt nicht als Sperre-Abbruch von Felix' Daten."""
+    s = Sperre()
+    assert s.entscheide(methode, url) == "abbrechen"
+    s.oeffnen()
+    assert s.entscheide(methode, url) == "abbrechen"
+    assert s.gesperrte == []
+
+
+@pytest.mark.parametrize("url", VERBOTEN_ASCII + VERBOTEN_UNICODE)
+def test_routen_handler_bricht_verbotene_hosts_ohne_aufloesung_ab(url):
+    aufloeser = _Aufloeser()
+    k = _Kontext()
+    s = Sperre(aufloeser=aufloeser)
+    gemeldet = []
+    an_kontext_haengen(k, s, bei_sperre=gemeldet.append)
+    s.oeffnen()
+    route_h, ws_h = k.routen[0][1], k.ws_routen[0][1]
+    r = _Route("GET", url)
+    route_h(r)
+    assert (r.aufruf, r.code) == ("abort", "blockedbyclient")
+    w = _WS(url.replace("https://", "wss://", 1).replace("http://", "ws://", 1))
+    ws_h(w)
+    assert w.aufruf == "close"
+    assert aufloeser.gefragt == []  # ein verbotener Name wird nicht einmal aufgeloest
+    assert gemeldet == [] and s.gesperrte == []
+
+
+def test_verbotener_host_im_log_nur_host_und_methode(caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger=sperre_modul.__name__)
+    _, route_h, ws_h = _haengen(_Aufloeser())
+    route_h(_Route("POST", "https://www.linkedin.com/jobs/apply/42?name=Felix#x"))
+    ws_h(_WS("wss://ｌｉｎｋｅｄｉｎ.com/live?token=geheim"))
+    texte = [r.getMessage() for r in caplog.records]
+    assert any("POST" in t and "www.linkedin.com" in t for t in texte)
+    assert any("linkedin.com" in t for t in texte if "POST" not in t)
+    for t in texte:
+        for geheim in ("/jobs", "apply", "42", "Felix", "name=", "live", "token", "geheim"):
+            assert geheim not in t
+
+
+def test_verbotener_host_meldet_hoechstens_einmal_je_minute_und_host(caplog):
+    """Ein Insight-Pixel fragt je Seite mehrmals: INFO je Host hoechstens einmal pro Minute,
+    abgebrochen wird jedes Mal."""
+    import logging
+
+    caplog.set_level(logging.INFO, logger=sperre_modul.__name__)
+    zeit = [0.0]
+    _, route_h, _ = _haengen(_Aufloeser(), uhr=lambda: zeit[0])
+
+    def meldungen():
+        return [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+
+    for _ in range(5):
+        r = _Route("GET", "https://px.ads.linkedin.com/collect")
+        route_h(r)
+        assert r.aufruf == "abort"
+    assert len(meldungen()) == 1
+    zeit[0] += 61
+    route_h(_Route("GET", "https://px.ads.linkedin.com/collect"))
+    assert len(meldungen()) == 2

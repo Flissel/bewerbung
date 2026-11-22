@@ -18,6 +18,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .felder import felder_aus_html
+from .sperre import verboten
 
 _BEWERBUNGSTEXT = re.compile(
     r"jetzt\s+bewerben|zur\s+bewerbung|online\s+bewerben|bewerbung\s+starten|"
@@ -166,12 +167,12 @@ def _ist_apply_link(ziel: str, text: str) -> bool:
 def _kandidaten(html: str, url: str) -> list[str]:
     """Bewerbungslinks, die vielversprechendsten zuerst: Text oder Titel passt auf einen
     Bewerbungstext, dann Text "Apply"/"Bewerben" oder Pfad auf /apply, dann bekanntes System.
-    Ohne Doppelte, nur http(s)."""
+    Ohne Doppelte, nur http(s), nie LinkedIn, StepStone oder Indeed (`sperre.verboten`)."""
     parser = _LinkMitTitel(url)
     parser.feed(html)
     beste: dict[str, int] = {}  # Ziel -> beste Stufe; Einfuegereihenfolge = erstes Auftreten
     for ziel, text, titel in parser.links:
-        if not ziel.startswith(("http://", "https://")):
+        if not ziel.startswith(("http://", "https://")) or verboten(ziel):
             continue
         if _BEWERBUNGSTEXT.search(text) or _BEWERBUNGSTEXT.search(titel):
             stufe = 0
