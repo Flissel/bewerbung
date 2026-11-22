@@ -8,8 +8,12 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
 - **Bindung** (`portal_bindung`): nur fuer Bewerbungen mit Versandziel Portal und einer
   https-Anzeige (`jobs.url`) auf einem erlaubten Host. Kein LinkedIn, kein StepStone, kein
   Indeed (`VERBOTENE_HOSTS`, auch Subdomains): fuer sie gibt es keine Bindung und nie einen
-  Auftrag. `portal_url` ist die Anzeige ohne Query und Fragment. Deterministisch wie die
-  Mail-Bindung: Die Runtime rechnet sie beim Versand neu, sie muss gleich sein.
+  Auftrag. Geprueft wird der Host so, wie Browser, Resolver und TLS ihn ansprechen
+  (`impressum._host_normal`: IDNA, also Vollbreite, langes s, Unicode-Punkte usw. auf ASCII,
+  IDN als Punycode); was keine Domain ist, ist nicht erlaubt. Bindung und Auftrag tragen genau
+  diesen ASCII-Host, der Worker oeffnet also, was geprueft wurde. `portal_url` ist die Anzeige
+  ohne Query und Fragment. Deterministisch wie die Mail-Bindung: Die Runtime rechnet sie beim
+  Versand neu, sie muss gleich sein.
   `weichen_bindung` nimmt sie, wo es sie gibt, sonst die bisherige Bindung.
 - **Uebergabe** (`PortalUebergabe.prepare`): nur, wenn Felix die Unterlagen dieser Fassung
   im Pult freigab und die Anzeige noch zur Bindung passt (Host, Port, Pfad). Der Worker
@@ -38,9 +42,9 @@ Auftraege und Befehle schreibt die Zentrale, Meldungen schreibt der Worker (Frem
 - **Formular-Adresse** (`_gemeldete_adresse`): Der Worker liest nur und meldet die Adresse des
   Formulars (`formular_adresse`, `formular_adresse_art`); Felix bewirbt sich selbst ueber sie.
   Gespeichert wird sie bei `vorbereitet` und `selbst_bewerben`, mit Query (ohne Fragment). Auf
-  `VERBOTENE_HOSTS` wird sie verworfen (Log: Lauf, `verbotener_host`, Host), ebenso ein `link`
-  auf dem Host der Anzeige; `system` ohne bekanntes System gilt als `link`. Nie steht Pfad oder
-  Query im Log.
+  `VERBOTENE_HOSTS` (Host geprueft wie bei der Bindung; keine Domain gilt als verboten) wird sie
+  verworfen (Log: Lauf, `verbotener_host`, Host), ebenso ein `link` auf dem Host der Anzeige;
+  `system` ohne bekanntes System gilt als `link`. Nie steht Pfad oder Query im Log.
 - **Altlaeufe** (`_fenster_altlaeufe`, jeder Tick vor den Meldungen): Laeufe von vor dem
   Ausrollen in `fenster_angefragt` oder `im_fenster` bekommen den Befehl `beenden` (der alte
   Worker schliesst die Sitzung) und gehen nach `_altlauf_ziel`: `bereit`, wenn eine Feldtabelle da
@@ -120,7 +124,7 @@ from bewerbung.portal.protokoll import (
     meldungen_lesen,
     not_aus_spiegeln,
 )
-from bewerbung.zentrale import durchsicht, freigaben, zustellung
+from bewerbung.zentrale import durchsicht, freigaben, impressum, zustellung
 
 # versand importiert betrieb, betrieb importiert dieses Modul: nur als Modul, Namen erst beim Aufruf.
 from bewerbung.zentrale import versand as _versand
@@ -210,9 +214,22 @@ Bindungsanbieter = Callable[[str, str, int, str], PortalBindingV1]
 # --- Bindung -----------------------------------------------------------------------------------
 
 
+def _erlaubter_host(roh: str) -> str | None:
+    """Der Host so, wie Browser, Resolver, SNI und http.client ihn ansprechen
+    (`impressum._host_normal`: klein, ohne Punkt am Ende, IDNA mit NFKC, also `ｌｉｎｋｅｄｉｎ.com`,
+    `ſtepstone.de` oder `indeed．com` auf ASCII, IDN als Punycode), wenn er erlaubt ist. None,
+    wenn er keine Domain ist (dann laesst er sich nicht pruefen) oder in `VERBOTENE_HOSTS` liegt,
+    auch als Subdomain."""
+    host = impressum._host_normal(roh)
+    if host is None or any(
+        host == verboten or host.endswith("." + verboten) for verboten in VERBOTENE_HOSTS
+    ):
+        return None
+    return host
+
+
 def _verboten(host: str) -> bool:
-    host = host.rstrip(".")  # `www.linkedin.com.` ist derselbe Host
-    return any(host == verboten or host.endswith("." + verboten) for verboten in VERBOTENE_HOSTS)
+    return _erlaubter_host(host) is None
 
 
 def _anzeige(repository: ZentraleRepository, application_id: str) -> object:
@@ -225,23 +242,26 @@ def _anzeige(repository: ZentraleRepository, application_id: str) -> object:
 
 
 def _portal_adresse(anzeige: object) -> tuple[str, str] | None:
-    """(portal_url, portal_host) aus der Anzeige: https, ohne Zugangsdaten, Host klein und
-    nicht verboten, ohne Query und Fragment. Sonst None."""
+    """(portal_url, portal_host) aus der Anzeige: https, ohne Zugangsdaten, ein erlaubter Host
+    (`_erlaubter_host`, in dessen ASCII-Form auch in der Adresse), ohne Query und Fragment.
+    Sonst None."""
     if not isinstance(anzeige, str):
         return None
     try:
         teile = urlsplit(anzeige.strip())
-        host = teile.hostname
+        roh = teile.hostname
         port = teile.port
     except ValueError:
         return None
     if (
         teile.scheme != "https"
-        or not host
+        or not roh
         or teile.username is not None
         or teile.password is not None
-        or _verboten(host)
     ):
+        return None
+    host = _erlaubter_host(roh)
+    if host is None:
         return None
     netloc = host if port is None else f"{host}:{port}"
     return urlunsplit(("https", netloc, teile.path, "", "")), host
@@ -250,23 +270,25 @@ def _portal_adresse(anzeige: object) -> tuple[str, str] | None:
 def _formular_adresse(anzeige: object, binding: PortalBindingV1) -> str | None:
     """Was der Worker oeffnet: die volle Anzeige-Adresse ohne Fragment und ohne Zugangsdaten,
     die Query bleibt (manche Portale erkennen die Stelle nur an ihr; Ruling R10). Nur wenn
-    Schema https, Host, Port und Pfad zur Bindung passen, sonst None. Die Bindung selbst
-    (`portal_url`) bleibt ohne Query."""
+    Schema https, Host, Port und Pfad zur Bindung passen, sonst None. Der Host steht in der
+    geprueften ASCII-Form darin (`_erlaubter_host`). Die Bindung selbst (`portal_url`) bleibt
+    ohne Query."""
     if not isinstance(anzeige, str):
         return None
     try:
         teile = urlsplit(anzeige.strip())
         gebunden = urlsplit(binding.portal_url)
-        host = teile.hostname
+        roh = teile.hostname
         port = teile.port
     except ValueError:
+        return None
+    host = _erlaubter_host(roh) if roh else None
+    if host is None:
         return None
     netloc = host if port is None else f"{host}:{port}"
     if (
         teile.scheme != "https"
-        or not host
         or host != binding.portal_host
-        or _verboten(host)
         or teile.username is not None
         or teile.password is not None
         or netloc != gebunden.netloc
@@ -985,17 +1007,23 @@ def _fenster_ohne_worker(
 
 
 def _host(adresse: str) -> str:
+    """Host der Adresse, wie er angesprochen wird (`impressum._host_normal`, ASCII); ist er keine
+    Domain, roh (klein, ohne Punkt am Ende), dann ist er auch nicht erlaubt (`_verboten`). Leer
+    bei einer unlesbaren Adresse."""
     try:
-        return (urlsplit(adresse).hostname or "").lower().rstrip(".")
+        roh = (urlsplit(adresse).hostname or "").lower().rstrip(".")
     except ValueError:
         return ""
+    return impressum._host_normal(roh) or roh
 
 
 def _gemeldete_adresse(lauf: PortalLauf, meldung: MeldungV1) -> tuple[str, FundArt] | None:
     """Die vom Worker gemeldete Formular-Adresse samt Art, oder None, wenn sie nicht gespeichert
-    wird: ein Feld fehlt, der Host ist verboten (LinkedIn, StepStone, Indeed) oder ein `link`
-    liegt auf dem Host der Anzeige (dann ist es nur die Anzeige). `system` ohne bekanntes
-    System gilt als `link`. Im Log steht nur Lauf, Code und Host, nie Pfad oder Query."""
+    wird: ein Feld fehlt, der Host ist verboten (LinkedIn, StepStone, Indeed, in jeder
+    Schreibweise, die auf sie abgebildet wird) oder keine Domain, oder ein `link` liegt auf dem
+    Host der Anzeige (dann ist es nur die Anzeige). `system` ohne bekanntes System gilt als
+    `link`. Im Log steht nur Lauf, Code und Host (ASCII, wenn er eine Domain ist), nie Pfad
+    oder Query."""
     adresse = meldung.formular_adresse
     art = meldung.formular_adresse_art
     if adresse is None or art is None:

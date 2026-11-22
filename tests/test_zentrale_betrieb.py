@@ -2929,8 +2929,9 @@ def _schlange(
 _PORTAL = ("portal", PORTAL_ANZEIGE)
 _MAIL = ("email", "https://jobs.example.test/stelle/mail")
 _LINKEDIN = ("portal", "https://www.linkedin.com/jobs/view/4711")
-# Diese Adressen bestehen `_portal_adresse`, taugen aber nicht als `PortalBindingV1` (zu lang,
-# Unterstrich im Host): `weichen_bindung` fiele auf die Mail-Bindung zurueck.
+# Diese Adressen geben keine `PortalBindingV1`: die zu lange besteht `_portal_adresse`, taugt aber
+# nicht als Bindung; der Host mit Unterstrich ist keine Domain und scheitert schon an
+# `_portal_adresse`. `weichen_bindung` fiele auf die Mail-Bindung zurueck.
 _ZU_LANG = ("portal", "https://www.arbeitnow.com/jobs/" + "a" * 500)
 _UNTERSTRICH = ("portal", "https://jobs_intern.example.test/stelle/1")
 # Anzeigen auf den Hosts, die die Versandweiche an Mail oder Sperre gibt: Die Bindung entsteht,
@@ -2950,7 +2951,7 @@ _WEICHE_GESPERRT = ("portal", "https://versand-gesperrt.invalid/stelle/1")
         (_MAIL, "send.approve", False, True),
         # Portal-Bewerbung mit Anzeige auf einem verbotenen Host: keine Bindung, gilt als Mail.
         (_LINKEDIN, "send.approve", True, True),
-        # Die Adresse besteht `_portal_adresse`, nicht aber die Bindung: gilt als Mail.
+        # Keine Bindung (zu lang; Unterstrich im Host): gilt als Mail.
         (_ZU_LANG, "send.approve", True, True),
         (_UNTERSTRICH, "send.approve", True, True),
         # Die Weiche gaebe die Bindung an Mail oder Sperre: gilt als Mail.
