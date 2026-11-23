@@ -270,10 +270,14 @@ def test_liste_und_freigeben(pult: _Pult) -> None:
     assert verlauf["anzeige_url"] == karte["anzeige_url"] == "https://jobs.example.test/stelle/1"
 
 
-def test_status_ist_standardmaessig_offen_und_nur_offen_oder_entschieden(pult: _Pult) -> None:
+def test_status_ist_standardmaessig_offen_und_nur_offen_entschieden_oder_versendet(
+    pult: _Pult,
+) -> None:
     standard = pult.client.get(BASIS, headers=K)
     assert standard.status_code == 200
     assert [k["application_id"] for k in standard.json()["bewerbungen"]] == [pult.application_id]
+    versendet = pult.client.get(BASIS, params={"status": "versendet"}, headers=K)
+    assert (versendet.status_code, versendet.json()) == (200, {"bewerbungen": []})
     assert pult.client.get(BASIS, params={"status": "alle"}, headers=K).status_code == 422
 
 

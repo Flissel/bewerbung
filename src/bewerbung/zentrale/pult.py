@@ -4,7 +4,7 @@
 Alle Routen liegen unter `/api/pult` und tragen den Schluessel im Kopf
 `X-Pult-Key`:
 
-  GET  /bewerbungen?status=offen|entschieden      Karten bzw. Verlauf
+  GET  /bewerbungen?status=offen|entschieden|versendet  Karten, Verlauf bzw. was raus ist
   GET  /bewerbungen/{id}/anschreiben.pdf?fassung  das PDF der aktuellen Fassung
   POST /bewerbungen/{id}/freigeben                {fassung, bindung, von, versand_an?}
   POST /bewerbungen/{id}/nicht-bewerben           {fassung, bindung, von, grund?}
@@ -112,6 +112,7 @@ from .pult_daten import (
     _VON,
     AKTEUR_PRAEFIX,
     MAX_ENTSCHIEDEN,
+    MAX_VERSENDET,
     _optionaler_text,
     entschiedene_bewerbungen,
     feedback_erfassen,
@@ -121,6 +122,7 @@ from .pult_daten import (
     portal_karten,
     versand_darstellung,
     versandziel_im_pult_setzen,
+    versendete_bewerbungen,
 )
 from .zustellung import UnterlageFehlt, UnterlageNichtErreichbar, _anschreiben
 
@@ -381,7 +383,7 @@ def pult_router(
     @router.get("/bewerbungen")
     def bewerbungen(
         repository: Repository,
-        art: Annotated[Literal["offen", "entschieden"], Query(alias="status")] = "offen",
+        art: Annotated[Literal["offen", "entschieden", "versendet"], Query(alias="status")] = "offen",
     ) -> dict[str, list[dict[str, object]]]:
         if art == "offen":
             karten = [
@@ -401,10 +403,15 @@ def pult_router(
             ]
             karten.sort(key=lambda karte: karte.seit)
             eintraege = [karte.als_dict() for karte in karten]
-        else:
+        elif art == "entschieden":
             eintraege = [
                 verlauf.als_dict()
                 for verlauf in entschiedene_bewerbungen(repository, grenze=MAX_ENTSCHIEDEN)
+            ]
+        else:
+            eintraege = [
+                raus.als_dict()
+                for raus in versendete_bewerbungen(repository, grenze=MAX_VERSENDET)
             ]
         return {"bewerbungen": eintraege}
 
