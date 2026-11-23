@@ -80,6 +80,8 @@ QUELLE_PULT = "pult"
 MAX_KOMMENTAR = 2000
 MAX_TEXT = 15_000
 MAX_ENTSCHIEDEN = 10
+# Liste "Versendet" (23.11.2026): alles, was raus ist; die Grenze schuetzt nur die Seite.
+MAX_VERSENDET = 500
 # Wie die Akteure der Pult-Entscheidungen (Global Constraints): `<von>` ist ein
 # Name oder eine Adresse, nie Leerraum, Doppelpunkt oder Markup.
 _VON = re.compile(r"[A-Za-z0-9_.@-]{1,60}")
@@ -229,7 +231,32 @@ class PultVerlauf:
         return _als_dict(self)
 
 
-def _als_dict(wert: PultKarte | PultVerlauf) -> dict[str, object]:
+@dataclass(frozen=True)
+class PultVersendet:
+    """Eine Bewerbung, die raus ist (Liste "Versendet", 23.11.2026): Zustand
+    `versendet` oder `versand_unklar` (`ausgang` `versendet` bzw. `unklar`: die Mail
+    kann raus sein). `kanal` ist der Weg (`email` oder `portal`) und `versand_an` die
+    Adresse der Mail, beide nach derselben Regel wie `PultVerlauf.versand_an` (beim
+    Portal ist `versand_an` None, bei einem nicht lesbaren Ziel beide None). `am` ist
+    der Zeitpunkt des Statuswechsels, bei einer importierten Altbewerbung ihr
+    Versanddatum, sonst die letzte Aenderung der Bewerbung. `fassung` ist die
+    versendete Fassung, None ohne Fassung (Altbewerbung)."""
+
+    application_id: str
+    firma: str
+    rolle: str
+    kanal: str | None
+    ausgang: str
+    am: str
+    fassung: int | None
+    versand_an: str | None
+    anzeige_url: str | None
+
+    def als_dict(self) -> dict[str, object]:
+        return _als_dict(self)
+
+
+def _als_dict(wert: PultKarte | PultVerlauf | PultVersendet) -> dict[str, object]:
     """Die Felder als JSON-faehiges dict: Tupel werden Listen, ein dict wird kopiert."""
     daten: dict[str, object] = {}
     for feld in fields(wert):
@@ -1094,6 +1121,71 @@ def entschiedene_bewerbungen(
     return verlauf
 
 
+_RAUS = (ApplicationStatus.VERSENDET.value, ApplicationStatus.VERSAND_UNKLAR.value)
+
+
+def versendete_bewerbungen(
+    repository: ZentraleRepository, *, grenze: int = MAX_VERSENDET
+) -> list[PultVersendet]:
+    """Was raus ist (`versendet` und `versand_unklar`), das zuletzt Versendete zuerst,
+    hoechstens `grenze`. ValueError fuer eine `grenze`, die keine positive ganze Zahl
+    ist. Nur lesend."""
+    if type(grenze) is not int or grenze < 1:
+        raise ValueError("grenze muss eine positive ganze Zahl sein")
+    zeilen = repository.connection.execute(
+        """
+        SELECT a.application_id, a.company, a.role, a.status, a.artifact_version,
+               a.updated_at, j.url
+        FROM applications AS a
+        LEFT JOIN jobs AS j ON j.job_id = a.job_id
+        WHERE a.status IN (?, ?)
+        """,
+        _RAUS,
+    ).fetchall()
+    liste: list[PultVersendet] = []
+    for zeile in zeilen:
+        application_id = zeile["application_id"]
+        version = zeile["artifact_version"]
+        fassung = version if type(version) is int and version >= 1 else None
+        kanal, an = _versand_ziel(repository, application_id, fassung)
+        liste.append(
+            PultVersendet(
+                application_id=application_id,
+                firma=_einzeilig(zeile["company"]),
+                rolle=_einzeilig(zeile["role"]),
+                kanal=kanal,
+                ausgang=_AUSGANG[ApplicationStatus(zeile["status"])],
+                am=_versendet_am(repository, application_id, zeile["updated_at"]),
+                fassung=fassung,
+                versand_an=an,
+                anzeige_url=_anzeige_url(zeile["url"]),
+            )
+        )
+    liste.sort(key=lambda v: (v.am, v.application_id), reverse=True)
+    return liste[:grenze]
+
+
+def _versendet_am(repository: ZentraleRepository, application_id: str, ersatz: str) -> str:
+    """Der Zeitpunkt des juengsten Statuswechsels nach `versendet` oder
+    `versand_unklar`; ohne ihn das Versanddatum einer importierten Altbewerbung
+    (`application.imported`, `versendet_am`); sonst `ersatz`."""
+    ereignisse = repository.connection.execute(
+        "SELECT event_type, payload_json, created_at FROM events "
+        "WHERE application_id = ? AND event_type IN ('status.changed', 'application.imported') "
+        "ORDER BY event_id DESC",
+        (application_id,),
+    )
+    importiert: str | None = None
+    for zeile in ereignisse:
+        nutzlast = durchsicht._nutzlast(zeile["payload_json"])
+        if zeile["event_type"] == "status.changed":
+            if nutzlast.get("to") in _RAUS:
+                return zeile["created_at"]
+        elif importiert is None and isinstance(datum := nutzlast.get("versendet_am"), str) and datum:
+            importiert = datum
+    return importiert or ersatz
+
+
 def _anzeige_status(repository: ZentraleRepository, application_id: str) -> int | None:
     """Der Statuscode (404 oder 410) aus dem juengsten `anzeige.offline` der Bewerbung; None,
     wenn es keins gibt oder `status` keine ganze Zahl ist."""
@@ -1127,21 +1219,30 @@ def _ausgang(repository: ZentraleRepository, application_id: str, status: str) -
 
 
 def _versand_an(repository: ZentraleRepository, application_id: str, fassung: int) -> str | None:
-    """Die Adresse, an die die Mail dieser Fassung geht: die, die Felix mit der
+    """Die Adresse, an die die Mail dieser Fassung geht (`_versand_ziel`)."""
+    return _versand_ziel(repository, application_id, fassung)[1]
+
+
+def _versand_ziel(
+    repository: ZentraleRepository, application_id: str, fassung: int | None
+) -> tuple[str | None, str | None]:
+    """(Kanal, Adresse), auf dem diese Fassung rausgeht: das, was Felix mit der
     Freigabe bestaetigt hat (das juengste `versand.ziel_bestaetigt` mit dieser
-    Fassung; beim Portal None), solange danach kein Ziel gesetzt wurde (dieselbe
-    Regel wie `freigaben._bestaetigtes_ziel`, `ziel_danach_gesetzt`); sonst und
-    ohne Bestaetigung die Adresse des aktuellen Versandziels, bei einem nicht
-    lesbaren Ziel None."""
-    bestaetigung = bestaetigung_lesen(repository, application_id, fassung)
-    if bestaetigung is not None and not ziel_danach_gesetzt(
-        repository, application_id, bestaetigung.event_id
-    ):
-        return bestaetigung.an
+    Fassung; beim Portal ohne Adresse), solange danach kein Ziel gesetzt wurde
+    (dieselbe Regel wie `freigaben._bestaetigtes_ziel`, `ziel_danach_gesetzt`);
+    sonst, ohne Bestaetigung und ohne Fassung (None) das aktuelle Versandziel, bei
+    einem nicht lesbaren Ziel (None, None)."""
+    if fassung is not None:
+        bestaetigung = bestaetigung_lesen(repository, application_id, fassung)
+        if bestaetigung is not None and not ziel_danach_gesetzt(
+            repository, application_id, bestaetigung.event_id
+        ):
+            return bestaetigung.kanal, bestaetigung.an
     try:
-        return versandziel_lesen(repository, application_id).an
+        ziel = versandziel_lesen(repository, application_id)
     except ValueError:
-        return None
+        return None, None
+    return ziel.kanal, ziel.an
 
 
 # --- Feedback --------------------------------------------------------------------------

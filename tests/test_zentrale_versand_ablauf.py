@@ -324,6 +324,23 @@ class Ablauf:
             z for z in antwort.json()["bewerbungen"] if z["application_id"] == self.application_id
         ]
 
+    def versendet(self) -> list[dict]:
+        antwort = self.pult.get(f"{BASIS}?status=versendet", headers=K)
+        assert antwort.status_code == 200, antwort.text
+        return [
+            z for z in antwort.json()["bewerbungen"] if z["application_id"] == self.application_id
+        ]
+
+    def versendet_um(self) -> str:
+        """Zeitpunkt des Statuswechsels nach `versendet` oder `versand_unklar`."""
+        (am,) = [
+            e.created_at
+            for e in self.repository.list_events(self.application_id)
+            if e.event_type == "status.changed"
+            and e.payload.get("to") in ("versendet", "versand_unklar")
+        ]
+        return am
+
 
 @pytest.fixture
 def ablauf(tmp_path: Path, monkeypatch) -> Iterator[Callable[..., Ablauf]]:
@@ -674,6 +691,54 @@ def test_dienst_ausnahme_endet_versand_unklar_ohne_wiederholung(ablauf):
     assert [b.code for b in a.spaeter_ticken()] == ["idle", "idle", "idle"]
     assert len(dienst.aufrufe) == 1
     a.keine_versandfreigabe_mail_an_felix()
+
+
+def test_versendete_mail_steht_in_der_liste_versendet(ablauf):
+    """Felix sieht, was raus ist (23.11.2026): erst nach dem Versand, mit Weg, Adresse,
+    Fassung, Anzeige und dem Zeitpunkt des Versands."""
+    a = ablauf(dienst=DienstAttrappe())
+    a.bis_zur_karte()
+    a.ziel_im_pult(HR)
+    a.freigeben_im_pult(versand_an=HR)
+    assert a.tick().code == "awaiting_send_approval"
+    assert a.versendet() == []  # verbucht, aber noch nicht gesendet
+
+    assert a.tick().code == "completed"
+
+    (zeile,) = a.versendet()
+    (verlauf,) = a.verlauf()
+    assert zeile == {
+        "application_id": a.application_id,
+        "firma": verlauf["firma"],
+        "rolle": verlauf["rolle"],
+        "kanal": "email",
+        "ausgang": "versendet",
+        "am": a.versendet_um(),
+        "fassung": 1,
+        "versand_an": HR,
+        "anzeige_url": verlauf["anzeige_url"],
+    }
+    assert zeile["anzeige_url"] is not None
+
+
+def test_versand_unklar_steht_in_der_liste_versendet(ablauf):
+    """Die Mail kann raus sein: sie steht in der Liste, mit Ausgang `unklar`."""
+    dienst = DienstAttrappe()
+    dienst.antwort = VersandDienstFehler("Versanddienst antwortet nicht innerhalb von 60 s")
+    a = ablauf(dienst=dienst)
+    a.bis_zur_karte()
+    a.ziel_im_pult(HR)
+    a.freigeben_im_pult(versand_an=HR)
+    a.tick()
+    assert a.tick().code == "effect_uncertain"
+
+    (zeile,) = a.versendet()
+    assert (zeile["kanal"], zeile["ausgang"], zeile["versand_an"], zeile["am"]) == (
+        "email",
+        "unklar",
+        HR,
+        a.versendet_um(),
+    )
 
 
 # --- Rulings 1 und 2 ------------------------------------------------------------------------

@@ -66,6 +66,7 @@ from bewerbung.zentrale.freigaben import (
 from bewerbung.zentrale.pult_daten import (
     PultKarte,
     PultVerlauf,
+    PultVersendet,
     entschiedene_bewerbungen,
     feedback_erfassen,
     lauf_darstellung,
@@ -74,8 +75,9 @@ from bewerbung.zentrale.pult_daten import (
     offene_bewerbungen,
     offenes_feedback,
     portal_karten,
+    versendete_bewerbungen,
 )
-from bewerbung.zentrale.modelle import ApplicationStatus
+from bewerbung.zentrale.modelle import ApplicationStatus, NewApplication
 from bewerbung.zentrale.versandziel import (
     FREEMAIL_WARNUNG,
     versandziel_lesen,
@@ -622,6 +624,83 @@ def test_verlauf_als_dict_ist_json_und_ohne_geheimnisse(pult: _Pult) -> None:
     assert json.loads(text) == daten
     for umschlag_ in pult.ergebnis.approvals:
         assert umschlag_.token not in text and umschlag_.approval_id not in text
+
+
+# --- Versendet (23.11.2026) ------------------------------------------------------------------
+
+
+def _altimport(pult: _Pult, nr: int, gesendet: str) -> str:
+    """Eine importierte Altbewerbung: `versendet` ohne Statuswechsel, ohne Fassung."""
+    application_id = f"bw-alt-{nr}"
+    pult.repository.import_legacy_application(
+        NewApplication(
+            application_id=application_id,
+            job_id=f"job-alt-{nr}",
+            company=f"Alt{nr} GmbH",
+            role="Entwickler",
+            channel="email",
+            run_id=f"lauf-alt-{nr}",
+        ),
+        ApplicationStatus.VERSENDET,
+        sent_on=gesendet,
+    )
+    return application_id
+
+
+def test_versendet_ist_leer_solange_nichts_raus_ist(pult: _Pult) -> None:
+    """Eine offene Karte und eine abgelehnte Bewerbung sind nicht raus."""
+    assert versendete_bewerbungen(pult.repository) == []
+    _entscheiden(pult, "reject")
+    assert tick(werkstatt_runtime(pult.repository, pult.artefakte, pult.profil)).code == "completed"
+
+    assert pult.repository.get_application(pult.application_id).status is ApplicationStatus.ARCHIVIERT
+    assert versendete_bewerbungen(pult.repository) == []
+
+
+def test_versendet_neueste_zuerst_mit_grenze_und_importiertem_datum(pult: _Pult) -> None:
+    alt = _altimport(pult, 1, "2026-10-01")
+    neu = _altimport(pult, 2, "2026-11-02")
+
+    liste = versendete_bewerbungen(pult.repository)
+
+    assert [(v.application_id, v.am) for v in liste] == [(neu, "2026-11-02"), (alt, "2026-10-01")]
+    erste = liste[0]
+    assert (erste.firma, erste.rolle, erste.kanal, erste.ausgang) == (
+        "Alt2 GmbH",
+        "Entwickler",
+        "email",
+        "versendet",
+    )
+    # Altbewerbungen haben keine Fassung (kein Anschreiben-PDF) und keine bekannte Adresse.
+    assert (erste.fassung, erste.versand_an, erste.anzeige_url) == (None, None, None)
+    assert [v.application_id for v in versendete_bewerbungen(pult.repository, grenze=1)] == [neu]
+
+
+@pytest.mark.parametrize("grenze", [0, -1, True, "3", 2.5])
+def test_versendet_verlangt_eine_positive_grenze(pult: _Pult, grenze: object) -> None:
+    with pytest.raises(ValueError):
+        versendete_bewerbungen(pult.repository, grenze=grenze)  # type: ignore[arg-type]
+
+
+def test_versendet_als_dict_ist_json(pult: _Pult) -> None:
+    _altimport(pult, 1, "2026-10-01")
+    (eintrag,) = versendete_bewerbungen(pult.repository)
+
+    daten = eintrag.als_dict()
+
+    assert set(daten) == {f.name for f in fields(PultVersendet)}
+    assert set(daten) == {
+        "application_id",
+        "firma",
+        "rolle",
+        "kanal",
+        "ausgang",
+        "am",
+        "fassung",
+        "versand_an",
+        "anzeige_url",
+    }
+    assert json.loads(json.dumps(daten, ensure_ascii=False)) == daten
 
 
 # --- Versandziel (H4, Task 4) ------------------------------------------------------------

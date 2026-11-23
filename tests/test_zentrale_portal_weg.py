@@ -51,7 +51,7 @@ from bewerbung.portal.protokoll import (
     meldung_schreiben,
     not_aus_gesetzt,
 )
-from bewerbung.zentrale import betrieb
+from bewerbung.zentrale import betrieb, pult_daten
 from bewerbung.zentrale.betrieb import Betriebsumgebung, TickBericht, baue_runtime, tick_und_zustellen
 from bewerbung.zentrale.datenbank import ZentraleRepository
 from bewerbung.zentrale.entwuerfe import entwurf_einreichen
@@ -939,6 +939,26 @@ def test_abgeschickt_wird_verbucht_und_versendet(portal) -> None:
     assert p.beleg("send") == lauf.lauf_id
     assert p.mails("Versand") == []
     assert p.tick().portal == PortalBericht(0, 0, 0, 0, 0)
+
+
+def test_abgeschicktes_portal_steht_in_der_liste_versendet(portal) -> None:
+    p = portal()
+    p.bis_bereit()
+    p.pult_setzt("abgeschickt")
+    p.tick()
+    assert pult_daten.versendete_bewerbungen(p.repository) == []  # verbucht, noch nicht durch
+
+    p.tick()
+
+    assert p.status() is ApplicationStatus.VERSENDET
+    (eintrag,) = pult_daten.versendete_bewerbungen(p.repository)
+    assert (eintrag.application_id, eintrag.kanal, eintrag.ausgang, eintrag.versand_an) == (
+        p.application_id,
+        "portal",
+        "versendet",
+        None,
+    )
+    assert eintrag.fassung == p.fassung()
 
 
 def test_abgeschickt_wird_nachgebucht_wenn_das_verbuchen_ausblieb(portal) -> None:
