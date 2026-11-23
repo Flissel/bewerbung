@@ -1159,6 +1159,21 @@ class StehenderSocket(FalscherSocket):
         self.ereignis.set()
 
 
+class _StehendeUhr:
+    """Steht statt des Moduls `time` in `impressum`: `monotonic` liefert immer denselben Wert,
+    damit jede Restzeit, die der Abruf ausrechnet, genau feststeht. Mit der echten Uhr ist sie
+    das nicht: Unter Windows tickt `time.monotonic` in 15,6-ms-Schritten, zwei Aufrufe
+    hintereinander liefern meist denselben Wert t, und `(t + 0.2) - t` ist je nach t um ein paar
+    1e-11 groesser als 0.2 (oder, wenn dazwischen ein Takt fiel, 15,6 ms kleiner). Die Uhr des
+    Tests selbst (`time.monotonic` hier) bleibt echt."""
+
+    def __init__(self, jetzt: float) -> None:
+        self.jetzt = jetzt
+
+    def monotonic(self) -> float:
+        return self.jetzt
+
+
 class _Roh:
     """Der Socket vor TLS."""
 
@@ -1270,7 +1285,11 @@ def test_https_get_hat_eine_absolute_frist_auch_im_handshake_und_in_den_kopfzeil
 ) -> None:
     """Ein Gegenueber, das haengt oder tropft, haelt den Abruf nicht laenger als `ABRUF_FRIST`:
     der Wachhund trennt die Verbindung, und das ist ein Zeitfehler (also ein gescheiterter Pfad)."""
-    monkeypatch.setattr(impressum, "ABRUF_FRIST", 0.2)
+    # Die Uhr des Abrufs steht, also laeuft seine Restzeit nie von selbst ab: Beenden kann ihn nur
+    # der Wachhund (ein echter Timer). 0.25 ist binaer exakt, damit `(t + frist) - t == frist`.
+    frist = 0.25
+    monkeypatch.setattr(impressum, "ABRUF_FRIST", frist)
+    monkeypatch.setattr(impressum, "time", _StehendeUhr(1000.0))
     tls["fabrik"] = lambda: StehenderSocket(bei)
     start = time.monotonic()
 
@@ -1282,11 +1301,11 @@ def test_https_get_hat_eine_absolute_frist_auch_im_handshake_und_in_den_kopfzeil
     assert tls["socket"].geschlossen  # type: ignore[attr-defined]
     # Jeder Schritt hatte hoechstens die Restzeit (nie die vollen 10 s je Lesevorgang): Das ist der
     # zweite Weg zur Frist, der auch greift, wo ein Abbruch von aussen kein Lesen weckt (Windows).
-    assert tls["verbunden"][0][1] <= 0.2  # type: ignore[index]
+    assert tls["verbunden"][0][1] <= frist  # type: ignore[index]
     zeiten = tls["socket"].timeouts  # type: ignore[attr-defined]
     # Handshake, Kopfzeilen und Rumpf setzen je ihre Restzeit, soweit der Abruf sie erreicht.
     assert len(zeiten) >= {"handshake": 1, "kopf": 2, "rumpf": 3}[bei]
-    assert all(zeit <= 0.2 for zeit in zeiten)
+    assert all(zeit <= frist for zeit in zeiten)
 
 
 def test_https_get_ein_haengender_abruf_ist_fuer_holen_ein_gescheiterter_pfad(
